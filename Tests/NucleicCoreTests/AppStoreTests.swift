@@ -49,14 +49,14 @@ struct AppStoreTests {
             in: store.project(projectID)!, title: "make a file", prompt: "go")
         store.openSessionID = sessionID
 
-        await waitFor { store.summaries.first?.status == .finished }
+        await waitFor { store.summaries.first?.status == .awaitingInput }
         // Settle the live diffstat deterministically (the in-stream refresh is
         // best-effort and can be skipped under heavy parallel git load).
         await store.refreshOpenStatus()
 
         let summary = try #require(store.summaries.first)
         #expect(summary.title == "make a file")
-        #expect(summary.status == .finished)
+        #expect(summary.status == .awaitingInput)  // conversational: ready for next message
         #expect((summary.diffStat?.filesChanged ?? 0) >= 1)
         #expect(store.summaries(for: projectID).count == 1)
 
@@ -79,7 +79,7 @@ struct AppStoreTests {
 
         let sessionID = try await store.createSession(in: project, title: "ship it", prompt: "go")
         store.openSessionID = sessionID
-        await waitFor { store.summaries.first?.status == .finished }
+        await waitFor { store.summaries.first?.status == .awaitingInput }
 
         let result = await store.integrateOpenSession(strategy: .squash)
         guard case .clean = result else {
@@ -97,7 +97,7 @@ struct AppStoreTests {
 
         let sessionID = try await store.createSession(in: project, title: "scrap", prompt: "go")
         store.openSessionID = sessionID
-        await waitFor { store.summaries.first?.status == .finished }
+        await waitFor { store.summaries.first?.status == .awaitingInput }
         let wtPath = (repo.container as NSString).appendingPathComponent(".nucleic-worktrees/repo/scrap")
         #expect(FileManager.default.fileExists(atPath: wtPath))
 

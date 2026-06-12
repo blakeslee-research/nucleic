@@ -11,6 +11,13 @@ public actor SessionController {
     private let backend: any AgentBackend
     private let transcript: TranscriptWriter
     private let now: @Sendable () -> Date
+    /// Conversational (chat) mode: each turn is its own single-shot run (the first
+    /// via `start`, follow-ups via `resume(prompt:)` — the only reliable way to use
+    /// the approval server, since Claude's streaming-input mode hangs alongside
+    /// `--permission-prompt-tool`). A turn's terminal `runFinished` therefore means
+    /// "awaiting the next message", not "session over". The session ends only on
+    /// explicit `shutdown`/`discard`.
+    private let conversational: Bool
 
     // Optional git wiring — present for real sessions, nil in pure pipeline tests.
     private let worktreeManager: (any WorktreeManaging)?
@@ -35,6 +42,7 @@ public actor SessionController {
         project: Project? = nil,
         worktree: Worktree? = nil,
         metadataStore: (any SessionMetadataStore)? = nil,
+        conversational: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.session = session
@@ -44,6 +52,7 @@ public actor SessionController {
         self.project = project
         self.worktree = worktree
         self.metadataStore = metadataStore
+        self.conversational = conversational
         self.now = now
     }
 
@@ -136,12 +145,35 @@ public actor SessionController {
         }
     }
 
-    /// Queue a follow-up user turn (interactive sessions). The user's text is
-    /// injected into the transcript first so chat history stays complete.
+    /// Submit a user turn. The user's text is injected into the transcript first so
+    /// chat history stays complete. In conversational mode each message is its own
+    /// single-shot run: the first starts the session, later ones `resume` it (which
+    /// also carries the message), so context is retained across turns.
     public func sendInput(_ input: AgentInput) async throws {
         if let text = input.plainText, !text.isEmpty {
             await ingest(synthetic(.userText(makeUserChunk(text))))
         }
+
+        if conversational {
+            guard runTask == nil else { return }  // a turn is already running
+            session.status = .running
+            session.updatedAt = now()
+            let worktreePath = session.worktreePath ?? worktree?.path ?? ""
+            if let backendSessionID = session.backendSessionID {
+                let spec = ResumeSpec(
+                    sessionID: session.id, backendSessionID: backendSessionID,
+                    worktree: worktreePath, prompt: input)
+                consume(backend.resume(spec), injectingUserText: nil)
+            } else {
+                // No turn has run yet → this message starts the session.
+                let run = RunSpec(
+                    sessionID: session.id, worktree: worktreePath, prompt: input,
+                    model: session.model, approvalPolicy: .interactive)
+                consume(backend.start(run), injectingUserText: nil)
+            }
+            return
+        }
+
         try await backend.send(input)
         if !session.status.isTerminal {
             session.status = .running
@@ -152,6 +184,18 @@ public actor SessionController {
     private func makeUserChunk(_ text: String) -> TextChunk {
         userTurnCount += 1
         return TextChunk(messageID: "user-\(userTurnCount)", text: text, isPartial: false)
+    }
+
+    /// In conversational mode a turn's terminal `runFinished` means "ready for the
+    /// next message", not "session over".
+    private func derivedStatus(_ current: SessionStatus, _ kind: AgentEvent.Kind) -> SessionStatus {
+        if conversational, case .runFinished(let finished) = kind {
+            switch finished.outcome {
+            case .completed, .interrupted, .maxTurns: return .awaitingInput
+            case .errored: return .error
+            }
+        }
+        return SessionStatus.transition(current, on: kind)
     }
 
     /// Resolve an outstanding approval. First responder wins inside the backend's
@@ -167,6 +211,10 @@ public actor SessionController {
     public func shutdown() async {
         runTask?.cancel()
         await backend.shutdown()
+        if !session.status.isTerminal {
+            session.status = .finished
+            session.updatedAt = now()
+        }
         try? await transcript.sync()
         try? await transcript.close()
         finishSubscribers()
@@ -230,7 +278,7 @@ public actor SessionController {
         }
 
         // 2. Derived status + metadata.
-        session.status = SessionStatus.transition(session.status, on: canonical.kind)
+        session.status = derivedStatus(session.status, canonical.kind)
         session.lastSeq = canonical.seq
         session.updatedAt = now()
 
@@ -281,9 +329,20 @@ public actor SessionController {
 
     private func finishRun() async {
         runTask = nil
-        // The stream ended (process exited). A well-behaved backend already emitted a
-        // terminal runFinished; if not (backend died mid-turn), synthesize one so the
-        // session never lingers in a non-terminal state with the process gone.
+        if conversational {
+            // A turn ended; the session stays alive for the next message. Keep
+            // subscribers attached. Status was set to awaitingInput/error by the
+            // turn's runFinished; if the stream died without one, settle to awaiting.
+            if !session.status.isTerminal && session.status != .awaitingInput {
+                session.status = .awaitingInput
+                session.updatedAt = now()
+            }
+            try? await transcript.sync()
+            return
+        }
+        // One-shot: a well-behaved backend already emitted a terminal runFinished; if
+        // not (backend died mid-turn), synthesize one so the session never lingers
+        // non-terminal with the process gone.
         if !session.status.isTerminal {
             await ingest(synthetic(.runFinished(RunFinished(outcome: .interrupted))))
         }

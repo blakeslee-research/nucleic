@@ -5,7 +5,6 @@ import NucleicCore
 /// from UX_MACOS.
 struct RootView: View {
     @Environment(AppStore.self) private var store
-    @State private var showingNewSession = false
     @State private var showingAddProject = false
 
     var body: some View {
@@ -13,16 +12,28 @@ struct RootView: View {
         NavigationSplitView {
             List(selection: $store.openSessionID) {
                 if store.projects.isEmpty {
-                    Text("No projects yet").foregroundStyle(.secondary)
+                    Text("Add a project to begin").foregroundStyle(.secondary)
                 }
                 ForEach(store.projects) { project in
-                    Section(project.name) {
+                    Section {
                         let sessions = store.summaries(for: project.id)
                         if sessions.isEmpty {
-                            Text("No sessions").font(.caption).foregroundStyle(.tertiary)
+                            Text("No chats yet").font(.caption).foregroundStyle(.secondary)
                         }
                         ForEach(sessions) { summary in
                             SessionRow(summary: summary).tag(Optional(summary.id))
+                        }
+                    } header: {
+                        HStack {
+                            Text(project.name)
+                            Spacer()
+                            Button {
+                                Task { await store.newSession(in: project) }
+                            } label: {
+                                Image(systemName: "plus.circle")
+                            }
+                            .buttonStyle(.plain)
+                            .help("New chat in \(project.name)")
                         }
                     }
                 }
@@ -35,23 +46,16 @@ struct RootView: View {
                         Label("Add Project", systemImage: "folder.badge.plus")
                     }
                 }
-                ToolbarItem {
-                    Button { showingNewSession = true } label: {
-                        Label("New Session", systemImage: "plus")
-                    }
-                    .disabled(store.projects.isEmpty)
-                }
             }
         } detail: {
             if store.openSessionID != nil {
                 SessionDetailView()
             } else {
                 ContentUnavailableView(
-                    "No session selected", systemImage: "sparkles",
-                    description: Text("Create a session to run an agent in an isolated worktree."))
+                    "No chat selected", systemImage: "bubble.left.and.bubble.right",
+                    description: Text("Pick a project in the sidebar and press + to start a chat."))
             }
         }
-        .sheet(isPresented: $showingNewSession) { NewSessionSheet() }
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
         .overlay(alignment: .bottom) {
             if let error = store.lastError {

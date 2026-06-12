@@ -15,6 +15,7 @@ struct Spike {
         var executable = "claude"
         var includePartialMessages = false
         var capture = false
+        var keepStdin = false
         var approvalMode: ApprovalMode = .interactive
         var allowedTools = ["Read", "Glob", "Grep"]
         var outputDirectory: String?
@@ -53,7 +54,7 @@ struct Spike {
             executable: options.executable,
             includePartialMessages: options.includePartialMessages,
             allowedTools: options.allowedTools,
-            closeStdinAfterPrompt: true,
+            closeStdinAfterPrompt: !options.keepStdin,
             captureDirectory: options.capture ? outputBase.appendingPathComponent("capture") : nil)
         let backend = ClaudeCodeBackend(configuration: configuration)
 
@@ -81,7 +82,9 @@ struct Spike {
         let stream: AsyncThrowingStream<AgentEvent, Error>
         if let resume = options.resume {
             stream = backend.resume(
-                ResumeSpec(sessionID: sessionID, backendSessionID: resume, worktree: options.cwd))
+                ResumeSpec(
+                    sessionID: sessionID, backendSessionID: resume, worktree: options.cwd,
+                    prompt: options.prompt.map { AgentInput(text: $0) }))
         } else {
             stream = backend.start(
                 RunSpec(
@@ -223,6 +226,7 @@ struct Spike {
             case "--claude": options.executable = try value(for: argument)
             case "--partial": options.includePartialMessages = true
             case "--capture": options.capture = true
+            case "--keep-stdin": options.keepStdin = true
             case "--out": options.outputDirectory = try value(for: argument)
             case "--approvals":
                 let raw = try value(for: argument)

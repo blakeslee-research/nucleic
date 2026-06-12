@@ -104,7 +104,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         let run = RunSpec(
             sessionID: resume.sessionID,
             worktree: resume.worktree,
-            prompt: AgentInput(parts: []))
+            prompt: resume.prompt ?? AgentInput(parts: []))
         return makeStream(run: run, resumeArgs: args)
     }
 
@@ -230,7 +230,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             let stderrTail = StderrTail()
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
-                    stderrTail.append(String(decoding: line, as: UTF8.self))
+                    let text = String(decoding: line, as: UTF8.self)
+                    stderrTail.append(text)
+                    if ProcessInfo.processInfo.environment["NUCLEIC_DEBUG_STDERR"] != nil {
+                        FileHandle.standardError.write(Data(("claude-stderr: " + text + "\n").utf8))
+                    }
                 }
             }
 

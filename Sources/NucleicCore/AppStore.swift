@@ -104,11 +104,27 @@ public final class AppStore {
 
     // MARK: - Session lifecycle
 
-    /// Create a worktree, open a transcript, spawn a controller, persist, and start
-    /// the agent — the end-to-end "new session" flow (PLAN M1).
+    /// Create a randomly-named chat under a project and open it. The session's
+    /// worktree is created immediately; the agent doesn't run until the user sends
+    /// the first message in the chat composer.
+    @discardableResult
+    public func newSession(in project: Project) async -> SessionID? {
+        do {
+            let id = try await createSession(in: project, title: RandomName.generate(), prompt: "")
+            openSessionID = id
+            return id
+        } catch {
+            lastError = "New session failed: \(error)"
+            return nil
+        }
+    }
+
+    /// Create a worktree, open a transcript, spawn a (conversational) controller, and
+    /// persist. If `prompt` is non-empty the first turn starts immediately; otherwise
+    /// the session waits for the user's first message (PLAN M1).
     @discardableResult
     public func createSession(
-        in project: Project, title: String, prompt: String, base: GitRef? = nil
+        in project: Project, title: String, prompt: String = "", base: GitRef? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let backendID = project.defaultBackend ?? .claudeCode
@@ -122,22 +138,25 @@ public final class AppStore {
             sessionID: sessionID, backend: backendID, worktree: worktree.path, createdAt: now())
         let writer = try TranscriptWriter(url: transcriptURL, header: header)
 
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
-            title: title, status: .running,
+            title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
             worktreePath: worktree.path, branch: worktree.branch, baseSHA: worktree.baseSHA,
             transcriptPath: transcriptURL.path, createdAt: now(), updatedAt: now())
 
         let controller = SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
-            metadataStore: database, now: now)
+            metadataStore: database, conversational: true, now: now)
         controllers[sessionID] = controller
         try? await database.saveSession(session)
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
 
         observe(controller, sessionID)
-        await controller.start(prompt: AgentInput(text: prompt))
+        if !trimmedPrompt.isEmpty {
+            await controller.start(prompt: AgentInput(text: trimmedPrompt))
+        }
         return sessionID
     }
 

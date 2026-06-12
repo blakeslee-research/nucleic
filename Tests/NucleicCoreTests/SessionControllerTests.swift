@@ -9,7 +9,8 @@ private func makeController(
     backend: any AgentBackend,
     worktreeManager: (any WorktreeManaging)? = nil,
     project: Project? = nil,
-    worktree: Worktree? = nil
+    worktree: Worktree? = nil,
+    conversational: Bool = false
 ) throws -> (controller: SessionController, transcriptURL: URL, cleanup: @Sendable () -> Void) {
     let dir = (NSTemporaryDirectory() as NSString)
         .appendingPathComponent("nucleic-sc-\(UUID().uuidString)")
@@ -27,7 +28,7 @@ private func makeController(
     let controller = SessionController(
         session: session, backend: backend, transcript: writer,
         worktreeManager: worktreeManager, project: project, worktree: worktree,
-        now: { fixedNow })
+        conversational: conversational, now: { fixedNow })
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
 }
 
@@ -181,6 +182,52 @@ struct SessionControllerTests {
             return nil
         }
         #expect(assistantTexts == ["First answer.", "Second answer."])
+    }
+
+    @Test func conversationalModeResumesPerTurnAndStaysAlive() async throws {
+        // Each turn is its own single-shot run that emits a terminal runFinished;
+        // in conversational mode that means "awaiting input", and the next message
+        // resumes — modeling per-turn `claude --resume`.
+        let turnCount = LockedBox(0)
+        let backend = ScriptedBackend { e, _ in
+            let n = turnCount.get() + 1
+            turnCount.set(n)
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be-conv", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "a\(n)", text: "answer \(n)", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        let stream = await controller.subscribe()
+        let collected = Task { () -> [AgentEvent] in
+            var events: [AgentEvent] = []
+            for await event in stream { events.append(event) }
+            return events
+        }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .awaitingInput)
+        // Terminal runFinished does NOT end a conversational session.
+        #expect(await controller.snapshot.session.status == .awaitingInput)
+
+        try await controller.sendInput(AgentInput(text: "q2"))
+        await waitForStatus(controller, .awaitingInput)
+
+        await controller.shutdown()
+        let events = await collected.value
+
+        let userTexts = events.compactMap { e -> String? in
+            if case .userText(let c) = e.kind { return c.text } else { return nil }
+        }
+        let answers = events.compactMap { e -> String? in
+            if case .assistantText(let c) = e.kind { return c.text } else { return nil }
+        }
+        #expect(userTexts == ["q1", "q2"])
+        #expect(answers == ["answer 1", "answer 2"])
+        #expect(turnCount.get() == 2)  // two separate runs (start + resume)
     }
 
     @Test func streamErrorSynthesizesTerminalStatus() async throws {

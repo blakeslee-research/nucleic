@@ -24,11 +24,12 @@ struct NucleicApp: App {
             _store = State(initialValue: AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir
             ) { _ in
-                // Interactive multi-turn session: keep stdin open so the user can
-                // keep chatting (closeStdinAfterPrompt: false). Our approval server is
-                // authoritative (--permission-mode default), child is hermetic
-                // (--strict-mcp-config).
-                ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: false))
+                // Each chat turn is a single-shot run (stdin closed), with follow-ups
+                // resumed via --resume. This is the only reliable way to use the
+                // approval server: Claude's streaming-input mode hangs alongside
+                // --permission-prompt-tool. Approval server is authoritative
+                // (--permission-mode default); child is hermetic (--strict-mcp-config).
+                ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: true))
             })
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")

@@ -149,12 +149,18 @@ public struct ResumeSpec: Sendable {
     public let sessionID: SessionID
     public let backendSessionID: String
     public let worktree: WorktreePath
+    /// The follow-up user message for this resumed turn (nil = re-attach only).
+    public let prompt: AgentInput?
     public let fork: Bool
 
-    public init(sessionID: SessionID, backendSessionID: String, worktree: WorktreePath, fork: Bool = false) {
+    public init(
+        sessionID: SessionID, backendSessionID: String, worktree: WorktreePath,
+        prompt: AgentInput? = nil, fork: Bool = false
+    ) {
         self.sessionID = sessionID
         self.backendSessionID = backendSessionID
         self.worktree = worktree
+        self.prompt = prompt
         self.fork = fork
     }
 }

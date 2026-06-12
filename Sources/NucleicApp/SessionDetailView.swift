@@ -26,6 +26,12 @@ struct SessionDetailView: View {
         }
         .toolbar {
             ToolbarItemGroup {
+                if isBusy {
+                    Button { Task { await store.interruptOpenSession() } } label: {
+                        Label("Stop", systemImage: "stop.circle")
+                    }
+                    .help("Interrupt the running turn")
+                }
                 Button { Task { await store.refreshOpenStatus() } } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
