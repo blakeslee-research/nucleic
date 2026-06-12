@@ -11,6 +11,7 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
+    @State private var summaryHeight: CGFloat = 0
 
     private var session: Session? { store.openSession }
 
@@ -23,18 +24,6 @@ struct SessionDetailView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            // In-flow, right-aligned: pushes the transcript down rather than
-            // overlaying (so it never covers the first message at the top).
-            HStack {
-                Spacer()
-                ConversationSummaryCard(
-                    text: store.openSummary,
-                    summarizing: store.summarizing,
-                    isExpanded: $summaryExpanded,
-                    onRefresh: { store.regenerateOpenSummary() })
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
             transcript
             if let approval = store.openApprovals.first {
                 Divider()
@@ -59,15 +48,29 @@ struct SessionDetailView: View {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 Menu {
-                    Button("Squash & merge to \(targetBranch)") { Task { await integrate(.squash) } }
-                    Button("Merge commit") { Task { await integrate(.merge) } }
-                    Button("Rebase & fast-forward") { Task { await integrate(.rebase) } }
+                    Section("Merge into \(targetBranch)") {
+                        Button("Squash & merge") { Task { await integrate(.squash) } }
+                        Button("Merge commit") { Task { await integrate(.merge) } }
+                        Button("Rebase & fast-forward") { Task { await integrate(.rebase) } }
+                    }
+                    Section {
+                        Button("Open in Terminal", systemImage: "terminal") { openInTerminal() }
+                        Button("Reveal in Finder", systemImage: "folder") { revealInFinder() }
+                    }
+                    Section {
+                        Button("Copy Branch Name", systemImage: "arrow.triangle.branch") {
+                            copyToClipboard(session?.branch)
+                        }
+                        Button("Copy Worktree Path", systemImage: "doc.on.doc") {
+                            copyToClipboard(session?.worktreePath)
+                        }
+                    }
                 } label: {
-                    Label("Merge to \(targetBranch)", systemImage: "arrow.triangle.merge")
+                    Label("Git", systemImage: "arrow.triangle.branch")
                 }
                 .labelStyle(.titleAndIcon)
                 .disabled(integrating)
-                .help("Land this chat's changes into \(targetBranch)")
+                .help("Merge, or open this chat's worktree for any git command")
                 Button { Task { await exportSession() } } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
@@ -185,6 +188,9 @@ struct SessionDetailView: View {
                     }
                 }
                 .padding(12)
+                // Reserve room so the first message clears the floating summary card
+                // instead of being covered by it.
+                .padding(.top, summaryHeight)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .onChange(of: store.openTranscript.count) { _, _ in
@@ -193,6 +199,21 @@ struct SessionDetailView: View {
                 }
             }
         }
+        // The summary floats in the top-right corner (no full-width band beside it);
+        // its height feeds back as transcript top padding so nothing overlaps.
+        .overlay(alignment: .topTrailing) {
+            ConversationSummaryCard(
+                text: store.openSummary,
+                summarizing: store.summarizing,
+                isExpanded: $summaryExpanded,
+                onRefresh: { store.regenerateOpenSummary() })
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .background(GeometryReader { geo in
+                    Color.clear.preference(key: SummaryHeightKey.self, value: geo.size.height)
+                })
+        }
+        .onPreferenceChange(SummaryHeightKey.self) { summaryHeight = $0 }
     }
 
     private var isBusy: Bool {
@@ -240,6 +261,25 @@ struct SessionDetailView: View {
         _ = await store.integrateOpenSession(strategy: strategy)
     }
 
+    private func openInTerminal() {
+        guard let path = session?.worktreePath else { return }
+        let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+        NSWorkspace.shared.open(
+            [URL(fileURLWithPath: path)], withApplicationAt: terminal,
+            configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    private func revealInFinder() {
+        guard let path = session?.worktreePath else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    private func copyToClipboard(_ string: String?) {
+        guard let string, !string.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+    }
+
     private func exportSession() async {
         guard let export = await store.exportOpenSession() else { return }
         let panel = NSSavePanel()
@@ -254,6 +294,13 @@ struct SessionDetailView: View {
             store.lastError = "Export failed: \(error)"
         }
     }
+}
+
+/// Reports the floating summary card's height up to the transcript so it can pad
+/// its content down by exactly that much.
+private struct SummaryHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 struct ApprovalBar: View {

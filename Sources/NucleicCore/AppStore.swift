@@ -249,6 +249,22 @@ public final class AppStore {
         return await newSession(in: project)
     }
 
+    /// Start a new chat in `project` seeded with `message` (the first turn begins
+    /// immediately) and open it. Used by the home dashboard's chat bar. An empty
+    /// message just opens a fresh idle chat.
+    @discardableResult
+    public func startChat(in project: Project, message: String) async -> SessionID? {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let id = try await createSession(in: project, title: RandomName.generate(), prompt: text)
+            openSessionID = id
+            return id
+        } catch {
+            lastError = "New chat failed: \(error)"
+            return nil
+        }
+    }
+
     /// Return to the home dashboard.
     public func goHome() { openSessionID = nil }
 

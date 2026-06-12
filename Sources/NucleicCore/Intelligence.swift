@@ -118,7 +118,73 @@ public enum HeuristicSummary {
         }
     }
 
-    /// A compact, sectioned (Markdown) heuristic summary of the latest turn.
+    /// Buckets a run of events into task-level phrases ("explored the codebase",
+    /// "edited 2 files") rather than literal commands, so the summary reads as an
+    /// overview instead of a command log.
+    public static func coarsePhrases(_ events: ArraySlice<AgentEvent>) -> [String] {
+        var edited = Set<String>()
+        var reads = 0, searches = 0, commands = 0, web = 0, subagents = 0
+        for event in events {
+            switch event.kind {
+            case .toolCallCompleted(let call):
+                switch call.name {
+                case "Write", "Edit", "MultiEdit", "NotebookEdit":
+                    if let path = call.input["file_path"]?.stringValue
+                        ?? call.input["notebook_path"]?.stringValue { edited.insert(fileName(path)) }
+                case "Read": reads += 1
+                case "Grep", "Glob": searches += 1
+                case "Bash": commands += 1
+                case "WebFetch", "WebSearch": web += 1
+                case "Task": subagents += 1
+                default: break
+                }
+            case .fileChange(let change):
+                edited.insert(fileName(change.path))
+            default:
+                break
+            }
+        }
+        var phrases: [String] = []
+        if !edited.isEmpty {
+            let names = edited.sorted().prefix(3).joined(separator: ", ")
+            let extra = edited.count > 3 ? " +\(edited.count - 3) more" : ""
+            phrases.append("edited \(edited.count) file\(edited.count == 1 ? "" : "s") (\(names)\(extra))")
+        }
+        if reads > 0 || searches > 0 { phrases.append("explored the codebase") }
+        if commands > 0 { phrases.append("ran \(commands) command\(commands == 1 ? "" : "s")") }
+        if web > 0 { phrases.append("looked things up online") }
+        if subagents > 0 { phrases.append("ran \(subagents) subagent\(subagents == 1 ? "" : "s")") }
+        return phrases
+    }
+
+    /// The index of the last user message (start of the most recent turn).
+    private static func lastTurnStart(_ events: [AgentEvent]) -> Int {
+        var start = events.startIndex
+        for index in events.indices { if case .userText = events[index].kind { start = index } }
+        return start
+    }
+
+    private static func fileName(_ path: String) -> String { (path as NSString).lastPathComponent }
+
+    private static func capitalizingFirst(_ string: String) -> String {
+        guard let first = string.first else { return string }
+        return first.uppercased() + string.dropFirst()
+    }
+
+    /// A short suggested next step based purely on the session's current state.
+    private static func suggestedNext(_ session: Session) -> String? {
+        switch session.status {
+        case .awaitingApproval: return "Approve or deny the pending action"
+        case .awaitingInput, .finished: return "Send your next instruction"
+        case .running, .provisioning: return "Wait for the current run to finish"
+        case .interrupted: return "Resume or send a new message"
+        case .error: return "Review the error and retry"
+        case .idle: return nil
+        }
+    }
+
+    /// A glanceable, sectioned (Markdown) heuristic summary: what's been done over
+    /// the whole session, what the last run completed, and a suggested next step.
     public static func text(session: Session, events: [AgentEvent]) -> String {
         let userTurns = events.reduce(into: 0) { count, event in
             if case .userText = event.kind { count += 1 }
@@ -127,16 +193,27 @@ public enum HeuristicSummary {
             return "**New chat** — send a message to get started."
         }
 
-        let turn = lastTurn(events)
-        var lines = ["**Now:** \(session.status.displayName.lowercased()) · \(userTurns) message\(userTurns == 1 ? "" : "s")"]
-        if !turn.actions.isEmpty {
-            lines.append("**Did:**")
-            for action in turn.actions.prefix(6) { lines.append("- \(action)") }
-        } else if turn.reply != nil {
-            lines.append("**Did:** replied (no tools used)")
+        var lines: [String] = []
+        let sessionPhrases = coarsePhrases(events[...])
+        if !sessionPhrases.isEmpty {
+            lines.append("**Done:**")
+            for phrase in sessionPhrases.prefix(4) { lines.append("- \(capitalizingFirst(phrase))") }
+        }
+
+        let lastPhrases = coarsePhrases(events[lastTurnStart(events)...])
+        lines.append("**Just now:**")
+        if lastPhrases.isEmpty {
+            lines.append("- Replied to your message")
+        } else {
+            for phrase in lastPhrases.prefix(3) { lines.append("- \(capitalizingFirst(phrase))") }
         }
         if let diff = session.diffStat, diff.filesChanged > 0 {
-            lines.append("**Changes:** \(diff.filesChanged) file\(diff.filesChanged == 1 ? "" : "s") (+\(diff.added) −\(diff.removed))")
+            lines.append("- \(diff.filesChanged) file\(diff.filesChanged == 1 ? "" : "s") changed (+\(diff.added) −\(diff.removed))")
+        }
+
+        if let next = suggestedNext(session) {
+            lines.append("**Next:**")
+            lines.append("- \(next)")
         }
         return lines.joined(separator: "\n")
     }
@@ -157,6 +234,45 @@ public enum HeuristicSummary {
         }
         if let reply = turn.reply {
             lines.append("The agent's reply (for context only, do not summarize its contents as work done): \(reply.replacingOccurrences(of: "\n", with: " ").prefix(400))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// A model-facing digest spanning the WHOLE session (for the "Done" overview)
+    /// plus the most recent run (for "Just now"). Phrased at a task level so the
+    /// model writes an overview, not a command log.
+    public static func sessionDigest(_ events: [AgentEvent]) -> String {
+        var lines: [String] = []
+
+        let requests = events.compactMap { event -> String? in
+            if case .userText(let chunk) = event.kind { return chunk.text } else { return nil }
+        }
+        if !requests.isEmpty {
+            lines.append("The user's requests so far (each is a task to account for):")
+            for request in requests.prefix(12) {
+                lines.append("- \(request.replacingOccurrences(of: "\n", with: " ").prefix(160))")
+            }
+        }
+
+        let overall = coarsePhrases(events[...])
+        if !overall.isEmpty {
+            lines.append("Across the whole session the agent has: \(overall.joined(separator: "; ")).")
+        }
+
+        lines.append("")
+        let start = lastTurnStart(events)
+        let turn = lastTurn(events)
+        if let request = turn.request {
+            lines.append("Most recent request: \(request.replacingOccurrences(of: "\n", with: " ").prefix(200))")
+        }
+        let recent = coarsePhrases(events[start...])
+        if recent.isEmpty {
+            lines.append("In the most recent run the agent only replied (no tool actions).")
+        } else {
+            lines.append("In the most recent run the agent: \(recent.joined(separator: "; ")).")
+        }
+        if let reply = turn.reply {
+            lines.append("Agent's latest reply (context only — describe what it DID, not the topic it discussed): \(reply.replacingOccurrences(of: "\n", with: " ").prefix(400))")
         }
         return lines.joined(separator: "\n")
     }

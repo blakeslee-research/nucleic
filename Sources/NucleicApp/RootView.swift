@@ -60,6 +60,7 @@ struct RootView: View {
                                     .foregroundStyle(.tint)
                             }
                             .buttonStyle(.plain)
+                            .padding(.trailing, 6)
                             .help("New chat in \(project.name)")
                         }
                         .padding(.bottom, 6)

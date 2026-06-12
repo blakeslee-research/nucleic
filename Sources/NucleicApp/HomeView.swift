@@ -6,6 +6,9 @@ import NucleicCore
 /// and a GitHub-style activity grid of usage over the last several weeks.
 struct HomeView: View {
     @Environment(AppStore.self) private var store
+    @State private var draft = ""
+    @State private var selectedProjectID: ProjectID?
+    @State private var showingAddProject = false
 
     private var firstName: String {
         if let first = NSFullUserName().split(separator: " ").first, !first.isEmpty {
@@ -16,45 +19,107 @@ struct HomeView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Hi, \(firstName)")
-                        .font(.system(size: 36, weight: .bold))
-                    Text(subtitle).foregroundStyle(.secondary)
-                }
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Hi, \(firstName)")
+                            .font(.system(size: 36, weight: .bold))
+                        Text(subtitle).foregroundStyle(.secondary)
+                    }
 
-                HStack(spacing: 16) {
-                    StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
-                    StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
-                    StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
-                    StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
-                }
+                    HStack(spacing: 16) {
+                        StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
+                        StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
+                        StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
+                        StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
+                    }
 
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Activity").font(.headline)
-                    ActivityGrid(activityByDay: store.activityByDay)
-                    HStack(spacing: 5) {
-                        Text("Less").font(.caption2).foregroundStyle(.secondary)
-                        ForEach(0..<4, id: \.self) { level in
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(ActivityGrid.color(level: level))
-                                .frame(width: 11, height: 11)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Activity").font(.headline)
+                        ActivityGrid(activityByDay: store.activityByDay)
+                        HStack(spacing: 5) {
+                            Text("Less").font(.caption2).foregroundStyle(.secondary)
+                            ForEach(0..<4, id: \.self) { level in
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(ActivityGrid.color(level: level))
+                                    .frame(width: 11, height: 11)
+                            }
+                            Text("More").font(.caption2).foregroundStyle(.secondary)
                         }
-                        Text("More").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
+                .padding(32)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(32)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider()
+            chatBar
         }
         .task { await store.loadDashboard() }
+        .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
+    }
+
+    /// The project a new chat would start in: the explicit selection, else the
+    /// store's current/first project.
+    private var selectedProject: Project? {
+        if let id = selectedProjectID, let project = store.project(id) { return project }
+        return store.currentProject
+    }
+
+    /// A composer pinned to the bottom of the dashboard: pick a project (or add a
+    /// new one) and start a chat in it directly from home.
+    private var chatBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(store.projects) { project in
+                        Button(project.name) { selectedProjectID = project.id }
+                    }
+                    if !store.projects.isEmpty { Divider() }
+                    Button("New Project…", systemImage: "folder.badge.plus") {
+                        showingAddProject = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                        Text(selectedProject?.name ?? "Select a project")
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                }
+                .menuStyle(.button)
+                .fixedSize()
+                Spacer()
+            }
+            .font(.callout)
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Start a new chat…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...6)
+                    .padding(8)
+                    .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    .onSubmit(start)
+                    .disabled(selectedProject == nil)
+                Button(action: start) {
+                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedProject == nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(12)
+    }
+
+    private func start() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let project = selectedProject, !text.isEmpty else { return }
+        draft = ""
+        Task { await store.startChat(in: project, message: text) }
     }
 
     private var subtitle: String {
         let stats = store.dashboard
         if stats.chats == 0 {
-            return "No chats yet — pick a project in the sidebar and press + to start one."
+            return "No chats yet — pick a project below and start one from the chat bar."
         }
         let projectWord = stats.projects == 1 ? "project" : "projects"
         return "\(stats.activeChats) active of \(stats.chats) chats across \(stats.projects) \(projectWord)."

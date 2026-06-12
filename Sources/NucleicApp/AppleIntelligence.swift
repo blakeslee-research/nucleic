@@ -42,25 +42,29 @@ enum IntelligenceChoice: String, CaseIterable, Identifiable {
 /// back to the local heuristic when the model is off / unavailable / errors.
 struct AppleIntelligenceProvider: IntelligenceProviding {
     func summarize(session: Session, events: [AgentEvent]) async -> String {
-        let digest = HeuristicSummary.lastTurnDigest(events)
+        let digest = HeuristicSummary.sessionDigest(events)
         guard events.contains(where: { if case .userText = $0.kind { return true } else { return false } })
         else {
             return HeuristicSummary.text(session: session, events: events)
         }
         let instructions = """
-            You summarize what a coding AGENT DID in its latest turn — the actions it \
-            took (the tools it ran and files it read/edited), NOT the subject matter it \
-            discussed and NOT work done by anyone else. The "Agent's actions" list is your \
-            source of truth for what was accomplished; the reply is context only. \
-            Output ONLY this Markdown, omitting any section that is empty:
+            You write a glanceable status summary of a coding session, for someone \
+            switching between many sessions. The digest is your only source of truth. \
+            Describe work at the level of TASKS and OUTCOMES — never quote raw shell \
+            commands, flags, or file-by-file steps (say "explored the project structure", \
+            not "ran cd"). The agent's reply is context only; describe what it DID, not \
+            the topic it discussed or work done by anyone else. Output ONLY this Markdown, \
+            omitting any section with nothing to say:
 
-            **Now:** <one short line: current state or what it's waiting on>
             **Done:**
-            - <what THIS agent did this turn, drawn from its actions>
+            - <tasks completed across the whole session>
+            **Just now:**
+            - <what the agent completed in its most recent run>
             **Next:**
             - <pending or clearly-suggested next steps>
 
-            Keep every line under ~12 words. Be concrete. No preamble, no code fences.
+            Keep every bullet under ~12 words. Be concrete but high-level. No preamble, \
+            no code fences.
             """
         if let text = await generate(instructions: instructions, prompt: digest) {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)

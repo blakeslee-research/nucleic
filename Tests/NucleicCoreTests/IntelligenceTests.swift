@@ -53,8 +53,16 @@ struct IntelligenceTests {
                               createdAt: Date(timeIntervalSince1970: 1_700_000_000),
                               updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
         let text = HeuristicSummary.text(session: session, events: events)
-        #expect(text.contains("read README.md"))
+        // Sectioned + abstracted: an overview, not a literal command log.
+        #expect(text.contains("**Just now:**"))
+        #expect(text.lowercased().contains("explored the codebase"))
+        #expect(!text.contains("ls -la"))     // literal command not echoed
         #expect(!text.contains("another agent"))  // prose not echoed
+
+        let sessionDigest = HeuristicSummary.sessionDigest(events)
+        #expect(sessionDigest.contains("what's in this repo"))   // the task
+        #expect(sessionDigest.contains("explored the codebase"))  // abstracted, not "ran ls -la"
+        #expect(!sessionDigest.contains("ls -la"))
     }
 
     @Test func exportIncludesDebugFieldsAndRawEvents() {
