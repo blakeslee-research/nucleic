@@ -67,9 +67,7 @@ struct RootView: View {
             if store.openSessionID != nil {
                 SessionDetailView()
             } else {
-                ContentUnavailableView(
-                    "No chat selected", systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Pick a project in the sidebar and press + to start a chat."))
+                HomeView()
             }
         }
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }

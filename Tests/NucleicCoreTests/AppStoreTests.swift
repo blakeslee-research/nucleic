@@ -131,6 +131,25 @@ struct AppStoreTests {
         #expect(store.openSession?.id == sessionID)
     }
 
+    @Test func dashboardCountsProjectsChatsAndMessages() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // One chat that runs a turn (the scripted backend injects "go" as a user turn).
+        let sessionID = try await store.createSession(in: project, title: "with-msgs", prompt: "go")
+        store.openSessionID = sessionID
+        await waitFor { store.summaries.first?.status == .awaitingInput }
+
+        await store.loadDashboard()
+        #expect(store.dashboard.projects == 1)
+        #expect(store.dashboard.chats == 1)
+        #expect(store.dashboard.messages >= 1)         // the injected user turn
+        #expect(store.dashboard.activeChats == 1)      // awaitingInput is non-terminal
+        #expect(!store.activityByDay.isEmpty)          // at least today has activity
+    }
+
     @Test func deleteProjectCascadesSessionsAndWorktrees() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

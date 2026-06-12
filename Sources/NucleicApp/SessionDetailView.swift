@@ -155,6 +155,8 @@ struct SessionDetailView: View {
                     }
                 }
                 .padding(12)
+                // Leave room under the floating summary card.
+                .padding(.top, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .onChange(of: store.openTranscript.count) { _, _ in
@@ -162,6 +164,11 @@ struct SessionDetailView: View {
                     withAnimation { proxy.scrollTo(last.seq, anchor: .bottom) }
                 }
             }
+        }
+        .overlay(alignment: .topTrailing) {
+            ConversationSummaryCard(
+                text: MockConversationSummary.text(session: session, events: store.openTranscript))
+                .padding(12)
         }
     }
 

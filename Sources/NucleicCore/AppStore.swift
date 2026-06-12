@@ -1,6 +1,25 @@
 import Foundation
 import Observation
 
+/// Rollup numbers for the home dashboard.
+public struct DashboardStats: Sendable, Equatable {
+    public var projects: Int
+    public var chats: Int
+    public var activeChats: Int
+    public var messages: Int
+    public var activeDays: Int
+
+    public init(projects: Int = 0, chats: Int = 0, activeChats: Int = 0, messages: Int = 0, activeDays: Int = 0) {
+        self.projects = projects
+        self.chats = chats
+        self.activeChats = activeChats
+        self.messages = messages
+        self.activeDays = activeDays
+    }
+
+    public static let empty = DashboardStats()
+}
+
 /// A compact, `Sendable` view of a session for the sidebar / dashboard list.
 public struct SessionSummary: Sendable, Identifiable, Equatable {
     public let id: SessionID
@@ -36,6 +55,10 @@ public final class AppStore {
 
     public private(set) var projects: [Project] = []
     public private(set) var summaries: [SessionSummary] = []
+    /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
+    public private(set) var dashboard: DashboardStats = .empty
+    /// User-message counts per calendar day, for the activity grid.
+    public private(set) var activityByDay: [Date: Int] = [:]
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
@@ -149,6 +172,42 @@ public final class AppStore {
     }
 
     public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
+
+    // MARK: - Dashboard
+
+    /// Aggregate stats + per-day activity for the home dashboard. Reads each
+    /// session's transcript to tally user turns by day (small JSONL files).
+    public func loadDashboard() async {
+        let projects = (try? await database.loadProjects()) ?? []
+        var sessions: [Session] = []
+        for project in projects {
+            sessions += (try? await database.loadSessions(projectID: project.id)) ?? []
+        }
+
+        let calendar = Calendar.current
+        var activity: [Date: Int] = [:]
+        var messages = 0
+        for session in sessions {
+            guard let (_, events) = try? TranscriptReader(
+                url: URL(fileURLWithPath: session.transcriptPath)).read()
+            else { continue }
+            for event in events {
+                if case .userText = event.kind {
+                    messages += 1
+                    activity[calendar.startOfDay(for: event.at), default: 0] += 1
+                }
+            }
+        }
+
+        let active = sessions.filter { !$0.status.isTerminal }.count
+        dashboard = DashboardStats(
+            projects: projects.count,
+            chats: sessions.count,
+            activeChats: active,
+            messages: messages,
+            activeDays: activity.count)
+        activityByDay = activity
+    }
 
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries.filter { $0.projectID == projectID }.sorted { $0.updatedAt > $1.updatedAt }
