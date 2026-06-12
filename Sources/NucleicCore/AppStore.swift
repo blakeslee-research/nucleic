@@ -499,7 +499,13 @@ public final class AppStore {
         if sessionID == openSessionID {
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
-            regenerateSummary()
+            // Show the cached summary immediately; only regenerate if we've never
+            // produced one for this chat (otherwise it refreshes on each turn end).
+            if let cached = snapshot.session.summary, !cached.isEmpty {
+                openSummary = cached
+            } else {
+                regenerateSummary()
+            }
         }
     }
 
@@ -519,6 +525,7 @@ public final class AppStore {
             let snapshot = await controller.snapshot
             let events = await controller.transcriptSoFar()
             let text = await intelligence.summarize(session: snapshot.session, events: events)
+            await controller.setSummary(text)  // cache so reopen doesn't regenerate
             guard token == self.summaryToken, sessionID == self.openSessionID else { return }
             self.openSummary = text
             self.summarizing = false

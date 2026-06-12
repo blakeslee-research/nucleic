@@ -8,6 +8,15 @@ private struct FakeIntelligence: IntelligenceProviding {
     func sessionName(fromFirstMessage message: String) async -> String? { "Title: \(message)" }
 }
 
+private final class CountingIntelligence: IntelligenceProviding, @unchecked Sendable {
+    let calls = LockedBox(0)
+    func summarize(session: Session, events: [AgentEvent]) async -> String {
+        calls.set(calls.get() + 1)
+        return "SUMMARY \(calls.get())"
+    }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+}
+
 @MainActor
 @Suite("AppStore — object-graph root")
 struct AppStoreTests {
@@ -241,6 +250,35 @@ struct AppStoreTests {
         #expect(store.openSession?.model == "claude-sonnet-4-6")
         #expect(store.openSession?.effort == "low")
         #expect(store.openSession?.auto == true)
+    }
+
+    @Test func summaryIsCachedAndNotRegeneratedOnReopen() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let counter = CountingIntelligence()
+        store.intelligence = counter
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let id = try await store.createSession(in: project, title: "c", prompt: "go")
+        store.openSessionID = id
+        await waitFor { store.summaries.first?.status == .awaitingInput }
+        // Summary generated and cached onto the session.
+        await waitFor { store.openSession?.summary?.isEmpty == false }
+        #expect(store.openSession?.summary?.isEmpty == false)  // cached on the session
+
+        // Let any in-flight generation settle, then record the count.
+        try? await Task.sleep(for: .milliseconds(100))
+        let callsAfterRun = counter.calls.get()
+        #expect(callsAfterRun >= 1)
+
+        // Switch away and back — the cache is used, no new generation.
+        store.openSessionID = nil
+        await waitFor { store.openSession == nil }
+        store.openSessionID = id
+        await waitFor { !store.openSummary.isEmpty }
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(counter.calls.get() == callsAfterRun)
     }
 
     @Test func favoriteArchiveDeleteChat() async throws {

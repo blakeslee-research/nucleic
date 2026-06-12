@@ -106,6 +106,8 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var auto: Bool
     public var favorite: Bool
     public var archived: Bool
+    /// Cached model-generated summary so it isn't regenerated on every open.
+    public var summary: String?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -130,6 +132,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         auto: Bool = false,
         favorite: Bool = false,
         archived: Bool = false,
+        summary: String? = nil,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -153,6 +156,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.auto = auto
         self.favorite = favorite
         self.archived = archived
+        self.summary = summary
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

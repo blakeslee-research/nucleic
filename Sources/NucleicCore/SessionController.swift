@@ -238,6 +238,13 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Cache a generated summary on the session (persisted so it survives reopen).
+    public func setSummary(_ summary: String) async {
+        session.summary = summary
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
     public func setAuto(_ auto: Bool) async {
         session.auto = auto
         session.updatedAt = now()

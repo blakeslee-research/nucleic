@@ -23,6 +23,18 @@ struct SessionDetailView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            // In-flow, right-aligned: pushes the transcript down rather than
+            // overlaying (so it never covers the first message at the top).
+            HStack {
+                Spacer()
+                ConversationSummaryCard(
+                    text: store.openSummary,
+                    summarizing: store.summarizing,
+                    isExpanded: $summaryExpanded,
+                    onRefresh: { store.regenerateOpenSummary() })
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
             transcript
             if let approval = store.openApprovals.first {
                 Divider()
@@ -31,6 +43,10 @@ struct SessionDetailView: View {
             Divider()
             composer
         }
+        .onChange(of: session?.status) { _, newStatus in
+            if newStatus == .awaitingInput { withAnimation { summaryExpanded = true } }
+        }
+        .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
         .toolbar {
             ToolbarItemGroup {
                 if isBusy {
@@ -68,13 +84,26 @@ struct SessionDetailView: View {
         }
     }
 
+    private var defaultModel: String { store.defaultModel ?? ModelCatalog.fallbackModel }
+    private var defaultEffort: String { store.defaultEffort ?? ModelCatalog.fallbackEffort }
+
+    /// Menu item: checkmark on the selected value, a "house" on the app default.
+    @ViewBuilder
+    private func choiceLabel(_ value: String, selected: String, isDefault: Bool) -> some View {
+        if value == selected {
+            Label(value, systemImage: "checkmark")
+        } else if isDefault {
+            Label("\(value)  (default)", systemImage: "house")
+        } else {
+            Text(value)
+        }
+    }
+
     private var modelMenu: some View {
         Menu {
             ForEach(ModelCatalog.models, id: \.self) { sku in
-                Button {
-                    Task { await store.setOpenSessionModel(sku) }
-                } label: {
-                    if effectiveModel == sku { Label(sku, systemImage: "checkmark") } else { Text(sku) }
+                Button { Task { await store.setOpenSessionModel(sku) } } label: {
+                    choiceLabel(sku, selected: effectiveModel, isDefault: sku == defaultModel)
                 }
             }
         } label: {
@@ -88,10 +117,8 @@ struct SessionDetailView: View {
     private var effortMenu: some View {
         Menu {
             ForEach(ModelCatalog.efforts, id: \.self) { level in
-                Button {
-                    Task { await store.setOpenSessionEffort(level) }
-                } label: {
-                    if effectiveEffort == level { Label(level, systemImage: "checkmark") } else { Text(level) }
+                Button { Task { await store.setOpenSessionEffort(level) } } label: {
+                    choiceLabel(level, selected: effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
         } label: {
@@ -158,8 +185,6 @@ struct SessionDetailView: View {
                     }
                 }
                 .padding(12)
-                // Leave room under the floating summary card.
-                .padding(.top, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .onChange(of: store.openTranscript.count) { _, _ in
@@ -168,19 +193,6 @@ struct SessionDetailView: View {
                 }
             }
         }
-        .overlay(alignment: .topTrailing) {
-            ConversationSummaryCard(
-                text: store.openSummary,
-                summarizing: store.summarizing,
-                isExpanded: $summaryExpanded,
-                onRefresh: { store.regenerateOpenSummary() })
-                .padding(12)
-        }
-        // Auto-expand the summary once the agent finishes a run; collapse on switch.
-        .onChange(of: session?.status) { _, newStatus in
-            if newStatus == .awaitingInput { withAnimation { summaryExpanded = true } }
-        }
-        .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
     }
 
     private var isBusy: Bool {
