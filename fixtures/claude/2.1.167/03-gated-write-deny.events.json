@@ -1,0 +1,252 @@
+[
+  {
+    "at" : "2026-06-12T07:18:53Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "backendSessionID" : "84c5d092-0cbc-450b-82cd-0e4ec2f77339",
+      "cwd" : "/private/tmp/nucleic-m0-demo",
+      "model" : "claude-opus-4-8[1m]",
+      "toolNames" : [
+        "Task",
+        "AskUserQuestion",
+        "Bash",
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "DesignSync",
+        "Edit",
+        "EnterPlanMode",
+        "EnterWorktree",
+        "ExitPlanMode",
+        "ExitWorktree",
+        "Glob",
+        "Grep",
+        "LSP",
+        "Monitor",
+        "NotebookEdit",
+        "PushNotification",
+        "Read",
+        "RemoteTrigger",
+        "ScheduleWakeup",
+        "Skill",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskOutput",
+        "TaskStop",
+        "TaskUpdate",
+        "ToolSearch",
+        "WebFetch",
+        "WebSearch",
+        "Workflow",
+        "Write",
+        "mcp__plugin_cloudflare_cloudflare-api__docs",
+        "mcp__plugin_cloudflare_cloudflare-api__execute",
+        "mcp__plugin_cloudflare_cloudflare-api__search",
+        "mcp__plugin_cloudflare_cloudflare-docs__migrate_pages_to_workers_guide",
+        "mcp__plugin_cloudflare_cloudflare-docs__search_cloudflare_documentation"
+      ],
+      "type" : "sessionStarted"
+    },
+    "nativeType" : "system/init",
+    "seq" : 1,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:18:58Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "createdAt" : "2026-06-12T07:18:58Z",
+      "id" : "C42DA60A-2EBB-4F52-93BB-4574FAB90C05",
+      "input" : {
+        "content" : "should not exist",
+        "file_path" : "/private/tmp/nucleic-m0-demo/blocked.txt"
+      },
+      "risk" : "write",
+      "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9",
+      "title" : "Write: /private/tmp/nucleic-m0-demo/blocked.txt",
+      "toolCallID" : "toolu_01CG4q3e9ZV4NpcawCUM7tig",
+      "toolName" : "Write",
+      "type" : "approvalRequested"
+    },
+    "nativeType" : "mcp/tools/call",
+    "seq" : 2,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:18:58Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "decidedAt" : "2026-06-12T07:18:58Z",
+      "decidedBy" : "mac-ui",
+      "decision" : {
+        "reason" : "Denied by spike policy",
+        "type" : "deny"
+      },
+      "id" : "C42DA60A-2EBB-4F52-93BB-4574FAB90C05",
+      "type" : "approvalResolved"
+    },
+    "seq" : 3,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "native" : {
+        "rate_limit_info" : {
+          "isUsingOverage" : false,
+          "overageDisabledReason" : "org_level_disabled",
+          "overageStatus" : "rejected",
+          "rateLimitType" : "five_hour",
+          "resetsAt" : 1781264400,
+          "status" : "allowed"
+        },
+        "session_id" : "84c5d092-0cbc-450b-82cd-0e4ec2f77339",
+        "type" : "rate_limit_event",
+        "uuid" : "957eb3bf-926f-4af3-999c-f09e7bd27f0c"
+      },
+      "type" : "raw"
+    },
+    "nativeType" : "rate_limit_event",
+    "seq" : 4,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "isPartial" : false,
+      "messageID" : "msg_01LufLDCUkbr5etkfJTQchQ7",
+      "text" : "",
+      "type" : "thinking"
+    },
+    "nativeType" : "assistant",
+    "seq" : 5,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "input" : {
+        "content" : "should not exist",
+        "file_path" : "/private/tmp/nucleic-m0-demo/blocked.txt"
+      },
+      "name" : "Write",
+      "toolCallID" : "toolu_01CG4q3e9ZV4NpcawCUM7tig",
+      "type" : "toolCallStarted"
+    },
+    "nativeType" : "assistant",
+    "seq" : 6,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "input" : {
+        "content" : "should not exist",
+        "file_path" : "/private/tmp/nucleic-m0-demo/blocked.txt"
+      },
+      "name" : "Write",
+      "toolCallID" : "toolu_01CG4q3e9ZV4NpcawCUM7tig",
+      "type" : "toolCallCompleted"
+    },
+    "nativeType" : "assistant",
+    "seq" : 7,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "kind" : "add",
+      "path" : "/private/tmp/nucleic-m0-demo/blocked.txt",
+      "toolCallID" : "toolu_01CG4q3e9ZV4NpcawCUM7tig",
+      "type" : "fileChange"
+    },
+    "nativeType" : "assistant",
+    "seq" : 8,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "content" : "Denied by spike policy",
+      "isError" : true,
+      "toolCallID" : "toolu_01CG4q3e9ZV4NpcawCUM7tig",
+      "type" : "toolResult"
+    },
+    "nativeType" : "user",
+    "seq" : 9,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "isPartial" : false,
+      "messageID" : "msg_01FrAhFtdWeN3EVNYBrya9Am",
+      "text" : "DENIED OK",
+      "type" : "assistantText"
+    },
+    "nativeType" : "assistant",
+    "seq" : 10,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "native" : {
+        "needs_action" : "check file permissions or authentication; may need elevated access or different path",
+        "session_id" : "84c5d092-0cbc-450b-82cd-0e4ec2f77339",
+        "status_category" : "blocked",
+        "status_detail" : "write operation denied; access forbidden",
+        "subtype" : "post_turn_summary",
+        "summarizes_uuid" : "40170b07-f65c-4838-9897-c41e36a785ce",
+        "type" : "system",
+        "uuid" : "dd765f6a-3990-4ceb-a617-bcb8817f1fa3"
+      },
+      "type" : "raw"
+    },
+    "nativeType" : "system/post_turn_summary",
+    "seq" : 11,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "cachedInputTokens" : 35906,
+      "costUSD" : 0.10665425,
+      "inputTokens" : 6199,
+      "outputTokens" : 165,
+      "type" : "usage"
+    },
+    "nativeType" : "result",
+    "seq" : 12,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  },
+  {
+    "at" : "2026-06-12T07:19:02Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "durationMs" : 8881,
+      "finalText" : "DENIED OK",
+      "outcome" : "completed",
+      "totalUsage" : {
+        "cachedInputTokens" : 35906,
+        "costUSD" : 0.10665425,
+        "inputTokens" : 6199,
+        "outputTokens" : 165
+      },
+      "type" : "runFinished"
+    },
+    "nativeType" : "result",
+    "seq" : 13,
+    "sessionID" : "902273B8-8B5D-43B5-992D-E14E8231C5E9"
+  }
+]

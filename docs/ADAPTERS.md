@@ -209,9 +209,17 @@ additional `stream_event` partials interleave (🟡). The adapter handles both.
 - ✅ **Resolved:** permission `approve` request + response schema (§1.2); `--mcp-config` accepts
   **both inline JSON strings and file paths**, and the `http` server entry with `headers`
   (Bearer) is the documented shape (`type:"http"`, `url`, `headers`); `sse` is deprecated.
-- 🟡 **Still needs a live capture (M0):** exact stdin user-message envelope (§1.3); the
-  `thinking` content-block shape; the precise `stream_event` partial shapes; and verbatim golden
-  sample lines. These are undocumented in primary sources — only a real run pins them.
+- ✅ **Resolved by the M0 live capture (2026-06-12, claude 2.1.167 — see
+  [M0_RESULTS](M0_RESULTS.md)):** stdin user-message envelope is the nested
+  `{"type":"user","message":{role,content:[…]}}` form (§1.3); `thinking` block is
+  `{type:"thinking",thinking,signature}`; `stream_event` partial shapes confirmed as tabled in
+  §1.4; the `approve` call carries `tool_use_id` in practice; verbatim golden lines committed
+  under `fixtures/claude/2.1.167/`.
+- ⚠️ **New M0 findings:** (1) the adapter MUST pass `--permission-mode default` for interactive
+  runs — a user-level `defaultMode:"auto"` auto-accepts edits *before* the permission tool is
+  consulted; (2) CLI 2.1.167 emits unmodeled types passed through as `.raw`:
+  `system/status`, `system/post_turn_summary`, `rate_limit_event`; (3) the child inherits the
+  host's global plugins/MCP servers — consider `--strict-mcp-config`/curated `--settings` in M1.
 
 ---
 

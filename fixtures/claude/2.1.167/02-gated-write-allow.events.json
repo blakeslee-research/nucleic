@@ -1,0 +1,248 @@
+[
+  {
+    "at" : "2026-06-12T07:18:10Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "backendSessionID" : "43138e88-3797-40c9-8c01-097d7df4020a",
+      "cwd" : "/private/tmp/nucleic-m0-demo",
+      "model" : "claude-opus-4-8[1m]",
+      "toolNames" : [
+        "Task",
+        "AskUserQuestion",
+        "Bash",
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "DesignSync",
+        "Edit",
+        "EnterPlanMode",
+        "EnterWorktree",
+        "ExitPlanMode",
+        "ExitWorktree",
+        "Glob",
+        "Grep",
+        "LSP",
+        "Monitor",
+        "NotebookEdit",
+        "PushNotification",
+        "Read",
+        "RemoteTrigger",
+        "ScheduleWakeup",
+        "Skill",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskOutput",
+        "TaskStop",
+        "TaskUpdate",
+        "ToolSearch",
+        "WebFetch",
+        "WebSearch",
+        "Workflow",
+        "Write",
+        "mcp__plugin_cloudflare_cloudflare-docs__migrate_pages_to_workers_guide",
+        "mcp__plugin_cloudflare_cloudflare-docs__search_cloudflare_documentation"
+      ],
+      "type" : "sessionStarted"
+    },
+    "nativeType" : "system/init",
+    "seq" : 1,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:13Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "createdAt" : "2026-06-12T07:18:13Z",
+      "id" : "E02E53B0-8C43-4084-827E-25A5B934A175",
+      "input" : {
+        "content" : "approval bridge works",
+        "file_path" : "/private/tmp/nucleic-m0-demo/approved.txt"
+      },
+      "risk" : "write",
+      "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66",
+      "title" : "Write: /private/tmp/nucleic-m0-demo/approved.txt",
+      "toolCallID" : "toolu_01Lkh8deVq6PKSxi3ZJ6e2EU",
+      "toolName" : "Write",
+      "type" : "approvalRequested"
+    },
+    "nativeType" : "mcp/tools/call",
+    "seq" : 2,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:13Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "decidedAt" : "2026-06-12T07:18:13Z",
+      "decidedBy" : "mac-ui",
+      "decision" : {
+        "type" : "allow"
+      },
+      "id" : "E02E53B0-8C43-4084-827E-25A5B934A175",
+      "type" : "approvalResolved"
+    },
+    "seq" : 3,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "native" : {
+        "rate_limit_info" : {
+          "isUsingOverage" : false,
+          "overageDisabledReason" : "org_level_disabled",
+          "overageStatus" : "rejected",
+          "rateLimitType" : "five_hour",
+          "resetsAt" : 1781264400,
+          "status" : "allowed"
+        },
+        "session_id" : "43138e88-3797-40c9-8c01-097d7df4020a",
+        "type" : "rate_limit_event",
+        "uuid" : "69d97a0c-c7aa-41d7-b1ef-20a53a0aab0c"
+      },
+      "type" : "raw"
+    },
+    "nativeType" : "rate_limit_event",
+    "seq" : 4,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "isPartial" : false,
+      "messageID" : "msg_011HRgCKfGeLF6KaRogUBduV",
+      "text" : "",
+      "type" : "thinking"
+    },
+    "nativeType" : "assistant",
+    "seq" : 5,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "input" : {
+        "content" : "approval bridge works",
+        "file_path" : "/private/tmp/nucleic-m0-demo/approved.txt"
+      },
+      "name" : "Write",
+      "toolCallID" : "toolu_01Lkh8deVq6PKSxi3ZJ6e2EU",
+      "type" : "toolCallStarted"
+    },
+    "nativeType" : "assistant",
+    "seq" : 6,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "input" : {
+        "content" : "approval bridge works",
+        "file_path" : "/private/tmp/nucleic-m0-demo/approved.txt"
+      },
+      "name" : "Write",
+      "toolCallID" : "toolu_01Lkh8deVq6PKSxi3ZJ6e2EU",
+      "type" : "toolCallCompleted"
+    },
+    "nativeType" : "assistant",
+    "seq" : 7,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "kind" : "add",
+      "path" : "/private/tmp/nucleic-m0-demo/approved.txt",
+      "toolCallID" : "toolu_01Lkh8deVq6PKSxi3ZJ6e2EU",
+      "type" : "fileChange"
+    },
+    "nativeType" : "assistant",
+    "seq" : 8,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "content" : "File created successfully at: /private/tmp/nucleic-m0-demo/approved.txt (file state is current in your context — no need to Read it back)",
+      "isError" : false,
+      "toolCallID" : "toolu_01Lkh8deVq6PKSxi3ZJ6e2EU",
+      "type" : "toolResult"
+    },
+    "nativeType" : "user",
+    "seq" : 9,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "isPartial" : false,
+      "messageID" : "msg_01K3eFm8RHc9cmVjWsHDmRjy",
+      "text" : "Created `approved.txt` containing exactly `approval bridge works`.",
+      "type" : "assistantText"
+    },
+    "nativeType" : "assistant",
+    "seq" : 10,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "native" : {
+        "needs_action" : "",
+        "session_id" : "43138e88-3797-40c9-8c01-097d7df4020a",
+        "status_category" : "review_ready",
+        "status_detail" : "created approved.txt with approval bridge confirmation",
+        "subtype" : "post_turn_summary",
+        "summarizes_uuid" : "074c6745-985b-41c3-8404-f6a9ad2cee91",
+        "type" : "system",
+        "uuid" : "2398390f-62ab-4534-8fb0-2d9571ff3a90"
+      },
+      "type" : "raw"
+    },
+    "nativeType" : "system/post_turn_summary",
+    "seq" : 11,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "cachedInputTokens" : 35883,
+      "costUSD" : 0.10593274999999999,
+      "inputTokens" : 6143,
+      "outputTokens" : 164,
+      "type" : "usage"
+    },
+    "nativeType" : "result",
+    "seq" : 12,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  },
+  {
+    "at" : "2026-06-12T07:18:16Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "durationMs" : 6469,
+      "finalText" : "Created `approved.txt` containing exactly `approval bridge works`.",
+      "outcome" : "completed",
+      "totalUsage" : {
+        "cachedInputTokens" : 35883,
+        "costUSD" : 0.10593274999999999,
+        "inputTokens" : 6143,
+        "outputTokens" : 164
+      },
+      "type" : "runFinished"
+    },
+    "nativeType" : "result",
+    "seq" : 13,
+    "sessionID" : "73E4EE2F-5C24-43C4-A2E9-44353A997C66"
+  }
+]

@@ -268,10 +268,19 @@ sources, so M0 starts from confirmed contracts rather than guesses. Detail in
 Codex exec's exact fail-closed behavior on a gated action. These are precisely what the M0
 fixtures harness produces.
 
+**M0 capture pass (2026-06-12):** all Claude-side residuals are now pinned against the real CLI
+(2.1.167) — stdin envelope, `thinking`/`stream_event` shapes, and the full approval round-trip,
+plus one critical finding: the adapter must pass `--permission-mode default` or the host's
+user-level `defaultMode` (e.g. `"auto"`) silently bypasses the permission tool. Golden captures
+live in `fixtures/claude/2.1.167/`. Details in [docs/M0_RESULTS.md](docs/M0_RESULTS.md).
+Codex-side residuals remain (no `codex` on the dev machine; M3).
+
 ## Milestones
 
-1. **M0 — Spike**: spawn `claude` in stream-json, parse events into `AgentEvent`, print to
-   console. Prove the event contract; capture the residual fixtures above.
+1. **M0 — Spike** ✅ *(done 2026-06-12)*: spawn `claude` in stream-json, parse events into
+   `AgentEvent`, print to console. Prove the event contract; capture the residual fixtures
+   above. Shipped as the `NucleicCore` package + `nucleic-spike` CLI + `fake-claude` test
+   stub with 41 hermetic tests — see [docs/M0_RESULTS.md](docs/M0_RESULTS.md).
 2. **M1 — Single-session macOS MVP**: one project, create worktree, run a Claude session,
    transcript + diff + interactive approvals, merge/discard back.
 3. **M2 — Parallel + dashboard**: many concurrent sessions, status badges, the

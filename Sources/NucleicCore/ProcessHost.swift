@@ -1,0 +1,168 @@
+import Foundation
+
+// MARK: - ProcessHost contract (ADAPTERS §0.1)
+
+public enum StdinMode: Sendable {
+    case pipe
+    case closed
+}
+
+public struct ProcessSpec: Sendable {
+    public let executable: String
+    public let args: [String]
+    public let cwd: String
+    public let env: [String: String]
+    public let stdinMode: StdinMode
+
+    public init(
+        executable: String, args: [String], cwd: String,
+        env: [String: String] = [:], stdinMode: StdinMode = .pipe
+    ) {
+        self.executable = executable
+        self.args = args
+        self.cwd = cwd
+        self.env = env
+        self.stdinMode = stdinMode
+    }
+}
+
+public protocol ProcessHandle: Sendable {
+    /// NDJSON-friendly: one line per element, newline stripped, partial trailing
+    /// bytes held across pipe reads.
+    var stdoutLines: AsyncThrowingStream<Data, Error> { get }
+    var stderrLines: AsyncThrowingStream<Data, Error> { get }
+    var processID: Int32 { get }
+    func writeLine(_ data: Data) throws
+    func closeStdin()
+    func sendSignal(_ sig: Int32)
+    func wait() async -> Int32
+}
+
+/// Spawns and monitors child processes with line-buffered stdio.
+public actor ProcessHost {
+    public init() {}
+
+    public func launch(_ spec: ProcessSpec) throws -> any ProcessHandle {
+        try ChildProcess(spec: spec)
+    }
+}
+
+// MARK: - Implementation
+
+/// All mutable state is confined: Process control calls (signal/terminate) are
+/// thread-safe, stdin writes are serialized behind a lock, and the line streams
+/// are produced by dedicated reader tasks.
+final class ChildProcess: ProcessHandle, @unchecked Sendable {
+    private let process: Process
+    private let stdinHandle: FileHandle?
+    private let stdinLock = NSLock()
+    private var stdinClosed = false
+
+    let stdoutLines: AsyncThrowingStream<Data, Error>
+    let stderrLines: AsyncThrowingStream<Data, Error>
+    private let exitTask: Task<Int32, Never>
+
+    var processID: Int32 { process.processIdentifier }
+
+    init(spec: ProcessSpec) throws {
+        let process = Process()
+        if spec.executable.contains("/") {
+            process.executableURL = URL(fileURLWithPath: spec.executable)
+            process.arguments = spec.args
+        } else {
+            // Resolve via PATH.
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = [spec.executable] + spec.args
+        }
+        process.currentDirectoryURL = URL(fileURLWithPath: spec.cwd)
+        process.environment = ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new }
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        switch spec.stdinMode {
+        case .pipe:
+            let stdinPipe = Pipe()
+            process.standardInput = stdinPipe
+            stdinHandle = stdinPipe.fileHandleForWriting
+        case .closed:
+            process.standardInput = FileHandle.nullDevice
+            stdinHandle = nil
+        }
+
+        let exitStream = AsyncStream<Int32> { continuation in
+            process.terminationHandler = { p in
+                continuation.yield(p.terminationStatus)
+                continuation.finish()
+            }
+        }
+        exitTask = Task {
+            for await code in exitStream { return code }
+            return -1
+        }
+
+        stdoutLines = Self.lineStream(from: stdoutPipe.fileHandleForReading)
+        stderrLines = Self.lineStream(from: stderrPipe.fileHandleForReading)
+
+        do {
+            try process.run()
+        } catch {
+            throw BackendError.spawnFailed("\(spec.executable): \(error.localizedDescription)")
+        }
+        self.process = process
+    }
+
+    private static func lineStream(from handle: FileHandle) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task.detached {
+                var buffer = Data()
+                do {
+                    for try await byte in handle.bytes {
+                        if byte == 0x0A {
+                            var line = buffer
+                            buffer.removeAll(keepingCapacity: true)
+                            if line.last == 0x0D { line.removeLast() }
+                            continuation.yield(line)
+                        } else {
+                            buffer.append(byte)
+                        }
+                    }
+                    if !buffer.isEmpty { continuation.yield(buffer) }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func writeLine(_ data: Data) throws {
+        stdinLock.lock()
+        defer { stdinLock.unlock() }
+        guard let stdinHandle, !stdinClosed else { throw BackendError.notRunning }
+        var framed = data
+        framed.append(0x0A)
+        try stdinHandle.write(contentsOf: framed)
+    }
+
+    func closeStdin() {
+        stdinLock.lock()
+        defer { stdinLock.unlock() }
+        guard !stdinClosed else { return }
+        stdinClosed = true
+        try? stdinHandle?.close()
+    }
+
+    func sendSignal(_ sig: Int32) {
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        kill(pid, sig)
+    }
+
+    func wait() async -> Int32 {
+        await exitTask.value
+    }
+}

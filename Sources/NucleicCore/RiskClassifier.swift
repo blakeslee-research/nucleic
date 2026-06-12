@@ -1,0 +1,75 @@
+import Foundation
+
+/// Heuristic risk classification computed from `toolName` + `input`
+/// (BACKEND_PROTOCOL §4). Drives UI emphasis; never decides on its own in
+/// interactive mode.
+public enum RiskClassifier {
+    public static func classify(toolName: String, input: JSONValue) -> Risk {
+        switch toolName {
+        case "Read", "Glob", "Grep", "LS", "NotebookRead":
+            return .readOnly
+        case "Edit", "Write", "MultiEdit", "NotebookEdit", "TodoWrite":
+            return .write
+        case "WebFetch", "WebSearch":
+            return .network
+        case "Bash", "BashOutput":
+            return classifyCommand(input["command"]?.stringValue ?? "")
+        case "Task", "Agent", "KillShell":
+            return .execute
+        default:
+            return .unknown
+        }
+    }
+
+    private static func classifyCommand(_ command: String) -> Risk {
+        let destructive: [String] = [
+            "rm ", "rm\t", "rmdir", "sudo ", "mkfs", "dd ", "shutdown", "reboot",
+            "git push --force", "git push -f", "git reset --hard", "git clean -fd",
+            "chmod -R 777", "truncate ", ":(){",
+        ]
+        let network: [String] = [
+            "curl ", "wget ", "git push", "git fetch", "git pull", "ssh ", "scp ",
+            "npm publish", "npm install", "pip install", "brew install", "gh ",
+        ]
+        let lowered = command.lowercased()
+        if destructive.contains(where: { lowered.contains($0) }) { return .destructive }
+        if network.contains(where: { lowered.contains($0) }) { return .network }
+        return .execute
+    }
+
+    /// Human summary for the approval UI ("Run: rm -rf build/").
+    public static func title(toolName: String, input: JSONValue) -> String {
+        func truncated(_ s: String, _ max: Int = 80) -> String {
+            s.count <= max ? s : String(s.prefix(max - 1)) + "…"
+        }
+        switch toolName {
+        case "Bash":
+            if let command = input["command"]?.stringValue {
+                return "Run: \(truncated(command))"
+            }
+        case "Edit", "MultiEdit":
+            if let path = input["file_path"]?.stringValue {
+                return "Edit: \(truncated(path))"
+            }
+        case "Write":
+            if let path = input["file_path"]?.stringValue {
+                return "Write: \(truncated(path))"
+            }
+        case "NotebookEdit":
+            if let path = input["notebook_path"]?.stringValue {
+                return "Edit notebook: \(truncated(path))"
+            }
+        case "WebFetch":
+            if let url = input["url"]?.stringValue {
+                return "Fetch: \(truncated(url))"
+            }
+        case "WebSearch":
+            if let query = input["query"]?.stringValue {
+                return "Search: \(truncated(query))"
+            }
+        default:
+            break
+        }
+        return toolName
+    }
+}

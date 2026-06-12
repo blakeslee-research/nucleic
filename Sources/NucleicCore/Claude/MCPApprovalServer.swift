@@ -1,0 +1,363 @@
+import Foundation
+import Network
+
+/// Localhost HTTP MCP server hosted inside the app (ADAPTERS §1.2). Claude Code
+/// is pointed at it via `--mcp-config` + `--permission-prompt-tool`; it exposes a
+/// single tool `approve` whose call SUSPENDS until a human resolves the approval.
+///
+/// One server can serve all sessions: requests are authenticated by a per-session
+/// bearer token, which keys the registered handler.
+public actor MCPApprovalServer {
+    public struct ApprovalCall: Sendable {
+        public let toolName: String
+        public let input: JSONValue
+        public let toolUseID: String?
+    }
+
+    public enum Reply: Sendable {
+        case allow(updatedInput: JSONValue)
+        case deny(message: String)
+
+        /// The confirmed wire shape: a JSON-stringified `{behavior,…}` object
+        /// placed inside an MCP text content block — `behavior`/`message`/
+        /// `updatedInput`, NOT `decision`/`reason` (ADAPTERS §1.2 ✅).
+        public func wireJSON() -> String {
+            switch self {
+            case .allow(let updatedInput):
+                return JSONValue.object([
+                    "behavior": .string("allow"), "updatedInput": updatedInput,
+                ]).canonicalString()
+            case .deny(let message):
+                return JSONValue.object([
+                    "behavior": .string("deny"), "message": .string(message),
+                ]).canonicalString()
+            }
+        }
+    }
+
+    public typealias Handler = @Sendable (ApprovalCall) async -> Reply
+
+    public static let toolName = "approve"
+    /// Fully-qualified name passed to `--permission-prompt-tool`.
+    public static let qualifiedToolName = "mcp__nucleic__approve"
+
+    private var listener: NWListener?
+    private var handlers: [String: Handler] = [:]
+    private var connectionTasks: [Int: Task<Void, Never>] = [:]
+    private var nextConnectionID = 0
+    public private(set) var port: UInt16 = 0
+
+    public init() {}
+
+    /// Returns the bound ephemeral port.
+    @discardableResult
+    public func start() async throws -> UInt16 {
+        if let _ = listener { return port }
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        self.listener = listener
+
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            Task { await self.adopt(connection) }
+        }
+
+        let resumeOnce = OnceBox()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if resumeOnce.claim() { cont.resume() }
+                case .failed(let error), .waiting(let error):
+                    if resumeOnce.claim() { cont.resume(throwing: error) }
+                default:
+                    break
+                }
+            }
+            listener.start(queue: .global(qos: .userInitiated))
+        }
+        port = listener.port?.rawValue ?? 0
+        return port
+    }
+
+    public func stop() {
+        listener?.cancel()
+        listener = nil
+        for task in connectionTasks.values { task.cancel() }
+        connectionTasks.removeAll()
+        handlers.removeAll()
+    }
+
+    public func register(token: String, handler: @escaping Handler) {
+        handlers[token] = handler
+    }
+
+    public func unregister(token: String) {
+        handlers.removeValue(forKey: token)
+    }
+
+    /// The MCP server entry for `--mcp-config` (inline JSON).
+    public nonisolated func mcpConfigJSON(port: UInt16, token: String) -> String {
+        JSONValue.object([
+            "mcpServers": .object([
+                "nucleic": .object([
+                    "type": .string("http"),
+                    "url": .string("http://127.0.0.1:\(port)/mcp"),
+                    "headers": .object(["Authorization": .string("Bearer \(token)")]),
+                ])
+            ])
+        ]).canonicalString()
+    }
+
+    // MARK: - Connection handling
+
+    private func adopt(_ connection: NWConnection) {
+        let id = nextConnectionID
+        nextConnectionID += 1
+        let task = Task {
+            await self.serve(connection)
+            self.forget(id)
+        }
+        connectionTasks[id] = task
+    }
+
+    private func forget(_ id: Int) {
+        connectionTasks.removeValue(forKey: id)
+    }
+
+    private func serve(_ connection: NWConnection) async {
+        connection.start(queue: .global(qos: .userInitiated))
+        defer { connection.cancel() }
+        var buffer = Data()
+        while !Task.isCancelled {
+            guard let request = await nextRequest(on: connection, buffer: &buffer) else { return }
+            let response = await handle(request)
+            do {
+                try await send(response, on: connection)
+            } catch {
+                return
+            }
+            if request.headers["connection"]?.lowercased() == "close" { return }
+        }
+    }
+
+    private struct HTTPRequest {
+        let method: String
+        let path: String
+        let headers: [String: String]  // lowercased keys
+        let body: Data
+    }
+
+    private struct HTTPResponse {
+        let status: Int
+        let statusText: String
+        let contentType: String?
+        let body: Data
+    }
+
+    private func nextRequest(on connection: NWConnection, buffer: inout Data) async -> HTTPRequest? {
+        while true {
+            if let request = Self.parseRequest(from: &buffer) { return request }
+            do {
+                guard let chunk = try await receiveChunk(connection) else { return nil }
+                buffer.append(chunk)
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    private static func parseRequest(from buffer: inout Data) -> HTTPRequest? {
+        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else { return nil }
+        let headerData = buffer.subdata(in: buffer.startIndex..<headerEnd.lowerBound)
+        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[key] = value
+        }
+
+        let contentLength = headers["content-length"].flatMap(Int.init) ?? 0
+        let bodyStart = headerEnd.upperBound
+        guard buffer.distance(from: bodyStart, to: buffer.endIndex) >= contentLength else {
+            return nil
+        }
+        let body = buffer.subdata(in: bodyStart..<buffer.index(bodyStart, offsetBy: contentLength))
+        buffer.removeSubrange(buffer.startIndex..<buffer.index(bodyStart, offsetBy: contentLength))
+
+        return HTTPRequest(
+            method: String(parts[0]), path: String(parts[1]), headers: headers, body: body)
+    }
+
+    private func receiveChunk(_ connection: NWConnection) async throws -> Data? {
+        try await withCheckedThrowingContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) {
+                data, _, isComplete, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data, !data.isEmpty {
+                    continuation.resume(returning: data)
+                } else if isComplete {
+                    continuation.resume(returning: nil)
+                } else {
+                    continuation.resume(returning: Data())
+                }
+            }
+        }
+    }
+
+    private func send(_ response: HTTPResponse, on connection: NWConnection) async throws {
+        var head = "HTTP/1.1 \(response.status) \(response.statusText)\r\n"
+        if let contentType = response.contentType {
+            head += "Content-Type: \(contentType)\r\n"
+        }
+        head += "Content-Length: \(response.body.count)\r\nConnection: keep-alive\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(response.body)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            connection.send(
+                content: payload,
+                completion: .contentProcessed { error in
+                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                })
+        }
+    }
+
+    // MARK: - MCP / JSON-RPC dispatch
+
+    private func handle(_ request: HTTPRequest) async -> HTTPResponse {
+        guard request.method == "POST" else {
+            // Streamable-HTTP clients may probe GET (server-push channel) — we
+            // don't offer one, 405 is the spec-sanctioned answer.
+            return HTTPResponse(
+                status: 405, statusText: "Method Not Allowed", contentType: nil, body: Data())
+        }
+
+        let authorization = request.headers["authorization"] ?? ""
+        let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+        guard let handler = handlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+
+        guard let message = try? JSONValue(parsing: request.body) else {
+            return rpcError(id: .null, code: -32700, message: "Parse error")
+        }
+
+        let id = message["id"] ?? .null
+        let method = message["method"]?.stringValue ?? ""
+
+        // Notifications (no id) are acknowledged with 202 and no body.
+        if message["id"] == nil {
+            return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+        }
+
+        switch method {
+        case "initialize":
+            let requested = message["params"]?["protocolVersion"]?.stringValue ?? "2025-06-18"
+            return rpcResult(
+                id: id,
+                result: .object([
+                    "protocolVersion": .string(requested),
+                    "capabilities": .object(["tools": .object(["listChanged": .bool(false)])]),
+                    "serverInfo": .object([
+                        "name": .string("nucleic-approval"), "version": .string("0.1.0"),
+                    ]),
+                ]))
+
+        case "ping":
+            return rpcResult(id: id, result: .object([:]))
+
+        case "tools/list":
+            return rpcResult(
+                id: id,
+                result: .object([
+                    "tools": .array([
+                        .object([
+                            "name": .string(Self.toolName),
+                            "description": .string(
+                                "Ask the Nucleic user to approve or deny a gated tool call."),
+                            "inputSchema": .object([
+                                "type": .string("object"),
+                                "properties": .object([
+                                    "tool_name": .object(["type": .string("string")]),
+                                    "input": .object(["type": .string("object")]),
+                                    "tool_use_id": .object(["type": .string("string")]),
+                                ]),
+                                "required": .array([.string("tool_name"), .string("input")]),
+                            ]),
+                        ])
+                    ])
+                ]))
+
+        case "tools/call":
+            let params = message["params"]
+            guard params?["name"]?.stringValue == Self.toolName else {
+                return rpcError(id: id, code: -32602, message: "Unknown tool")
+            }
+            let arguments = params?["arguments"]
+            let call = ApprovalCall(
+                toolName: arguments?["tool_name"]?.stringValue ?? "unknown",
+                input: arguments?["input"] ?? .object([:]),
+                toolUseID: arguments?["tool_use_id"]?.stringValue)
+            // This await is the bridge: it suspends the HTTP response until the
+            // human answers (ApprovalCoordinator), then returns the mapped reply.
+            let reply = await handler(call)
+            return rpcResult(
+                id: id,
+                result: .object([
+                    "content": .array([
+                        .object(["type": .string("text"), "text": .string(reply.wireJSON())])
+                    ]),
+                    "isError": .bool(false),
+                ]))
+
+        default:
+            return rpcError(id: id, code: -32601, message: "Method not found: \(method)")
+        }
+    }
+
+    private func rpcResult(id: JSONValue, result: JSONValue) -> HTTPResponse {
+        let body = JSONValue.object(["jsonrpc": .string("2.0"), "id": id, "result": result])
+        return HTTPResponse(
+            status: 200, statusText: "OK", contentType: "application/json",
+            body: (try? body.encodedData()) ?? Data())
+    }
+
+    private func rpcError(id: JSONValue, code: Int, message: String) -> HTTPResponse {
+        let body = JSONValue.object([
+            "jsonrpc": .string("2.0"), "id": id,
+            "error": .object(["code": .number(Double(code)), "message": .string(message)]),
+        ])
+        return HTTPResponse(
+            status: 200, statusText: "OK", contentType: "application/json",
+            body: (try? body.encodedData()) ?? Data())
+    }
+}
+
+/// Resume-once guard for NWListener state callbacks (ready may be followed by
+/// failed; the continuation must fire exactly once).
+private final class OnceBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}

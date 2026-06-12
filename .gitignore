@@ -1,0 +1,4 @@
+.build/
+.nucleic-spike/
+*.xcodeproj
+.DS_Store

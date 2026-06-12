@@ -1,0 +1,184 @@
+[
+  {
+    "at" : "2026-06-12T07:16:30Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "backendSessionID" : "09c154c6-a52d-49ac-843d-948d57824901",
+      "cwd" : "/private/tmp/nucleic-m0-demo",
+      "model" : "claude-opus-4-8[1m]",
+      "toolNames" : [
+        "Task",
+        "AskUserQuestion",
+        "Bash",
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "DesignSync",
+        "Edit",
+        "EnterPlanMode",
+        "EnterWorktree",
+        "ExitPlanMode",
+        "ExitWorktree",
+        "Glob",
+        "Grep",
+        "LSP",
+        "Monitor",
+        "NotebookEdit",
+        "PushNotification",
+        "Read",
+        "RemoteTrigger",
+        "ScheduleWakeup",
+        "Skill",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskOutput",
+        "TaskStop",
+        "TaskUpdate",
+        "ToolSearch",
+        "WebFetch",
+        "WebSearch",
+        "Workflow",
+        "Write",
+        "mcp__plugin_cloudflare_cloudflare-docs__migrate_pages_to_workers_guide",
+        "mcp__plugin_cloudflare_cloudflare-docs__search_cloudflare_documentation"
+      ],
+      "type" : "sessionStarted"
+    },
+    "nativeType" : "system/init",
+    "seq" : 1,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "native" : {
+        "session_id" : "09c154c6-a52d-49ac-843d-948d57824901",
+        "status" : "requesting",
+        "subtype" : "status",
+        "type" : "system",
+        "uuid" : "e7071618-819d-49e1-8d86-bc6670219aae"
+      },
+      "type" : "raw"
+    },
+    "nativeType" : "system/status",
+    "seq" : 2,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "native" : {
+        "rate_limit_info" : {
+          "isUsingOverage" : false,
+          "overageDisabledReason" : "org_level_disabled",
+          "overageStatus" : "rejected",
+          "rateLimitType" : "five_hour",
+          "resetsAt" : 1781264400,
+          "status" : "allowed"
+        },
+        "session_id" : "09c154c6-a52d-49ac-843d-948d57824901",
+        "type" : "rate_limit_event",
+        "uuid" : "ad6f1260-5cd9-405a-92da-b637feb6f5d4"
+      },
+      "type" : "raw"
+    },
+    "nativeType" : "rate_limit_event",
+    "seq" : 3,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "isPartial" : true,
+      "messageID" : "msg_01GJbT4REzReZvErV9ZML4GA",
+      "text" : "M",
+      "type" : "assistantText"
+    },
+    "nativeType" : "stream_event/content_block_delta",
+    "seq" : 4,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "isPartial" : true,
+      "messageID" : "msg_01GJbT4REzReZvErV9ZML4GA",
+      "text" : "0 contract proven",
+      "type" : "assistantText"
+    },
+    "nativeType" : "stream_event/content_block_delta",
+    "seq" : 5,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "isPartial" : false,
+      "messageID" : "msg_01GJbT4REzReZvErV9ZML4GA",
+      "text" : "M0 contract proven",
+      "type" : "assistantText"
+    },
+    "nativeType" : "assistant",
+    "seq" : 6,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "native" : {
+        "needs_action" : "",
+        "session_id" : "09c154c6-a52d-49ac-843d-948d57824901",
+        "status_category" : "review_ready",
+        "status_detail" : "M0 contract proven",
+        "subtype" : "post_turn_summary",
+        "summarizes_uuid" : "00658ed5-ced5-47f9-809b-d0994916dd90",
+        "type" : "system",
+        "uuid" : "b58ee2f7-69f3-4347-8ce5-44c973ef2d4f"
+      },
+      "type" : "raw"
+    },
+    "nativeType" : "system/post_turn_summary",
+    "seq" : 7,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "cachedInputTokens" : 0,
+      "costUSD" : 0.14976625,
+      "inputTokens" : 6141,
+      "outputTokens" : 9,
+      "type" : "usage"
+    },
+    "nativeType" : "result",
+    "seq" : 8,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  },
+  {
+    "at" : "2026-06-12T07:16:33Z",
+    "backend" : "claudeCode",
+    "kind" : {
+      "durationMs" : 2655,
+      "finalText" : "M0 contract proven",
+      "outcome" : "completed",
+      "totalUsage" : {
+        "cachedInputTokens" : 0,
+        "costUSD" : 0.14976625,
+        "inputTokens" : 6141,
+        "outputTokens" : 9
+      },
+      "type" : "runFinished"
+    },
+    "nativeType" : "result",
+    "seq" : 9,
+    "sessionID" : "FA6B4288-3C50-49DD-9902-46686CEB2F87"
+  }
+]

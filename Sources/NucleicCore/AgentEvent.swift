@@ -1,0 +1,290 @@
+import Foundation
+
+/// The normalized event model (BACKEND_PROTOCOL §3). Every backend translates its
+/// native output into this; UI, sync, and persistence consume only this.
+public struct AgentEvent: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    /// Monotonic per session. Adapters stamp a provisional value; the canonical
+    /// seq is (re)assigned by TranscriptWriter at append (RUNTIME §2.1).
+    public let seq: UInt64
+    public let at: Date
+    public let backend: BackendID
+    /// Original CLI type, for debugging/forensics.
+    public let nativeType: String?
+    public let kind: Kind
+
+    public init(
+        sessionID: SessionID,
+        seq: UInt64,
+        at: Date,
+        backend: BackendID,
+        nativeType: String?,
+        kind: Kind
+    ) {
+        self.sessionID = sessionID
+        self.seq = seq
+        self.at = at
+        self.backend = backend
+        self.nativeType = nativeType
+        self.kind = kind
+    }
+
+    /// Copy with a different seq — used by TranscriptWriter to assign the canonical value.
+    public func withSeq(_ seq: UInt64) -> AgentEvent {
+        AgentEvent(
+            sessionID: sessionID, seq: seq, at: at, backend: backend,
+            nativeType: nativeType, kind: kind)
+    }
+}
+
+extension AgentEvent {
+    public enum Kind: Sendable, Equatable {
+        case sessionStarted(SessionStarted)
+        case assistantText(TextChunk)
+        case thinking(TextChunk)
+        case toolCallStarted(ToolCall)
+        case toolCallInputDelta(ToolInputDelta)
+        case toolCallCompleted(ToolCall)
+        case toolResult(ToolResult)
+        case fileChange(FileChange)
+        case approvalRequested(ApprovalRequest)
+        case approvalResolved(ApprovalResolved)
+        case usage(Usage)
+        case turnCompleted(TurnCompleted)
+        case runFinished(RunFinished)
+        case error(AgentError)
+        /// Unrecognized native event, passthrough (drift signal — OBSERVABILITY A.5).
+        case raw(Raw)
+
+        /// Stable tag, used as the Codable discriminator and in logs/metrics.
+        public var tag: String {
+            switch self {
+            case .sessionStarted: "sessionStarted"
+            case .assistantText: "assistantText"
+            case .thinking: "thinking"
+            case .toolCallStarted: "toolCallStarted"
+            case .toolCallInputDelta: "toolCallInputDelta"
+            case .toolCallCompleted: "toolCallCompleted"
+            case .toolResult: "toolResult"
+            case .fileChange: "fileChange"
+            case .approvalRequested: "approvalRequested"
+            case .approvalResolved: "approvalResolved"
+            case .usage: "usage"
+            case .turnCompleted: "turnCompleted"
+            case .runFinished: "runFinished"
+            case .error: "error"
+            case .raw: "raw"
+            }
+        }
+    }
+}
+
+// MARK: - Payloads (BACKEND_PROTOCOL §3.1)
+
+public struct SessionStarted: Sendable, Codable, Equatable {
+    /// Native session id — captured for resume.
+    public let backendSessionID: String
+    public let model: String
+    public let cwd: String
+    public let toolNames: [String]
+    public let nativeTranscriptPath: String?
+
+    public init(
+        backendSessionID: String, model: String, cwd: String,
+        toolNames: [String], nativeTranscriptPath: String? = nil
+    ) {
+        self.backendSessionID = backendSessionID
+        self.model = model
+        self.cwd = cwd
+        self.toolNames = toolNames
+        self.nativeTranscriptPath = nativeTranscriptPath
+    }
+}
+
+public struct TextChunk: Sendable, Codable, Equatable {
+    /// Groups deltas of one assistant message.
+    public let messageID: String
+    /// Delta if isPartial, else full text.
+    public let text: String
+    public let isPartial: Bool
+
+    public init(messageID: String, text: String, isPartial: Bool) {
+        self.messageID = messageID
+        self.text = text
+        self.isPartial = isPartial
+    }
+}
+
+public struct ToolCall: Sendable, Codable, Equatable {
+    public let toolCallID: String
+    public let name: String
+    public let input: JSONValue
+    public let parentToolCallID: String?
+
+    public init(toolCallID: String, name: String, input: JSONValue, parentToolCallID: String? = nil) {
+        self.toolCallID = toolCallID
+        self.name = name
+        self.input = input
+        self.parentToolCallID = parentToolCallID
+    }
+}
+
+public struct ToolInputDelta: Sendable, Codable, Equatable {
+    public let toolCallID: String
+    public let partialJSON: String
+
+    public init(toolCallID: String, partialJSON: String) {
+        self.toolCallID = toolCallID
+        self.partialJSON = partialJSON
+    }
+}
+
+public struct ToolResult: Sendable, Codable, Equatable {
+    public let toolCallID: String
+    public let content: JSONValue
+    public let isError: Bool
+
+    public init(toolCallID: String, content: JSONValue, isError: Bool) {
+        self.toolCallID = toolCallID
+        self.content = content
+        self.isError = isError
+    }
+}
+
+public struct FileChange: Sendable, Codable, Equatable {
+    public enum ChangeKind: String, Sendable, Codable {
+        case add, update, delete, rename
+    }
+    public let path: String
+    public let kind: ChangeKind
+    public let toolCallID: String?
+    public let diffHint: String?
+
+    public init(path: String, kind: ChangeKind, toolCallID: String? = nil, diffHint: String? = nil) {
+        self.path = path
+        self.kind = kind
+        self.toolCallID = toolCallID
+        self.diffHint = diffHint
+    }
+}
+
+public struct Usage: Sendable, Codable, Equatable {
+    public let inputTokens: Int?
+    public let cachedInputTokens: Int?
+    public let outputTokens: Int?
+    public let reasoningTokens: Int?
+    public let costUSD: Double?
+
+    public init(
+        inputTokens: Int? = nil, cachedInputTokens: Int? = nil, outputTokens: Int? = nil,
+        reasoningTokens: Int? = nil, costUSD: Double? = nil
+    ) {
+        self.inputTokens = inputTokens
+        self.cachedInputTokens = cachedInputTokens
+        self.outputTokens = outputTokens
+        self.reasoningTokens = reasoningTokens
+        self.costUSD = costUSD
+    }
+}
+
+public struct TurnCompleted: Sendable, Codable, Equatable {
+    public let stopReason: String?
+    public let usage: Usage?
+
+    public init(stopReason: String?, usage: Usage?) {
+        self.stopReason = stopReason
+        self.usage = usage
+    }
+}
+
+public struct RunFinished: Sendable, Codable, Equatable {
+    public enum Outcome: String, Sendable, Codable {
+        case completed, interrupted, errored, maxTurns
+    }
+    public let outcome: Outcome
+    public let finalText: String?
+    public let totalUsage: Usage?
+    public let durationMs: Int?
+
+    public init(outcome: Outcome, finalText: String? = nil, totalUsage: Usage? = nil, durationMs: Int? = nil) {
+        self.outcome = outcome
+        self.finalText = finalText
+        self.totalUsage = totalUsage
+        self.durationMs = durationMs
+    }
+}
+
+public struct AgentError: Sendable, Codable, Equatable {
+    /// e.g. api_retry (true) vs fatal (false).
+    public let recoverable: Bool
+    public let message: String
+    public let native: JSONValue?
+
+    public init(recoverable: Bool, message: String, native: JSONValue? = nil) {
+        self.recoverable = recoverable
+        self.message = message
+        self.native = native
+    }
+}
+
+public struct Raw: Sendable, Codable, Equatable {
+    public let native: JSONValue
+
+    public init(native: JSONValue) { self.native = native }
+}
+
+// MARK: - Kind Codable
+// Wire shape: {"type":"assistantText", ...payload fields merged at the same level}.
+// Payload key sets are disjoint from "type", so encoding the payload into the same
+// encoder flattens cleanly and keeps transcript lines readable.
+
+extension AgentEvent.Kind: Codable {
+    private enum TypeKey: String, CodingKey { case type }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: TypeKey.self)
+        let tag = try container.decode(String.self, forKey: .type)
+        switch tag {
+        case "sessionStarted": self = .sessionStarted(try SessionStarted(from: decoder))
+        case "assistantText": self = .assistantText(try TextChunk(from: decoder))
+        case "thinking": self = .thinking(try TextChunk(from: decoder))
+        case "toolCallStarted": self = .toolCallStarted(try ToolCall(from: decoder))
+        case "toolCallInputDelta": self = .toolCallInputDelta(try ToolInputDelta(from: decoder))
+        case "toolCallCompleted": self = .toolCallCompleted(try ToolCall(from: decoder))
+        case "toolResult": self = .toolResult(try ToolResult(from: decoder))
+        case "fileChange": self = .fileChange(try FileChange(from: decoder))
+        case "approvalRequested": self = .approvalRequested(try ApprovalRequest(from: decoder))
+        case "approvalResolved": self = .approvalResolved(try ApprovalResolved(from: decoder))
+        case "usage": self = .usage(try Usage(from: decoder))
+        case "turnCompleted": self = .turnCompleted(try TurnCompleted(from: decoder))
+        case "runFinished": self = .runFinished(try RunFinished(from: decoder))
+        case "error": self = .error(try AgentError(from: decoder))
+        case "raw": self = .raw(try Raw(from: decoder))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type, in: container, debugDescription: "Unknown event kind \(tag)")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: TypeKey.self)
+        try container.encode(tag, forKey: .type)
+        switch self {
+        case .sessionStarted(let p): try p.encode(to: encoder)
+        case .assistantText(let p): try p.encode(to: encoder)
+        case .thinking(let p): try p.encode(to: encoder)
+        case .toolCallStarted(let p): try p.encode(to: encoder)
+        case .toolCallInputDelta(let p): try p.encode(to: encoder)
+        case .toolCallCompleted(let p): try p.encode(to: encoder)
+        case .toolResult(let p): try p.encode(to: encoder)
+        case .fileChange(let p): try p.encode(to: encoder)
+        case .approvalRequested(let p): try p.encode(to: encoder)
+        case .approvalResolved(let p): try p.encode(to: encoder)
+        case .usage(let p): try p.encode(to: encoder)
+        case .turnCompleted(let p): try p.encode(to: encoder)
+        case .runFinished(let p): try p.encode(to: encoder)
+        case .error(let p): try p.encode(to: encoder)
+        case .raw(let p): try p.encode(to: encoder)
+        }
+    }
+}
