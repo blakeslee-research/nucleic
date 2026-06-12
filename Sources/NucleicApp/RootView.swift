@@ -24,7 +24,16 @@ struct RootView: View {
                             Text("No chats yet").font(.caption).foregroundStyle(.secondary)
                         }
                         ForEach(sessions) { summary in
-                            SessionRow(summary: summary).tag(Optional(summary.id))
+                            sessionRow(summary)
+                        }
+                        let archived = store.archivedSummaries(for: project.id)
+                        if !archived.isEmpty {
+                            DisclosureGroup("Archived (\(archived.count))") {
+                                ForEach(archived) { summary in
+                                    sessionRow(summary).opacity(0.7)
+                                }
+                            }
+                            .font(.caption)
                         }
                     } header: {
                         HStack {
@@ -51,6 +60,7 @@ struct RootView: View {
                             .buttonStyle(.plain)
                             .help("New chat in \(project.name)")
                         }
+                        .padding(.bottom, 6)
                     }
                 }
             }
@@ -64,11 +74,14 @@ struct RootView: View {
                 }
             }
         } detail: {
-            if store.openSessionID != nil {
-                SessionDetailView()
-            } else {
-                HomeView()
+            Group {
+                if store.openSessionID != nil {
+                    SessionDetailView()
+                } else {
+                    HomeView()
+                }
             }
+            .navigationTitle(windowTitle)
         }
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
         .alert("Rename project", isPresented: .init(
@@ -108,6 +121,57 @@ struct RootView: View {
             }
         }
     }
+
+    /// Window title = current project's name (replaces the app/exe name).
+    private var windowTitle: String {
+        if let projectID = store.openSession?.projectID, let project = store.project(projectID) {
+            return project.name
+        }
+        return store.projects.first?.name ?? "Nucleic"
+    }
+
+    @ViewBuilder
+    private func sessionRow(_ summary: SessionSummary) -> some View {
+        SessionRow(summary: summary)
+            .tag(Optional(summary.id))
+            .contextMenu {
+                Button(summary.favorite ? "Unfavorite" : "Favorite",
+                       systemImage: summary.favorite ? "star.slash" : "star") {
+                    Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
+                }
+                Button(summary.archived ? "Unarchive" : "Archive",
+                       systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
+                    Task { await store.setSessionArchived(summary.id, !summary.archived) }
+                }
+                Divider()
+                Button("Delete", systemImage: "trash", role: .destructive) {
+                    Task { await store.deleteSession(summary.id) }
+                }
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button {
+                    Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
+                } label: {
+                    Label(summary.favorite ? "Unfavorite" : "Favorite",
+                          systemImage: summary.favorite ? "star.slash" : "star")
+                }
+                .tint(.yellow)
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button(role: .destructive) {
+                    Task { await store.deleteSession(summary.id) }
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                Button {
+                    Task { await store.setSessionArchived(summary.id, !summary.archived) }
+                } label: {
+                    Label(summary.archived ? "Unarchive" : "Archive",
+                          systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
+                }
+                .tint(.gray)
+            }
+    }
 }
 
 struct SessionRow: View {
@@ -117,8 +181,18 @@ struct SessionRow: View {
         HStack(spacing: 8) {
             Circle().fill(summary.status.color).frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 1) {
-                Text(summary.title).lineLimit(1)
-                Text(summary.status.label).font(.caption2).foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    if summary.favorite {
+                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
+                    }
+                    Text(summary.title).lineLimit(1)
+                }
+                HStack(spacing: 4) {
+                    Text(summary.status.label).font(.caption2).foregroundStyle(.secondary)
+                    if summary.auto {
+                        Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(.orange)
+                    }
+                }
             }
             Spacer()
             if summary.pendingApprovalCount > 0 {

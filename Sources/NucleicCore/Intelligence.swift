@@ -61,25 +61,26 @@ public enum HeuristicTitle {
 
 /// Builds a glanceable summary string from the transcript alone.
 public enum HeuristicSummary {
+    /// A compact, sectioned (Markdown) summary so it's glanceable at a glance.
     public static func text(session: Session, events: [AgentEvent]) -> String {
         let userTurns = events.reduce(into: 0) { count, event in
             if case .userText = event.kind { count += 1 }
         }
         if userTurns == 0 {
-            return "New chat on \(session.branch ?? "a fresh worktree"). Send a message to get started."
+            return "**New chat** — send a message to get started."
         }
 
-        var lines = ["\(userTurns) message\(userTurns == 1 ? "" : "s") · \(session.status.displayName.lowercased())."]
+        var lines = ["**Now:** \(session.status.displayName.lowercased()) · \(userTurns) message\(userTurns == 1 ? "" : "s")"]
         let lastAssistant = events.reversed().compactMap { event -> String? in
             if case .assistantText(let chunk) = event.kind, !chunk.isPartial { return chunk.text }
             return nil
         }.first
         if let last = lastAssistant {
-            let snippet = last.replacingOccurrences(of: "\n", with: " ").prefix(140)
-            lines.append("Last: “\(snippet)\(last.count > 140 ? "…" : "")”")
+            let snippet = last.replacingOccurrences(of: "\n", with: " ").prefix(160)
+            lines.append("**Last reply:** \(snippet)\(last.count > 160 ? "…" : "")")
         }
         if let diff = session.diffStat, diff.filesChanged > 0 {
-            lines.append("\(diff.filesChanged) file\(diff.filesChanged == 1 ? "" : "s") changed (+\(diff.added) −\(diff.removed)).")
+            lines.append("**Changes:** \(diff.filesChanged) file\(diff.filesChanged == 1 ? "" : "s") (+\(diff.added) −\(diff.removed))")
         }
         return lines.joined(separator: "\n")
     }

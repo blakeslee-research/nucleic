@@ -227,6 +227,46 @@ struct AppStoreTests {
         #expect(!store.activityByDay.isEmpty)          // at least today has activity
     }
 
+    @Test func newChatsInheritDefaults() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.defaultModel = "claude-sonnet-4-6"
+        store.defaultEffort = "low"
+        store.defaultAuto = true
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        _ = try await store.newSession(in: project)
+        await waitFor { store.openSession != nil }
+        #expect(store.openSession?.model == "claude-sonnet-4-6")
+        #expect(store.openSession?.effort == "low")
+        #expect(store.openSession?.auto == true)
+    }
+
+    @Test func favoriteArchiveDeleteChat() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let id = try await store.createSession(in: project, title: "chat", prompt: "go")
+        store.openSessionID = id
+        await waitFor { store.summaries.first?.status == .awaitingInput }
+
+        await store.setSessionFavorite(id, true)
+        #expect(store.summaries(for: project.id).first?.favorite == true)
+
+        await store.setSessionArchived(id, true)
+        #expect(store.summaries(for: project.id).isEmpty)                  // hidden from main list
+        #expect(store.archivedSummaries(for: project.id).map(\.id) == [id])
+        #expect(store.openSessionID == nil)                               // closed on archive
+
+        await store.setSessionArchived(id, false)
+        #expect(store.summaries(for: project.id).map(\.id) == [id])
+
+        await store.deleteSession(id)
+        #expect(store.summaries.isEmpty)
+    }
+
     @Test func deleteProjectCascadesSessionsAndWorktrees() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

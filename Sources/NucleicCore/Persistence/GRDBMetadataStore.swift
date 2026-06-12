@@ -83,6 +83,11 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         migrator.registerMigration("v2-effort") { db in
             try db.execute(sql: "ALTER TABLE session ADD COLUMN effort TEXT;")
         }
+        migrator.registerMigration("v3-flags") { db in
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -239,6 +244,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var diff_removed: Int?
     var ahead: Int?
     var behind: Int?
+    var auto: Bool
+    var favorite: Bool
+    var archived: Bool
     var created_at: Date
     var updated_at: Date
 
@@ -262,6 +270,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         diff_removed = s.diffStat?.removed
         ahead = s.ahead
         behind = s.behind
+        auto = s.auto
+        favorite = s.favorite
+        archived = s.archived
         created_at = s.createdAt
         updated_at = s.updatedAt
     }
@@ -288,6 +299,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             diffStat: diffStat,
             ahead: ahead,
             behind: behind,
+            auto: auto,
+            favorite: favorite,
+            archived: archived,
             createdAt: created_at,
             updatedAt: updated_at)
     }

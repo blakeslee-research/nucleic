@@ -114,6 +114,9 @@ public struct RunSpec: Sendable {
     public let prompt: AgentInput
     public let model: String?
     public let effort: String?
+    /// Run with Claude's auto permission mode (its classifier auto-approves safe
+    /// actions; the rest still route to our approval tool).
+    public let autoApprove: Bool
     public let approvalPolicy: ApprovalPolicy
     public let sandbox: SandboxMode?
     public let mcpConfigPath: URL?
@@ -127,6 +130,7 @@ public struct RunSpec: Sendable {
         prompt: AgentInput,
         model: String? = nil,
         effort: String? = nil,
+        autoApprove: Bool = false,
         approvalPolicy: ApprovalPolicy = .interactive,
         sandbox: SandboxMode? = nil,
         mcpConfigPath: URL? = nil,
@@ -139,6 +143,7 @@ public struct RunSpec: Sendable {
         self.prompt = prompt
         self.model = model
         self.effort = effort
+        self.autoApprove = autoApprove
         self.approvalPolicy = approvalPolicy
         self.sandbox = sandbox
         self.mcpConfigPath = mcpConfigPath
@@ -156,11 +161,13 @@ public struct ResumeSpec: Sendable {
     public let prompt: AgentInput?
     public let model: String?
     public let effort: String?
+    public let autoApprove: Bool
     public let fork: Bool
 
     public init(
         sessionID: SessionID, backendSessionID: String, worktree: WorktreePath,
-        prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil, fork: Bool = false
+        prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil,
+        autoApprove: Bool = false, fork: Bool = false
     ) {
         self.sessionID = sessionID
         self.backendSessionID = backendSessionID
@@ -168,6 +175,7 @@ public struct ResumeSpec: Sendable {
         self.prompt = prompt
         self.model = model
         self.effort = effort
+        self.autoApprove = autoApprove
         self.fork = fork
     }
 }

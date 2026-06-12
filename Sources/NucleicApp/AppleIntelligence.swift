@@ -47,9 +47,16 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             return HeuristicSummary.text(session: session, events: events)
         }
         let instructions = """
-            You write a one- or two-sentence, glanceable status of a coding-agent chat \
-            so someone bouncing between sessions can re-orient. Focus on what just \
-            happened and the current state. Be concrete and terse. No preamble, no markdown.
+            You write a glanceable status of a coding-agent chat for someone bouncing \
+            between sessions. Output ONLY this Markdown, omitting any section that is empty:
+
+            **Now:** <one short line: current state or what it's waiting on>
+            **Done:**
+            - <short bullets of what was accomplished>
+            **Next:**
+            - <short bullets of pending or suggested next steps>
+
+            Keep every line under ~12 words. Be concrete. No preamble, no code fences.
             """
         if let text = await generate(instructions: instructions, prompt: transcript) {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)

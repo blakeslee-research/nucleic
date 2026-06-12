@@ -28,6 +28,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var status: SessionStatus
     public var diffStat: DiffStat?
     public var pendingApprovalCount: Int
+    public var auto: Bool
+    public var favorite: Bool
+    public var archived: Bool
     public var updatedAt: Date
 
     public init(_ session: Session, pendingApprovalCount: Int) {
@@ -37,6 +40,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.status = session.status
         self.diffStat = session.diffStat
         self.pendingApprovalCount = pendingApprovalCount
+        self.auto = session.auto
+        self.favorite = session.favorite
+        self.archived = session.archived
         self.updatedAt = session.updatedAt
     }
 }
@@ -87,6 +93,11 @@ public final class AppStore {
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
+
+    /// Defaults applied to newly-created chats (set by the app from Settings).
+    public var defaultModel: String?
+    public var defaultEffort: String?
+    public var defaultAuto: Bool = false
 
     private let database: any SessionMetadataStore
     private let worktrees: any WorktreeManaging
@@ -259,8 +270,17 @@ public final class AppStore {
         activityByDay = activity
     }
 
+    /// Non-archived chats for a project, favorites first, then most-recent.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
-        summaries.filter { $0.projectID == projectID }.sorted { $0.updatedAt > $1.updatedAt }
+        summaries
+            .filter { $0.projectID == projectID && !$0.archived }
+            .sorted { ($0.favorite ? 0 : 1, $1.updatedAt) < ($1.favorite ? 0 : 1, $0.updatedAt) }
+    }
+
+    public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
+        summaries
+            .filter { $0.projectID == projectID && $0.archived }
+            .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     // MARK: - Session lifecycle
@@ -304,7 +324,9 @@ public final class AppStore {
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
             worktreePath: worktree.path, branch: worktree.branch, baseSHA: worktree.baseSHA,
-            transcriptPath: transcriptURL.path, createdAt: now(), updatedAt: now())
+            model: defaultModel, effort: defaultEffort,
+            transcriptPath: transcriptURL.path, auto: defaultAuto,
+            createdAt: now(), updatedAt: now())
 
         let controller = SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
@@ -366,11 +388,45 @@ public final class AppStore {
         await mutateOpenSession { await $0.setEffort(effort) }
     }
 
+    /// Toggle Claude's auto-approval mode for the open session's next turn.
+    public func setOpenSessionAuto(_ auto: Bool) async {
+        await mutateOpenSession { await $0.setAuto(auto) }
+    }
+
+    public func setSessionFavorite(_ id: SessionID, _ favorite: Bool) async {
+        await mutateSession(id) { await $0.setFavorite(favorite) }
+    }
+
+    public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
+        await mutateSession(id) { await $0.setArchived(archived) }
+        if archived, openSessionID == id { openSessionID = nil }
+    }
+
+    /// Delete a chat (any row, not just the open one): stop it, remove its worktree +
+    /// branch + records.
+    public func deleteSession(_ id: SessionID) async {
+        if let controller = controllers[id] {
+            do { try await controller.discard(force: true) }
+            catch { lastError = "Delete failed: \(error)" }
+        }
+        observers[id]?.cancel()
+        observers[id] = nil
+        controllers[id] = nil
+        try? await database.deleteSession(id: id)
+        summaries.removeAll { $0.id == id }
+        if openSessionID == id { openSessionID = nil }
+    }
+
     private func mutateOpenSession(_ body: (SessionController) async -> Void) async {
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        guard let sessionID = openSessionID else { return }
+        await mutateSession(sessionID, body)
+    }
+
+    private func mutateSession(_ id: SessionID, _ body: (SessionController) async -> Void) async {
+        guard let controller = controllers[id] else { return }
         await body(controller)
         let snapshot = await controller.snapshot
-        openSession = snapshot.session
+        if id == openSessionID { openSession = snapshot.session }
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
     }
 
@@ -394,18 +450,8 @@ public final class AppStore {
     }
 
     public func discardOpenSession() async {
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        do {
-            try await controller.discard(force: true)
-            observers[sessionID]?.cancel()
-            observers[sessionID] = nil
-            controllers[sessionID] = nil
-            try? await database.deleteSession(id: sessionID)
-            summaries.removeAll { $0.id == sessionID }
-            if openSessionID == sessionID { openSessionID = nil }
-        } catch {
-            lastError = "Discard failed: \(error)"
-        }
+        guard let sessionID = openSessionID else { return }
+        await deleteSession(sessionID)
     }
 
     // MARK: - Observation bridge (controller → @Observable state)

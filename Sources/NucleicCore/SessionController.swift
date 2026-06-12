@@ -111,6 +111,7 @@ public actor SessionController {
             prompt: prompt,
             model: session.model,
             effort: session.effort,
+            autoApprove: session.auto,
             approvalPolicy: .interactive)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -166,13 +167,14 @@ public actor SessionController {
                 let spec = ResumeSpec(
                     sessionID: session.id, backendSessionID: backendSessionID,
                     worktree: worktreePath, prompt: input,
-                    model: session.model, effort: session.effort)
+                    model: session.model, effort: session.effort, autoApprove: session.auto)
                 consume(backend.resume(spec), injectingUserText: nil)
             } else {
                 // No turn has run yet → this message starts the session.
                 let run = RunSpec(
                     sessionID: session.id, worktree: worktreePath, prompt: input,
-                    model: session.model, effort: session.effort, approvalPolicy: .interactive)
+                    model: session.model, effort: session.effort,
+                    autoApprove: session.auto, approvalPolicy: .interactive)
                 consume(backend.start(run), injectingUserText: nil)
             }
             return
@@ -232,6 +234,24 @@ public actor SessionController {
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     public func setEffort(_ effort: String?) async {
         session.effort = effort
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    public func setAuto(_ auto: Bool) async {
+        session.auto = auto
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    public func setFavorite(_ favorite: Bool) async {
+        session.favorite = favorite
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    public func setArchived(_ archived: Bool) async {
+        session.archived = archived
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

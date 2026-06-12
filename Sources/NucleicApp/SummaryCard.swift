@@ -36,11 +36,12 @@ struct ConversationSummaryCard: View {
             if isExpanded {
                 if summarizing && text.isEmpty {
                     Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
+                } else if text.isEmpty {
+                    Text("No summary yet.").font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text(text.isEmpty ? "No summary yet." : text)
+                    MarkdownText(markdown: text)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(10)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

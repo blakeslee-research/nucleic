@@ -101,6 +101,11 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var diffStat: DiffStat?
     public var ahead: Int?
     public var behind: Int?
+    /// Auto-approval mode: run with Claude's `--permission-mode auto` (its classifier
+    /// auto-approves safe actions; destructive ones still route to our approval UI).
+    public var auto: Bool
+    public var favorite: Bool
+    public var archived: Bool
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -122,6 +127,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         diffStat: DiffStat? = nil,
         ahead: Int? = nil,
         behind: Int? = nil,
+        auto: Bool = false,
+        favorite: Bool = false,
+        archived: Bool = false,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -142,6 +150,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.diffStat = diffStat
         self.ahead = ahead
         self.behind = behind
+        self.auto = auto
+        self.favorite = favorite
+        self.archived = archived
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

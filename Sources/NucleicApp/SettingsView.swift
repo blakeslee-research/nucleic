@@ -1,24 +1,38 @@
 import SwiftUI
+import NucleicCore
 
-/// App settings — currently the Apple Intelligence model used for chat summaries
-/// and auto-generated session names.
+/// App settings: defaults applied to new chats, plus the Apple Intelligence model
+/// used for summaries and auto-generated names.
 struct SettingsView: View {
-    @AppStorage(IntelligenceChoice.storageKey) private var choiceRaw = IntelligenceChoice.onDevice.rawValue
+    @Environment(AppStore.self) private var store
 
-    private var choice: IntelligenceChoice {
-        IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice
-    }
+    @AppStorage(IntelligenceChoice.storageKey) private var choiceRaw = IntelligenceChoice.onDevice.rawValue
+    @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
+    @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
+    @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
+
+    private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
 
     var body: some View {
         Form {
+            Section("New chat defaults") {
+                Picker("Default model", selection: $defaultModel) {
+                    ForEach(ModelCatalog.models, id: \.self) { Text($0).tag($0) }
+                }
+                Picker("Default effort", selection: $defaultEffort) {
+                    ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }
+                }
+                Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
+                Text("Auto mode lets Claude auto-approve safe actions; destructive ones still ask.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Section("Apple Intelligence") {
                 Picker("Model", selection: $choiceRaw) {
-                    ForEach(IntelligenceChoice.allCases) { option in
-                        Text(option.label).tag(option.rawValue)
-                    }
+                    ForEach(IntelligenceChoice.allCases) { Text($0.label).tag($0.rawValue) }
                 }
                 .pickerStyle(.radioGroup)
-
                 Text(choice.detail)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -29,13 +43,19 @@ struct SettingsView: View {
                 LabeledContent("Private Cloud Compute", value: IntelligenceAvailability.status(for: .privateCloudCompute))
             }
             .font(.callout)
-
-            Text("Used to summarize conversations and name new chats from your first message. Your code is only sent to Apple's models, never to third parties.")
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .formStyle(.grouped)
-        .frame(width: 460)
+        .frame(width: 480)
         .padding()
+        .onAppear { pushDefaults() }
+        .onChange(of: defaultModel) { _, _ in pushDefaults() }
+        .onChange(of: defaultEffort) { _, _ in pushDefaults() }
+        .onChange(of: defaultAuto) { _, _ in pushDefaults() }
+    }
+
+    private func pushDefaults() {
+        store.defaultModel = defaultModel
+        store.defaultEffort = defaultEffort
+        store.defaultAuto = defaultAuto
     }
 }

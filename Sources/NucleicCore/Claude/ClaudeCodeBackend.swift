@@ -106,7 +106,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             worktree: resume.worktree,
             prompt: resume.prompt ?? AgentInput(parts: []),
             model: resume.model,
-            effort: resume.effort)
+            effort: resume.effort,
+            autoApprove: resume.autoApprove)
         return makeStream(run: run, resumeArgs: args)
     }
 
@@ -185,12 +186,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                 args.append("--include-partial-messages")
             }
             args += ["--permission-prompt-tool", MCPApprovalServer.qualifiedToolName]
-            // Pin the mode: the host machine's defaultMode (e.g. "auto") would
-            // otherwise auto-accept edits before our permission tool is ever
-            // consulted (M0 live-capture finding, 2026-06-12). Nucleic's approval
-            // flow must be authoritative regardless of user-level settings.
+            // Pin the mode explicitly: the host machine's defaultMode would otherwise
+            // leak in (M0 live-capture finding, 2026-06-12). In auto mode, Claude's
+            // own classifier auto-approves safe actions and routes the risky/
+            // destructive ones to our permission tool; otherwise everything routes to
+            // us (manual approvals).
             if case .interactive = run.approvalPolicy {
-                args += ["--permission-mode", "default"]
+                args += ["--permission-mode", run.autoApprove ? "auto" : "default"]
             }
             args += ["--mcp-config", mcpConfig]
             // Hermetic child: only our approval server, none of the host's global

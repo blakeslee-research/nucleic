@@ -12,15 +12,12 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
 
-    private static let models: [(label: String, value: String?)] = [
-        ("Default", nil), ("Opus", "opus"), ("Sonnet", "sonnet"), ("Haiku", "haiku"),
-    ]
-    private static let efforts: [(label: String, value: String?)] = [
-        ("Default", nil), ("Low", "low"), ("Medium", "medium"),
-        ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
-    ]
-
     private var session: Session? { store.openSession }
+
+    // Effective concrete values (never shows "Default"): the session's override, or
+    // the app default. Selecting a value sets a concrete override.
+    private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
+    private var effectiveEffort: String { session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -73,19 +70,15 @@ struct SessionDetailView: View {
 
     private var modelMenu: some View {
         Menu {
-            ForEach(Self.models, id: \.label) { option in
+            ForEach(ModelCatalog.models, id: \.self) { sku in
                 Button {
-                    Task { await store.setOpenSessionModel(option.value) }
+                    Task { await store.setOpenSessionModel(sku) }
                 } label: {
-                    if session?.model == option.value {
-                        Label(option.label, systemImage: "checkmark")
-                    } else {
-                        Text(option.label)
-                    }
+                    if effectiveModel == sku { Label(sku, systemImage: "checkmark") } else { Text(sku) }
                 }
             }
         } label: {
-            Text("Model: \(modelLabel)")
+            Text("Model: \(effectiveModel)")
         }
         .menuStyle(.button)
         .fixedSize()
@@ -94,30 +87,34 @@ struct SessionDetailView: View {
 
     private var effortMenu: some View {
         Menu {
-            ForEach(Self.efforts, id: \.label) { option in
+            ForEach(ModelCatalog.efforts, id: \.self) { level in
                 Button {
-                    Task { await store.setOpenSessionEffort(option.value) }
+                    Task { await store.setOpenSessionEffort(level) }
                 } label: {
-                    if session?.effort == option.value {
-                        Label(option.label, systemImage: "checkmark")
-                    } else {
-                        Text(option.label)
-                    }
+                    if effectiveEffort == level { Label(level, systemImage: "checkmark") } else { Text(level) }
                 }
             }
         } label: {
-            Text("Effort: \(effortLabel)")
+            Text("Effort: \(effectiveEffort)")
         }
         .menuStyle(.button)
         .fixedSize()
         .help("Reasoning effort for the next turn")
     }
 
-    private var modelLabel: String {
-        Self.models.first { $0.value == session?.model }?.label ?? (session?.model ?? "Default")
-    }
-    private var effortLabel: String {
-        Self.efforts.first { $0.value == session?.effort }?.label ?? (session?.effort ?? "Default")
+    private var autoToggle: some View {
+        let on = session?.auto ?? false
+        return Button {
+            Task { await store.setOpenSessionAuto(!on) }
+        } label: {
+            Label("Auto", systemImage: on ? "bolt.fill" : "bolt.slash")
+                .foregroundStyle(on ? Color.orange : Color.secondary)
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        .help(on
+            ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
+            : "Manual approvals: every gated tool asks first.")
     }
 
     private var targetBranch: String {
@@ -196,6 +193,7 @@ struct SessionDetailView: View {
             HStack(spacing: 8) {
                 modelMenu
                 effortMenu
+                autoToggle
                 Spacer()
             }
             .font(.callout)

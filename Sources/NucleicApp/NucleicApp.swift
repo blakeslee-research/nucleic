@@ -32,6 +32,9 @@ struct NucleicApp: App {
                 ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: true))
             }
             store.intelligence = AppleIntelligenceProvider()
+            store.defaultModel = ModelCatalog.storedDefaultModel
+            store.defaultEffort = ModelCatalog.storedDefaultEffort
+            store.defaultAuto = ModelCatalog.storedDefaultAuto
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")
@@ -50,7 +53,7 @@ struct NucleicApp: App {
         }
         .windowToolbarStyle(.unified)
         Settings {
-            SettingsView()
+            SettingsView().environment(store)
         }
     }
 
