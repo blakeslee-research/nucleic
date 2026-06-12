@@ -1,0 +1,250 @@
+import Foundation
+import Observation
+
+/// A compact, `Sendable` view of a session for the sidebar / dashboard list.
+public struct SessionSummary: Sendable, Identifiable, Equatable {
+    public let id: SessionID
+    public let projectID: ProjectID
+    public var title: String
+    public var status: SessionStatus
+    public var diffStat: DiffStat?
+    public var pendingApprovalCount: Int
+    public var updatedAt: Date
+
+    public init(_ session: Session, pendingApprovalCount: Int) {
+        self.id = session.id
+        self.projectID = session.projectID
+        self.title = session.title
+        self.status = session.status
+        self.diffStat = session.diffStat
+        self.pendingApprovalCount = pendingApprovalCount
+        self.updatedAt = session.updatedAt
+    }
+}
+
+/// The top-level UI state and object-graph root (RUNTIME §1). `@MainActor` +
+/// `@Observable`: it owns the projects/session list and spawns/owns a
+/// `SessionController` per live session, observing each one's canonical event
+/// stream to keep the observable summaries + open transcript current. The UI binds
+/// to this and sends intents; it never touches a backend or git directly.
+@MainActor
+@Observable
+public final class AppStore {
+    /// Builds the backend for a new session. The app injects a `ClaudeCodeBackend`
+    /// factory; tests inject a scripted one.
+    public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
+
+    public private(set) var projects: [Project] = []
+    public private(set) var summaries: [SessionSummary] = []
+    public var openSessionID: SessionID? {
+        didSet {
+            guard oldValue != openSessionID else { return }
+            // Reset synchronously so the (possibly shorter) newly-selected session's
+            // transcript can replace the previous one; the async reload then fills it.
+            openTranscript = []
+            openApprovals = []
+            Task { await reloadOpen() }
+        }
+    }
+    public private(set) var openTranscript: [AgentEvent] = []
+    public private(set) var openApprovals: [ApprovalRequest] = []
+    /// Surfaced transient error for the UI; settable so views can post their own.
+    public var lastError: String?
+
+    private let database: any SessionMetadataStore
+    private let worktrees: any WorktreeManaging
+    private let backendFactory: BackendFactory
+    private let transcriptsDir: URL
+    private let now: @Sendable () -> Date
+
+    private var controllers: [SessionID: SessionController] = [:]
+    private var projectsByID: [ProjectID: Project] = [:]
+    private var observers: [SessionID: Task<Void, Never>] = [:]
+
+    public init(
+        database: any SessionMetadataStore,
+        worktrees: any WorktreeManaging,
+        transcriptsDir: URL,
+        now: @escaping @Sendable () -> Date = { Date() },
+        backendFactory: @escaping BackendFactory
+    ) {
+        self.database = database
+        self.worktrees = worktrees
+        self.transcriptsDir = transcriptsDir
+        self.now = now
+        self.backendFactory = backendFactory
+    }
+
+    // MARK: - Projects
+
+    public func loadProjects() async {
+        let loaded = (try? await database.loadProjects()) ?? []
+        projects = loaded.sorted { $0.name < $1.name }
+        projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    @discardableResult
+    public func addProject(name: String, rootPath: String, defaultBranch: GitRef) async -> Project? {
+        let project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+            return project
+        } catch {
+            lastError = "Add project failed: \(error)"
+            return nil
+        }
+    }
+
+    public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
+
+    public func summaries(for projectID: ProjectID) -> [SessionSummary] {
+        summaries.filter { $0.projectID == projectID }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    // MARK: - Session lifecycle
+
+    /// Create a worktree, open a transcript, spawn a controller, persist, and start
+    /// the agent — the end-to-end "new session" flow (PLAN M1).
+    @discardableResult
+    public func createSession(
+        in project: Project, title: String, prompt: String, base: GitRef? = nil
+    ) async throws -> SessionID {
+        let sessionID = SessionID.generate()
+        let backendID = project.defaultBackend ?? .claudeCode
+        let worktree = try await worktrees.create(
+            for: sessionID, in: project, base: base ?? project.defaultBranch, slug: title)
+
+        let transcriptURL = transcriptsDir
+            .appendingPathComponent(sessionID.rawValue)
+            .appendingPathComponent("transcript.jsonl")
+        let header = SessionHeader(
+            sessionID: sessionID, backend: backendID, worktree: worktree.path, createdAt: now())
+        let writer = try TranscriptWriter(url: transcriptURL, header: header)
+
+        let session = Session(
+            id: sessionID, projectID: project.id, backend: backendID,
+            title: title, status: .running,
+            worktreePath: worktree.path, branch: worktree.branch, baseSHA: worktree.baseSHA,
+            transcriptPath: transcriptURL.path, createdAt: now(), updatedAt: now())
+
+        let controller = SessionController(
+            session: session, backend: backendFactory(session), transcript: writer,
+            worktreeManager: worktrees, project: project, worktree: worktree,
+            metadataStore: database, now: now)
+        controllers[sessionID] = controller
+        try? await database.saveSession(session)
+        upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
+
+        observe(controller, sessionID)
+        await controller.start(prompt: AgentInput(text: prompt))
+        return sessionID
+    }
+
+    public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        do { try await controller.respondToApproval(id, decision) }
+        catch { lastError = "Approval failed: \(error)" }
+    }
+
+    public func sendToOpenSession(_ text: String) async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        do { try await controller.sendInput(AgentInput(text: text)) }
+        catch { lastError = "Send failed: \(error)" }
+    }
+
+    /// Recompute the open session's worktree status/diffstat on demand (a UI
+    /// "refresh" affordance, and a deterministic settle point once a run is idle).
+    public func refreshOpenStatus() async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        guard (try? await controller.refreshStatus()) != nil else { return }
+        let snapshot = await controller.snapshot
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+    }
+
+    public func interruptOpenSession() async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        await controller.interrupt()
+    }
+
+    @discardableResult
+    public func integrateOpenSession(strategy: IntegrationStrategy) async -> IntegrationResult? {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
+        do { return try await controller.integrate(strategy: strategy) }
+        catch { lastError = "Integrate failed: \(error)"; return nil }
+    }
+
+    public func discardOpenSession() async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        do {
+            try await controller.discard(force: true)
+            observers[sessionID]?.cancel()
+            observers[sessionID] = nil
+            controllers[sessionID] = nil
+            try? await database.deleteSession(id: sessionID)
+            summaries.removeAll { $0.id == sessionID }
+            if openSessionID == sessionID { openSessionID = nil }
+        } catch {
+            lastError = "Discard failed: \(error)"
+        }
+    }
+
+    // MARK: - Observation bridge (controller → @Observable state)
+
+    private func observe(_ controller: SessionController, _ sessionID: SessionID) {
+        observers[sessionID]?.cancel()
+        observers[sessionID] = Task { [weak self] in
+            let stream = await controller.subscribe()
+            for await event in stream {
+                guard let self else { return }
+                await self.ingestUI(sessionID, event)
+            }
+        }
+    }
+
+    private func ingestUI(_ sessionID: SessionID, _ event: AgentEvent) async {
+        guard let controller = controllers[sessionID] else { return }
+        // Recompute the live diff at turn boundaries so the summary's diffstat is fresh.
+        switch event.kind {
+        case .turnCompleted, .runFinished:
+            // Best-effort live diffstat; a transient git failure here is fine — the
+            // next turn or an explicit refreshOpenStatus() recomputes it.
+            _ = try? await controller.refreshStatus()
+        default:
+            break
+        }
+        let snapshot = await controller.snapshot
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        if sessionID == openSessionID {
+            // Pull the full authoritative history rather than appending the single
+            // event: combined with the monotonic guard below, this is robust against
+            // interleaving with reloadOpen (both only ever grow the list).
+            applyOpenTranscript(await controller.transcriptSoFar(), for: sessionID)
+            openApprovals = snapshot.pendingApprovals
+        }
+    }
+
+    private func reloadOpen() async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        let events = await controller.transcriptSoFar()
+        let pending = await controller.snapshot.pendingApprovals
+        applyOpenTranscript(events, for: sessionID)
+        if sessionID == openSessionID { openApprovals = pending }
+    }
+
+    /// Single guarded writer for `openTranscript`: only applies if it's still the
+    /// open session and the snapshot is at least as complete as what's shown, so a
+    /// late-arriving stale read can never shorten the transcript.
+    private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) {
+        guard sessionID == openSessionID, events.count >= openTranscript.count else { return }
+        openTranscript = events
+    }
+
+    private func upsertSummary(_ summary: SessionSummary) {
+        if let index = summaries.firstIndex(where: { $0.id == summary.id }) {
+            summaries[index] = summary
+        } else {
+            summaries.append(summary)
+        }
+    }
+}

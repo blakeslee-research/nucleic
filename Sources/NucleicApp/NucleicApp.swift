@@ -1,0 +1,53 @@
+import SwiftUI
+import NucleicCore
+
+/// The macOS cockpit (PLAN "macOS UI"). A thin SwiftUI shell over `AppStore` — it
+/// holds no canonical state, just observes the store and sends intents (RUNTIME §3).
+///
+/// Runs as a SwiftPM executable; launch with
+/// `swift run --build-system native NucleicApp`. The store persists under
+/// `~/Library/Application Support/Nucleic`.
+@main
+struct NucleicApp: App {
+    @State private var store: AppStore
+
+    init() {
+        // Show a Dock icon + foreground window when launched from the terminal.
+        NSApplication.shared.setActivationPolicy(.regular)
+
+        let support = Self.supportDirectory()
+        do {
+            let database = try GRDBMetadataStore(
+                path: support.appendingPathComponent("nucleic.sqlite").path)
+            let worktrees = GitWorktreeManager()
+            let transcriptsDir = support.appendingPathComponent("sessions", isDirectory: true)
+            _store = State(initialValue: AppStore(
+                database: database, worktrees: worktrees, transcriptsDir: transcriptsDir
+            ) { _ in
+                // Single-shot interactive Claude session: our approval server is
+                // authoritative (--permission-mode default), child is hermetic
+                // (--strict-mcp-config).
+                ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: true))
+            })
+        } catch {
+            fatalError("Could not open the Nucleic store at \(support.path): \(error)")
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(store)
+                .frame(minWidth: 900, minHeight: 560)
+                .task { await store.loadProjects() }
+        }
+        .windowToolbarStyle(.unified)
+    }
+
+    private static func supportDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("Nucleic", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+}

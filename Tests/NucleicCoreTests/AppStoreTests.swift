@@ -1,0 +1,110 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+@MainActor
+@Suite("AppStore — object-graph root")
+struct AppStoreTests {
+    private func makeStore(repo: GitTestRepo) -> AppStore {
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        return AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            // A scripted agent that writes a file into its worktree, then finishes.
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-app", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                let file = (wtPath as NSString).appendingPathComponent("made.txt")
+                try? "by agent\n".write(toFile: file, atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: "made.txt", kind: .add)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+    }
+
+    private func waitFor(_ condition: @escaping () -> Bool, timeoutMs: Int = 3000) async {
+        var elapsed = 0
+        while !condition() && elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+    }
+
+    @Test func createSessionRunsAndSummarizes() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+
+        await waitFor { store.summaries.first?.status == .finished }
+        // Settle the live diffstat deterministically (the in-stream refresh is
+        // best-effort and can be skipped under heavy parallel git load).
+        await store.refreshOpenStatus()
+
+        let summary = try #require(store.summaries.first)
+        #expect(summary.title == "make a file")
+        #expect(summary.status == .finished)
+        #expect((summary.diffStat?.filesChanged ?? 0) >= 1)
+        #expect(store.summaries(for: projectID).count == 1)
+
+        // Open transcript was populated for the selected session.
+        await waitFor { !store.openTranscript.isEmpty }
+        #expect(store.openTranscript.contains {
+            if case .runFinished = $0.kind { return true } else { return false }
+        })
+        // The agent's file is in the worktree.
+        #expect(FileManager.default.fileExists(
+            atPath: (repo.container as NSString)
+                .appendingPathComponent(".nucleic-worktrees/repo/make-a-file/made.txt")))
+    }
+
+    @Test func integrateOpenSessionLandsToMain() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let sessionID = try await store.createSession(in: project, title: "ship it", prompt: "go")
+        store.openSessionID = sessionID
+        await waitFor { store.summaries.first?.status == .finished }
+
+        let result = await store.integrateOpenSession(strategy: .squash)
+        guard case .clean = result else {
+            Issue.record("expected clean integration, got \(String(describing: result))")
+            return
+        }
+        #expect(repo.read("made.txt") == "by agent\n")
+    }
+
+    @Test func discardRemovesSessionAndWorktree() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let sessionID = try await store.createSession(in: project, title: "scrap", prompt: "go")
+        store.openSessionID = sessionID
+        await waitFor { store.summaries.first?.status == .finished }
+        let wtPath = (repo.container as NSString).appendingPathComponent(".nucleic-worktrees/repo/scrap")
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        await store.discardOpenSession()
+
+        #expect(store.summaries.isEmpty)
+        #expect(store.openSessionID == nil)
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+    }
+}

@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
+        .executable(name: "NucleicApp", targets: ["NucleicApp"]),
         .executable(name: "nucleic-spike", targets: ["nucleic-spike"]),
         .executable(name: "fake-claude", targets: ["fake-claude"]),
     ],
@@ -16,6 +17,7 @@ let package = Package(
         .target(
             name: "NucleicCore",
             dependencies: [.product(name: "GRDB", package: "GRDB.swift")]),
+        .executableTarget(name: "NucleicApp", dependencies: ["NucleicCore"]),
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),
         .testTarget(
