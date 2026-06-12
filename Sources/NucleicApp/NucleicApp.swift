@@ -54,11 +54,12 @@ struct NucleicApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {
+                // Cmd-N goes to the home dashboard — the surface for starting a new
+                // chat (its chat bar picks the project, model, and effort).
                 Button("New Chat") {
-                    Task { await store.newSessionInCurrentProject() }
+                    store.goHome()
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(store.currentProject == nil)
             }
         }
         Settings {
