@@ -10,6 +10,15 @@ struct TranscriptRow: View {
         switch event.kind {
         case .sessionStarted(let s):
             label("play.circle", "Session started · \(s.model)", .secondary)
+        case .userText(let chunk):
+            HStack {
+                Spacer(minLength: 40)
+                Text(chunk.text)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.blue.opacity(0.15), in: .rect(cornerRadius: 10))
+                    .frame(alignment: .trailing)
+            }
         case .assistantText(let chunk) where !chunk.isPartial:
             Text(chunk.text).textSelection(.enabled)
         case .assistantText:

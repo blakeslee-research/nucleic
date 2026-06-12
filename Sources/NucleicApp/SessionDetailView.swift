@@ -6,6 +6,7 @@ import NucleicCore
 struct SessionDetailView: View {
     @Environment(AppStore.self) private var store
     @State private var integrating = false
+    @State private var draft = ""
 
     private var summary: SessionSummary? {
         store.summaries.first { $0.id == store.openSessionID }
@@ -20,6 +21,8 @@ struct SessionDetailView: View {
                 Divider()
                 ApprovalBar(request: approval)
             }
+            Divider()
+            composer
         }
         .toolbar {
             ToolbarItemGroup {
@@ -74,6 +77,36 @@ struct SessionDetailView: View {
                 }
             }
         }
+    }
+
+    private var isBusy: Bool {
+        guard let status = summary?.status else { return false }
+        return status == .running || status == .awaitingApproval || status == .provisioning
+    }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField("Message the agent…", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...6)
+                .padding(8)
+                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                .onSubmit(send)
+                .disabled(summary?.status.isTerminal ?? true)
+            Button(action: send) {
+                Image(systemName: "arrow.up.circle.fill").font(.title2)
+            }
+            .buttonStyle(.plain)
+            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+        }
+        .padding(10)
+    }
+
+    private func send() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isBusy else { return }
+        draft = ""
+        Task { await store.sendToOpenSession(text) }
     }
 
     private func integrate(_ strategy: IntegrationStrategy) async {

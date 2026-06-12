@@ -53,20 +53,36 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
         func fail(_ error: Error) { continuation.finish(throwing: error) }
     }
 
-    typealias Body = @Sendable (Emitter, ApprovalCoordinator) async -> Void
+    /// Follow-up user turns delivered via `send(_:)`, for multi-turn scripts.
+    let inputs: AsyncStream<AgentInput>
+    private let inputContinuation: AsyncStream<AgentInput>.Continuation
 
-    private let body: Body
+    typealias Body = @Sendable (Emitter, ApprovalCoordinator) async -> Void
+    typealias MultiTurnBody = @Sendable (Emitter, ApprovalCoordinator, AsyncStream<AgentInput>) async -> Void
+
+    private let body: MultiTurnBody
     private let now: @Sendable () -> Date
     private let sendHandler: (@Sendable (AgentInput) async -> Void)?
 
-    init(
+    convenience init(
         now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) },
         onSend: (@Sendable (AgentInput) async -> Void)? = nil,
         body: @escaping Body
     ) {
+        self.init(now: now, onSend: onSend) { emitter, approvals, _ in
+            await body(emitter, approvals)
+        }
+    }
+
+    init(
+        now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) },
+        onSend: (@Sendable (AgentInput) async -> Void)? = nil,
+        multiTurn body: @escaping MultiTurnBody
+    ) {
         self.now = now
         self.sendHandler = onSend
         self.body = body
+        (inputs, inputContinuation) = AsyncStream.makeStream(of: AgentInput.self)
     }
 
     func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
@@ -74,7 +90,7 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
             let emitter = Emitter(
                 sessionID: run.sessionID, backend: Self.id, continuation: continuation, now: now)
             let task = Task {
-                await body(emitter, approvals)
+                await body(emitter, approvals, inputs)
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -86,7 +102,7 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
             let emitter = Emitter(
                 sessionID: resume.sessionID, backend: Self.id, continuation: continuation, now: now)
             let task = Task {
-                await body(emitter, approvals)
+                await body(emitter, approvals, inputs)
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -94,6 +110,7 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
     }
 
     func send(_ input: AgentInput) async throws {
+        inputContinuation.yield(input)
         await sendHandler?(input)
     }
 
@@ -105,5 +122,8 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
     }
 
     func interrupt() async {}
-    func shutdown() async { await approvals.cancelOutstanding(reason: "shutdown") }
+    func shutdown() async {
+        inputContinuation.finish()
+        await approvals.cancelOutstanding(reason: "shutdown")
+    }
 }

@@ -20,13 +20,13 @@ import Testing
                     TextChunk(messageID: "msg_01", text: "Hello! Build is green.", isPartial: false)),
                 .usage(
                     Usage(inputTokens: 12, cachedInputTokens: 100, outputTokens: 9, costUSD: 0.0042)),
-                .runFinished(
-                    RunFinished(
-                        outcome: .completed,
-                        finalText: "Hello! Build is green.",
-                        totalUsage: Usage(
-                            inputTokens: 12, cachedInputTokens: 100, outputTokens: 9, costUSD: 0.0042),
-                        durationMs: 1500)),
+                // A successful `result` is a TURN boundary in streaming mode; the
+                // run's terminal runFinished is synthesized on process exit (§adapter).
+                .turnCompleted(
+                    TurnCompleted(
+                        stopReason: nil,
+                        usage: Usage(
+                            inputTokens: 12, cachedInputTokens: 100, outputTokens: 9, costUSD: 0.0042))),
             ])
     }
 

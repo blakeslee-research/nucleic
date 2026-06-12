@@ -163,6 +163,8 @@ struct Spike {
         switch event.kind {
         case .sessionStarted(let started):
             print("\(prefix) ▶ session started  backend-id=\(started.backendSessionID)  model=\(started.model)")
+        case .userText(let chunk):
+            print("\(prefix) 🙋 \(chunk.text)")
         case .assistantText(let chunk):
             print("\(prefix) \(chunk.isPartial ? "┆" : "💬") \(chunk.text)")
         case .thinking(let chunk):

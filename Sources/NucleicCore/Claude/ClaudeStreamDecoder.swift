@@ -30,6 +30,8 @@ public final class ClaudeStreamDecoder {
     private var streamingBlocks: [Int: StreamingBlock] = [:]
     /// tool_use ids already announced via toolCallStarted (stream or full message).
     private var startedToolCallIDs: Set<String> = []
+    /// Whether `system/init` has been surfaced (it repeats per streaming turn).
+    private var sawInit = false
     /// Editing-tool calls awaiting their result; fileChange is synthesized only
     /// once the tool_result confirms success (a denied/failed Write changed nothing).
     private var pendingFileChanges: [String: FileChange] = [:]
@@ -70,6 +72,11 @@ public final class ClaudeStreamDecoder {
         let nativeType = "system/\(subtype ?? "?")"
         switch subtype {
         case "init":
+            // Claude re-emits `system/init` at the start of every turn in streaming
+            // mode (verified against 2.1.167). Surface it once; suppress repeats so a
+            // multi-turn chat transcript isn't littered with "session started".
+            guard !sawInit else { return [] }
+            sawInit = true
             let started = SessionStarted(
                 backendSessionID: root["session_id"]?.stringValue ?? "",
                 model: root["model"]?.stringValue ?? "",
@@ -307,22 +314,31 @@ public final class ClaudeStreamDecoder {
             out.append(Decoded(nativeType: "result", kind: .usage(usage!)))
         }
 
-        let outcome: RunFinished.Outcome
-        switch root["subtype"]?.stringValue {
-        case "success": outcome = .completed
-        case "error_max_turns": outcome = .maxTurns
-        default: outcome = (root["is_error"]?.boolValue ?? false) ? .errored : .completed
+        // In streaming mode `result` marks the end of a TURN, not the run: the same
+        // session keeps accepting input while stdin stays open (verified, 2.1.167).
+        // A successful turn → turnCompleted (→ awaitingInput); the run's terminal
+        // runFinished is synthesized by the adapter when the process exits. Only an
+        // error / max-turns result actually ends the run.
+        let subtype = root["subtype"]?.stringValue
+        let isError = root["is_error"]?.boolValue ?? false
+        if subtype == "success" && !isError {
+            out.append(
+                Decoded(
+                    nativeType: "result",
+                    kind: .turnCompleted(
+                        TurnCompleted(stopReason: root["stop_reason"]?.stringValue, usage: usage))))
+        } else {
+            let outcome: RunFinished.Outcome = subtype == "error_max_turns" ? .maxTurns : .errored
+            out.append(
+                Decoded(
+                    nativeType: "result",
+                    kind: .runFinished(
+                        RunFinished(
+                            outcome: outcome,
+                            finalText: root["result"]?.stringValue,
+                            totalUsage: usage,
+                            durationMs: root["duration_ms"]?.intValue))))
         }
-
-        out.append(
-            Decoded(
-                nativeType: "result",
-                kind: .runFinished(
-                    RunFinished(
-                        outcome: outcome,
-                        finalText: root["result"]?.stringValue,
-                        totalUsage: usage,
-                        durationMs: root["duration_ms"]?.intValue))))
         return out
     }
 }

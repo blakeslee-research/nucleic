@@ -54,6 +54,9 @@ extension SessionStatus {
         case .usage, .rateLimit:
             // Pure telemetry — never changes the lifecycle state.
             return current
+        case .userText:
+            // The user submitted a turn; the agent is about to work.
+            return .running
         case .assistantText, .thinking, .toolCallStarted, .toolCallInputDelta,
              .toolCallCompleted, .toolResult, .fileChange, .raw:
             // Any work event implies the agent is running (also covers resuming from

@@ -60,14 +60,22 @@ import Testing
         #expect(index(of: "toolResult") < index(of: "runFinished"))
 
         // fake-claude exits 0 only if the stdin envelope validated and the MCP
-        // reply was the confirmed {behavior:"allow",updatedInput:…} shape, in
-        // which case the fixture's result line yields a completed run.
+        // reply was the confirmed {behavior:"allow",updatedInput:…} shape. The
+        // fixture's success `result` is a turn boundary; the terminal runFinished is
+        // then synthesized when the process exits (stdin closed).
         guard case .runFinished(let finished) = kinds.last else {
             Issue.record("expected runFinished last, got \(tags)")
             return
         }
         #expect(finished.outcome == .completed)
-        #expect(finished.finalText == "Removed the build directory.")
+        #expect(tags.contains("turnCompleted"))
+        #expect(
+            kinds.contains {
+                if case .assistantText(let chunk) = $0 {
+                    return chunk.text == "Removed the build directory."
+                }
+                return false
+            })
 
         let backendSessionID = await backend.backendSessionID
         #expect(backendSessionID == "sess-claude-002")

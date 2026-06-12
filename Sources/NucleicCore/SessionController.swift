@@ -25,6 +25,7 @@ public actor SessionController {
     private var history: [AgentEvent] = []
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
+    private var userTurnCount = 0
 
     public init(
         session: Session,
@@ -99,7 +100,7 @@ public actor SessionController {
             prompt: prompt,
             model: session.model,
             approvalPolicy: .interactive)
-        consume(backend.start(run))
+        consume(backend.start(run), injectingUserText: prompt.plainText)
     }
 
     /// Reattach to the backend's native session and continue from `lastSeq + 1`.
@@ -111,11 +112,16 @@ public actor SessionController {
             sessionID: session.id,
             backendSessionID: backendSessionID,
             worktree: session.worktreePath ?? worktree?.path ?? "")
-        consume(backend.resume(spec))
+        consume(backend.resume(spec), injectingUserText: nil)
     }
 
-    private func consume(_ stream: AsyncThrowingStream<AgentEvent, Error>) {
+    private func consume(
+        _ stream: AsyncThrowingStream<AgentEvent, Error>, injectingUserText userText: String?
+    ) {
         runTask = Task {
+            if let userText, !userText.isEmpty {
+                await ingest(synthetic(.userText(makeUserChunk(userText))))
+            }
             do {
                 for try await event in stream {
                     await ingest(event)
@@ -130,13 +136,22 @@ public actor SessionController {
         }
     }
 
-    /// Queue a follow-up user turn (interactive sessions).
+    /// Queue a follow-up user turn (interactive sessions). The user's text is
+    /// injected into the transcript first so chat history stays complete.
     public func sendInput(_ input: AgentInput) async throws {
+        if let text = input.plainText, !text.isEmpty {
+            await ingest(synthetic(.userText(makeUserChunk(text))))
+        }
         try await backend.send(input)
         if !session.status.isTerminal {
             session.status = .running
             session.updatedAt = now()
         }
+    }
+
+    private func makeUserChunk(_ text: String) -> TextChunk {
+        userTurnCount += 1
+        return TextChunk(messageID: "user-\(userTurnCount)", text: text, isPartial: false)
     }
 
     /// Resolve an outstanding approval. First responder wins inside the backend's
@@ -266,12 +281,14 @@ public actor SessionController {
 
     private func finishRun() async {
         runTask = nil
-        try? await transcript.sync()
-        // Live subscribers stay open across follow-up turns; only a terminal run
-        // closes them so observers can complete.
-        if session.status.isTerminal {
-            finishSubscribers()
+        // The stream ended (process exited). A well-behaved backend already emitted a
+        // terminal runFinished; if not (backend died mid-turn), synthesize one so the
+        // session never lingers in a non-terminal state with the process gone.
+        if !session.status.isTerminal {
+            await ingest(synthetic(.runFinished(RunFinished(outcome: .interrupted))))
         }
+        try? await transcript.sync()
+        finishSubscribers()
     }
 
     private func finishSubscribers() {

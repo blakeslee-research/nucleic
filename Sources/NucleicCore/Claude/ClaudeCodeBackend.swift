@@ -76,6 +76,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var serverToken: String?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
+    private var terminating = false
     private var sawRunFinished = false
     public private(set) var backendSessionID: String?
 
@@ -125,6 +126,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     public func shutdown() async {
+        terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
         guard let handle else { return }
         handle.closeStdin()
@@ -256,7 +258,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             stderrTask.cancel()
             capture?.close()
             if !sawRunFinished {
-                if exitCode != 0 && !interruptRequested {
+                // A nonzero exit is only an error if we didn't ask the process to stop
+                // (interrupt or session shutdown both end it deliberately).
+                if exitCode != 0 && !interruptRequested && !terminating {
                     emit(
                         .error(
                             AgentError(
@@ -264,12 +268,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                                 message: "claude exited with status \(exitCode): \(stderrTail.joined())")),
                         nativeType: nil)
                 }
-                emit(
-                    .runFinished(
-                        RunFinished(
-                            outcome: interruptRequested
-                                ? .interrupted : (exitCode == 0 ? .completed : .errored))),
-                    nativeType: nil)
+                let outcome: RunFinished.Outcome =
+                    interruptRequested ? .interrupted
+                    : (terminating || exitCode == 0) ? .completed : .errored
+                emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
             }
             await approvals.cancelOutstanding(reason: "Run ended")
             continuation.finish()

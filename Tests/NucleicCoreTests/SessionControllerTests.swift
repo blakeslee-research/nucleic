@@ -31,6 +31,16 @@ private func makeController(
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
 }
 
+private func waitForStatus(
+    _ controller: SessionController, _ status: SessionStatus, timeoutMs: Int = 3000
+) async {
+    var elapsed = 0
+    while await controller.snapshot.session.status != status && elapsed < timeoutMs {
+        try? await Task.sleep(for: .milliseconds(10))
+        elapsed += 10
+    }
+}
+
 private func simpleTurn(_ e: ScriptedBackend.Emitter) {
     e.emit(.sessionStarted(SessionStarted(
         backendSessionID: "be-123", model: "claude-opus-4-8", cwd: "/tmp", toolNames: ["Read"])))
@@ -56,10 +66,12 @@ struct SessionControllerTests {
         await controller.start(prompt: AgentInput(text: "hi"))
         let events = await collected.value
 
-        #expect(events.map(\.seq) == [1, 2, 3, 4])
+        // seq 1 is the injected user turn; then the 4 scripted events.
+        #expect(events.map(\.seq) == [1, 2, 3, 4, 5])
+        #expect(events.first.map { if case .userText(let c) = $0.kind { c.text == "hi" } else { false } } == true)
         let snap = await controller.snapshot
         #expect(snap.session.status == .finished)
-        #expect(snap.session.lastSeq == 4)
+        #expect(snap.session.lastSeq == 5)
         #expect(snap.session.backendSessionID == "be-123")
         #expect(snap.session.model == "claude-opus-4-8")
         #expect(snap.pendingApprovals.isEmpty)
@@ -76,7 +88,7 @@ struct SessionControllerTests {
 
         let (header, events) = try TranscriptReader(url: url).read()
         #expect(header.backend == .claudeCode)
-        #expect(events.map(\.seq) == [1, 2, 3, 4])
+        #expect(events.map(\.seq) == [1, 2, 3, 4, 5])  // injected userText + 4 scripted
         #expect(events.last.map { if case .runFinished = $0.kind { true } else { false } } == true)
     }
 
@@ -122,6 +134,53 @@ struct SessionControllerTests {
         let snap = await controller.snapshot
         #expect(snap.session.status == .finished)
         #expect(snap.pendingApprovals.isEmpty)
+    }
+
+    @Test func multiTurnChatInjectsUserTextAndStaysAlive() async throws {
+        // Turn 1, then await a follow-up turn, then end — modeling streaming Claude
+        // where a success `result` is a turn boundary (awaitingInput), not run end.
+        let backend = ScriptedBackend(multiTurn: { e, _, inputs in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "a1", text: "First answer.", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            var iterator = inputs.makeAsyncIterator()
+            if await iterator.next() != nil {
+                e.emit(.assistantText(TextChunk(messageID: "a2", text: "Second answer.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            }
+        })
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        let stream = await controller.subscribe()
+        let collected = Task { () -> [AgentEvent] in
+            var events: [AgentEvent] = []
+            for await event in stream { events.append(event) }
+            return events
+        }
+        await controller.start(prompt: AgentInput(text: "First question"))
+
+        // After turn 1 the session is awaiting input, not finished.
+        await waitForStatus(controller, .awaitingInput)
+        #expect(await controller.snapshot.session.status == .awaitingInput)
+
+        try await controller.sendInput(AgentInput(text: "Second question"))
+        await waitForStatus(controller, .awaitingInput)
+
+        await controller.shutdown()
+        let events = await collected.value
+
+        let userTexts = events.compactMap { event -> String? in
+            if case .userText(let chunk) = event.kind { return chunk.text }
+            return nil
+        }
+        #expect(userTexts == ["First question", "Second question"])
+        let assistantTexts = events.compactMap { event -> String? in
+            if case .assistantText(let chunk) = event.kind { return chunk.text }
+            return nil
+        }
+        #expect(assistantTexts == ["First answer.", "Second answer."])
     }
 
     @Test func streamErrorSynthesizesTerminalStatus() async throws {

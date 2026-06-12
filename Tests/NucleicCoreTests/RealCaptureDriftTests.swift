@@ -71,12 +71,14 @@ import Testing
         }
         #expect(fullTexts.map(\.text).contains("M0 contract proven"))
 
-        guard case .runFinished(let finished) = kinds.last else {
-            Issue.record("expected runFinished last")
+        // A successful `result` decodes to a turn boundary; the terminal runFinished
+        // is the adapter's, synthesized on process exit (not present in the raw capture).
+        guard case .turnCompleted(let turn) = kinds.last else {
+            Issue.record("expected turnCompleted last, got \(String(describing: kinds.last))")
             return
         }
-        #expect(finished.outcome == .completed)
-        #expect(finished.totalUsage?.costUSD != nil)
+        #expect(turn.stopReason == "end_turn")
+        #expect(turn.usage?.costUSD != nil)
     }
 
     @Test func rateLimitEventIsModeled() throws {
@@ -140,10 +142,10 @@ import Testing
         }
         #expect(!hasChange)
 
-        guard case .runFinished(let finished) = kinds.last else {
-            Issue.record("expected runFinished last")
+        // The run completed successfully despite the denial → a turn boundary.
+        guard case .turnCompleted = kinds.last else {
+            Issue.record("expected turnCompleted last, got \(String(describing: kinds.last))")
             return
         }
-        #expect(finished.outcome == .completed)
     }
 }

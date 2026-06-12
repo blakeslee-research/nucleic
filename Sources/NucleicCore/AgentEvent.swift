@@ -40,6 +40,9 @@ public struct AgentEvent: Sendable, Codable, Equatable {
 extension AgentEvent {
     public enum Kind: Sendable, Equatable {
         case sessionStarted(SessionStarted)
+        /// A user turn we injected (the agent CLI doesn't echo input in stream mode);
+        /// part of the transcript so chat history is complete and replayable.
+        case userText(TextChunk)
         case assistantText(TextChunk)
         case thinking(TextChunk)
         case toolCallStarted(ToolCall)
@@ -61,6 +64,7 @@ extension AgentEvent {
         public var tag: String {
             switch self {
             case .sessionStarted: "sessionStarted"
+            case .userText: "userText"
             case .assistantText: "assistantText"
             case .thinking: "thinking"
             case .toolCallStarted: "toolCallStarted"
@@ -273,6 +277,7 @@ extension AgentEvent.Kind: Codable {
         let tag = try container.decode(String.self, forKey: .type)
         switch tag {
         case "sessionStarted": self = .sessionStarted(try SessionStarted(from: decoder))
+        case "userText": self = .userText(try TextChunk(from: decoder))
         case "assistantText": self = .assistantText(try TextChunk(from: decoder))
         case "thinking": self = .thinking(try TextChunk(from: decoder))
         case "toolCallStarted": self = .toolCallStarted(try ToolCall(from: decoder))
@@ -299,6 +304,7 @@ extension AgentEvent.Kind: Codable {
         try container.encode(tag, forKey: .type)
         switch self {
         case .sessionStarted(let p): try p.encode(to: encoder)
+        case .userText(let p): try p.encode(to: encoder)
         case .assistantText(let p): try p.encode(to: encoder)
         case .thinking(let p): try p.encode(to: encoder)
         case .toolCallStarted(let p): try p.encode(to: encoder)

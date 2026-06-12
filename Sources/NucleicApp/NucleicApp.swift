@@ -24,10 +24,11 @@ struct NucleicApp: App {
             _store = State(initialValue: AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir
             ) { _ in
-                // Single-shot interactive Claude session: our approval server is
+                // Interactive multi-turn session: keep stdin open so the user can
+                // keep chatting (closeStdinAfterPrompt: false). Our approval server is
                 // authoritative (--permission-mode default), child is hermetic
                 // (--strict-mcp-config).
-                ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: true))
+                ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: false))
             })
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")

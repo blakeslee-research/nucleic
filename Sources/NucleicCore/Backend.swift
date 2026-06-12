@@ -168,6 +168,18 @@ public struct AgentInput: Sendable {
 
     public init(parts: [Part]) { self.parts = parts }
     public init(text: String) { self.parts = [.text(text)] }
+
+    /// Flattened user-facing text (for the injected `userText` transcript event).
+    public var plainText: String? {
+        let pieces = parts.map { part -> String in
+            switch part {
+            case .text(let text): return text
+            case .context(let label, let body): return "[\(label)]\n\(body)"
+            }
+        }
+        let joined = pieces.joined(separator: "\n")
+        return joined.isEmpty ? nil : joined
+    }
 }
 
 // MARK: - The backend protocol (BACKEND_PROTOCOL §2)
