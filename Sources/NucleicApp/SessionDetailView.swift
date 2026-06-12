@@ -280,8 +280,8 @@ struct SessionDetailView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Spacer()
                 branchLabel
+                Spacer()
             }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Message the agent…", text: $draft, axis: .vertical)
