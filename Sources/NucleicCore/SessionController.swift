@@ -16,6 +16,9 @@ public actor SessionController {
     private let worktreeManager: (any WorktreeManaging)?
     private let project: Project?
     private let worktree: Worktree?
+    /// Optional metadata sink (RUNTIME §2 step 3). Persistence is best-effort: a
+    /// store failure never corrupts the canonical transcript or the live fan-out.
+    private let metadataStore: (any SessionMetadataStore)?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
@@ -30,6 +33,7 @@ public actor SessionController {
         worktreeManager: (any WorktreeManaging)? = nil,
         project: Project? = nil,
         worktree: Worktree? = nil,
+        metadataStore: (any SessionMetadataStore)? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.session = session
@@ -38,6 +42,7 @@ public actor SessionController {
         self.worktreeManager = worktreeManager
         self.project = project
         self.worktree = worktree
+        self.metadataStore = metadataStore
         self.now = now
     }
 
@@ -235,7 +240,22 @@ public actor SessionController {
             break
         }
 
-        // 3. (GRDB metadata persist is wired in a later M1 step.)
+        // 3. Metadata persistence at meaningful boundaries (best-effort — a store
+        //    failure must not break the canonical transcript or fan-out).
+        if let metadataStore {
+            switch canonical.kind {
+            case .approvalRequested(let request):
+                try? await metadataStore.saveApproval(request)
+                try? await metadataStore.saveSession(session)
+            case .approvalResolved(let resolved):
+                try? await metadataStore.resolveApproval(resolved)
+                try? await metadataStore.saveSession(session)
+            case .sessionStarted, .turnCompleted, .runFinished, .error:
+                try? await metadataStore.saveSession(session)
+            default:
+                break
+            }
+        }
 
         // 4. Fan-out to in-process subscribers.
         history.append(canonical)
