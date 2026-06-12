@@ -51,8 +51,11 @@ extension SessionStatus {
             }
         case .error(let err):
             return err.recoverable ? current : .error
+        case .usage, .rateLimit:
+            // Pure telemetry — never changes the lifecycle state.
+            return current
         case .assistantText, .thinking, .toolCallStarted, .toolCallInputDelta,
-             .toolCallCompleted, .toolResult, .fileChange, .usage, .raw:
+             .toolCallCompleted, .toolResult, .fileChange, .raw:
             // Any work event implies the agent is running (also covers resuming from
             // awaitingInput/awaitingApproval if a stray event arrives).
             return .running

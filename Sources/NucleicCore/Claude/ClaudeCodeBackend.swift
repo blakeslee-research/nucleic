@@ -30,6 +30,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         /// Single-shot runs close stdin right after the prompt so the CLI exits
         /// at end of turn; interactive sessions keep it open for follow-ups.
         public var closeStdinAfterPrompt: Bool
+        /// Pass `--strict-mcp-config` so the child uses ONLY our `--mcp-config`
+        /// (the approval server) and ignores the host's global MCP servers/plugins.
+        /// The M0 live capture showed the spawned CLI otherwise inherits the user's
+        /// Cloudflare/Stripe/etc. plugin tools — undesirable for a hermetic Nucleic
+        /// session (M0 finding 7). Default on.
+        public var strictMCPConfig: Bool
+        /// Optional curated settings (inline JSON or a file path) passed via
+        /// `--settings`, to further isolate the child from user-level config.
+        public var settings: String?
         /// Directory for the optional raw native-stream capture
         /// (OBSERVABILITY A.5); nil = off.
         public var captureDirectory: URL?
@@ -40,6 +49,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             includePartialMessages: Bool = false,
             allowedTools: [String] = ["Read", "Glob", "Grep"],
             closeStdinAfterPrompt: Bool = true,
+            strictMCPConfig: Bool = true,
+            settings: String? = nil,
             captureDirectory: URL? = nil,
             now: @escaping @Sendable () -> Date = { Date() }
         ) {
@@ -47,6 +58,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             self.includePartialMessages = includePartialMessages
             self.allowedTools = allowedTools
             self.closeStdinAfterPrompt = closeStdinAfterPrompt
+            self.strictMCPConfig = strictMCPConfig
+            self.settings = settings
             self.captureDirectory = captureDirectory
             self.now = now
         }
@@ -176,6 +189,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 args += ["--permission-mode", "default"]
             }
             args += ["--mcp-config", mcpConfig]
+            // Hermetic child: only our approval server, none of the host's global
+            // MCP servers/plugins (M0 finding 7).
+            if configuration.strictMCPConfig {
+                args.append("--strict-mcp-config")
+            }
+            if let settings = configuration.settings {
+                args += ["--settings", settings]
+            }
             if !configuration.allowedTools.isEmpty {
                 args += ["--allowedTools", configuration.allowedTools.joined(separator: ",")]
             }

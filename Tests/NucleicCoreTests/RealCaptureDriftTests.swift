@@ -16,7 +16,6 @@ import Testing
     static let knownRawTypes: Set<String> = [
         "system/status",
         "system/post_turn_summary",
-        "rate_limit_event",
         "user",  // echo of our own stdin user message
     ]
 
@@ -78,6 +77,21 @@ import Testing
         }
         #expect(finished.outcome == .completed)
         #expect(finished.totalUsage?.costUSD != nil)
+    }
+
+    @Test func rateLimitEventIsModeled() throws {
+        // Every M0 capture carries a rate_limit_event; it must decode to a populated
+        // .rateLimit (M0 finding 6), not pass through as .raw.
+        let decoded = try decodeCapture("01-simple-turn-partial")
+        let rateLimits = decoded.compactMap { d -> RateLimit? in
+            if case .rateLimit(let rl) = d.kind { return rl }
+            return nil
+        }
+        #expect(!rateLimits.isEmpty, "expected a modeled rate_limit_event")
+        #expect(rateLimits.first?.rateLimitType == "five_hour")
+        #expect(rateLimits.first?.resetsAt != nil)
+        // And none of them leaked through as raw.
+        assertNoUnknownDrift(decoded)
     }
 
     @Test func gatedWriteAllowed() throws {

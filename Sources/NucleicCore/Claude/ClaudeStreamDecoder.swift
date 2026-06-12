@@ -56,6 +56,8 @@ public final class ClaudeStreamDecoder {
             return decodeStreamEvent(root)
         case "result":
             return decodeResult(root)
+        case "rate_limit_event":
+            return decodeRateLimit(root)
         default:
             return [Decoded(nativeType: type, kind: .raw(Raw(native: root)))]
         }
@@ -272,6 +274,22 @@ public final class ClaudeStreamDecoder {
         default:
             return [Decoded(nativeType: nativeType, kind: .raw(Raw(native: root)))]
         }
+    }
+
+    // MARK: rate limit (M0 finding 6)
+
+    private func decodeRateLimit(_ root: JSONValue) -> [Decoded] {
+        let info = root["rate_limit_info"]
+        let resetsAt = info?["resetsAt"]?.intValue.map {
+            Date(timeIntervalSince1970: TimeInterval($0))
+        }
+        let rateLimit = RateLimit(
+            status: info?["status"]?.stringValue,
+            rateLimitType: info?["rateLimitType"]?.stringValue,
+            resetsAt: resetsAt,
+            isUsingOverage: info?["isUsingOverage"]?.boolValue,
+            overageStatus: info?["overageStatus"]?.stringValue)
+        return [Decoded(nativeType: "rate_limit_event", kind: .rateLimit(rateLimit))]
     }
 
     // MARK: result

@@ -50,6 +50,7 @@ extension AgentEvent {
         case approvalRequested(ApprovalRequest)
         case approvalResolved(ApprovalResolved)
         case usage(Usage)
+        case rateLimit(RateLimit)
         case turnCompleted(TurnCompleted)
         case runFinished(RunFinished)
         case error(AgentError)
@@ -70,6 +71,7 @@ extension AgentEvent {
             case .approvalRequested: "approvalRequested"
             case .approvalResolved: "approvalResolved"
             case .usage: "usage"
+            case .rateLimit: "rateLimit"
             case .turnCompleted: "turnCompleted"
             case .runFinished: "runFinished"
             case .error: "error"
@@ -187,6 +189,31 @@ public struct Usage: Sendable, Codable, Equatable {
     }
 }
 
+/// Rate-limit telemetry the CLI emits out of band (`rate_limit_event`, claude
+/// 2.1.167 — M0 finding 6). Surfaced as a first-class event so the UI can warn the
+/// user before a window resets rather than letting it pass through as `.raw`.
+public struct RateLimit: Sendable, Codable, Equatable {
+    /// e.g. "allowed" | "allowed_warning" | "rejected".
+    public let status: String?
+    /// e.g. "five_hour".
+    public let rateLimitType: String?
+    /// When the current window resets.
+    public let resetsAt: Date?
+    public let isUsingOverage: Bool?
+    public let overageStatus: String?
+
+    public init(
+        status: String? = nil, rateLimitType: String? = nil, resetsAt: Date? = nil,
+        isUsingOverage: Bool? = nil, overageStatus: String? = nil
+    ) {
+        self.status = status
+        self.rateLimitType = rateLimitType
+        self.resetsAt = resetsAt
+        self.isUsingOverage = isUsingOverage
+        self.overageStatus = overageStatus
+    }
+}
+
 public struct TurnCompleted: Sendable, Codable, Equatable {
     public let stopReason: String?
     public let usage: Usage?
@@ -256,6 +283,7 @@ extension AgentEvent.Kind: Codable {
         case "approvalRequested": self = .approvalRequested(try ApprovalRequest(from: decoder))
         case "approvalResolved": self = .approvalResolved(try ApprovalResolved(from: decoder))
         case "usage": self = .usage(try Usage(from: decoder))
+        case "rateLimit": self = .rateLimit(try RateLimit(from: decoder))
         case "turnCompleted": self = .turnCompleted(try TurnCompleted(from: decoder))
         case "runFinished": self = .runFinished(try RunFinished(from: decoder))
         case "error": self = .error(try AgentError(from: decoder))
@@ -281,6 +309,7 @@ extension AgentEvent.Kind: Codable {
         case .approvalRequested(let p): try p.encode(to: encoder)
         case .approvalResolved(let p): try p.encode(to: encoder)
         case .usage(let p): try p.encode(to: encoder)
+        case .rateLimit(let p): try p.encode(to: encoder)
         case .turnCompleted(let p): try p.encode(to: encoder)
         case .runFinished(let p): try p.encode(to: encoder)
         case .error(let p): try p.encode(to: encoder)
