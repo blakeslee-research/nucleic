@@ -108,10 +108,6 @@ struct HomeView: View {
                 .fixedSize()
                 modelMenu
                 effortMenu
-                Spacer()
-            }
-            .font(.callout)
-            HStack(spacing: 8) {
                 branchMenu
                 Toggle(isOn: $useWorktree) {
                     Label("Worktree", systemImage: "arrow.triangle.branch")
