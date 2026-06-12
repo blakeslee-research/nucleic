@@ -6,7 +6,6 @@ import NucleicCore
 /// and a GitHub-style activity grid of usage over the last several weeks.
 struct HomeView: View {
     @Environment(AppStore.self) private var store
-    @State private var draft = ""
     @State private var selectedProjectID: ProjectID?
     @State private var showingAddProject = false
     @State private var modelOverride: String?
@@ -14,7 +13,8 @@ struct HomeView: View {
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
-    @State private var useAuto = false
+    /// nil until the user explicitly toggles, so the button reflects the app default.
+    @State private var autoOverride: Bool?
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -92,7 +92,8 @@ struct HomeView: View {
     /// A composer pinned to the bottom of the dashboard: pick a project (or add a
     /// new one) and start a chat in it directly from home.
     private var chatBar: some View {
-        VStack(spacing: 8) {
+        @Bindable var store = store
+        return VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Menu {
                     ForEach(store.projects) { project in
@@ -123,7 +124,7 @@ struct HomeView: View {
             }
             .font(.callout)
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Start a new chat…", text: $draft, axis: .vertical)
+                TextField("Start a new chat…", text: $store.homeDraft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...6)
                     .padding(8)
@@ -135,7 +136,7 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
-                .disabled(selectedProject == nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(selectedProject == nil || store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             HStack(spacing: 8) {
                 autoToggle
@@ -199,18 +200,20 @@ struct HomeView: View {
         .help("Reasoning effort for the new chat")
     }
 
-    /// Pre-selects auto-approve mode for the chat about to be started; mirrors the
-    /// in-session Auto button.
+    /// Auto-approve mode for the chat about to be started; defaults to the app-wide
+    /// setting until the user explicitly toggles it. Mirrors the in-session button.
+    private var effectiveAuto: Bool { autoOverride ?? store.defaultAuto }
+
     private var autoToggle: some View {
         Button {
-            useAuto.toggle()
+            autoOverride = !effectiveAuto
         } label: {
-            Label("Auto", systemImage: useAuto ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(useAuto ? Color.orange : Color.secondary)
+            Label("Auto", systemImage: effectiveAuto ? "bolt.fill" : "bolt.slash")
+                .foregroundStyle(effectiveAuto ? Color.orange : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
-        .help(useAuto
+        .help(effectiveAuto
             ? "Auto-approve mode on: the new chat auto-approves safe actions; destructive ones still ask."
             : "Manual approvals: every gated tool in the new chat asks first.")
     }
@@ -233,12 +236,12 @@ struct HomeView: View {
     }
 
     private func start() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let project = selectedProject, !text.isEmpty else { return }
-        draft = ""
+        store.homeDraft = ""
         let base = GitRef(effectiveBranch)
         let worktree = useWorktree
-        let auto = useAuto
+        let auto = effectiveAuto
         Task {
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,

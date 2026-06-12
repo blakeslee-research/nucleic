@@ -99,6 +99,10 @@ public final class AppStore {
     public var defaultEffort: String?
     public var defaultAuto: Bool = false
 
+    /// The home chat bar's in-progress message. Held here (not in the transient
+    /// HomeView) so it survives bouncing between the dashboard and open sessions.
+    public var homeDraft: String = ""
+
     private let database: any SessionMetadataStore
     private let worktrees: any WorktreeManaging
     private let backendFactory: BackendFactory
