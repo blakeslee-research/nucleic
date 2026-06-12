@@ -1,0 +1,269 @@
+import Foundation
+
+/// The hub for ONE session and the **single writer** of its state (RUNTIME §1-2).
+///
+/// It consumes the backend's `AgentEvent` stream on one task, stamps each event
+/// with a canonical session-wide `seq` via `TranscriptWriter`, derives the session
+/// status, and fans the canonical events out to subscribers (UI, and later sync).
+/// UI never touches the backend or git directly — it sends intents here
+/// (`sendInput`, `respondToApproval`, `integrate`) and observes `snapshot`.
+public actor SessionController {
+    private let backend: any AgentBackend
+    private let transcript: TranscriptWriter
+    private let now: @Sendable () -> Date
+
+    // Optional git wiring — present for real sessions, nil in pure pipeline tests.
+    private let worktreeManager: (any WorktreeManaging)?
+    private let project: Project?
+    private let worktree: Worktree?
+
+    private(set) var session: Session
+    private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
+    private var history: [AgentEvent] = []
+    private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
+    private var runTask: Task<Void, Never>?
+
+    public init(
+        session: Session,
+        backend: any AgentBackend,
+        transcript: TranscriptWriter,
+        worktreeManager: (any WorktreeManaging)? = nil,
+        project: Project? = nil,
+        worktree: Worktree? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.session = session
+        self.backend = backend
+        self.transcript = transcript
+        self.worktreeManager = worktreeManager
+        self.project = project
+        self.worktree = worktree
+        self.now = now
+    }
+
+    // MARK: - Observation
+
+    /// A point-in-time view for the UI / sync summary list.
+    public struct Snapshot: Sendable, Equatable {
+        public let session: Session
+        public let pendingApprovals: [ApprovalRequest]
+    }
+
+    public var snapshot: Snapshot {
+        Snapshot(
+            session: session,
+            pendingApprovals: pendingApprovals.values.sorted { $0.createdAt < $1.createdAt })
+    }
+
+    /// Canonical events appended so far — replayed into a newly opened transcript
+    /// view before attaching the live `subscribe()` stream (RUNTIME §6.2).
+    public func transcriptSoFar() -> [AgentEvent] { history }
+
+    /// A live fan-out of canonical events. Multiple subscribers are independent;
+    /// each gets every event appended after it subscribes.
+    public func subscribe() -> AsyncStream<AgentEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            subscribers[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeSubscriber(id) }
+            }
+        }
+    }
+
+    private func removeSubscriber(_ id: UUID) {
+        subscribers[id] = nil
+    }
+
+    /// Await the current run's completion (the consume task finishing). Returns
+    /// immediately if no run is in flight. Useful for tests and orderly shutdown.
+    public func join() async {
+        await runTask?.value
+    }
+
+    // MARK: - Lifecycle intents
+
+    /// Begin a fresh run. Idempotent: a second call while running is a no-op.
+    public func start(prompt: AgentInput) {
+        guard runTask == nil else { return }
+        session.status = .running
+        session.updatedAt = now()
+        let run = RunSpec(
+            sessionID: session.id,
+            worktree: session.worktreePath ?? worktree?.path ?? "",
+            prompt: prompt,
+            model: session.model,
+            approvalPolicy: .interactive)
+        consume(backend.start(run))
+    }
+
+    /// Reattach to the backend's native session and continue from `lastSeq + 1`.
+    public func resume() {
+        guard runTask == nil, let backendSessionID = session.backendSessionID else { return }
+        session.status = .running
+        session.updatedAt = now()
+        let spec = ResumeSpec(
+            sessionID: session.id,
+            backendSessionID: backendSessionID,
+            worktree: session.worktreePath ?? worktree?.path ?? "")
+        consume(backend.resume(spec))
+    }
+
+    private func consume(_ stream: AsyncThrowingStream<AgentEvent, Error>) {
+        runTask = Task {
+            do {
+                for try await event in stream {
+                    await ingest(event)
+                }
+            } catch {
+                // Stream failed before a terminal event — synthesize one so the
+                // session reaches a terminal status and the transcript is complete.
+                await ingest(synthetic(.error(AgentError(recoverable: false, message: "\(error)"))))
+                await ingest(synthetic(.runFinished(RunFinished(outcome: .errored))))
+            }
+            await finishRun()
+        }
+    }
+
+    /// Queue a follow-up user turn (interactive sessions).
+    public func sendInput(_ input: AgentInput) async throws {
+        try await backend.send(input)
+        if !session.status.isTerminal {
+            session.status = .running
+            session.updatedAt = now()
+        }
+    }
+
+    /// Resolve an outstanding approval. First responder wins inside the backend's
+    /// coordinator; the resulting `approvalResolved` flows back through `ingest`.
+    public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+        try await backend.respond(to: id, decision)
+    }
+
+    public func interrupt() async {
+        await backend.interrupt()
+    }
+
+    public func shutdown() async {
+        runTask?.cancel()
+        await backend.shutdown()
+        try? await transcript.sync()
+        try? await transcript.close()
+        finishSubscribers()
+    }
+
+    // MARK: - Integration intents (delegate to the WorktreeManager)
+
+    /// Refresh the live diff/status of the session's worktree.
+    @discardableResult
+    public func refreshStatus() async throws -> WorktreeStatus {
+        let (manager, worktree) = try gitContext()
+        let status = try await manager.status(of: worktree)
+        session.diffStat = status.diffStat
+        session.ahead = status.ahead
+        session.behind = status.behind
+        session.updatedAt = now()
+        return status
+    }
+
+    public func diff(_ options: DiffOptions = DiffOptions()) async throws -> Diff {
+        let (manager, worktree) = try gitContext()
+        return try await manager.diff(of: worktree, options)
+    }
+
+    /// Finalize (commit) then land the session's branch into the project default
+    /// branch. The hub the macOS "Integrate" flow calls (UX_MACOS).
+    public func integrate(
+        strategy: IntegrationStrategy, commit: CommitOption? = nil
+    ) async throws -> IntegrationResult {
+        let (manager, worktree) = try gitContext()
+        guard let project else { throw BackendError.unsupported("no project configured") }
+        let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
+        try await manager.finalize(worktree, commit: commitOption)
+        return try await manager.integrate(
+            worktree, in: project, into: project.defaultBranch, strategy: strategy, message: nil)
+    }
+
+    public func discard(force: Bool) async throws {
+        let (manager, worktree) = try gitContext()
+        guard let project else { throw BackendError.unsupported("no project configured") }
+        await shutdown()
+        try await manager.discard(worktree, in: project, force: force)
+    }
+
+    private func gitContext() throws -> (any WorktreeManaging, Worktree) {
+        guard let worktreeManager, let worktree else {
+            throw BackendError.unsupported("SessionController has no git context")
+        }
+        return (worktreeManager, worktree)
+    }
+
+    // MARK: - The single-writer ingest pipeline (RUNTIME §2)
+
+    private func ingest(_ event: AgentEvent) async {
+        // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
+        let canonical: AgentEvent
+        do {
+            canonical = try await transcript.append(event)
+        } catch {
+            canonical = event  // degrade: keep the provisional event rather than drop it
+        }
+
+        // 2. Derived status + metadata.
+        session.status = SessionStatus.transition(session.status, on: canonical.kind)
+        session.lastSeq = canonical.seq
+        session.updatedAt = now()
+
+        switch canonical.kind {
+        case .sessionStarted(let started):
+            session.backendSessionID = started.backendSessionID
+            if session.model == nil { session.model = started.model }
+            session.nativeTranscriptPath = started.nativeTranscriptPath
+        case .approvalRequested(let request):
+            pendingApprovals[request.id] = request
+        case .approvalResolved(let resolved):
+            pendingApprovals[resolved.id] = nil
+        default:
+            break
+        }
+
+        // Durability at meaningful boundaries (RUNTIME open-Q #2: batched fsync).
+        switch canonical.kind {
+        case .turnCompleted, .runFinished, .approvalRequested, .approvalResolved:
+            try? await transcript.sync()
+        default:
+            break
+        }
+
+        // 3. (GRDB metadata persist is wired in a later M1 step.)
+
+        // 4. Fan-out to in-process subscribers.
+        history.append(canonical)
+        for continuation in subscribers.values {
+            continuation.yield(canonical)
+        }
+    }
+
+    private func finishRun() async {
+        runTask = nil
+        try? await transcript.sync()
+        // Live subscribers stay open across follow-up turns; only a terminal run
+        // closes them so observers can complete.
+        if session.status.isTerminal {
+            finishSubscribers()
+        }
+    }
+
+    private func finishSubscribers() {
+        for continuation in subscribers.values { continuation.finish() }
+        subscribers.removeAll()
+    }
+
+    /// Builds a synthetic event the adapter never produced (errors, lifecycle
+    /// markers). Provisional seq is 0 — `TranscriptWriter` assigns the canonical one.
+    private func synthetic(_ kind: AgentEvent.Kind) -> AgentEvent {
+        AgentEvent(
+            sessionID: session.id, seq: 0, at: now(),
+            backend: session.backend, nativeType: nil, kind: kind)
+    }
+}

@@ -1,0 +1,124 @@
+import Foundation
+
+/// Derived session status (PLAN "Core domain model"; RUNTIME §2 state machine).
+/// The `SessionController` is the only writer; everyone else observes.
+public enum SessionStatus: String, Sendable, Codable {
+    /// Created, not yet started.
+    case idle
+    /// Worktree being created / setup script running.
+    case provisioning
+    /// Agent actively working a turn.
+    case running
+    /// Blocked on a human approval decision.
+    case awaitingApproval
+    /// Turn finished; waiting for the user's next input (interactive run still open).
+    case awaitingInput
+    /// Run completed normally.
+    case finished
+    /// Interrupted (cooperative) — resumable.
+    case interrupted
+    /// Fatal error.
+    case error
+
+    public var isTerminal: Bool {
+        switch self {
+        case .finished, .interrupted, .error: return true
+        default: return false
+        }
+    }
+}
+
+extension SessionStatus {
+    /// Pure state-machine transition from an ingested event (RUNTIME §2). Terminal
+    /// states are sticky within a run — a fresh `start`/`resume` resets status
+    /// explicitly rather than relying on an event to un-terminal it.
+    public static func transition(_ current: SessionStatus, on kind: AgentEvent.Kind) -> SessionStatus {
+        if current.isTerminal { return current }
+        switch kind {
+        case .sessionStarted:
+            return .running
+        case .approvalRequested:
+            return .awaitingApproval
+        case .approvalResolved:
+            return .running
+        case .turnCompleted:
+            return .awaitingInput
+        case .runFinished(let finished):
+            switch finished.outcome {
+            case .completed, .maxTurns: return .finished
+            case .interrupted: return .interrupted
+            case .errored: return .error
+            }
+        case .error(let err):
+            return err.recoverable ? current : .error
+        case .assistantText, .thinking, .toolCallStarted, .toolCallInputDelta,
+             .toolCallCompleted, .toolResult, .fileChange, .usage, .raw:
+            // Any work event implies the agent is running (also covers resuming from
+            // awaitingInput/awaitingApproval if a stray event arrives).
+            return .running
+        }
+    }
+}
+
+/// One agent run. Metadata mirror of the `session` table (RUNTIME §4); event
+/// bodies live in the JSONL transcript, not here.
+public struct Session: Identifiable, Sendable, Codable, Equatable {
+    public let id: SessionID
+    public let projectID: ProjectID
+    public let backend: BackendID
+    public var backendSessionID: String?
+    public var title: String
+    public var status: SessionStatus
+    public var worktreePath: String?
+    public var branch: String?
+    public var baseSHA: String?
+    public var model: String?
+    public var lastSeq: UInt64
+    public var transcriptPath: String
+    public var nativeTranscriptPath: String?
+    public var diffStat: DiffStat?
+    public var ahead: Int?
+    public var behind: Int?
+    public let createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: SessionID,
+        projectID: ProjectID,
+        backend: BackendID,
+        backendSessionID: String? = nil,
+        title: String,
+        status: SessionStatus = .idle,
+        worktreePath: String? = nil,
+        branch: String? = nil,
+        baseSHA: String? = nil,
+        model: String? = nil,
+        lastSeq: UInt64 = 0,
+        transcriptPath: String,
+        nativeTranscriptPath: String? = nil,
+        diffStat: DiffStat? = nil,
+        ahead: Int? = nil,
+        behind: Int? = nil,
+        createdAt: Date,
+        updatedAt: Date
+    ) {
+        self.id = id
+        self.projectID = projectID
+        self.backend = backend
+        self.backendSessionID = backendSessionID
+        self.title = title
+        self.status = status
+        self.worktreePath = worktreePath
+        self.branch = branch
+        self.baseSHA = baseSHA
+        self.model = model
+        self.lastSeq = lastSeq
+        self.transcriptPath = transcriptPath
+        self.nativeTranscriptPath = nativeTranscriptPath
+        self.diffStat = diffStat
+        self.ahead = ahead
+        self.behind = behind
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
