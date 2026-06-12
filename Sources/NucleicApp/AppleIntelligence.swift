@@ -1,0 +1,130 @@
+import Foundation
+import NucleicCore
+
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
+
+/// Which model backs the soft-AI features. Persisted in UserDefaults; read live by
+/// the provider and bound by the Settings picker.
+enum IntelligenceChoice: String, CaseIterable, Identifiable {
+    case onDevice
+    case privateCloudCompute
+    case off
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .onDevice: "Apple On-Device"
+        case .privateCloudCompute: "Private Cloud Compute"
+        case .off: "Off (local summary)"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .onDevice: "Runs entirely on this Mac. Private and offline."
+        case .privateCloudCompute: "Apple's server models with the same privacy guarantees; needs a network connection."
+        case .off: "No model — a quick locally-assembled summary, and randomly named chats."
+        }
+    }
+
+    static let storageKey = "nucleic.intelligenceModel"
+
+    static var current: IntelligenceChoice {
+        IntelligenceChoice(rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? .onDevice
+    }
+}
+
+/// `IntelligenceProviding` backed by Apple Foundation Models, routing to the
+/// on-device or Private Cloud Compute model per the user's setting and falling
+/// back to the local heuristic when the model is off / unavailable / errors.
+struct AppleIntelligenceProvider: IntelligenceProviding {
+    func summarize(session: Session, events: [AgentEvent]) async -> String {
+        let transcript = HeuristicSummary.recentTranscriptText(events)
+        guard !transcript.isEmpty else {
+            return HeuristicSummary.text(session: session, events: events)
+        }
+        let instructions = """
+            You write a one- or two-sentence, glanceable status of a coding-agent chat \
+            so someone bouncing between sessions can re-orient. Focus on what just \
+            happened and the current state. Be concrete and terse. No preamble, no markdown.
+            """
+        if let text = await generate(instructions: instructions, prompt: transcript) {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return HeuristicSummary.text(session: session, events: events)
+    }
+
+    func sessionName(fromFirstMessage message: String) async -> String? {
+        let instructions = """
+            Generate a short, specific title (3 to 6 words, Title Case) for a coding task \
+            based on the user's request. Output only the title — no quotes and no trailing \
+            punctuation.
+            """
+        guard let raw = await generate(instructions: instructions, prompt: message) else { return nil }
+        return Self.sanitizeName(raw)
+    }
+
+    /// Runs one prompt through the selected Foundation Models model. Returns nil if
+    /// off, unavailable, or on any error (callers fall back to the heuristic).
+    private func generate(instructions: String, prompt: String) async -> String? {
+        #if canImport(FoundationModels)
+        switch IntelligenceChoice.current {
+        case .onDevice:
+            // SystemLanguageModel is available from macOS 26.
+            if #available(macOS 26, *) {
+                let model = SystemLanguageModel.default
+                guard model.isAvailable else { return nil }
+                return try? await LanguageModelSession(model: model, instructions: instructions)
+                    .respond(to: prompt).content
+            }
+        case .privateCloudCompute:
+            // Private Cloud Compute (and the generic session init) need macOS 27.
+            if #available(macOS 27, *) {
+                let model = PrivateCloudComputeLanguageModel()
+                guard model.isAvailable else { return nil }
+                return try? await LanguageModelSession(model: model, instructions: instructions)
+                    .respond(to: prompt).content
+            }
+        case .off:
+            return nil
+        }
+        #endif
+        return nil
+    }
+
+    static func sanitizeName(_ raw: String) -> String? {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for quote in ["\"", "“", "”", "'", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
+        if let firstLine = name.split(separator: "\n").first { name = String(firstLine) }
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.count > 48 { name = String(name.prefix(48)).trimmingCharacters(in: .whitespaces) }
+        return name.isEmpty ? nil : name
+    }
+}
+
+/// Availability helpers for the Settings UI (macOS 26+).
+enum IntelligenceAvailability {
+    static func status(for choice: IntelligenceChoice) -> String {
+        #if canImport(FoundationModels)
+        switch choice {
+        case .onDevice:
+            if #available(macOS 26, *) {
+                return SystemLanguageModel.default.isAvailable ? "Available" : "Unavailable"
+            }
+            return "Requires macOS 26+"
+        case .privateCloudCompute:
+            if #available(macOS 27, *) {
+                return PrivateCloudComputeLanguageModel().isAvailable ? "Available" : "Unavailable"
+            }
+            return "Requires macOS 27+"
+        case .off:
+            return "—"
+        }
+        #else
+        return "Unavailable"
+        #endif
+    }
+}

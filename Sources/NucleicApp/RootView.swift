@@ -134,18 +134,7 @@ struct SessionRow: View {
 }
 
 extension SessionStatus {
-    var label: String {
-        switch self {
-        case .idle: "Idle"
-        case .provisioning: "Provisioning"
-        case .running: "Running"
-        case .awaitingApproval: "Awaiting approval"
-        case .awaitingInput: "Awaiting input"
-        case .finished: "Finished"
-        case .interrupted: "Interrupted"
-        case .error: "Error"
-        }
-    }
+    var label: String { displayName }
 
     var color: Color {
         switch self {

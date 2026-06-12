@@ -21,7 +21,7 @@ struct NucleicApp: App {
                 path: support.appendingPathComponent("nucleic.sqlite").path)
             let worktrees = GitWorktreeManager()
             let transcriptsDir = support.appendingPathComponent("sessions", isDirectory: true)
-            _store = State(initialValue: AppStore(
+            let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir
             ) { _ in
                 // Each chat turn is a single-shot run (stdin closed), with follow-ups
@@ -30,7 +30,9 @@ struct NucleicApp: App {
                 // --permission-prompt-tool. Approval server is authoritative
                 // (--permission-mode default); child is hermetic (--strict-mcp-config).
                 ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: true))
-            })
+            }
+            store.intelligence = AppleIntelligenceProvider()
+            _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")
         }
@@ -44,6 +46,9 @@ struct NucleicApp: App {
                 .task { await store.loadProjects() }
         }
         .windowToolbarStyle(.unified)
+        Settings {
+            SettingsView()
+        }
     }
 
     private static func supportDirectory() -> URL {

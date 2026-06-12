@@ -3,6 +3,11 @@ import Testing
 
 @testable import NucleicCore
 
+private struct FakeIntelligence: IntelligenceProviding {
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "FAKE SUMMARY" }
+    func sessionName(fromFirstMessage message: String) async -> String? { "Title: \(message)" }
+}
+
 @MainActor
 @Suite("AppStore — object-graph root")
 struct AppStoreTests {
@@ -129,6 +134,24 @@ struct AppStoreTests {
         #expect(store.openSession?.model == "opus")
         #expect(store.openSession?.effort == "high")
         #expect(store.openSession?.id == sessionID)
+    }
+
+    @Test func intelligenceSummarizesAndAutoNamesFromFirstMessage() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.intelligence = FakeIntelligence()
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let sessionID = try await store.createSession(in: project, title: "amber-quiet-otter", prompt: "build a login screen")
+        store.openSessionID = sessionID
+
+        await waitFor { store.openSession?.title == "Title: build a login screen" }
+        #expect(store.openSession?.title == "Title: build a login screen")
+        #expect(store.summaries.first { $0.id == sessionID }?.title == "Title: build a login screen")
+
+        await waitFor { store.openSummary == "FAKE SUMMARY" }
+        #expect(store.openSummary == "FAKE SUMMARY")
     }
 
     @Test func dashboardCountsProjectsChatsAndMessages() async throws {

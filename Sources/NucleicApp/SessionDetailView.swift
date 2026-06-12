@@ -167,7 +167,9 @@ struct SessionDetailView: View {
         }
         .overlay(alignment: .topTrailing) {
             ConversationSummaryCard(
-                text: MockConversationSummary.text(session: session, events: store.openTranscript))
+                text: store.openSummary,
+                summarizing: store.summarizing,
+                onRefresh: { store.regenerateOpenSummary() })
                 .padding(12)
         }
     }

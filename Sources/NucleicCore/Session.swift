@@ -26,6 +26,19 @@ public enum SessionStatus: String, Sendable, Codable {
         default: return false
         }
     }
+
+    public var displayName: String {
+        switch self {
+        case .idle: "Idle"
+        case .provisioning: "Provisioning"
+        case .running: "Running"
+        case .awaitingApproval: "Awaiting approval"
+        case .awaitingInput: "Awaiting input"
+        case .finished: "Finished"
+        case .interrupted: "Interrupted"
+        case .error: "Error"
+        }
+    }
 }
 
 extension SessionStatus {

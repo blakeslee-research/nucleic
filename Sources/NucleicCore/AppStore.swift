@@ -67,6 +67,8 @@ public final class AppStore {
             openTranscript = []
             openApprovals = []
             openSession = nil
+            openSummary = ""
+            summaryToken += 1  // invalidate any in-flight summary for the previous session
             Task { await reloadOpen() }
         }
     }
@@ -74,8 +76,17 @@ public final class AppStore {
     public private(set) var openApprovals: [ApprovalRequest] = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
+    /// Model-generated "what just happened" blurb for the open session's summary card.
+    public private(set) var openSummary: String = ""
+    public private(set) var summarizing: Bool = false
     /// Surfaced transient error for the UI; settable so views can post their own.
     public var lastError: String?
+
+    /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
+    /// Foundation Models; defaults to a local heuristic for tests / when off).
+    public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
+    private var summaryToken = 0
+    private var namedSessions: Set<SessionID> = []
 
     private let database: any SessionMetadataStore
     private let worktrees: any WorktreeManaging
@@ -267,6 +278,7 @@ public final class AppStore {
         observe(controller, sessionID)
         if !trimmedPrompt.isEmpty {
             await controller.start(prompt: AgentInput(text: trimmedPrompt))
+            maybeNameSession(sessionID, firstMessage: trimmedPrompt)
         }
         return sessionID
     }
@@ -279,8 +291,12 @@ public final class AppStore {
 
     public func sendToOpenSession(_ text: String) async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        do { try await controller.sendInput(AgentInput(text: text)) }
-        catch { lastError = "Send failed: \(error)" }
+        do {
+            try await controller.sendInput(AgentInput(text: text))
+            maybeNameSession(sessionID, firstMessage: text)  // first send names the session
+        } catch {
+            lastError = "Send failed: \(error)"
+        }
     }
 
     /// Recompute the open session's worktree status/diffstat on demand (a UI
@@ -374,6 +390,7 @@ public final class AppStore {
             // interleaving with reloadOpen (both only ever grow the list).
             applyOpenTranscript(await controller.transcriptSoFar(), for: sessionID)
             openApprovals = snapshot.pendingApprovals
+            if case .runFinished = event.kind { regenerateSummary() }  // turn ended
         }
     }
 
@@ -385,6 +402,46 @@ public final class AppStore {
         if sessionID == openSessionID {
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
+            regenerateSummary()
+        }
+    }
+
+    // MARK: - Intelligence: summary + auto-naming
+
+    /// Regenerate the open session's summary card (called on open, on turn end, or
+    /// from the card's refresh button).
+    public func regenerateOpenSummary() { regenerateSummary() }
+
+    private func regenerateSummary() {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        summaryToken += 1
+        let token = summaryToken
+        summarizing = true
+        let intelligence = self.intelligence
+        Task {
+            let snapshot = await controller.snapshot
+            let events = await controller.transcriptSoFar()
+            let text = await intelligence.summarize(session: snapshot.session, events: events)
+            guard token == self.summaryToken, sessionID == self.openSessionID else { return }
+            self.openSummary = text
+            self.summarizing = false
+        }
+    }
+
+    /// On a session's first user message, ask the provider for a concise title and
+    /// rename if it returns one. Runs at most once per session.
+    private func maybeNameSession(_ id: SessionID, firstMessage: String) {
+        guard !namedSessions.contains(id) else { return }
+        namedSessions.insert(id)
+        let intelligence = self.intelligence
+        Task {
+            guard let name = await intelligence.sessionName(fromFirstMessage: firstMessage),
+                !name.isEmpty, let controller = self.controllers[id]
+            else { return }
+            await controller.rename(name)
+            let snapshot = await controller.snapshot
+            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+            if id == self.openSessionID { self.openSession = snapshot.session }
         }
     }
 
