@@ -123,7 +123,7 @@ public enum HeuristicSummary {
     /// overview instead of a command log.
     public static func coarsePhrases(_ events: ArraySlice<AgentEvent>) -> [String] {
         var edited = Set<String>()
-        var reads = 0, searches = 0, commands = 0, web = 0, subagents = 0
+        var reads = 0, searches = 0, web = 0
         for event in events {
             switch event.kind {
             case .toolCallCompleted(let call):
@@ -133,9 +133,7 @@ public enum HeuristicSummary {
                         ?? call.input["notebook_path"]?.stringValue { edited.insert(fileName(path)) }
                 case "Read": reads += 1
                 case "Grep", "Glob": searches += 1
-                case "Bash": commands += 1
                 case "WebFetch", "WebSearch": web += 1
-                case "Task": subagents += 1
                 default: break
                 }
             case .fileChange(let change):
@@ -151,9 +149,7 @@ public enum HeuristicSummary {
             phrases.append("edited \(edited.count) file\(edited.count == 1 ? "" : "s") (\(names)\(extra))")
         }
         if reads > 0 || searches > 0 { phrases.append("explored the codebase") }
-        if commands > 0 { phrases.append("ran \(commands) command\(commands == 1 ? "" : "s")") }
         if web > 0 { phrases.append("looked things up online") }
-        if subagents > 0 { phrases.append("ran \(subagents) subagent\(subagents == 1 ? "" : "s")") }
         return phrases
     }
 
@@ -194,8 +190,10 @@ public enum HeuristicSummary {
         }
 
         var lines: [String] = []
+        // The whole-session "Done" overview only adds value once there's more than
+        // one turn; on the first message it just duplicates "Just now", so skip it.
         let sessionPhrases = coarsePhrases(events[...])
-        if !sessionPhrases.isEmpty {
+        if userTurns > 1 && !sessionPhrases.isEmpty {
             lines.append("**Done:**")
             for phrase in sessionPhrases.prefix(4) { lines.append("- \(capitalizingFirst(phrase))") }
         }

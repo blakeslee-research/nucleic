@@ -191,6 +191,10 @@ struct SessionDetailView: View {
             onRefresh: { store.regenerateOpenSummary() })
     }
 
+    /// The live, coalesced transcript: streaming deltas merged into single rows so
+    /// thoughts, tool calls, and assistant text show as they're produced.
+    private var displayItems: [TranscriptItem] { TranscriptProjection.items(store.openTranscript) }
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -202,8 +206,8 @@ struct SessionDetailView: View {
                     summaryCardView()
                         .hidden()
                         .frame(maxWidth: .infinity, alignment: .trailing)
-                    ForEach(store.openTranscript, id: \.seq) { event in
-                        TranscriptRow(event: event).id(event.seq)
+                    ForEach(displayItems) { item in
+                        TranscriptRow(item: item).id(item.id)
                     }
                     if isBusy {
                         WorkingIndicator(text: progressText).id(Self.workingID)
@@ -230,8 +234,8 @@ struct SessionDetailView: View {
         withAnimation {
             if isBusy {
                 proxy.scrollTo(Self.workingID, anchor: .bottom)
-            } else if let last = store.openTranscript.last {
-                proxy.scrollTo(last.seq, anchor: .bottom)
+            } else if let last = displayItems.last {
+                proxy.scrollTo(last.id, anchor: .bottom)
             }
         }
     }

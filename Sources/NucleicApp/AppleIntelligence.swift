@@ -64,7 +64,9 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             - <pending or clearly-suggested next steps>
 
             Keep every bullet under ~12 words. Be concrete but high-level. No preamble, \
-            no code fences.
+            no code fences. If the whole-session work is the same as the most recent run \
+            (e.g. only one turn so far), omit **Done:** and show only **Just now:** and \
+            **Next:**.
             """
         if let text = await generate(instructions: instructions, prompt: digest) {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
