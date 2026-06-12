@@ -34,8 +34,6 @@ struct SessionDetailView: View {
         }
         .toolbar {
             ToolbarItemGroup {
-                modelMenu
-                effortMenu
                 if isBusy {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Label("Stop", systemImage: "stop.circle")
@@ -45,10 +43,16 @@ struct SessionDetailView: View {
                 Button { Task { await store.refreshOpenStatus() } } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
-                Button { Task { await integrate(.squash) } } label: {
-                    Label("Integrate", systemImage: "arrow.triangle.merge")
+                Menu {
+                    Button("Squash & merge to \(targetBranch)") { Task { await integrate(.squash) } }
+                    Button("Merge commit") { Task { await integrate(.merge) } }
+                    Button("Rebase & fast-forward") { Task { await integrate(.rebase) } }
+                } label: {
+                    Label("Merge to \(targetBranch)", systemImage: "arrow.triangle.merge")
                 }
+                .labelStyle(.titleAndIcon)
                 .disabled(integrating)
+                .help("Land this chat's changes into \(targetBranch)")
                 Button(role: .destructive) { Task { await store.discardOpenSession() } } label: {
                     Label("Discard", systemImage: "trash")
                 }
@@ -75,8 +79,10 @@ struct SessionDetailView: View {
                 }
             }
         } label: {
-            Label(modelLabel, systemImage: "cpu")
+            Text("Model: \(modelLabel)")
         }
+        .menuStyle(.button)
+        .fixedSize()
         .help("Model for the next turn")
     }
 
@@ -94,8 +100,10 @@ struct SessionDetailView: View {
                 }
             }
         } label: {
-            Label(effortLabel, systemImage: "gauge.with.dots.needle.50percent")
+            Text("Effort: \(effortLabel)")
         }
+        .menuStyle(.button)
+        .fixedSize()
         .help("Reasoning effort for the next turn")
     }
 
@@ -104,6 +112,11 @@ struct SessionDetailView: View {
     }
     private var effortLabel: String {
         Self.efforts.first { $0.value == session?.effort }?.label ?? (session?.effort ?? "Default")
+    }
+
+    private var targetBranch: String {
+        guard let projectID = session?.projectID, let project = store.project(projectID) else { return "main" }
+        return project.defaultBranch.value
     }
 
     private var header: some View {
@@ -158,19 +171,27 @@ struct SessionDetailView: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField("Message the agent…", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...6)
-                .padding(8)
-                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                .onSubmit(send)
-                .disabled(session?.status.isTerminal ?? true)
-            Button(action: send) {
-                Image(systemName: "arrow.up.circle.fill").font(.title2)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                modelMenu
+                effortMenu
+                Spacer()
             }
-            .buttonStyle(.plain)
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+            .font(.callout)
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Message the agent…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...6)
+                    .padding(8)
+                    .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    .onSubmit(send)
+                    .disabled(session?.status.isTerminal ?? true)
+                Button(action: send) {
+                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                }
+                .buttonStyle(.plain)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+            }
         }
         .padding(10)
     }

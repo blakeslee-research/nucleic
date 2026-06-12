@@ -29,6 +29,9 @@ struct RootView: View {
                     } header: {
                         HStack {
                             Text(project.name)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .textCase(nil)
                                 .contextMenu {
                                     Button("Rename…") {
                                         renameProjectDraft = project.name
