@@ -116,26 +116,22 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 
     private static func lineStream(from handle: FileHandle) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task.detached {
-                var buffer = Data()
-                do {
-                    for try await byte in handle.bytes {
-                        if byte == 0x0A {
-                            var line = buffer
-                            buffer.removeAll(keepingCapacity: true)
-                            if line.last == 0x0D { line.removeLast() }
-                            continuation.yield(line)
-                        } else {
-                            buffer.append(byte)
-                        }
-                    }
-                    if !buffer.isEmpty { continuation.yield(buffer) }
+            // Chunked reads via `readabilityHandler` rather than `FileHandle.bytes`:
+            // the byte-by-byte `AsyncBytes` sequence terminates early / drops data on
+            // large bursty CLI output, truncating a big tool-result line and losing
+            // everything the agent streamed after it (the final answer + result event).
+            let splitter = LineSplitter()
+            handle.readabilityHandler = { fh in
+                let chunk = fh.availableData
+                if chunk.isEmpty {  // EOF
+                    fh.readabilityHandler = nil
+                    if let rest = splitter.drain() { continuation.yield(rest) }
                     continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+                    return
                 }
+                for line in splitter.push(chunk) { continuation.yield(line) }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in handle.readabilityHandler = nil }
         }
     }
 
@@ -164,5 +160,38 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 
     func wait() async -> Int32 {
         await exitTask.value
+    }
+}
+
+/// Accumulates raw stdout/stderr bytes and splits them into newline-delimited lines,
+/// holding any partial trailing line across chunk boundaries. `readabilityHandler`
+/// fires serially, but it's locked anyway so a final drain can't race the last chunk.
+private final class LineSplitter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    /// Append a chunk; return every complete line it produced (newline stripped, CR-trimmed).
+    func push(_ chunk: Data) -> [Data] {
+        lock.lock(); defer { lock.unlock() }
+        buffer.append(chunk)
+        var lines: [Data] = []
+        var start = buffer.startIndex
+        while let newline = buffer[start...].firstIndex(of: 0x0A) {
+            var line = Data(buffer[start..<newline])
+            if line.last == 0x0D { line.removeLast() }
+            lines.append(line)
+            start = buffer.index(after: newline)
+        }
+        // Rebase the unconsumed remainder so indices stay zero-based.
+        buffer = start == buffer.startIndex ? buffer : Data(buffer[start...])
+        return lines
+    }
+
+    /// Any trailing bytes with no terminating newline (flushed at EOF).
+    func drain() -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        guard !buffer.isEmpty else { return nil }
+        defer { buffer.removeAll() }
+        return buffer
     }
 }
