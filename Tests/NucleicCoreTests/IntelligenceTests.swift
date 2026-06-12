@@ -21,6 +21,42 @@ struct IntelligenceTests {
         #expect(!HeuristicTitle.looksLikeTitle("line one\nline two"))
     }
 
+    @Test func summaryIsGroundedInAgentActionsNotProse() {
+        let sid = SessionID(rawValue: "S")
+        func ev(_ kind: AgentEvent.Kind) -> AgentEvent {
+            AgentEvent(sessionID: sid, seq: 0, at: Date(timeIntervalSince1970: 1_700_000_000),
+                       backend: .claudeCode, nativeType: nil, kind: kind)
+        }
+        let events = [
+            ev(.userText(TextChunk(messageID: "u", text: "what's in this repo", isPartial: false))),
+            ev(.toolCallCompleted(ToolCall(toolCallID: "t1", name: "Read", input: ["file_path": "README.md"]))),
+            ev(.toolCallCompleted(ToolCall(toolCallID: "t2", name: "Bash", input: ["command": "ls -la"]))),
+            // Prose that mentions OTHER work — must NOT be treated as this agent's "done".
+            ev(.assistantText(TextChunk(messageID: "a",
+                text: "The repo contains a Swift package; another agent already added GRDB and the iPhone client.",
+                isPartial: false))),
+            ev(.runFinished(RunFinished(outcome: .completed))),
+        ]
+
+        let turn = HeuristicSummary.lastTurn(events)
+        #expect(turn.request == "what's in this repo")
+        #expect(turn.actions == ["read README.md", "ran `ls -la`"])
+
+        let digest = HeuristicSummary.lastTurnDigest(events)
+        #expect(digest.contains("read README.md"))
+        #expect(digest.contains("ran `ls -la`"))
+        // The reply is explicitly flagged as context-only, not work done.
+        #expect(digest.contains("do not summarize its contents as work done"))
+
+        let session = Session(id: sid, projectID: .generate(), backend: .claudeCode, title: "t",
+                              status: .awaitingInput, transcriptPath: "/t",
+                              createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                              updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let text = HeuristicSummary.text(session: session, events: events)
+        #expect(text.contains("read README.md"))
+        #expect(!text.contains("another agent"))  // prose not echoed
+    }
+
     @Test func exportIncludesDebugFieldsAndRawEvents() {
         let session = Session(
             id: SessionID(rawValue: "S1"), projectID: .generate(), backend: .claudeCode,

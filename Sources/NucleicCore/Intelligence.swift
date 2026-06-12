@@ -59,9 +59,66 @@ public enum HeuristicTitle {
     }
 }
 
-/// Builds a glanceable summary string from the transcript alone.
+/// Builds a glanceable summary string, grounded in the AGENT'S OWN ACTIONS in the
+/// latest turn (the tools it ran, files it touched) rather than the prose it wrote —
+/// otherwise a summary of e.g. "what's in this repo" reports the repo's contents as
+/// if the agent accomplished them.
 public enum HeuristicSummary {
-    /// A compact, sectioned (Markdown) summary so it's glanceable at a glance.
+    /// One turn's worth of grounded signal: the user's request, the agent's concrete
+    /// actions, and the gist of its reply.
+    public struct Turn {
+        public var request: String?
+        public var actions: [String]
+        public var reply: String?
+    }
+
+    /// Extracts the most recent turn (everything since the last user message).
+    public static func lastTurn(_ events: [AgentEvent]) -> Turn {
+        var start = events.startIndex
+        for index in events.indices {
+            if case .userText = events[index].kind { start = index }
+        }
+        var turn = Turn(request: nil, actions: [], reply: nil)
+        var seen = Set<String>()
+        for event in events[start...] {
+            switch event.kind {
+            case .userText(let chunk):
+                turn.request = chunk.text
+            case .toolCallCompleted(let call):
+                if let action = actionDescription(call), seen.insert(action).inserted {
+                    turn.actions.append(action)
+                }
+            case .fileChange(let change):
+                let action = "\(change.kind.rawValue) \(change.path)"
+                if seen.insert(action).inserted { turn.actions.append(action) }
+            case .assistantText(let chunk) where !chunk.isPartial:
+                turn.reply = chunk.text  // keep the last one
+            default:
+                break
+            }
+        }
+        return turn
+    }
+
+    /// Short, action-first description of a completed tool call.
+    public static func actionDescription(_ call: ToolCall) -> String? {
+        func path(_ key: String) -> String? { call.input[key]?.stringValue }
+        switch call.name {
+        case "Read": return path("file_path").map { "read \($0)" }
+        case "Write": return path("file_path").map { "wrote \($0)" }
+        case "Edit", "MultiEdit": return path("file_path").map { "edited \($0)" }
+        case "NotebookEdit": return path("notebook_path").map { "edited \($0)" }
+        case "Bash": return path("command").map { "ran `\($0.prefix(80))`" }
+        case "Grep": return path("pattern").map { "searched for “\($0)”" }
+        case "Glob": return path("pattern").map { "listed \($0)" }
+        case "WebFetch": return path("url").map { "fetched \($0)" }
+        case "WebSearch": return path("query").map { "web-searched “\($0)”" }
+        case "Task": return "ran a subagent"
+        default: return call.name
+        }
+    }
+
+    /// A compact, sectioned (Markdown) heuristic summary of the latest turn.
     public static func text(session: Session, events: [AgentEvent]) -> String {
         let userTurns = events.reduce(into: 0) { count, event in
             if case .userText = event.kind { count += 1 }
@@ -70,14 +127,13 @@ public enum HeuristicSummary {
             return "**New chat** — send a message to get started."
         }
 
+        let turn = lastTurn(events)
         var lines = ["**Now:** \(session.status.displayName.lowercased()) · \(userTurns) message\(userTurns == 1 ? "" : "s")"]
-        let lastAssistant = events.reversed().compactMap { event -> String? in
-            if case .assistantText(let chunk) = event.kind, !chunk.isPartial { return chunk.text }
-            return nil
-        }.first
-        if let last = lastAssistant {
-            let snippet = last.replacingOccurrences(of: "\n", with: " ").prefix(160)
-            lines.append("**Last reply:** \(snippet)\(last.count > 160 ? "…" : "")")
+        if !turn.actions.isEmpty {
+            lines.append("**Did:**")
+            for action in turn.actions.prefix(6) { lines.append("- \(action)") }
+        } else if turn.reply != nil {
+            lines.append("**Did:** replied (no tools used)")
         }
         if let diff = session.diffStat, diff.filesChanged > 0 {
             lines.append("**Changes:** \(diff.filesChanged) file\(diff.filesChanged == 1 ? "" : "s") (+\(diff.added) −\(diff.removed))")
@@ -85,27 +141,23 @@ public enum HeuristicSummary {
         return lines.joined(separator: "\n")
     }
 
-    /// Compact transcript text for feeding a model (recent turns, length-capped).
-    public static func recentTranscriptText(_ events: [AgentEvent], maxEvents: Int = 16) -> String {
-        let recent = events.suffix(maxEvents)
+    /// A model-facing digest of the latest turn that foregrounds the agent's own
+    /// actions, so the model summarizes what the agent DID, not what it talked about.
+    public static func lastTurnDigest(_ events: [AgentEvent]) -> String {
+        let turn = lastTurn(events)
         var lines: [String] = []
-        for event in recent {
-            switch event.kind {
-            case .userText(let chunk):
-                lines.append("User: \(chunk.text)")
-            case .assistantText(let chunk) where !chunk.isPartial:
-                lines.append("Assistant: \(chunk.text)")
-            case .toolCallCompleted(let call):
-                lines.append("Tool: \(call.name)")
-            case .fileChange(let change):
-                lines.append("File \(change.kind.rawValue): \(change.path)")
-            case .runFinished(let finished):
-                lines.append("(turn \(finished.outcome.rawValue))")
-            default:
-                break
-            }
+        if let request = turn.request {
+            lines.append("The user asked: \(request.replacingOccurrences(of: "\n", with: " ").prefix(300))")
         }
-        let joined = lines.joined(separator: "\n")
-        return String(joined.suffix(4000))
+        if turn.actions.isEmpty {
+            lines.append("The agent took no tool actions this turn (text-only reply).")
+        } else {
+            lines.append("The agent's actions this turn (tools it ran / files it changed):")
+            for action in turn.actions.prefix(20) { lines.append("- \(action)") }
+        }
+        if let reply = turn.reply {
+            lines.append("The agent's reply (for context only, do not summarize its contents as work done): \(reply.replacingOccurrences(of: "\n", with: " ").prefix(400))")
+        }
+        return lines.joined(separator: "\n")
     }
 }
