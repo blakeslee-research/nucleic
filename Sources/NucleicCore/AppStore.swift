@@ -120,6 +120,45 @@ public final class AppStore {
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Reload persisted sessions into the sidebar on launch and rebuild a resumable
+    /// (idle) controller for each — without this, chats vanish from the sidebar after
+    /// a relaunch even though they're still in the database.
+    public func loadSessions() async {
+        for project in projects {
+            let stored = (try? await database.loadSessions(projectID: project.id)) ?? []
+            for var session in stored where controllers[session.id] == nil {
+                // A session that was mid-run when the app last quit has no live
+                // process now; make it resumable rather than stuck "running".
+                if !session.status.isTerminal { session.status = .awaitingInput }
+                guard let controller = reconstructController(for: session, in: project) else { continue }
+                controllers[session.id] = controller
+                namedSessions.insert(session.id)  // already named; don't rename on resume
+                try? await database.saveSession(session)  // persist the normalized status
+                observe(controller, session.id)
+                upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
+            }
+        }
+    }
+
+    private func reconstructController(for session: Session, in project: Project) -> SessionController? {
+        let url = URL(fileURLWithPath: session.transcriptPath)
+        let events = (try? TranscriptReader(url: url).read().events) ?? []
+        guard let writer = try? TranscriptWriter(
+            appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq)
+        else { return nil }  // transcript file gone — skip (reconcile would clean it up)
+
+        var worktree: Worktree?
+        if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA {
+            worktree = Worktree(
+                sessionID: session.id, path: path, branch: branch,
+                baseSHA: baseSHA, createdAt: session.createdAt)
+        }
+        return SessionController(
+            session: session, backend: backendFactory(session), transcript: writer,
+            worktreeManager: worktrees, project: project, worktree: worktree,
+            metadataStore: database, conversational: true, initialHistory: events, now: now)
+    }
+
     @discardableResult
     public func addProject(name: String, rootPath: String, defaultBranch: GitRef) async -> Project? {
         // Reject a repo that's already registered (same path, symlinks resolved).

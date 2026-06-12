@@ -154,6 +154,60 @@ struct AppStoreTests {
         #expect(store.openSummary == "FAKE SUMMARY")
     }
 
+    @Test func sessionsReloadIntoSidebarAfterRelaunch() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        // On-disk DB so a second store sees the first store's writes (a "relaunch").
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                e.emit(.assistantText(TextChunk(messageID: "a", text: "hello", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        // First "launch": create a project + a session that runs a turn.
+        let sessionID: SessionID
+        do {
+            let db = try GRDBMetadataStore(path: dbPath)
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            sessionID = try await store.createSession(in: project, title: "kept-chat", prompt: "hi")
+            store.openSessionID = sessionID
+            await waitFor { store.summaries.first?.status == .awaitingInput }
+        }
+
+        // Second "launch": a fresh store on the same DB + transcripts.
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let store2 = AppStore(
+            database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+
+        // The chat is back in the sidebar…
+        let project = try #require(store2.projects.first)
+        #expect(store2.summaries(for: project.id).map(\.id) == [sessionID])
+        #expect(store2.summaries.first?.title == "kept-chat")
+
+        // …and opening it replays the prior transcript.
+        store2.openSessionID = sessionID
+        await waitFor { !store2.openTranscript.isEmpty }
+        #expect(store2.openTranscript.contains {
+            if case .assistantText(let c) = $0.kind { return c.text == "hello" } else { return false }
+        })
+    }
+
     @Test func dashboardCountsProjectsChatsAndMessages() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

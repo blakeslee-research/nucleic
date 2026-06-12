@@ -43,6 +43,7 @@ public actor SessionController {
         worktree: Worktree? = nil,
         metadataStore: (any SessionMetadataStore)? = nil,
         conversational: Bool = false,
+        initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.session = session
@@ -53,6 +54,7 @@ public actor SessionController {
         self.worktree = worktree
         self.metadataStore = metadataStore
         self.conversational = conversational
+        self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
     }
 

@@ -43,7 +43,10 @@ struct NucleicApp: App {
             RootView()
                 .environment(store)
                 .frame(minWidth: 900, minHeight: 560)
-                .task { await store.loadProjects() }
+                .task {
+                    await store.loadProjects()
+                    await store.loadSessions()
+                }
         }
         .windowToolbarStyle(.unified)
         Settings {

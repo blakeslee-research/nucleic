@@ -61,6 +61,18 @@ public actor TranscriptWriter {
         try fileHandle.write(contentsOf: headerLine)
     }
 
+    /// Reopen an existing transcript for appending (resume after relaunch). Does not
+    /// rewrite the header; continues numbering from `lastSeq`.
+    public init(appendingTo url: URL, lastSeq: UInt64) throws {
+        self.url = url
+        encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        fileHandle = try FileHandle(forWritingTo: url)
+        try fileHandle.seekToEnd()
+        self.lastSeq = lastSeq
+    }
+
     /// Appends and returns the event re-stamped with its canonical seq.
     @discardableResult
     public func append(_ event: AgentEvent) throws -> AgentEvent {
