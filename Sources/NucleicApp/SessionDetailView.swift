@@ -12,6 +12,10 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
 
+    /// Width reserved for the send button, so the bottom controls row can be
+    /// inset to line up with the text field's trailing edge.
+    private let sendButtonWidth: CGFloat = 24
+
     private var session: Session? { store.openSession }
 
     // Effective concrete values (never shows "Default"): the session's override, or
@@ -287,6 +291,7 @@ struct SessionDetailView: View {
                     Image(systemName: "arrow.up.circle.fill").font(.title2)
                 }
                 .buttonStyle(.plain)
+                .frame(width: sendButtonWidth)
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
             }
             HStack(spacing: 8) {
@@ -296,6 +301,7 @@ struct SessionDetailView: View {
                 effortMenu
             }
             .font(.callout)
+            .padding(.trailing, sendButtonWidth + 8)
         }
         .padding(10)
     }

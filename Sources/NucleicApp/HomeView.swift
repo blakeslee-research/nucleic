@@ -14,6 +14,11 @@ struct HomeView: View {
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
+    @State private var useAuto = false
+
+    /// Width reserved for the send button, so the bottom controls row can be
+    /// inset to line up with the text field's trailing edge.
+    private let sendButtonWidth: CGFloat = 24
 
     private var firstName: String {
         if let first = NSFullUserName().split(separator: " ").first, !first.isEmpty {
@@ -129,14 +134,17 @@ struct HomeView: View {
                     Image(systemName: "arrow.up.circle.fill").font(.title2)
                 }
                 .buttonStyle(.plain)
+                .frame(width: sendButtonWidth)
                 .disabled(selectedProject == nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             HStack(spacing: 8) {
+                autoToggle
                 Spacer()
                 modelMenu
                 effortMenu
             }
             .font(.callout)
+            .padding(.trailing, sendButtonWidth + 8)
         }
         .padding(12)
     }
@@ -191,6 +199,22 @@ struct HomeView: View {
         .help("Reasoning effort for the new chat")
     }
 
+    /// Pre-selects auto-approve mode for the chat about to be started; mirrors the
+    /// in-session Auto button.
+    private var autoToggle: some View {
+        Button {
+            useAuto.toggle()
+        } label: {
+            Label("Auto", systemImage: useAuto ? "bolt.fill" : "bolt.slash")
+                .foregroundStyle(useAuto ? Color.orange : Color.secondary)
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        .help(useAuto
+            ? "Auto-approve mode on: the new chat auto-approves safe actions; destructive ones still ask."
+            : "Manual approvals: every gated tool in the new chat asks first.")
+    }
+
     private var branchMenu: some View {
         Menu {
             ForEach(branches, id: \.self) { name in
@@ -214,10 +238,11 @@ struct HomeView: View {
         draft = ""
         let base = GitRef(effectiveBranch)
         let worktree = useWorktree
+        let auto = useAuto
         Task {
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,
-                base: base, useWorktree: worktree)
+                base: base, useWorktree: worktree, auto: auto)
         }
     }
 

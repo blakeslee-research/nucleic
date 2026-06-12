@@ -255,13 +255,13 @@ public final class AppStore {
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
-        base: GitRef? = nil, useWorktree: Bool = true
+        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
-                model: model, effort: effort, useWorktree: useWorktree)
+                model: model, effort: effort, useWorktree: useWorktree, auto: auto)
             openSessionID = id
             return id
         } catch {
@@ -356,7 +356,7 @@ public final class AppStore {
     @discardableResult
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
-        model: String? = nil, effort: String? = nil, useWorktree: Bool = true
+        model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let backendID = project.defaultBackend ?? .claudeCode
@@ -384,7 +384,7 @@ public final class AppStore {
             worktreePath: worktreePath, branch: worktree?.branch ?? resolvedBase.value,
             baseSHA: worktree?.baseSHA,
             model: model ?? defaultModel, effort: effort ?? defaultEffort,
-            transcriptPath: transcriptURL.path, auto: defaultAuto,
+            transcriptPath: transcriptURL.path, auto: auto ?? defaultAuto,
             createdAt: now(), updatedAt: now())
 
         let controller = SessionController(
