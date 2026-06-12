@@ -257,15 +257,24 @@ struct SessionDetailView: View {
         return status == .running || status == .awaitingApproval || status == .provisioning
     }
 
+    /// Read-only branch/worktree label, pinned to the upper-right of the composer —
+    /// mirroring where the project/git controls sit on the home chat bar.
+    private var branchLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.triangle.branch")
+            Text(session?.branch ?? "—")
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .help(session?.worktreePath.map { "Worktree: \($0)" } ?? "Branch for this chat")
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                modelMenu
-                effortMenu
-                autoToggle
                 Spacer()
+                branchLabel
             }
-            .font(.callout)
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Message the agent…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -280,6 +289,13 @@ struct SessionDetailView: View {
                 .buttonStyle(.plain)
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
             }
+            HStack(spacing: 8) {
+                autoToggle
+                Spacer()
+                modelMenu
+                effortMenu
+            }
+            .font(.callout)
         }
         .padding(10)
     }
