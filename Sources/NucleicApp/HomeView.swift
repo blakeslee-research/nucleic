@@ -106,8 +106,6 @@ struct HomeView: View {
                 }
                 .menuStyle(.button)
                 .fixedSize()
-                modelMenu
-                effortMenu
                 branchMenu
                 Toggle(isOn: $useWorktree) {
                     Label("Worktree", systemImage: "arrow.triangle.branch")
@@ -133,6 +131,12 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .disabled(selectedProject == nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+            HStack(spacing: 8) {
+                Spacer()
+                modelMenu
+                effortMenu
+            }
+            .font(.callout)
         }
         .padding(12)
     }
