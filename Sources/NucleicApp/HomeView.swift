@@ -11,6 +11,9 @@ struct HomeView: View {
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
+    @State private var branches: [String] = []
+    @State private var selectedBranch: String?
+    @State private var useWorktree = true
 
     private var firstName: String {
         if let first = NSFullUserName().split(separator: " ").first, !first.isEmpty {
@@ -58,7 +61,20 @@ struct HomeView: View {
             chatBar
         }
         .task { await store.loadDashboard() }
+        .task(id: selectedProject?.id) { await loadBranches() }
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
+    }
+
+    private func loadBranches() async {
+        guard let project = selectedProject else { branches = []; return }
+        branches = await store.branches(in: project)
+        if let current = selectedBranch, !branches.contains(current) { selectedBranch = nil }
+    }
+
+    /// Base branch a new chat would start from: the explicit pick, else the
+    /// project's default branch.
+    private var effectiveBranch: String {
+        selectedBranch ?? selectedProject?.defaultBranch.value ?? "main"
     }
 
     /// The project a new chat would start in: the explicit selection, else the
@@ -95,6 +111,18 @@ struct HomeView: View {
                 Spacer()
             }
             .font(.callout)
+            HStack(spacing: 8) {
+                branchMenu
+                Toggle(isOn: $useWorktree) {
+                    Label("Worktree", systemImage: "arrow.triangle.branch")
+                }
+                .toggleStyle(.checkbox)
+                .help(useWorktree
+                    ? "Run on an isolated worktree branched from \(effectiveBranch)."
+                    : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
+                Spacer()
+            }
+            .font(.callout)
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Start a new chat…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -122,13 +150,13 @@ struct HomeView: View {
 
     /// Menu item: checkmark on the selected value, a "house" on the app default.
     @ViewBuilder
-    private func choiceLabel(_ value: String, selected: String, isDefault: Bool) -> some View {
-        if value == selected {
-            Label(value, systemImage: "checkmark")
+    private func choiceLabel(_ display: String, isSelected: Bool, isDefault: Bool) -> some View {
+        if isSelected {
+            Label(display, systemImage: "checkmark")
         } else if isDefault {
-            Label("\(value)  (default)", systemImage: "house")
+            Label("\(display)  (default)", systemImage: "house")
         } else {
-            Text(value)
+            Text(display)
         }
     }
 
@@ -136,11 +164,12 @@ struct HomeView: View {
         Menu {
             ForEach(ModelCatalog.models, id: \.self) { sku in
                 Button { modelOverride = sku } label: {
-                    choiceLabel(sku, selected: effectiveModel, isDefault: sku == defaultModel)
+                    choiceLabel(ModelCatalog.displayName(sku),
+                                isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
                 }
             }
         } label: {
-            Text("Model: \(effectiveModel)")
+            Text("Model: \(ModelCatalog.displayName(effectiveModel))")
         }
         .menuStyle(.button)
         .fixedSize()
@@ -151,7 +180,7 @@ struct HomeView: View {
         Menu {
             ForEach(ModelCatalog.efforts, id: \.self) { level in
                 Button { effortOverride = level } label: {
-                    choiceLabel(level, selected: effectiveEffort, isDefault: level == defaultEffort)
+                    choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
         } label: {
@@ -162,11 +191,34 @@ struct HomeView: View {
         .help("Reasoning effort for the new chat")
     }
 
+    private var branchMenu: some View {
+        Menu {
+            ForEach(branches, id: \.self) { name in
+                Button { selectedBranch = name } label: {
+                    choiceLabel(name, isSelected: name == effectiveBranch,
+                                isDefault: name == selectedProject?.defaultBranch.value)
+                }
+            }
+        } label: {
+            Text("Branch: \(effectiveBranch)")
+        }
+        .menuStyle(.button)
+        .fixedSize()
+        .disabled(branches.isEmpty)
+        .help("Base branch the new chat starts from")
+    }
+
     private func start() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let project = selectedProject, !text.isEmpty else { return }
         draft = ""
-        Task { await store.startChat(in: project, message: text, model: effectiveModel, effort: effectiveEffort) }
+        let base = GitRef(effectiveBranch)
+        let worktree = useWorktree
+        Task {
+            await store.startChat(
+                in: project, message: text, model: effectiveModel, effort: effectiveEffort,
+                base: base, useWorktree: worktree)
+        }
     }
 
     private var subtitle: String {

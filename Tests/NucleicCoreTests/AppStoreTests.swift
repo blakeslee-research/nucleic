@@ -252,6 +252,25 @@ struct AppStoreTests {
         #expect(store.openSession?.auto == true)
     }
 
+    @Test func worktreelessSessionRunsInRepoRootAndDeletesCleanly() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let id = try await store.createSession(in: project, title: "c", prompt: "", useWorktree: false)
+        store.openSessionID = id
+        await waitFor { store.openSession != nil }
+        // Runs in the main checkout on the chosen branch — no isolated worktree.
+        #expect(store.openSession?.worktreePath == repo.root)
+        #expect(store.openSession?.branch == "main")
+
+        // Nothing to remove ⇒ deletes without surfacing an error.
+        await store.deleteSession(id)
+        #expect(store.lastError == nil)
+        #expect(store.summaries.contains { $0.id == id } == false)
+    }
+
     @Test func summaryIsCachedAndNotRegeneratedOnReopen() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

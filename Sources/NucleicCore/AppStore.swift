@@ -254,18 +254,31 @@ public final class AppStore {
     /// message just opens a fresh idle chat.
     @discardableResult
     public func startChat(
-        in project: Project, message: String, model: String? = nil, effort: String? = nil
+        in project: Project, message: String, model: String? = nil, effort: String? = nil,
+        base: GitRef? = nil, useWorktree: Bool = true
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
-                in: project, title: RandomName.generate(), prompt: text, model: model, effort: effort)
+                in: project, title: RandomName.generate(), prompt: text, base: base,
+                model: model, effort: effort, useWorktree: useWorktree)
             openSessionID = id
             return id
         } catch {
             lastError = "New chat failed: \(error)"
             return nil
         }
+    }
+
+    /// Local branches in a project's repo, for the new-chat base-branch selector.
+    /// Falls back to the project's default branch on any error.
+    public func branches(in project: Project) async -> [String] {
+        let result = try? await GitRunner().run(
+            ["for-each-ref", "--format=%(refname:short)", "refs/heads"], in: project.rootPath)
+        let names = (result?.stdout ?? "")
+            .split(whereSeparator: \.isNewline).map(String.init)
+            .filter { !$0.isEmpty }
+        return names.isEmpty ? [project.defaultBranch.value] : names
     }
 
     /// Return to the home dashboard.
@@ -343,25 +356,33 @@ public final class AppStore {
     @discardableResult
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
-        model: String? = nil, effort: String? = nil
+        model: String? = nil, effort: String? = nil, useWorktree: Bool = true
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let backendID = project.defaultBackend ?? .claudeCode
-        let worktree = try await worktrees.create(
-            for: sessionID, in: project, base: base ?? project.defaultBranch, slug: title)
+        let resolvedBase = base ?? project.defaultBranch
+
+        // With a worktree (the default), the chat runs on its own isolated branch.
+        // Without one, it runs directly in the project's main checkout on the chosen
+        // branch — no isolation, so merges/discards have nothing to remove.
+        let worktree: Worktree? = useWorktree
+            ? try await worktrees.create(for: sessionID, in: project, base: resolvedBase, slug: title)
+            : nil
+        let worktreePath = worktree?.path ?? project.rootPath
 
         let transcriptURL = transcriptsDir
             .appendingPathComponent(sessionID.rawValue)
             .appendingPathComponent("transcript.jsonl")
         let header = SessionHeader(
-            sessionID: sessionID, backend: backendID, worktree: worktree.path, createdAt: now())
+            sessionID: sessionID, backend: backendID, worktree: worktreePath, createdAt: now())
         let writer = try TranscriptWriter(url: transcriptURL, header: header)
 
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
-            worktreePath: worktree.path, branch: worktree.branch, baseSHA: worktree.baseSHA,
+            worktreePath: worktreePath, branch: worktree?.branch ?? resolvedBase.value,
+            baseSHA: worktree?.baseSHA,
             model: model ?? defaultModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: defaultAuto,
             createdAt: now(), updatedAt: now())

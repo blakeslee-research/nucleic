@@ -17,7 +17,7 @@ struct SettingsView: View {
         Form {
             Section("New chat defaults") {
                 Picker("Default model", selection: $defaultModel) {
-                    ForEach(ModelCatalog.models, id: \.self) { Text($0).tag($0) }
+                    ForEach(ModelCatalog.models, id: \.self) { Text(ModelCatalog.displayName($0)).tag($0) }
                 }
                 Picker("Default effort", selection: $defaultEffort) {
                     ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }

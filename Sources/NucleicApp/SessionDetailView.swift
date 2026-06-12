@@ -11,7 +11,6 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
-    @State private var summaryHeight: CGFloat = 0
 
     private var session: Session? { store.openSession }
 
@@ -92,13 +91,13 @@ struct SessionDetailView: View {
 
     /// Menu item: checkmark on the selected value, a "house" on the app default.
     @ViewBuilder
-    private func choiceLabel(_ value: String, selected: String, isDefault: Bool) -> some View {
-        if value == selected {
-            Label(value, systemImage: "checkmark")
+    private func choiceLabel(_ display: String, isSelected: Bool, isDefault: Bool) -> some View {
+        if isSelected {
+            Label(display, systemImage: "checkmark")
         } else if isDefault {
-            Label("\(value)  (default)", systemImage: "house")
+            Label("\(display)  (default)", systemImage: "house")
         } else {
-            Text(value)
+            Text(display)
         }
     }
 
@@ -106,11 +105,12 @@ struct SessionDetailView: View {
         Menu {
             ForEach(ModelCatalog.models, id: \.self) { sku in
                 Button { Task { await store.setOpenSessionModel(sku) } } label: {
-                    choiceLabel(sku, selected: effectiveModel, isDefault: sku == defaultModel)
+                    choiceLabel(ModelCatalog.displayName(sku),
+                                isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
                 }
             }
         } label: {
-            Text("Model: \(effectiveModel)")
+            Text("Model: \(ModelCatalog.displayName(effectiveModel))")
         }
         .menuStyle(.button)
         .fixedSize()
@@ -121,7 +121,7 @@ struct SessionDetailView: View {
         Menu {
             ForEach(ModelCatalog.efforts, id: \.self) { level in
                 Button { Task { await store.setOpenSessionEffort(level) } } label: {
-                    choiceLabel(level, selected: effectiveEffort, isDefault: level == defaultEffort)
+                    choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
         } label: {
@@ -179,41 +179,77 @@ struct SessionDetailView: View {
         .padding(12)
     }
 
+    private func summaryCardView() -> some View {
+        ConversationSummaryCard(
+            text: store.openSummary,
+            summarizing: store.summarizing,
+            isExpanded: $summaryExpanded,
+            onRefresh: { store.regenerateOpenSummary() })
+    }
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
+                    // An invisible twin of the floating summary card: it occupies the
+                    // card's exact height at the top so the first message is pushed
+                    // down below the (pinned, right-aligned) visible card rather than
+                    // being covered by it. Same binding ⇒ identical height.
+                    summaryCardView()
+                        .hidden()
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     ForEach(store.openTranscript, id: \.seq) { event in
                         TranscriptRow(event: event).id(event.seq)
                     }
+                    if isBusy {
+                        WorkingIndicator(text: progressText).id(Self.workingID)
+                    }
                 }
                 .padding(12)
-                // Reserve room so the first message clears the floating summary card
-                // instead of being covered by it.
-                .padding(.top, summaryHeight)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: store.openTranscript.count) { _, _ in
-                if let last = store.openTranscript.last {
-                    withAnimation { proxy.scrollTo(last.seq, anchor: .bottom) }
-                }
+            .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: isBusy) { _, busy in if busy { scrollToEnd(proxy) } }
+        }
+        // The visible summary floats in the top-right corner over the transcript;
+        // the hidden twin above reserves the space it needs.
+        .overlay(alignment: .topTrailing) {
+            summaryCardView()
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+        }
+    }
+
+    private static let workingID = "nucleic.working-indicator"
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        withAnimation {
+            if isBusy {
+                proxy.scrollTo(Self.workingID, anchor: .bottom)
+            } else if let last = store.openTranscript.last {
+                proxy.scrollTo(last.seq, anchor: .bottom)
             }
         }
-        // The summary floats in the top-right corner (no full-width band beside it);
-        // its height feeds back as transcript top padding so nothing overlaps.
-        .overlay(alignment: .topTrailing) {
-            ConversationSummaryCard(
-                text: store.openSummary,
-                summarizing: store.summarizing,
-                isExpanded: $summaryExpanded,
-                onRefresh: { store.regenerateOpenSummary() })
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .background(GeometryReader { geo in
-                    Color.clear.preference(key: SummaryHeightKey.self, value: geo.size.height)
-                })
+    }
+
+    /// A live, human label for what the agent is doing right now, derived from the
+    /// most recent transcript event.
+    private var progressText: String {
+        for event in store.openTranscript.reversed() {
+            switch event.kind {
+            case .toolCallStarted(let call), .toolCallCompleted(let call):
+                return "Running \(call.name)…"
+            case .thinking:
+                return "Thinking…"
+            case .assistantText(let chunk) where chunk.isPartial:
+                return "Writing…"
+            case .userText:
+                return "Working…"
+            default:
+                continue
+            }
         }
-        .onPreferenceChange(SummaryHeightKey.self) { summaryHeight = $0 }
+        return "Working…"
     }
 
     private var isBusy: Bool {
@@ -296,11 +332,19 @@ struct SessionDetailView: View {
     }
 }
 
-/// Reports the floating summary card's height up to the transcript so it can pad
-/// its content down by exactly that much.
-private struct SummaryHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+/// A live "the agent is working" row shown at the foot of the transcript while a
+/// turn is in flight, so a sent message visibly has somewhere to land.
+struct WorkingIndicator: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(text).font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+        .transition(.opacity)
+    }
 }
 
 struct ApprovalBar: View {

@@ -308,10 +308,10 @@ public actor SessionController {
     }
 
     public func discard(force: Bool) async throws {
-        let (manager, worktree) = try gitContext()
-        guard let project else { throw BackendError.unsupported("no project configured") }
         await shutdown()
-        try await manager.discard(worktree, in: project, force: force)
+        // A worktree-less session (ran in the main checkout) has nothing to remove.
+        guard let worktreeManager, let worktree, let project else { return }
+        try await worktreeManager.discard(worktree, in: project, force: force)
     }
 
     private func gitContext() throws -> (any WorktreeManaging, Worktree) {
