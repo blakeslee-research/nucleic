@@ -234,6 +234,24 @@ public final class AppStore {
 
     public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
 
+    /// The project to act on by default: the open chat's project, else the first.
+    public var currentProject: Project? {
+        if let projectID = openSession?.projectID, let project = projectsByID[projectID] {
+            return project
+        }
+        return projects.first
+    }
+
+    /// Cmd-N: start a new chat in the current project.
+    @discardableResult
+    public func newSessionInCurrentProject() async -> SessionID? {
+        guard let project = currentProject else { return nil }
+        return await newSession(in: project)
+    }
+
+    /// Return to the home dashboard.
+    public func goHome() { openSessionID = nil }
+
     // MARK: - Dashboard
 
     /// Aggregate stats + per-day activity for the home dashboard. Reads each
@@ -529,6 +547,7 @@ public final class AppStore {
             guard token == self.summaryToken, sessionID == self.openSessionID else { return }
             self.openSummary = text
             self.summarizing = false
+            self.openSession = await controller.snapshot.session  // reflect the cached summary
         }
     }
 

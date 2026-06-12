@@ -55,7 +55,9 @@ struct RootView: View {
                             Button {
                                 Task { await store.newSession(in: project) }
                             } label: {
-                                Image(systemName: "plus.circle")
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.tint)
                             }
                             .buttonStyle(.plain)
                             .help("New chat in \(project.name)")
@@ -67,6 +69,13 @@ struct RootView: View {
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
             .toolbar {
+                ToolbarItem {
+                    Button { store.goHome() } label: {
+                        Label("Home", systemImage: "house")
+                    }
+                    .help("Back to the dashboard")
+                    .disabled(store.openSessionID == nil)
+                }
                 ToolbarItem {
                     Button { showingAddProject = true } label: {
                         Label("Add Project", systemImage: "folder.badge.plus")
@@ -122,12 +131,14 @@ struct RootView: View {
         }
     }
 
-    /// Window title = current project's name (replaces the app/exe name).
+    /// Window title: the app name on the dashboard, the project name once a chat is
+    /// open within a project.
     private var windowTitle: String {
-        if let projectID = store.openSession?.projectID, let project = store.project(projectID) {
-            return project.name
-        }
-        return store.projects.first?.name ?? "Nucleic"
+        guard let sessionID = store.openSessionID else { return "Nucleic" }
+        let projectID = store.openSession?.projectID
+            ?? store.summaries.first(where: { $0.id == sessionID })?.projectID
+        if let projectID, let project = store.project(projectID) { return project.name }
+        return "Nucleic"
     }
 
     @ViewBuilder

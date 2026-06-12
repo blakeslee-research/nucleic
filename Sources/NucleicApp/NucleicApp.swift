@@ -52,6 +52,15 @@ struct NucleicApp: App {
                 }
         }
         .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Chat") {
+                    Task { await store.newSessionInCurrentProject() }
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(store.currentProject == nil)
+            }
+        }
         Settings {
             SettingsView().environment(store)
         }
