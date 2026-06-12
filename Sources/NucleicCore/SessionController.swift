@@ -108,6 +108,7 @@ public actor SessionController {
             worktree: session.worktreePath ?? worktree?.path ?? "",
             prompt: prompt,
             model: session.model,
+            effort: session.effort,
             approvalPolicy: .interactive)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -162,13 +163,14 @@ public actor SessionController {
             if let backendSessionID = session.backendSessionID {
                 let spec = ResumeSpec(
                     sessionID: session.id, backendSessionID: backendSessionID,
-                    worktree: worktreePath, prompt: input)
+                    worktree: worktreePath, prompt: input,
+                    model: session.model, effort: session.effort)
                 consume(backend.resume(spec), injectingUserText: nil)
             } else {
                 // No turn has run yet → this message starts the session.
                 let run = RunSpec(
                     sessionID: session.id, worktree: worktreePath, prompt: input,
-                    model: session.model, approvalPolicy: .interactive)
+                    model: session.model, effort: session.effort, approvalPolicy: .interactive)
                 consume(backend.start(run), injectingUserText: nil)
             }
             return
@@ -206,6 +208,30 @@ public actor SessionController {
 
     public func interrupt() async {
         await backend.interrupt()
+    }
+
+    // MARK: - Config (applies to subsequent turns)
+
+    public func rename(_ title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        session.title = trimmed
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Set the model (alias or full id; nil = CLI default) for the next turn.
+    public func setModel(_ model: String?) async {
+        session.model = model
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
+    public func setEffort(_ effort: String?) async {
+        session.effort = effort
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
     }
 
     public func shutdown() async {

@@ -80,6 +80,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(sql:
                 "CREATE INDEX idx_approval_pending ON approval(session_id) WHERE resolved_at IS NULL;")
         }
+        migrator.registerMigration("v2-effort") { db in
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN effort TEXT;")
+        }
         return migrator
     }
 
@@ -221,6 +224,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var branch: String?
     var base_sha: String?
     var model: String?
+    var effort: String?
     var last_seq: Int64
     var transcript_path: String
     var native_transcript_path: String?
@@ -243,6 +247,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         branch = s.branch
         base_sha = s.baseSHA
         model = s.model
+        effort = s.effort
         last_seq = Int64(s.lastSeq)
         transcript_path = s.transcriptPath
         native_transcript_path = s.nativeTranscriptPath
@@ -270,6 +275,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             branch: branch,
             baseSHA: base_sha,
             model: model,
+            effort: effort,
             lastSeq: UInt64(max(0, last_seq)),
             transcriptPath: transcript_path,
             nativeTranscriptPath: native_transcript_path,

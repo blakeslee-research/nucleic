@@ -104,7 +104,9 @@ public actor ClaudeCodeBackend: AgentBackend {
         let run = RunSpec(
             sessionID: resume.sessionID,
             worktree: resume.worktree,
-            prompt: resume.prompt ?? AgentInput(parts: []))
+            prompt: resume.prompt ?? AgentInput(parts: []),
+            model: resume.model,
+            effort: resume.effort)
         return makeStream(run: run, resumeArgs: args)
     }
 
@@ -203,6 +205,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 args += ["--allowedTools", configuration.allowedTools.joined(separator: ",")]
             }
             if let model = run.model { args += ["--model", model] }
+            if let effort = run.effort { args += ["--effort", effort] }
             if let appendSystemPrompt = run.appendSystemPrompt {
                 args += ["--append-system-prompt", appendSystemPrompt]
             }

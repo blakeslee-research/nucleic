@@ -19,7 +19,7 @@ struct GRDBMetadataStoreTests {
             id: .generate(), projectID: projectID, backend: .claudeCode,
             backendSessionID: "be-1", title: "fix bug", status: .running,
             worktreePath: "/wt/x", branch: "nucleic/fix-bug", baseSHA: "abc123",
-            model: "claude-opus-4-8", lastSeq: 7, transcriptPath: "/t/x.jsonl",
+            model: "opus", effort: "high", lastSeq: 7, transcriptPath: "/t/x.jsonl",
             diffStat: DiffStat(filesChanged: 2, added: 10, removed: 3), ahead: 1, behind: 0,
             createdAt: now, updatedAt: now)
     }
@@ -39,7 +39,10 @@ struct GRDBMetadataStoreTests {
         var session = makeSession(projectID: project.id)
         try await store.saveSession(session)
 
-        #expect(try await store.loadSession(id: session.id) == session)
+        let loaded = try await store.loadSession(id: session.id)
+        #expect(loaded == session)
+        #expect(loaded?.model == "opus")
+        #expect(loaded?.effort == "high")  // v2 migration column
 
         // Upsert: change status + lastSeq + diffstat.
         session.status = .finished

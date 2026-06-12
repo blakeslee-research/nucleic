@@ -7,10 +7,18 @@ struct SessionDetailView: View {
     @Environment(AppStore.self) private var store
     @State private var integrating = false
     @State private var draft = ""
+    @State private var renaming = false
+    @State private var renameDraft = ""
 
-    private var summary: SessionSummary? {
-        store.summaries.first { $0.id == store.openSessionID }
-    }
+    private static let models: [(label: String, value: String?)] = [
+        ("Default", nil), ("Opus", "opus"), ("Sonnet", "sonnet"), ("Haiku", "haiku"),
+    ]
+    private static let efforts: [(label: String, value: String?)] = [
+        ("Default", nil), ("Low", "low"), ("Medium", "medium"),
+        ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
+    ]
+
+    private var session: Session? { store.openSession }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -26,6 +34,8 @@ struct SessionDetailView: View {
         }
         .toolbar {
             ToolbarItemGroup {
+                modelMenu
+                effortMenu
                 if isBusy {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Label("Stop", systemImage: "stop.circle")
@@ -44,13 +54,63 @@ struct SessionDetailView: View {
                 }
             }
         }
+        .alert("Rename chat", isPresented: $renaming) {
+            TextField("Name", text: $renameDraft)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") { Task { await store.renameOpenSession(to: renameDraft) } }
+        }
+    }
+
+    private var modelMenu: some View {
+        Menu {
+            ForEach(Self.models, id: \.label) { option in
+                Button {
+                    Task { await store.setOpenSessionModel(option.value) }
+                } label: {
+                    if session?.model == option.value {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
+                }
+            }
+        } label: {
+            Label(modelLabel, systemImage: "cpu")
+        }
+        .help("Model for the next turn")
+    }
+
+    private var effortMenu: some View {
+        Menu {
+            ForEach(Self.efforts, id: \.label) { option in
+                Button {
+                    Task { await store.setOpenSessionEffort(option.value) }
+                } label: {
+                    if session?.effort == option.value {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
+                }
+            }
+        } label: {
+            Label(effortLabel, systemImage: "gauge.with.dots.needle.50percent")
+        }
+        .help("Reasoning effort for the next turn")
+    }
+
+    private var modelLabel: String {
+        Self.models.first { $0.value == session?.model }?.label ?? (session?.model ?? "Default")
+    }
+    private var effortLabel: String {
+        Self.efforts.first { $0.value == session?.effort }?.label ?? (session?.effort ?? "Default")
     }
 
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(summary?.title ?? "Session").font(.headline)
-                if let s = summary {
+                Text(session?.title ?? "Session").font(.headline)
+                if let s = session {
                     HStack(spacing: 6) {
                         Circle().fill(s.status.color).frame(width: 7, height: 7)
                         Text(s.status.label).font(.caption).foregroundStyle(.secondary)
@@ -62,6 +122,13 @@ struct SessionDetailView: View {
                 }
             }
             Spacer()
+            Button {
+                renameDraft = session?.title ?? ""
+                renaming = true
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .buttonStyle(.plain).help("Rename chat")
         }
         .padding(12)
     }
@@ -86,7 +153,7 @@ struct SessionDetailView: View {
     }
 
     private var isBusy: Bool {
-        guard let status = summary?.status else { return false }
+        guard let status = session?.status else { return false }
         return status == .running || status == .awaitingApproval || status == .provisioning
     }
 
@@ -98,7 +165,7 @@ struct SessionDetailView: View {
                 .padding(8)
                 .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                 .onSubmit(send)
-                .disabled(summary?.status.isTerminal ?? true)
+                .disabled(session?.status.isTerminal ?? true)
             Button(action: send) {
                 Image(systemName: "arrow.up.circle.fill").font(.title2)
             }

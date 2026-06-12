@@ -43,11 +43,14 @@ public final class AppStore {
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
             openApprovals = []
+            openSession = nil
             Task { await reloadOpen() }
         }
     }
     public private(set) var openTranscript: [AgentEvent] = []
     public private(set) var openApprovals: [ApprovalRequest] = []
+    /// Full state of the open session (title, model, effort, status…) for the detail view.
+    public private(set) var openSession: Session?
     /// Surfaced transient error for the UI; settable so views can post their own.
     public var lastError: String?
 
@@ -85,6 +88,12 @@ public final class AppStore {
 
     @discardableResult
     public func addProject(name: String, rootPath: String, defaultBranch: GitRef) async -> Project? {
+        // Reject a repo that's already registered (same path, symlinks resolved).
+        let canonical = GitWorktreeManager.canonical(rootPath)
+        if let existing = projects.first(where: { GitWorktreeManager.canonical($0.rootPath) == canonical }) {
+            lastError = "“\(existing.name)” already uses that repository."
+            return nil
+        }
         let project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
         do {
             try await database.saveProject(project)
@@ -93,6 +102,18 @@ public final class AppStore {
         } catch {
             lastError = "Add project failed: \(error)"
             return nil
+        }
+    }
+
+    public func renameProject(_ id: ProjectID, to name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
+        project.name = trimmed
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+        } catch {
+            lastError = "Rename failed: \(error)"
         }
     }
 
@@ -186,6 +207,28 @@ public final class AppStore {
         await controller.interrupt()
     }
 
+    public func renameOpenSession(to title: String) async {
+        await mutateOpenSession { await $0.rename(title) }
+    }
+
+    /// Set the model (nil = default) for the open session's next turn.
+    public func setOpenSessionModel(_ model: String?) async {
+        await mutateOpenSession { await $0.setModel(model) }
+    }
+
+    /// Set the reasoning effort (nil = default) for the open session's next turn.
+    public func setOpenSessionEffort(_ effort: String?) async {
+        await mutateOpenSession { await $0.setEffort(effort) }
+    }
+
+    private func mutateOpenSession(_ body: (SessionController) async -> Void) async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        await body(controller)
+        let snapshot = await controller.snapshot
+        openSession = snapshot.session
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+    }
+
     @discardableResult
     public func integrateOpenSession(strategy: IntegrationStrategy) async -> IntegrationResult? {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
@@ -235,6 +278,7 @@ public final class AppStore {
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
         if sessionID == openSessionID {
+            openSession = snapshot.session
             // Pull the full authoritative history rather than appending the single
             // event: combined with the monotonic guard below, this is robust against
             // interleaving with reloadOpen (both only ever grow the list).
@@ -245,10 +289,13 @@ public final class AppStore {
 
     private func reloadOpen() async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
-        let pending = await controller.snapshot.pendingApprovals
         applyOpenTranscript(events, for: sessionID)
-        if sessionID == openSessionID { openApprovals = pending }
+        if sessionID == openSessionID {
+            openSession = snapshot.session
+            openApprovals = snapshot.pendingApprovals
+        }
     }
 
     /// Single guarded writer for `openTranscript`: only applies if it's still the

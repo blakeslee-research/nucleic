@@ -113,6 +113,7 @@ public struct RunSpec: Sendable {
     public let worktree: WorktreePath
     public let prompt: AgentInput
     public let model: String?
+    public let effort: String?
     public let approvalPolicy: ApprovalPolicy
     public let sandbox: SandboxMode?
     public let mcpConfigPath: URL?
@@ -125,6 +126,7 @@ public struct RunSpec: Sendable {
         worktree: WorktreePath,
         prompt: AgentInput,
         model: String? = nil,
+        effort: String? = nil,
         approvalPolicy: ApprovalPolicy = .interactive,
         sandbox: SandboxMode? = nil,
         mcpConfigPath: URL? = nil,
@@ -136,6 +138,7 @@ public struct RunSpec: Sendable {
         self.worktree = worktree
         self.prompt = prompt
         self.model = model
+        self.effort = effort
         self.approvalPolicy = approvalPolicy
         self.sandbox = sandbox
         self.mcpConfigPath = mcpConfigPath
@@ -151,16 +154,20 @@ public struct ResumeSpec: Sendable {
     public let worktree: WorktreePath
     /// The follow-up user message for this resumed turn (nil = re-attach only).
     public let prompt: AgentInput?
+    public let model: String?
+    public let effort: String?
     public let fork: Bool
 
     public init(
         sessionID: SessionID, backendSessionID: String, worktree: WorktreePath,
-        prompt: AgentInput? = nil, fork: Bool = false
+        prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil, fork: Bool = false
     ) {
         self.sessionID = sessionID
         self.backendSessionID = backendSessionID
         self.worktree = worktree
         self.prompt = prompt
+        self.model = model
+        self.effort = effort
         self.fork = fork
     }
 }

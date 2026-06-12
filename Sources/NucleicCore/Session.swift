@@ -78,7 +78,10 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var worktreePath: String?
     public var branch: String?
     public var baseSHA: String?
+    /// Model alias or full id passed via `--model` (nil = CLI default).
     public var model: String?
+    /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
+    public var effort: String?
     public var lastSeq: UInt64
     public var transcriptPath: String
     public var nativeTranscriptPath: String?
@@ -99,6 +102,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         branch: String? = nil,
         baseSHA: String? = nil,
         model: String? = nil,
+        effort: String? = nil,
         lastSeq: UInt64 = 0,
         transcriptPath: String,
         nativeTranscriptPath: String? = nil,
@@ -118,6 +122,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.branch = branch
         self.baseSHA = baseSHA
         self.model = model
+        self.effort = effort
         self.lastSeq = lastSeq
         self.transcriptPath = transcriptPath
         self.nativeTranscriptPath = nativeTranscriptPath

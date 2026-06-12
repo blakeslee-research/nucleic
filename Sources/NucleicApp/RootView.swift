@@ -6,6 +6,8 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
+    @State private var renamingProject: Project?
+    @State private var renameProjectDraft = ""
 
     var body: some View {
         @Bindable var store = store
@@ -26,6 +28,12 @@ struct RootView: View {
                     } header: {
                         HStack {
                             Text(project.name)
+                                .contextMenu {
+                                    Button("Rename…") {
+                                        renameProjectDraft = project.name
+                                        renamingProject = project
+                                    }
+                                }
                             Spacer()
                             Button {
                                 Task { await store.newSession(in: project) }
@@ -57,6 +65,19 @@ struct RootView: View {
             }
         }
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
+        .alert("Rename project", isPresented: .init(
+            get: { renamingProject != nil },
+            set: { if !$0 { renamingProject = nil } })
+        ) {
+            TextField("Name", text: $renameProjectDraft)
+            Button("Cancel", role: .cancel) { renamingProject = nil }
+            Button("Rename") {
+                if let project = renamingProject {
+                    Task { await store.renameProject(project.id, to: renameProjectDraft) }
+                }
+                renamingProject = nil
+            }
+        }
         .overlay(alignment: .bottom) {
             if let error = store.lastError {
                 Text(error)

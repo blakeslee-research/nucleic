@@ -89,6 +89,48 @@ struct AppStoreTests {
         #expect(repo.read("made.txt") == "by agent\n")
     }
 
+    @Test func rejectsDuplicateProject() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let first = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        #expect(first != nil)
+        let dup = await store.addProject(name: "demo-again", rootPath: repo.root, defaultBranch: "main")
+        #expect(dup == nil)
+        #expect(store.projects.count == 1)
+        #expect(store.lastError != nil)
+    }
+
+    @Test func renameSessionAndProject() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let sessionID = try await store.newSession(in: project)!
+        await store.renameOpenSession(to: "my-cool-chat")
+        #expect(store.openSession?.title == "my-cool-chat")
+        #expect(store.summaries.first { $0.id == sessionID }?.title == "my-cool-chat")
+
+        await store.renameProject(project.id, to: "Renamed Project")
+        #expect(store.projects.first?.name == "Renamed Project")
+    }
+
+    @Test func modelAndEffortPersist() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let sessionID = try await store.newSession(in: project)!
+
+        await store.setOpenSessionModel("opus")
+        await store.setOpenSessionEffort("high")
+        #expect(store.openSession?.model == "opus")
+        #expect(store.openSession?.effort == "high")
+        #expect(store.openSession?.id == sessionID)
+    }
+
     @Test func discardRemovesSessionAndWorktree() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
