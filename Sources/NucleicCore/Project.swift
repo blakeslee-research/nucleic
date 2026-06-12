@@ -1,0 +1,113 @@
+import Foundation
+
+// MARK: - Project domain model (RUNTIME §4, PLAN "Core domain model")
+
+public struct ProjectID: Hashable, Sendable, Codable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static func generate() -> ProjectID { ProjectID(rawValue: UUID().uuidString) }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+    public var description: String { rawValue }
+}
+
+/// A git ref: a branch name, tag, or commit-ish. A thin wrapper so call sites read
+/// intentionally (`GitRef("main")`) rather than passing bare strings everywhere.
+public struct GitRef: Hashable, Sendable, Codable, CustomStringConvertible, ExpressibleByStringLiteral {
+    public let value: String
+    public init(_ value: String) { self.value = value }
+    public init(stringLiteral value: String) { self.value = value }
+    public var description: String { value }
+}
+
+/// Setup-script failure policy (WORKTREE_MANAGER §5).
+public enum SetupPolicy: String, Sendable, Codable {
+    /// Session can't start if setup fails (default — don't run agents against a broken env).
+    case block
+    /// Proceed but flag the failure.
+    case warn
+}
+
+/// A registered git repository plus per-project configuration.
+public struct Project: Identifiable, Sendable, Codable, Equatable {
+    public let id: ProjectID
+    public var name: String
+    public var rootPath: String
+    public var defaultBranch: GitRef
+    public var defaultBackend: BackendID?
+    /// Override for where session worktrees are created. `nil` → the default
+    /// sibling dir on the same volume (WORKTREE_MANAGER §2).
+    public var worktreeBase: String?
+    public var setupScript: String?
+    public var setupPolicy: SetupPolicy
+    public var createdAt: Date
+
+    public init(
+        id: ProjectID = .generate(),
+        name: String,
+        rootPath: String,
+        defaultBranch: GitRef,
+        defaultBackend: BackendID? = .claudeCode,
+        worktreeBase: String? = nil,
+        setupScript: String? = nil,
+        setupPolicy: SetupPolicy = .block,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.rootPath = rootPath
+        self.defaultBranch = defaultBranch
+        self.defaultBackend = defaultBackend
+        self.worktreeBase = worktreeBase
+        self.setupScript = setupScript
+        self.setupPolicy = setupPolicy
+        self.createdAt = createdAt
+    }
+
+    /// `<repoSlug>` used in the worktree path and branch derivation.
+    public var repoSlug: String {
+        let last = (rootPath as NSString).lastPathComponent
+        return Slug.sanitize(last, fallback: "repo")
+    }
+
+    /// Resolved base directory for this project's session worktrees:
+    /// `<override>/<repoSlug>` or the default `<repoParent>/.nucleic-worktrees/<repoSlug>`
+    /// — a sibling of the repo on the same volume, outside the primary working tree
+    /// (WORKTREE_MANAGER §2).
+    public var resolvedWorktreeBase: String {
+        if let worktreeBase {
+            return (worktreeBase as NSString).appendingPathComponent(repoSlug)
+        }
+        let parent = (rootPath as NSString).deletingLastPathComponent
+        let nucleicDir = (parent as NSString).appendingPathComponent(".nucleic-worktrees")
+        return (nucleicDir as NSString).appendingPathComponent(repoSlug)
+    }
+}
+
+// MARK: - Slug derivation (WORKTREE_MANAGER §2)
+
+public enum Slug {
+    /// Lowercased, kebab-cased, alphanumerics + dashes only, collapsed and trimmed.
+    public static func sanitize(_ raw: String, fallback: String = "session") -> String {
+        var out = ""
+        var lastWasDash = false
+        for scalar in raw.lowercased().unicodeScalars {
+            if scalar == "-" || scalar == "_" || scalar == " " || scalar == "." || scalar == "/" {
+                if !lastWasDash && !out.isEmpty { out.append("-"); lastWasDash = true }
+            } else if scalar.properties.isAlphabetic || ("0"..."9").contains(scalar) {
+                out.unicodeScalars.append(scalar)
+                lastWasDash = false
+            }
+            // anything else is dropped
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out.isEmpty ? fallback : out
+    }
+}

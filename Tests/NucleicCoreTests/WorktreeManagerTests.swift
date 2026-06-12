@@ -1,0 +1,338 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+@Suite("WorktreeManager — real git on temp repos")
+struct WorktreeManagerTests {
+    let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+
+    func manager() -> GitWorktreeManager {
+        GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+    }
+
+    // MARK: create
+
+    @Test func createMakesWorktreeAndBranchOffBase() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let baseSHA = try await repo.revParse("HEAD")
+
+        let wt = try await manager.create(
+            for: .generate(), in: repo.project(), base: "main", slug: "Add Feature X")
+
+        #expect(wt.branch == "nucleic/add-feature-x")
+        #expect(wt.baseSHA == baseSHA)
+        #expect(FileManager.default.fileExists(atPath: wt.path))
+        // The branch exists and points at base.
+        let branchSHA = try await repo.revParse("refs/heads/nucleic/add-feature-x")
+        #expect(branchSHA == baseSHA)
+        // The user's main checkout is untouched.
+        let mainStatus = try await repo.run(["status", "--porcelain"]).stdout
+        #expect(mainStatus.isEmpty)
+    }
+
+    @Test func createDedupesSlugOnCollision() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+
+        let first = try await manager.create(for: .generate(), in: project, base: "main", slug: "dup")
+        let second = try await manager.create(for: .generate(), in: project, base: "main", slug: "dup")
+
+        #expect(first.branch == "nucleic/dup")
+        #expect(second.branch == "nucleic/dup-2")
+        #expect(first.path != second.path)
+    }
+
+    @Test func createRejectsUnknownBase() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        await #expect(throws: GitError.self) {
+            _ = try await manager().create(
+                for: .generate(), in: repo.project(), base: "no-such-branch", slug: "x")
+        }
+    }
+
+    // MARK: status & diff
+
+    @Test func diffCapturesUncommittedTrackedAndUntracked() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "edits")
+
+        // Modify a tracked file and add an untracked one — NO commit.
+        try repo.write("README.md", "# test repo\nmore\n", in: wt.path)
+        try repo.write("new.txt", "alpha\nbeta\n", in: wt.path)
+
+        let status = try await manager.status(of: wt)
+        #expect(status.isDirty)
+        #expect(status.ahead == 0)  // nothing committed yet
+        #expect(status.diffStat.filesChanged == 2)
+
+        let diff = try await manager.diff(of: wt, DiffOptions())
+        let paths = Set(diff.files.map(\.path))
+        #expect(paths == ["README.md", "new.txt"])
+        let untracked = diff.files.first { $0.path == "new.txt" }
+        #expect(untracked?.status == .untracked)
+        #expect(untracked?.added == 2)
+        #expect(diff.patch.contains("new.txt"))
+        #expect(diff.patch.contains("+more"))
+    }
+
+    @Test func statusReportsAheadAfterCommit() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "commitwork")
+
+        try repo.write("a.txt", "x\n", in: wt.path)
+        try await repo.run(["add", "-A"], in: wt.path)
+        try await repo.run(["commit", "-m", "work"], in: wt.path)
+
+        let status = try await manager.status(of: wt)
+        #expect(status.ahead == 1)
+        #expect(status.behind == 0)
+        #expect(!status.isDirty)
+        #expect(status.conflicts.isEmpty)
+    }
+
+    // MARK: finalize
+
+    @Test func finalizeAutoCommitsDirtyTree() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "fin")
+
+        try repo.write("b.txt", "hi\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "snapshot"))
+
+        let status = try await manager.status(of: wt)
+        #expect(!status.isDirty)
+        #expect(status.ahead == 1)
+    }
+
+    @Test func finalizeManualRejectsDirtyTree() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "man")
+        try repo.write("c.txt", "hi\n", in: wt.path)
+
+        await #expect(throws: GitError.self) {
+            try await manager.finalize(wt, commit: .manual)
+        }
+    }
+
+    // MARK: integrate
+
+    @Test func integrateMergeLandsIntoMain() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "merge-me")
+
+        try repo.write("feature.txt", "shipped\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "add feature"))
+
+        let result = try await manager.integrate(wt, in: project, into: "main", strategy: .merge, message: "land")
+        guard case .clean(let into, let commit) = result else {
+            Issue.record("expected clean merge, got \(result)")
+            return
+        }
+        #expect(into == GitRef("main"))
+        // main now contains the file in its working tree (synced), and HEAD == commit.
+        #expect(try await repo.revParse("HEAD") == commit)
+        #expect(repo.read("feature.txt") == "shipped\n")
+        // --no-ff creates a merge commit (2 parents).
+        let parents = try await repo.git.checked(["rev-list", "--parents", "-n", "1", "HEAD"], in: repo.root)
+        #expect(parents.split(separator: " ").count == 3)
+        let mainStatus = try await repo.run(["status", "--porcelain"]).stdout
+        #expect(mainStatus.isEmpty)
+    }
+
+    @Test func integrateSquashMakesSingleCommit() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "squash-me")
+
+        // Two commits on the branch.
+        try repo.write("s1.txt", "1\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "c1"))
+        try repo.write("s2.txt", "2\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "c2"))
+
+        let before = try await repo.revParse("HEAD")
+        let result = try await manager.integrate(wt, in: project, into: "main", strategy: .squash, message: "squashed")
+        guard case .clean(_, let commit) = result else {
+            Issue.record("expected clean squash, got \(result)")
+            return
+        }
+        // Single new commit on main, fast-forward parent == old main, both files present.
+        #expect(commit != before)
+        let parents = try await repo.git.checked(["rev-list", "--parents", "-n", "1", "HEAD"], in: repo.root)
+        #expect(parents.split(separator: " ").count == 2)  // one parent
+        #expect(repo.read("s1.txt") == "1\n")
+        #expect(repo.read("s2.txt") == "2\n")
+    }
+
+    @Test func integrateRebaseIsLinear() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "rebase-me")
+
+        // Advance main independently so a rebase actually replays.
+        try repo.write("on-main.txt", "m\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "main moves"])
+
+        try repo.write("on-branch.txt", "b\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "branch work"))
+
+        let result = try await manager.integrate(wt, in: project, into: "main", strategy: .rebase)
+        guard case .clean = result else {
+            Issue.record("expected clean rebase, got \(result)")
+            return
+        }
+        // Linear: HEAD has a single parent and both files exist.
+        let parents = try await repo.git.checked(["rev-list", "--parents", "-n", "1", "HEAD"], in: repo.root)
+        #expect(parents.split(separator: " ").count == 2)
+        #expect(repo.read("on-main.txt") == "m\n")
+        #expect(repo.read("on-branch.txt") == "b\n")
+    }
+
+    @Test func integrateReportsConflictAndLeavesMainClean() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "conflict")
+
+        // Both sides edit the same line of README.
+        try repo.write("README.md", "# test repo\nFROM BRANCH\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "branch edit"))
+        try repo.write("README.md", "# test repo\nFROM MAIN\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "main edit"])
+        let mainBefore = try await repo.revParse("HEAD")
+
+        let result = try await manager.integrate(wt, in: project, into: "main", strategy: .merge)
+        guard case .conflicted(let paths) = result else {
+            Issue.record("expected conflict, got \(result)")
+            return
+        }
+        #expect(paths.map(\.path) == ["README.md"])
+        // Merge aborted: main HEAD unmoved and the working tree is clean again.
+        #expect(try await repo.revParse("HEAD") == mainBefore)
+        let mainStatus = try await repo.run(["status", "--porcelain"]).stdout
+        #expect(mainStatus.isEmpty)
+    }
+
+    @Test func integrateRejectsDirtyMain() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "dirtymain")
+        try repo.write("x.txt", "x\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "x"))
+
+        // Dirty the user's main checkout.
+        try repo.write("scratch.txt", "uncommitted\n")
+        await #expect(throws: GitError.self) {
+            _ = try await manager.integrate(wt, in: project, into: "main", strategy: .merge)
+        }
+    }
+
+    // MARK: discard
+
+    @Test func discardRemovesWorktreeAndBranch() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "trash")
+        try repo.write("junk.txt", "junk\n", in: wt.path)
+
+        try await manager.discard(wt, in: project, force: true)
+
+        #expect(!FileManager.default.fileExists(atPath: wt.path))
+        let branch = try await repo.run(["rev-parse", "--verify", "--quiet", "refs/heads/\(wt.branch)"])
+        #expect(!branch.ok)  // branch gone
+    }
+
+    // MARK: reconcile
+
+    @Test func reconcileDetectsOrphansBothWays() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+
+        // A real worktree that the DB doesn't know about (in git, not in DB).
+        let real = try await manager.create(for: .generate(), in: project, base: "main", slug: "real")
+        // A DB record whose worktree never existed (in DB, not in git).
+        let phantom = Worktree(
+            sessionID: .generate(), path: (repo.container as NSString).appendingPathComponent("ghost"),
+            branch: "nucleic/ghost", baseSHA: "deadbeef", createdAt: Date())
+
+        let orphans = try await manager.reconcile(project, expected: [phantom])
+
+        let inGit = orphans.filter { $0.kind == .inGitNotDB }
+        let inDB = orphans.filter { $0.kind == .inDBNotGit }
+        #expect(inGit.contains { GitWorktreeManager.canonical($0.path ?? "") == GitWorktreeManager.canonical(real.path) })
+        #expect(inDB.contains { $0.branch == "nucleic/ghost" })
+    }
+}
+
+@Suite("WorktreeManager — pure parsing & slugs")
+struct WorktreeParsingTests {
+    @Test func parseNumstatHandlesBinaryAndText() {
+        let out = "3\t1\tsrc/a.swift\n-\t-\timg.png\n"
+        let parsed = GitWorktreeManager.parseNumstat(out)
+        #expect(parsed["src/a.swift"]?.added == 3)
+        #expect(parsed["src/a.swift"]?.removed == 1)
+        #expect(parsed["img.png"]?.added == 0)  // binary "-" → 0
+    }
+
+    @Test func parseNameStatusHandlesRenames() {
+        let out = "M\ta.txt\nA\tb.txt\nD\tc.txt\nR096\told.txt\tnew.txt\n"
+        let entries = GitWorktreeManager.parseNameStatus(out)
+        #expect(entries.contains { $0.status == .modified && $0.path == "a.txt" })
+        #expect(entries.contains { $0.status == .added && $0.path == "b.txt" })
+        #expect(entries.contains { $0.status == .deleted && $0.path == "c.txt" })
+        let rename = entries.first { $0.status == .renamed }
+        #expect(rename?.path == "new.txt")
+        #expect(rename?.oldPath == "old.txt")
+    }
+
+    @Test func parseWorktreeListExcludesMain() {
+        let out = """
+            worktree /repo/main
+            HEAD abc
+            branch refs/heads/main
+
+            worktree /repo/.nucleic/wt-a
+            HEAD def
+            branch refs/heads/nucleic/a
+            """
+        let paths = GitWorktreeManager.parseWorktreeList(out, excluding: GitWorktreeManager.canonical("/repo/main"))
+        #expect(paths == [GitWorktreeManager.canonical("/repo/.nucleic/wt-a")])
+    }
+
+    @Test func slugSanitizesAndFallsBack() {
+        #expect(Slug.sanitize("Add Feature X!") == "add-feature-x")
+        #expect(Slug.sanitize("  Fix__the///bug  ") == "fix-the-bug")
+        #expect(Slug.sanitize("résumé café") == "résumé-café")
+        #expect(Slug.sanitize("!!!", fallback: "session") == "session")
+    }
+}

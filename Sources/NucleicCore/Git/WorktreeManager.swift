@@ -1,0 +1,506 @@
+import Foundation
+
+// MARK: - Worktree value types (WORKTREE_MANAGER §7)
+
+public struct Worktree: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    public let path: String
+    public let branch: String
+    /// Diff anchor for the session's lifetime (WORKTREE_MANAGER §4).
+    public let baseSHA: String
+    public let createdAt: Date
+
+    public init(sessionID: SessionID, path: String, branch: String, baseSHA: String, createdAt: Date) {
+        self.sessionID = sessionID
+        self.path = path
+        self.branch = branch
+        self.baseSHA = baseSHA
+        self.createdAt = createdAt
+    }
+}
+
+public struct DiffStat: Sendable, Codable, Equatable {
+    public let filesChanged: Int
+    public let added: Int
+    public let removed: Int
+
+    public init(filesChanged: Int, added: Int, removed: Int) {
+        self.filesChanged = filesChanged
+        self.added = added
+        self.removed = removed
+    }
+
+    public static let empty = DiffStat(filesChanged: 0, added: 0, removed: 0)
+}
+
+public struct WorktreeStatus: Sendable, Codable, Equatable {
+    public let isDirty: Bool
+    public let ahead: Int
+    public let behind: Int
+    public let diffStat: DiffStat
+    /// Non-empty ⇒ the worktree is mid-conflict (state `conflicted`).
+    public let conflicts: [String]
+
+    public init(isDirty: Bool, ahead: Int, behind: Int, diffStat: DiffStat, conflicts: [String]) {
+        self.isDirty = isDirty
+        self.ahead = ahead
+        self.behind = behind
+        self.diffStat = diffStat
+        self.conflicts = conflicts
+    }
+}
+
+public struct DiffOptions: Sendable {
+    public var includeUntracked: Bool
+    public init(includeUntracked: Bool = true) {
+        self.includeUntracked = includeUntracked
+    }
+}
+
+public struct FileDiff: Sendable, Codable, Equatable {
+    public enum Status: String, Sendable, Codable {
+        case added, modified, deleted, renamed, copied, untracked
+    }
+    public let path: String
+    public let oldPath: String?
+    public let status: Status
+    public let added: Int
+    public let removed: Int
+
+    public init(path: String, oldPath: String?, status: Status, added: Int, removed: Int) {
+        self.path = path
+        self.oldPath = oldPath
+        self.status = status
+        self.added = added
+        self.removed = removed
+    }
+}
+
+public struct Diff: Sendable, Equatable {
+    public let stat: DiffStat
+    public let files: [FileDiff]
+    /// Unified patch text (tracked-vs-base plus synthesized adds for untracked files).
+    public let patch: String
+
+    public init(stat: DiffStat, files: [FileDiff], patch: String) {
+        self.stat = stat
+        self.files = files
+        self.patch = patch
+    }
+}
+
+/// How to handle uncommitted work before integrating (WORKTREE_MANAGER §6.1).
+public enum CommitOption: Sendable, Equatable {
+    /// Stage all + commit a snapshot so the branch is clean. Default.
+    case auto(message: String)
+    /// Require a committed tree; refuse to proceed if dirty.
+    case manual
+    /// Leave as-is (only valid for discard).
+    case none
+}
+
+public enum IntegrationStrategy: Sendable, Equatable {
+    case merge
+    case rebase
+    case squash
+}
+
+public struct ConflictedPath: Sendable, Codable, Equatable {
+    public let path: String
+    public init(path: String) { self.path = path }
+}
+
+public enum IntegrationResult: Sendable, Equatable {
+    case clean(mergedInto: GitRef, commit: String)
+    case conflicted([ConflictedPath])
+}
+
+/// A divergence between the DB's expected worktrees and `git worktree list`
+/// (WORKTREE_MANAGER §8).
+public struct Orphan: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        /// Present in git, not tracked by us — offer cleanup.
+        case inGitNotDB
+        /// Tracked by us, gone from git — stale record.
+        case inDBNotGit
+    }
+    public let kind: Kind
+    public let path: String?
+    public let branch: String?
+
+    public init(kind: Kind, path: String?, branch: String?) {
+        self.kind = kind
+        self.path = path
+        self.branch = branch
+    }
+}
+
+// MARK: - Protocol (Swift surface, WORKTREE_MANAGER §7)
+//
+// Deviates from the doc's signature in one way: methods that act on the *repo*
+// rather than the worktree (`integrate`, `discard`, `createPR`, `reconcile`) take
+// the owning `Project` so the manager stays repo-agnostic and never has to guess
+// the main checkout's path. `reconcile` also takes the DB's expected worktrees
+// (the GRDB store is built later in M1).
+
+public protocol WorktreeManaging: Sendable {
+    func create(for session: SessionID, in project: Project, base: GitRef, slug: String) async throws -> Worktree
+    func status(of worktree: Worktree) async throws -> WorktreeStatus
+    func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
+    func finalize(_ worktree: Worktree, commit: CommitOption) async throws
+    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?) async throws -> IntegrationResult
+    func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
+    func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
+    func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
+}
+
+// MARK: - Implementation
+
+/// Owns worktree lifecycle, diffing, and integration over the `git` CLI.
+///
+/// An `actor`, so all of its structural ops are serialized — satisfying
+/// WORKTREE_MANAGER invariant #3 (structural git ops serialized per repo) with a
+/// single global lock for M1's one-repo MVP. (M2 refines this to per-repo locks so
+/// read-only `status`/`diff` across many repos run in parallel.)
+public actor GitWorktreeManager: WorktreeManaging {
+    private let git: GitRunner
+    private let now: @Sendable () -> Date
+
+    public init(git: GitRunner = GitRunner(), now: @escaping @Sendable () -> Date = { Date() }) {
+        self.git = git
+        self.now = now
+    }
+
+    // MARK: create
+
+    public func create(
+        for session: SessionID, in project: Project, base: GitRef, slug rawSlug: String
+    ) async throws -> Worktree {
+        let root = project.rootPath
+        let topLevel = try await git.run(["rev-parse", "--show-toplevel"], in: root)
+        guard topLevel.ok else { throw GitError.notAGitRepo(root) }
+
+        let baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        guard baseResult.ok else {
+            throw GitError.baseResolutionFailed(ref: base.value, stderr: baseResult.stderr)
+        }
+        let baseSHA = baseResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let worktreeBase = project.resolvedWorktreeBase
+        try FileManager.default.createDirectory(atPath: worktreeBase, withIntermediateDirectories: true)
+
+        let (path, branch) = try await allocate(slug: Slug.sanitize(rawSlug), base: worktreeBase, root: root)
+
+        let add = try await git.run(["worktree", "add", path, "-b", branch, baseSHA], in: root)
+        if !add.ok {
+            // Roll back any half-made artifacts so a failed create lands in `failed`
+            // cleanly rather than leaking a worktree/branch (WORKTREE_MANAGER §3).
+            _ = try? await git.run(["worktree", "remove", "--force", path], in: root)
+            _ = try? await git.run(["branch", "-D", branch], in: root)
+            throw GitError.commandFailed(
+                command: "git worktree add \(path)", status: add.status, stderr: add.stderr)
+        }
+        return Worktree(sessionID: session, path: path, branch: branch, baseSHA: baseSHA, createdAt: now())
+    }
+
+    /// Finds a free `(dir, branch)` pair, deduping with a numeric suffix on collision.
+    /// Serialized by the actor, so there's no TOCTOU between the check and `worktree add`.
+    private func allocate(slug desired: String, base: String, root: String) async throws -> (String, String) {
+        var n = 1
+        while n <= 1000 {
+            let candidate = n == 1 ? desired : "\(desired)-\(n)"
+            let branch = "nucleic/\(candidate)"
+            let path = (base as NSString).appendingPathComponent(candidate)
+            let branchExists = try await git.run(
+                ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"], in: root).ok
+            if !branchExists && !FileManager.default.fileExists(atPath: path) {
+                return (path, branch)
+            }
+            n += 1
+        }
+        throw GitError.worktreeExists(path: (base as NSString).appendingPathComponent(desired))
+    }
+
+    // MARK: status & diff
+
+    public func status(of worktree: Worktree) async throws -> WorktreeStatus {
+        let porcelain = try await git.checked(
+            ["status", "--porcelain=v2", "--untracked-files=all"], in: worktree.path)
+        let isDirty = porcelain.split(separator: "\n").contains { line in
+            guard let first = line.first else { return false }
+            return first == "1" || first == "2" || first == "u" || first == "?"
+        }
+        let conflicts = try await conflictedPaths(in: worktree.path)
+        let stat = try await diffStat(of: worktree)
+        let (behind, ahead) = try await aheadBehind(of: worktree)
+        return WorktreeStatus(
+            isDirty: isDirty, ahead: ahead, behind: behind, diffStat: stat, conflicts: conflicts)
+    }
+
+    public func diff(of worktree: Worktree, _ options: DiffOptions = DiffOptions()) async throws -> Diff {
+        var files: [FileDiff] = []
+
+        let numstat = try await git.checked(["diff", "--numstat", worktree.baseSHA, "--"], in: worktree.path)
+        let addRem = Self.parseNumstat(numstat)
+        let nameStatus = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--name-status", "--find-renames", worktree.baseSHA, "--"],
+            in: worktree.path)
+        var patch = try await git.checked(["diff", worktree.baseSHA, "--"], in: worktree.path)
+
+        for entry in Self.parseNameStatus(nameStatus) {
+            let ar = addRem[entry.path] ?? (0, 0)
+            files.append(
+                FileDiff(path: entry.path, oldPath: entry.oldPath, status: entry.status,
+                         added: ar.added, removed: ar.removed))
+        }
+
+        if options.includeUntracked {
+            for path in try await untrackedPaths(in: worktree.path) {
+                let added = try await untrackedAddedLines(path: path, in: worktree.path)
+                let r = try await git.run(["diff", "--no-index", "--", "/dev/null", path], in: worktree.path)
+                patch += r.stdout
+                files.append(FileDiff(path: path, oldPath: nil, status: .untracked, added: added, removed: 0))
+            }
+        }
+
+        let stat = DiffStat(
+            filesChanged: files.count,
+            added: files.reduce(0) { $0 + $1.added },
+            removed: files.reduce(0) { $0 + $1.removed })
+        return Diff(stat: stat, files: files.sorted { $0.path < $1.path }, patch: patch)
+    }
+
+    private func diffStat(of worktree: Worktree) async throws -> DiffStat {
+        var files = Set<String>()
+        var added = 0
+        var removed = 0
+        let numstat = try await git.checked(["diff", "--numstat", worktree.baseSHA, "--"], in: worktree.path)
+        for (path, ar) in Self.parseNumstat(numstat) {
+            files.insert(path)
+            added += ar.added
+            removed += ar.removed
+        }
+        for path in try await untrackedPaths(in: worktree.path) {
+            files.insert(path)
+            added += try await untrackedAddedLines(path: path, in: worktree.path)
+        }
+        return DiffStat(filesChanged: files.count, added: added, removed: removed)
+    }
+
+    private func aheadBehind(of worktree: Worktree) async throws -> (behind: Int, ahead: Int) {
+        let out = try await git.checked(
+            ["rev-list", "--left-right", "--count", "\(worktree.baseSHA)...HEAD"], in: worktree.path)
+        let parts = out.split { $0 == "\t" || $0 == " " }.compactMap { Int($0) }
+        guard parts.count == 2 else { return (0, 0) }
+        return (parts[0], parts[1])
+    }
+
+    // MARK: finalize
+
+    public func finalize(_ worktree: Worktree, commit: CommitOption) async throws {
+        switch commit {
+        case .auto(let message):
+            try await git.checked(["add", "-A"], in: worktree.path)
+            let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
+            if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
+                try await git.checked(["commit", "-m", message], in: worktree.path)
+            }
+        case .manual:
+            let porcelain = try await git.checked(["status", "--porcelain"], in: worktree.path)
+            if !porcelain.isEmpty { throw GitError.dirtyTree(path: worktree.path) }
+        case .none:
+            break
+        }
+    }
+
+    // MARK: integrate
+
+    public func integrate(
+        _ worktree: Worktree, in project: Project, into target: GitRef,
+        strategy: IntegrationStrategy, message: String? = nil
+    ) async throws -> IntegrationResult {
+        let root = project.rootPath
+        let commitMessage = message ?? "Merge \(worktree.branch) into \(target.value)"
+
+        // Integration lands in the *target's checkout context* — the main working
+        // copy (WORKTREE_MANAGER §6.2). Doing it here (rather than via a detached
+        // worktree + ref bump) keeps the main checkout's HEAD, index, and working
+        // tree in sync; a ref bump on a checked-out branch would desync it and make
+        // it look dirty. Precondition: the main tree is clean (don't clobber the
+        // user's work) and on `target` (checkout is safe because the tree is clean).
+        let rootStatus = try await git.checked(["status", "--porcelain"], in: root)
+        guard rootStatus.isEmpty else { throw GitError.dirtyTree(path: root) }
+        let currentBranch = try await git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], in: root)
+        let onTarget = currentBranch.ok
+            && currentBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
+        if !onTarget {
+            try await git.checked(["checkout", target.value], in: root)
+        }
+
+        func conflicted(in cwd: String, abort: [String]) async throws -> IntegrationResult {
+            let conflicts = try await conflictedPaths(in: cwd)
+            _ = try? await git.run(abort, in: cwd)
+            return .conflicted(conflicts.map(ConflictedPath.init))
+        }
+
+        switch strategy {
+        case .merge:
+            let merge = try await git.run(["merge", "--no-ff", "-m", commitMessage, worktree.branch], in: root)
+            if !merge.ok { return try await conflicted(in: root, abort: ["merge", "--abort"]) }
+
+        case .squash:
+            let merge = try await git.run(["merge", "--squash", worktree.branch], in: root)
+            if !merge.ok { return try await conflicted(in: root, abort: ["merge", "--abort"]) }
+            // --squash stages without committing; commit unless the branch was a no-op.
+            let staged = try await git.run(["diff", "--cached", "--quiet"], in: root)
+            if staged.status != 0 {
+                try await git.checked(["commit", "-m", commitMessage], in: root)
+            }
+
+        case .rebase:
+            // Replay the session branch onto target (linear history), then
+            // fast-forward the (clean, checked-out) target to it.
+            let rebase = try await git.run(["rebase", target.value], in: worktree.path)
+            if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
+            let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: root)
+            guard ff.ok else {
+                throw GitError.commandFailed(
+                    command: "git merge --ff-only \(worktree.branch)", status: ff.status, stderr: ff.stderr)
+            }
+        }
+
+        let head = try await git.checked(["rev-parse", "HEAD"], in: root)
+        return .clean(mergedInto: target, commit: head)
+    }
+
+    // MARK: PR
+
+    public func createPR(
+        _ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String
+    ) async throws -> URL {
+        try await git.checked(["push", "-u", "origin", worktree.branch], in: worktree.path)
+        let gh = GitRunner(executable: "gh")
+        let out = try await gh.checked(
+            ["pr", "create", "--base", base.value, "--head", worktree.branch,
+             "--title", title, "--body", body],
+            in: worktree.path)
+        guard let url = out.split(separator: "\n").compactMap({ URL(string: String($0)) }).last else {
+            throw GitError.commandFailed(command: "gh pr create", status: 0, stderr: "no URL in gh output: \(out)")
+        }
+        return url
+    }
+
+    // MARK: discard
+
+    public func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws {
+        let root = project.rootPath
+        var rmArgs = ["worktree", "remove"]
+        if force { rmArgs.append("--force") }
+        rmArgs.append(worktree.path)
+        let rm = try await git.run(rmArgs, in: root)
+        if !rm.ok && force {
+            // The dir may already be gone; prune metadata and continue to branch delete.
+            _ = try? await git.run(["worktree", "prune"], in: root)
+        } else if !rm.ok {
+            throw GitError.commandFailed(command: "git worktree remove", status: rm.status, stderr: rm.stderr)
+        }
+        let del = try await git.run(["branch", force ? "-D" : "-d", worktree.branch], in: root)
+        if !del.ok && !force {
+            throw GitError.commandFailed(
+                command: "git branch -d \(worktree.branch)", status: del.status, stderr: del.stderr)
+        }
+    }
+
+    // MARK: reconcile
+
+    public func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan] {
+        let root = project.rootPath
+        let listing = try await git.checked(["worktree", "list", "--porcelain"], in: root)
+        let actual = Self.parseWorktreeList(listing, excluding: Self.canonical(root))
+        let expectedByPath = Dictionary(
+            expected.map { (Self.canonical($0.path), $0) }, uniquingKeysWith: { a, _ in a })
+
+        var orphans: [Orphan] = []
+        for path in actual where expectedByPath[path] == nil {
+            orphans.append(Orphan(kind: .inGitNotDB, path: path, branch: nil))
+        }
+        for worktree in expected where !actual.contains(Self.canonical(worktree.path)) {
+            orphans.append(Orphan(kind: .inDBNotGit, path: worktree.path, branch: worktree.branch))
+        }
+        _ = try? await git.run(["worktree", "prune"], in: root)
+        return orphans
+    }
+
+    // MARK: - git helpers
+
+    private func conflictedPaths(in cwd: String) async throws -> [String] {
+        let out = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=U"], in: cwd)
+        return out.split(separator: "\n").map(String.init)
+    }
+
+    private func untrackedPaths(in cwd: String) async throws -> [String] {
+        let out = try await git.checked(
+            ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"], in: cwd)
+        return out.split(separator: "\n").map(String.init)
+    }
+
+    private func untrackedAddedLines(path: String, in cwd: String) async throws -> Int {
+        // `git diff --no-index` exits 1 when the files differ — expected for a new file.
+        let r = try await git.run(["diff", "--numstat", "--no-index", "--", "/dev/null", path], in: cwd)
+        var added = 0
+        for line in r.stdout.split(separator: "\n") {
+            let cols = line.split(separator: "\t", maxSplits: 2)
+            if cols.count == 3 { added += Int(cols[0]) ?? 0 }
+        }
+        return added
+    }
+
+    // MARK: - parsing (static, pure — unit-testable)
+
+    static func parseNumstat(_ text: String) -> [String: (added: Int, removed: Int)] {
+        var result: [String: (Int, Int)] = [:]
+        for line in text.split(separator: "\n") {
+            let cols = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard cols.count == 3 else { continue }
+            let added = Int(cols[0]) ?? 0  // "-" (binary) → 0
+            let removed = Int(cols[1]) ?? 0
+            result[String(cols[2])] = (added, removed)
+        }
+        return result
+    }
+
+    struct NameStatusEntry { let status: FileDiff.Status; let path: String; let oldPath: String? }
+
+    static func parseNameStatus(_ text: String) -> [NameStatusEntry] {
+        var entries: [NameStatusEntry] = []
+        for line in text.split(separator: "\n") {
+            let cols = line.split(separator: "\t").map(String.init)
+            guard let code = cols.first?.first else { continue }
+            switch code {
+            case "A": if cols.count >= 2 { entries.append(.init(status: .added, path: cols[1], oldPath: nil)) }
+            case "M": if cols.count >= 2 { entries.append(.init(status: .modified, path: cols[1], oldPath: nil)) }
+            case "D": if cols.count >= 2 { entries.append(.init(status: .deleted, path: cols[1], oldPath: nil)) }
+            case "R": if cols.count >= 3 { entries.append(.init(status: .renamed, path: cols[2], oldPath: cols[1])) }
+            case "C": if cols.count >= 3 { entries.append(.init(status: .copied, path: cols[2], oldPath: cols[1])) }
+            default: break
+            }
+        }
+        return entries
+    }
+
+    /// Paths from `git worktree list --porcelain`, excluding the main checkout.
+    static func parseWorktreeList(_ text: String, excluding mainRoot: String) -> Set<String> {
+        var paths: Set<String> = []
+        for line in text.split(separator: "\n") {
+            guard line.hasPrefix("worktree ") else { continue }
+            let path = canonical(String(line.dropFirst("worktree ".count)))
+            if path != mainRoot { paths.insert(path) }
+        }
+        return paths
+    }
+
+    static func canonical(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    }
+}
