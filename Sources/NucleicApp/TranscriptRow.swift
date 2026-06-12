@@ -20,7 +20,7 @@ struct TranscriptRow: View {
                     .frame(alignment: .trailing)
             }
         case .assistantText(let chunk) where !chunk.isPartial:
-            Text(chunk.text).textSelection(.enabled)
+            MarkdownText(markdown: chunk.text).textSelection(.enabled)
         case .assistantText:
             EmptyView()  // partial deltas: the finalized message renders instead
         case .thinking:

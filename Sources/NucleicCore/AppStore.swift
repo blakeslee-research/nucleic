@@ -342,6 +342,18 @@ public final class AppStore {
         catch { lastError = "Integrate failed: \(error)"; return nil }
     }
 
+    /// Full Markdown export of the open session (metadata, backend/debug fields,
+    /// conversation, and raw event JSONL) plus a suggested filename.
+    public func exportOpenSession() async -> (filename: String, contents: String)? {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar()
+        let project = projectsByID[snapshot.session.projectID]
+        return (
+            ConversationExport.suggestedFileName(for: snapshot.session),
+            ConversationExport.markdown(session: snapshot.session, project: project, events: events))
+    }
+
     public func discardOpenSession() async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         do {

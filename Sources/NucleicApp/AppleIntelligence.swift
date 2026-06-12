@@ -59,12 +59,26 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
 
     func sessionName(fromFirstMessage message: String) async -> String? {
         let instructions = """
-            Generate a short, specific title (3 to 6 words, Title Case) for a coding task \
-            based on the user's request. Output only the title — no quotes and no trailing \
-            punctuation.
+            You generate chat titles. Given a user's request, reply with ONLY a 2–5 word \
+            Title Case label naming the task. No quotes, no punctuation, no explanation, \
+            no sentences. Never answer the request itself.
             """
-        guard let raw = await generate(instructions: instructions, prompt: message) else { return nil }
-        return Self.sanitizeName(raw)
+        // Few-shot the format inline; small on-device models otherwise tend to answer
+        // the request instead of titling it.
+        let prompt = """
+            Request: "Fix the login button not responding"
+            Title: Fix Login Button
+            Request: "what's in this repo"
+            Title: Explore Repository Contents
+            Request: "\(message)"
+            Title:
+            """
+        if let raw = await generate(instructions: instructions, prompt: prompt),
+            let name = Self.sanitizeName(raw), HeuristicTitle.looksLikeTitle(name) {
+            return name
+        }
+        // The model refused or rambled — derive a title from the message instead.
+        return HeuristicTitle.fromMessage(message)
     }
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if

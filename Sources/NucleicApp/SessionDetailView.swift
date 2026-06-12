@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import NucleicCore
 
 /// Transcript + approval bar + integrate/discard controls for the open session
@@ -9,6 +10,7 @@ struct SessionDetailView: View {
     @State private var draft = ""
     @State private var renaming = false
     @State private var renameDraft = ""
+    @State private var summaryExpanded = false
 
     private static let models: [(label: String, value: String?)] = [
         ("Default", nil), ("Opus", "opus"), ("Sonnet", "sonnet"), ("Haiku", "haiku"),
@@ -53,6 +55,10 @@ struct SessionDetailView: View {
                 .labelStyle(.titleAndIcon)
                 .disabled(integrating)
                 .help("Land this chat's changes into \(targetBranch)")
+                Button { Task { await exportSession() } } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+                .help("Export the full chat (with backend/debug info) to a file")
                 Button(role: .destructive) { Task { await store.discardOpenSession() } } label: {
                     Label("Discard", systemImage: "trash")
                 }
@@ -169,9 +175,15 @@ struct SessionDetailView: View {
             ConversationSummaryCard(
                 text: store.openSummary,
                 summarizing: store.summarizing,
+                isExpanded: $summaryExpanded,
                 onRefresh: { store.regenerateOpenSummary() })
                 .padding(12)
         }
+        // Auto-expand the summary once the agent finishes a run; collapse on switch.
+        .onChange(of: session?.status) { _, newStatus in
+            if newStatus == .awaitingInput { withAnimation { summaryExpanded = true } }
+        }
+        .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
     }
 
     private var isBusy: Bool {
@@ -216,6 +228,21 @@ struct SessionDetailView: View {
         integrating = true
         defer { integrating = false }
         _ = await store.integrateOpenSession(strategy: strategy)
+    }
+
+    private func exportSession() async {
+        guard let export = await store.exportOpenSession() else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = export.filename
+        panel.canCreateDirectories = true
+        panel.title = "Export Chat"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try export.contents.write(to: url, atomically: true, encoding: .utf8)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            store.lastError = "Export failed: \(error)"
+        }
     }
 }
 

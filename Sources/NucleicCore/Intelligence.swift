@@ -25,6 +25,40 @@ public struct HeuristicIntelligence: IntelligenceProviding {
     }
 }
 
+/// Derives a readable title from a message without a model — the reliable fallback
+/// when the model is off or returns something that isn't a title.
+public enum HeuristicTitle {
+    public static func fromMessage(_ message: String) -> String {
+        let firstLine = message.split(whereSeparator: \.isNewline).first.map(String.init)
+            ?? message
+        let words = firstLine
+            .split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .map(String.init)
+            .prefix(6)
+        guard !words.isEmpty else { return "New chat" }
+        let cased = words.map { word -> String in
+            word.prefix(1).uppercased() + word.dropFirst()
+        }.joined(separator: " ")
+        let trimmed = cased.trimmingCharacters(in: CharacterSet(charactersIn: " .?!,:;\"'`"))
+        return trimmed.isEmpty ? "New chat" : String(trimmed.prefix(48))
+    }
+
+    /// Whether a model-produced string is plausibly a title (vs. a refusal/answer).
+    public static func looksLikeTitle(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 60 else { return false }
+        if trimmed.contains("\n") { return false }
+        let words = trimmed.split(separator: " ")
+        if words.count > 9 { return false }
+        let lowered = trimmed.lowercased()
+        let badMarkers = [
+            "not applicable", "cannot", "can't", "i'm sorry", "sorry", "as an ai",
+            "i can", "unable", "n/a", "gpt", "language model", "apple",
+        ]
+        return !badMarkers.contains { lowered.contains($0) }
+    }
+}
+
 /// Builds a glanceable summary string from the transcript alone.
 public enum HeuristicSummary {
     public static func text(session: Session, events: [AgentEvent]) -> String {
