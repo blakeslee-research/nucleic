@@ -253,10 +253,13 @@ public final class AppStore {
     /// immediately) and open it. Used by the home dashboard's chat bar. An empty
     /// message just opens a fresh idle chat.
     @discardableResult
-    public func startChat(in project: Project, message: String) async -> SessionID? {
+    public func startChat(
+        in project: Project, message: String, model: String? = nil, effort: String? = nil
+    ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let id = try await createSession(in: project, title: RandomName.generate(), prompt: text)
+            let id = try await createSession(
+                in: project, title: RandomName.generate(), prompt: text, model: model, effort: effort)
             openSessionID = id
             return id
         } catch {
@@ -339,7 +342,8 @@ public final class AppStore {
     /// the session waits for the user's first message (PLAN M1).
     @discardableResult
     public func createSession(
-        in project: Project, title: String, prompt: String = "", base: GitRef? = nil
+        in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
+        model: String? = nil, effort: String? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let backendID = project.defaultBackend ?? .claudeCode
@@ -358,7 +362,7 @@ public final class AppStore {
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
             worktreePath: worktree.path, branch: worktree.branch, baseSHA: worktree.baseSHA,
-            model: defaultModel, effort: defaultEffort,
+            model: model ?? defaultModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: defaultAuto,
             createdAt: now(), updatedAt: now())
 

@@ -9,6 +9,8 @@ struct HomeView: View {
     @State private var draft = ""
     @State private var selectedProjectID: ProjectID?
     @State private var showingAddProject = false
+    @State private var modelOverride: String?
+    @State private var effortOverride: String?
 
     private var firstName: String {
         if let first = NSFullUserName().split(separator: " ").first, !first.isEmpty {
@@ -88,6 +90,8 @@ struct HomeView: View {
                 }
                 .menuStyle(.button)
                 .fixedSize()
+                modelMenu
+                effortMenu
                 Spacer()
             }
             .font(.callout)
@@ -109,11 +113,60 @@ struct HomeView: View {
         .padding(12)
     }
 
+    // Effective concrete values for the chat about to be started: the user's
+    // override, or the app default (never shows "Default").
+    private var effectiveModel: String { modelOverride ?? store.defaultModel ?? ModelCatalog.fallbackModel }
+    private var effectiveEffort: String { effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
+    private var defaultModel: String { store.defaultModel ?? ModelCatalog.fallbackModel }
+    private var defaultEffort: String { store.defaultEffort ?? ModelCatalog.fallbackEffort }
+
+    /// Menu item: checkmark on the selected value, a "house" on the app default.
+    @ViewBuilder
+    private func choiceLabel(_ value: String, selected: String, isDefault: Bool) -> some View {
+        if value == selected {
+            Label(value, systemImage: "checkmark")
+        } else if isDefault {
+            Label("\(value)  (default)", systemImage: "house")
+        } else {
+            Text(value)
+        }
+    }
+
+    private var modelMenu: some View {
+        Menu {
+            ForEach(ModelCatalog.models, id: \.self) { sku in
+                Button { modelOverride = sku } label: {
+                    choiceLabel(sku, selected: effectiveModel, isDefault: sku == defaultModel)
+                }
+            }
+        } label: {
+            Text("Model: \(effectiveModel)")
+        }
+        .menuStyle(.button)
+        .fixedSize()
+        .help("Model for the new chat")
+    }
+
+    private var effortMenu: some View {
+        Menu {
+            ForEach(ModelCatalog.efforts, id: \.self) { level in
+                Button { effortOverride = level } label: {
+                    choiceLabel(level, selected: effectiveEffort, isDefault: level == defaultEffort)
+                }
+            }
+        } label: {
+            Text("Effort: \(effectiveEffort)")
+        }
+        .menuStyle(.button)
+        .fixedSize()
+        .help("Reasoning effort for the new chat")
+    }
+
     private func start() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let project = selectedProject, !text.isEmpty else { return }
         draft = ""
-        Task { await store.startChat(in: project, message: text) }
+        Task { await store.startChat(in: project, message: text, model: effectiveModel, effort: effectiveEffort) }
     }
 
     private var subtitle: String {
