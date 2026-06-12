@@ -100,6 +100,12 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         }
     }
 
+    public func deleteProject(id: ProjectID) async throws {
+        _ = try await writer.write { db in
+            try ProjectRow.deleteOne(db, key: id.rawValue)
+        }
+    }
+
     // MARK: - Sessions
 
     public func saveSession(_ session: Session) async throws {

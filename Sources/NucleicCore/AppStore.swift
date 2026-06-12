@@ -117,6 +117,37 @@ public final class AppStore {
         }
     }
 
+    /// Delete a project and everything under it: stop any live sessions, remove
+    /// their worktrees + branches, and drop the records. The user's actual
+    /// repository is never touched — only the `.nucleic-worktrees` checkouts.
+    public func deleteProject(_ id: ProjectID) async {
+        guard let project = projectsByID[id] else { return }
+        let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        for session in sessions {
+            if let controller = controllers[session.id] {
+                await controller.shutdown()
+                observers[session.id]?.cancel()
+                observers[session.id] = nil
+                controllers[session.id] = nil
+            }
+            if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA {
+                let worktree = Worktree(
+                    sessionID: session.id, path: path, branch: branch,
+                    baseSHA: baseSHA, createdAt: session.createdAt)
+                try? await worktrees.discard(worktree, in: project, force: true)
+            }
+            try? await database.deleteSession(id: session.id)
+            summaries.removeAll { $0.id == session.id }
+            if openSessionID == session.id { openSessionID = nil }
+        }
+        do {
+            try await database.deleteProject(id: id)
+            await loadProjects()
+        } catch {
+            lastError = "Delete project failed: \(error)"
+        }
+    }
+
     public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
 
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {

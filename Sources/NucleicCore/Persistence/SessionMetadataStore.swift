@@ -9,6 +9,7 @@ import Foundation
 public protocol SessionMetadataStore: Sendable {
     func saveProject(_ project: Project) async throws
     func loadProjects() async throws -> [Project]
+    func deleteProject(id: ProjectID) async throws
 
     /// Insert-or-update a session row (the SessionController calls this as metadata
     /// changes — status transitions, lastSeq, diffstat).

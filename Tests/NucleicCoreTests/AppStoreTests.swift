@@ -131,6 +131,29 @@ struct AppStoreTests {
         #expect(store.openSession?.id == sessionID)
     }
 
+    @Test func deleteProjectCascadesSessionsAndWorktrees() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let sessionID = try await store.createSession(in: project, title: "doomed", prompt: "go")
+        store.openSessionID = sessionID
+        await waitFor { store.summaries.first?.status == .awaitingInput }
+        let wtPath = (repo.container as NSString).appendingPathComponent(".nucleic-worktrees/repo/doomed")
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        await store.deleteProject(project.id)
+
+        #expect(store.projects.isEmpty)
+        #expect(store.summaries.isEmpty)
+        #expect(store.openSessionID == nil)
+        #expect(!FileManager.default.fileExists(atPath: wtPath))  // worktree removed
+        // Branch gone too.
+        let branch = try await repo.run(["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/doomed"])
+        #expect(!branch.ok)
+    }
+
     @Test func discardRemovesSessionAndWorktree() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

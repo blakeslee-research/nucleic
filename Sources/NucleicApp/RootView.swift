@@ -8,6 +8,7 @@ struct RootView: View {
     @State private var showingAddProject = false
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
+    @State private var deletingProject: Project?
 
     var body: some View {
         @Bindable var store = store
@@ -32,6 +33,10 @@ struct RootView: View {
                                     Button("Rename…") {
                                         renameProjectDraft = project.name
                                         renamingProject = project
+                                    }
+                                    Divider()
+                                    Button("Delete Project…", role: .destructive) {
+                                        deletingProject = project
                                     }
                                 }
                             Spacer()
@@ -77,6 +82,21 @@ struct RootView: View {
                 }
                 renamingProject = nil
             }
+        }
+        .confirmationDialog(
+            "Delete “\(deletingProject?.name ?? "")”?",
+            isPresented: .init(get: { deletingProject != nil }, set: { if !$0 { deletingProject = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Project", role: .destructive) {
+                if let project = deletingProject {
+                    Task { await store.deleteProject(project.id) }
+                }
+                deletingProject = nil
+            }
+            Button("Cancel", role: .cancel) { deletingProject = nil }
+        } message: {
+            Text("Removes the project and all its chats, worktrees, and branches. Your repository itself is not affected.")
         }
         .overlay(alignment: .bottom) {
             if let error = store.lastError {
