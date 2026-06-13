@@ -195,6 +195,18 @@ struct SessionDetailView: View {
     /// thoughts, tool calls, and assistant text show as they're produced.
     private var displayItems: [TranscriptItem] { TranscriptProjection.items(store.openTranscript) }
 
+    /// True once the agent's first turn has completed. The summary card stays hidden
+    /// until then — before the first response there's nothing to summarize (and the
+    /// summary itself is only generated on turn completion).
+    private var hasResponse: Bool {
+        store.openTranscript.contains { event in
+            switch event.kind {
+            case .turnCompleted, .runFinished: return true
+            default: return false
+            }
+        }
+    }
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -203,9 +215,11 @@ struct SessionDetailView: View {
                     // card's exact height at the top so the first message is pushed
                     // down below the (pinned, right-aligned) visible card rather than
                     // being covered by it. Same binding ⇒ identical height.
-                    summaryCardView()
-                        .hidden()
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    if hasResponse {
+                        summaryCardView()
+                            .hidden()
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
                     ForEach(displayItems) { item in
                         TranscriptRow(item: item).id(item.id)
                     }
@@ -222,9 +236,11 @@ struct SessionDetailView: View {
         // The visible summary floats in the top-right corner over the transcript;
         // the hidden twin above reserves the space it needs.
         .overlay(alignment: .topTrailing) {
-            summaryCardView()
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
+            if hasResponse {
+                summaryCardView()
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+            }
         }
     }
 
@@ -292,7 +308,7 @@ struct SessionDetailView: View {
                     .onSubmit(send)
                     .disabled(session?.status.isTerminal ?? true)
                 Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                    Image(systemName: "paperplane.fill").font(.title2)
                 }
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)

@@ -596,16 +596,22 @@ public final class AppStore {
         }
     }
 
-    /// On a session's first user message, ask the provider for a concise title and
-    /// rename if it returns one. Runs at most once per session.
+    /// On a session's first user message, derive a concise title and rename. Runs at
+    /// most once per session. Uses the intelligence provider when it returns a name,
+    /// else a deterministic heuristic from the message — so a chat always gets named,
+    /// even with Intelligence off or the model unavailable.
     private func maybeNameSession(_ id: SessionID, firstMessage: String) {
         guard !namedSessions.contains(id) else { return }
         namedSessions.insert(id)
         let intelligence = self.intelligence
         Task {
-            guard let name = await intelligence.sessionName(fromFirstMessage: firstMessage),
-                !name.isEmpty, let controller = self.controllers[id]
-            else { return }
+            guard let controller = self.controllers[id] else { return }
+            // Only replace an auto-generated random name; never clobber a title the
+            // caller set explicitly.
+            guard RandomName.isGenerated(await controller.snapshot.session.title) else { return }
+            let generated = await intelligence.sessionName(fromFirstMessage: firstMessage)
+            let name = generated.flatMap { $0.isEmpty ? nil : $0 }
+                ?? HeuristicTitle.fromMessage(firstMessage)
             await controller.rename(name)
             let snapshot = await controller.snapshot
             self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))

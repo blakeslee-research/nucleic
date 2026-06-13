@@ -132,7 +132,7 @@ struct HomeView: View {
                     .onSubmit(start)
                     .disabled(selectedProject == nil)
                 Button(action: start) {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                    Image(systemName: "paperplane.fill").font(.title2)
                 }
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)

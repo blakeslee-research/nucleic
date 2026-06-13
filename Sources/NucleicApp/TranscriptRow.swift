@@ -93,17 +93,113 @@ struct TranscriptRow: View {
         case .assistant(_, let text, _):
             MarkdownText(markdown: text).textSelection(.enabled)
         case .thinking(_, let text, _):
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: "brain").font(.caption).foregroundStyle(.secondary).frame(width: 16)
-                Text(text).font(.callout.italic()).foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
-        case .tool(_, let call, _):
-            let detail = compact(call.input)
-            label("wrench.and.screwdriver", detail.isEmpty ? call.name : "\(call.name) \(detail)", .blue)
+            thinkingRow(text)
+        case .tool(_, let call, let finished):
+            toolRow(call, finished: finished)
         case .event(let event):
             rawEventBody(event)
         }
+    }
+
+    // MARK: - Thinking
+
+    @ViewBuilder
+    private func thinkingRow(_ text: String) -> some View {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Rectangle().fill(.quaternary).frame(width: 2).cornerRadius(1)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "sparkles").font(.caption2).foregroundStyle(.tertiary)
+                    Text(trimmed)
+                        .font(.callout).italic().foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.vertical, 1)
+        }
+    }
+
+    // MARK: - Tool call / result
+
+    private func toolRow(_ call: ToolCall, finished: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: Self.toolIcon(call.name))
+                .font(.caption).foregroundStyle(.blue).frame(width: 15)
+            Text(call.name).font(.callout.weight(.medium))
+            if let detail = toolDetail(call) {
+                Text(detail)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            if !finished {
+                ProgressView().controlSize(.small).scaleEffect(0.7)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.blue.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.blue.opacity(0.14), lineWidth: 1))
+    }
+
+    private func toolResultRow(_ result: ToolResult) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: result.isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
+                .font(.caption2)
+                .foregroundStyle(result.isError ? AnyShapeStyle(.red) : AnyShapeStyle(.tertiary))
+                .frame(width: 15)
+            Text(Self.resultText(result.content))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(result.isError ? .red : .secondary)
+                .lineLimit(4)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 6)
+    }
+
+    static func toolIcon(_ name: String) -> String {
+        switch name {
+        case "Bash": "terminal"
+        case "Read": "doc.text"
+        case "Edit", "MultiEdit", "Write", "NotebookEdit": "pencil"
+        case "Grep", "Glob": "magnifyingglass"
+        case "Task", "Agent": "person.2"
+        case "WebFetch", "WebSearch": "globe"
+        case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
+        default: "wrench.and.screwdriver"
+        }
+    }
+
+    /// The single most informative argument of a tool call, for the compact row.
+    private func toolDetail(_ call: ToolCall) -> String? {
+        func arg(_ key: String) -> String? { call.input[key]?.stringValue }
+        let detail: String? = switch call.name {
+        case "Bash": arg("command")
+        case "Read", "Edit", "MultiEdit", "Write": arg("file_path")
+        case "NotebookEdit": arg("notebook_path")
+        case "Grep", "Glob": arg("pattern")
+        case "WebFetch": arg("url")
+        case "WebSearch": arg("query")
+        case "Task", "Agent": arg("description")
+        default: nil
+        }
+        if let detail { return detail }
+        let compacted = compact(call.input)
+        return compacted.isEmpty ? nil : compacted
+    }
+
+    /// Human-readable tool-result text: a plain string, the joined text of an MCP
+    /// content array, or the canonical JSON as a last resort.
+    static func resultText(_ value: JSONValue) -> String {
+        if let string = value.stringValue { return string }
+        if let array = value.arrayValue {
+            let texts = array.compactMap { $0["text"]?.stringValue }
+            if !texts.isEmpty { return texts.joined(separator: "\n") }
+        }
+        let canonical = value.canonicalString()
+        return canonical == "null" ? "" : canonical
     }
 
     @ViewBuilder
@@ -126,9 +222,7 @@ struct TranscriptRow: View {
         case .assistantText, .thinking, .toolCallStarted, .toolCallInputDelta, .toolCallCompleted:
             EmptyView()  // handled by the projection
         case .toolResult(let result):
-            label(
-                result.isError ? "xmark.octagon" : "checkmark.circle",
-                compact(result.content), result.isError ? .red : .secondary)
+            toolResultRow(result)
         case .fileChange(let change):
             label("doc.badge.gearshape", "\(change.kind.rawValue) \(change.path)", .purple)
         case .approvalRequested(let request):

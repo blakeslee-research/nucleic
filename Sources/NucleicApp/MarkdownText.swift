@@ -14,6 +14,8 @@ struct MarkdownText: View {
                     codeBlock(code)
                 case .text(let text):
                     textBlock(text)
+                case .table(let rows):
+                    tableView(rows)
                 }
             }
         }
@@ -21,7 +23,7 @@ struct MarkdownText: View {
 
     // MARK: - blocks
 
-    private enum Block { case code(String), text(String) }
+    private enum Block { case code(String), text(String), table([[String]]) }
 
     private static func parse(_ markdown: String) -> [Block] {
         var blocks: [Block] = []
@@ -45,6 +47,16 @@ struct MarkdownText: View {
                 }
                 blocks.append(.code(code.joined(separator: "\n")))
                 index += 1  // consume closing fence
+            } else if isTableStart(lines, index) {
+                flush()
+                var rows: [[String]] = [tableCells(lines[index])]
+                index += 2  // header row + the |---|--- separator
+                while index < lines.count, lines[index].contains("|"),
+                    !lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
+                    rows.append(tableCells(lines[index]))
+                    index += 1
+                }
+                blocks.append(.table(rows))
             } else {
                 textBuffer.append(lines[index])
                 index += 1
@@ -52,6 +64,53 @@ struct MarkdownText: View {
         }
         flush()
         return blocks
+    }
+
+    // MARK: - tables
+
+    /// A GitHub-style table: a `|`-bearing header line immediately followed by a
+    /// `|---|:--:|` separator line.
+    private static func isTableStart(_ lines: [String], _ index: Int) -> Bool {
+        guard lines[index].contains("|"), index + 1 < lines.count else { return false }
+        return isSeparatorRow(lines[index + 1])
+    }
+
+    private static func isSeparatorRow(_ line: String) -> Bool {
+        let cells = tableCells(line)
+        guard !cells.isEmpty else { return false }
+        return cells.allSatisfy { cell in
+            !cell.isEmpty && cell.allSatisfy { $0 == "-" || $0 == ":" } && cell.contains("-")
+        }
+    }
+
+    /// Split a table row into trimmed cells, dropping the empties created by the
+    /// leading/trailing pipes.
+    private static func tableCells(_ line: String) -> [String] {
+        var trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") { trimmed.removeLast() }
+        return trimmed.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private func tableView(_ rows: [[String]]) -> some View {
+        let columns = rows.map(\.count).max() ?? 0
+        return Grid(alignment: .topLeading, horizontalSpacing: 14, verticalSpacing: 6) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                GridRow {
+                    ForEach(0..<columns, id: \.self) { col in
+                        inline(col < row.count ? row[col] : "")
+                            .font(rowIndex == 0 ? .callout.weight(.semibold) : .callout)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if rowIndex == 0, columns > 0 {
+                    Divider().gridCellColumns(columns)
+                }
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.25), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary, lineWidth: 1))
     }
 
     private func codeBlock(_ code: String) -> some View {

@@ -29,4 +29,16 @@ public enum RandomName {
         let c = animals.randomElement() ?? "otter"
         return "\(a)-\(b)-\(c)"
     }
+
+    /// Whether a title looks like one this generator produced — three lowercase
+    /// hyphenated words — i.e. an unnamed chat, still eligible to be auto-renamed
+    /// from its first message (an explicit title isn't). Structural rather than exact
+    /// word-list membership so it's robust to the lists evolving.
+    public static func isGenerated(_ title: String) -> Bool {
+        let parts = title.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { ("a"..."z").contains($0) }
+        }
+    }
 }
