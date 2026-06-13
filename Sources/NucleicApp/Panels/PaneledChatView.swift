@@ -15,6 +15,7 @@ import NucleicCore
 struct PaneledChatView: View {
     @Environment(AppStore.self) private var store
     @Environment(PanelLayoutStore.self) private var panels
+    @Environment(FileSelectionStore.self) private var fileSelection
 
     @State private var savingLayout = false
     @State private var layoutNameDraft = ""
@@ -36,6 +37,10 @@ struct PaneledChatView: View {
             }
         }
         .toolbar { ToolbarItem { panelsMenu } }
+        // A file path is worktree-relative to the open chat; clear the shared
+        // selection when the chat changes so the Editor never shows another
+        // worktree's file.
+        .onChange(of: session?.id) { _, _ in fileSelection.clear() }
         .alert("Save Layout", isPresented: $savingLayout) {
             TextField("Layout name", text: $layoutNameDraft)
             Button("Cancel", role: .cancel) {}

@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 /// type is a matter of adding a case here and a branch in `PanelHost`.
 enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case fileExplorer
+    case editor
     case terminal
 
     var id: String { rawValue }
@@ -12,6 +13,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     var title: String {
         switch self {
         case .fileExplorer: "Files"
+        case .editor: "Editor"
         case .terminal: "Terminal"
         }
     }
@@ -19,6 +21,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     var systemImage: String {
         switch self {
         case .fileExplorer: "folder"
+        case .editor: "square.and.pencil"
         case .terminal: "terminal"
         }
     }

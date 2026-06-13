@@ -1,32 +1,24 @@
 import SwiftUI
 import AppKit
 
-/// A lazy file tree of the session's worktree with an inline, read-only preview of
-/// the selected file. Browsing only — opening/editing happens in the terminal panel
-/// or an external editor. Directories load their children on first expand, so even a
-/// large repo is cheap to show.
+/// A lazy file tree of the session's worktree. Clicking a file selects it and opens
+/// it in any Editor panel (via `FileSelectionStore`); the tree itself is browse-only.
+/// Directories load their children on first expand, so even a large repo is cheap to
+/// show.
 struct FileExplorerPanel: View {
     let root: String?
     @State private var selection: FileNode?
 
     var body: some View {
         if let root {
-            VSplitView {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        FileTree(
-                            node: FileNode(url: URL(fileURLWithPath: root), isDirectory: true),
-                            depth: 0, selection: $selection)
-                    }
-                    .padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    FileTree(
+                        node: FileNode(url: URL(fileURLWithPath: root), isDirectory: true),
+                        depth: 0, selection: $selection)
                 }
-                .frame(minHeight: 120)
-
-                if let selection, !selection.isDirectory {
-                    FilePreview(node: selection)
-                        .frame(minHeight: 100)
-                }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
             VStack(spacing: 8) {
@@ -57,6 +49,7 @@ private struct FileTree: View {
     @State private var expanded = false
     @State private var children: [FileNode]?
     @Environment(\.appPalette) private var palette
+    @Environment(FileSelectionStore.self) private var fileStore
 
     private var isSelected: Bool { selection == node }
 
@@ -101,6 +94,8 @@ private struct FileTree: View {
             withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
         } else {
             selection = node
+            // Publish to the shared selection so an Editor panel opens this file too.
+            fileStore.open(node.url)
         }
     }
 
@@ -130,69 +125,5 @@ private struct FileTree: View {
         case "sh", "zsh", "bash": "terminal"
         default: "doc"
         }
-    }
-}
-
-/// Read-only contents of the selected file. Text is shown verbatim in a monospaced,
-/// selectable view; binary or oversized files show a short placeholder instead.
-private struct FilePreview: View {
-    let node: FileNode
-
-    @State private var content: PreviewContent = .loading
-
-    enum PreviewContent: Equatable {
-        case loading
-        case text(String)
-        case binary(String)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "doc.text").font(.caption).foregroundStyle(.secondary)
-                Text(node.name).font(.caption.weight(.medium)).lineLimit(1)
-                Spacer()
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(AppTheme.surface)
-            Divider()
-            Group {
-                switch content {
-                case .loading:
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                case .text(let string):
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(string)
-                            .font(.system(size: 11, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                case .binary(let note):
-                    VStack(spacing: 6) {
-                        Image(systemName: "doc.questionmark").font(.title2).foregroundStyle(.tertiary)
-                        Text(note).font(.caption).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        }
-        .task(id: node.id) { content = Self.load(node.url) }
-    }
-
-    /// Reads up to a cap so previewing a huge file never blocks the UI; rejects data
-    /// that isn't valid UTF-8 as binary.
-    static func load(_ url: URL) -> PreviewContent {
-        let cap = 512 * 1024
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return .binary("Couldn't read this file.")
-        }
-        defer { try? handle.close() }
-        let data = (try? handle.read(upToCount: cap)) ?? Data()
-        guard let string = String(data: data, encoding: .utf8) else {
-            return .binary("Binary file — no preview.")
-        }
-        let truncated = data.count >= cap ? string + "\n\n… (truncated)" : string
-        return .text(truncated)
     }
 }

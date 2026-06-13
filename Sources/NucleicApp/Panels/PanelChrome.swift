@@ -20,6 +20,8 @@ struct PanelHost: View {
         switch instance.kind {
         case .fileExplorer:
             FileExplorerPanel(root: session?.worktreePath)
+        case .editor:
+            EditorPanel()
         case .terminal:
             TerminalPanel(workingDirectory: session?.worktreePath)
         }
