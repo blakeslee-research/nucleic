@@ -9,6 +9,7 @@ import NucleicCore
 struct ProjectView: View {
     let project: Project
     @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
 
     /// Full session records (with cached summary blurbs), most-recent first.
     @State private var sessions: [Session] = []
@@ -79,7 +80,7 @@ struct ProjectView: View {
             ProjectStat(value: active.count, label: "Chats", icon: "bubble.left.and.bubble.right")
             ProjectStat(value: activeCount, label: "Active", icon: "bolt")
             ProjectStat(value: needsAttention.count, label: "Needs you", icon: "hand.raised",
-                        tint: needsAttention.isEmpty ? nil : .orange)
+                        tint: needsAttention.isEmpty ? nil : palette.attention)
             ProjectStat(value: changedFiles, label: "Changed files", icon: "doc.on.doc")
         }
     }
@@ -114,7 +115,7 @@ struct ProjectView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(18)
                     .background(AppTheme.surface, in: .rect(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.orange.opacity(0.4), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(palette.accent.opacity(0.4), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             } else {
@@ -149,7 +150,7 @@ struct ProjectView: View {
                 }
             }
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.orange.opacity(0.28), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.attention.opacity(0.28), lineWidth: 1))
         }
     }
 
@@ -181,7 +182,7 @@ struct ProjectView: View {
     private func sessionRow(_ session: Session) -> some View {
         Button { store.openSessionID = session.id } label: {
             HStack(spacing: 10) {
-                Circle().fill(session.status.color).frame(width: 8, height: 8)
+                Circle().fill(palette.status(session.status)).frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.title).lineLimit(1)
                     metaRow(for: session)
@@ -252,16 +253,18 @@ private struct ProjectStat: View {
 
 /// A pill showing a session's status with its semantic color.
 private struct StatusBadge: View {
+    @Environment(\.appPalette) private var palette
     let status: SessionStatus
 
     var body: some View {
+        let color = palette.status(status)
         HStack(spacing: 4) {
-            Circle().fill(status.color).frame(width: 7, height: 7)
+            Circle().fill(color).frame(width: 7, height: 7)
             Text(status.label).font(.caption.weight(.medium))
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(status.color.opacity(0.15), in: Capsule())
-        .overlay(Capsule().strokeBorder(status.color.opacity(0.3), lineWidth: 1))
+        .background(color.opacity(0.15), in: Capsule())
+        .overlay(Capsule().strokeBorder(color.opacity(0.3), lineWidth: 1))
     }
 }

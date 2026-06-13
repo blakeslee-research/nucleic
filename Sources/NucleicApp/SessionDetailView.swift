@@ -6,6 +6,7 @@ import NucleicCore
 /// (UX_MACOS "Session detail").
 struct SessionDetailView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
     @State private var integrating = false
     @State private var draft = ""
     @State private var renaming = false
@@ -142,7 +143,7 @@ struct SessionDetailView: View {
             Task { await store.setOpenSessionAuto(!on) }
         } label: {
             Label("Auto", systemImage: on ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(on ? Color.orange : Color.secondary)
+                .foregroundStyle(on ? palette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
@@ -162,7 +163,7 @@ struct SessionDetailView: View {
                 Text(session?.title ?? "Session").font(.headline)
                 if let s = session {
                     HStack(spacing: 6) {
-                        Circle().fill(s.status.color).frame(width: 7, height: 7)
+                        Circle().fill(palette.status(s.status)).frame(width: 7, height: 7)
                         Text(s.status.label).font(.caption).foregroundStyle(.secondary)
                         if let diff = s.diffStat, diff.filesChanged > 0 {
                             Text("· \(diff.filesChanged) files +\(diff.added) −\(diff.removed)")
@@ -392,11 +393,12 @@ struct WorkingIndicator: View {
 
 struct ApprovalBar: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "pause.circle.fill").foregroundStyle(.orange).font(.title2)
+            Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title2)
             VStack(alignment: .leading, spacing: 1) {
                 Text(request.title).font(.subheadline).bold()
                 Text("\(request.toolName) · \(request.risk.rawValue)")
@@ -410,7 +412,7 @@ struct ApprovalBar: View {
                 .buttonStyle(.borderedProminent)
         }
         .padding(12)
-        .background(.orange.opacity(0.08))
+        .background(palette.attention.opacity(0.08))
     }
 
     private func respond(_ decision: Decision) {

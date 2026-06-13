@@ -86,6 +86,7 @@ enum TranscriptProjection {
 /// One transcript item rendered. Collapses tool calls/results to a compact line;
 /// assistant text reads as prose; thinking shows muted/italic (UX_MACOS "Session detail").
 struct TranscriptRow: View {
+    @Environment(\.appPalette) private var palette
     let item: TranscriptItem
 
     var body: some View {
@@ -226,7 +227,7 @@ struct TranscriptRow: View {
         case .fileChange(let change):
             label("doc.badge.gearshape", "\(change.kind.rawValue) \(change.path)", .purple)
         case .approvalRequested(let request):
-            label("pause.circle", "Approval requested: \(request.title)", .orange)
+            label("pause.circle", "Approval requested: \(request.title)", palette.attention)
         case .approvalResolved(let resolved):
             label("arrow.right.circle", "Resolved by \(resolved.decidedBy)", .secondary)
         case .usage(let usage):

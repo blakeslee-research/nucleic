@@ -10,8 +10,12 @@ struct RootView: View {
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+    @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
 
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
+    private var palette: AppPalette {
+        AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard)
+    }
 
     var body: some View {
         @Bindable var store = store
@@ -82,7 +86,7 @@ struct RootView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(AppTheme.background)
+            .background(AppTheme.sidebar)
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
             .toolbar {
@@ -115,7 +119,8 @@ struct RootView: View {
         }
         .preferredColorScheme(.dark)
         .dynamicTypeSize(textSize.dynamicTypeSize)
-        .tint(.orange)
+        .tint(palette.accent)
+        .environment(\.appPalette, palette)
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
         .alert("Rename project", isPresented: .init(
             get: { renamingProject != nil },
@@ -215,11 +220,12 @@ struct RootView: View {
 }
 
 struct SessionRow: View {
+    @Environment(\.appPalette) private var palette
     let summary: SessionSummary
 
     var body: some View {
         HStack(spacing: 8) {
-            Circle().fill(summary.status.color).frame(width: 8, height: 8)
+            Circle().fill(palette.status(summary.status)).frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     if summary.favorite {
@@ -230,13 +236,13 @@ struct SessionRow: View {
                 HStack(spacing: 4) {
                     Text(summary.status.label).font(.caption2).foregroundStyle(.secondary)
                     if summary.auto {
-                        Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(.orange)
+                        Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(palette.accent)
                     }
                 }
             }
             Spacer()
             if summary.pendingApprovalCount > 0 {
-                Image(systemName: "pause.circle.fill").foregroundStyle(.orange)
+                Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)
             }
             if let diff = summary.diffStat, diff.filesChanged > 0 {
                 Text("+\(diff.added) −\(diff.removed)")
@@ -249,15 +255,4 @@ struct SessionRow: View {
 
 extension SessionStatus {
     var label: String { displayName }
-
-    var color: Color {
-        switch self {
-        case .idle, .provisioning: .gray
-        case .running: .blue
-        case .awaitingApproval, .awaitingInput: .orange
-        case .finished: .green
-        case .interrupted: .yellow
-        case .error: .red
-        }
-    }
 }

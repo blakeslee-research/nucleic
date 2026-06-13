@@ -6,6 +6,7 @@ import NucleicCore
 /// and a GitHub-style activity grid of usage over the last several weeks.
 struct HomeView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
     @State private var selectedProjectID: ProjectID?
     @State private var showingAddProject = false
     @State private var modelOverride: String?
@@ -52,7 +53,7 @@ struct HomeView: View {
                             Text("Less").font(.caption2).foregroundStyle(.secondary)
                             ForEach(0..<4, id: \.self) { level in
                                 RoundedRectangle(cornerRadius: 2)
-                                    .fill(ActivityGrid.color(level: level))
+                                    .fill(palette.activity(level: level))
                                     .frame(width: 11, height: 11)
                             }
                             Text("More").font(.caption2).foregroundStyle(.secondary)
@@ -210,7 +211,7 @@ struct HomeView: View {
             autoOverride = !effectiveAuto
         } label: {
             Label("Auto", systemImage: effectiveAuto ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(effectiveAuto ? Color.orange : Color.secondary)
+                .foregroundStyle(effectiveAuto ? palette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
@@ -281,6 +282,7 @@ private struct StatCard: View {
 /// Squares for the last `weeks` weeks, columns = weeks (old → new), rows = Sun…Sat,
 /// shaded by that day's message count.
 struct ActivityGrid: View {
+    @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
     private let weeks = 16
     private let cell: CGFloat = 13
@@ -309,7 +311,7 @@ struct ActivityGrid: View {
         let isFuture = date > today
         let count = activityByDay[date] ?? 0
         return RoundedRectangle(cornerRadius: 2)
-            .fill(isFuture ? Color.clear : Self.color(level: Self.level(count)))
+            .fill(isFuture ? Color.clear : palette.activity(level: Self.level(count)))
             .frame(width: cell, height: cell)
             .help(isFuture ? "" : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
     }

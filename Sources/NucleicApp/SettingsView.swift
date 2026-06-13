@@ -11,6 +11,7 @@ struct SettingsView: View {
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+    @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
 
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -21,7 +22,10 @@ struct SettingsView: View {
                 Picker("Text size", selection: $textSizeRaw) {
                     ForEach(AppTextSize.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                Text("Scales text throughout the app. The interface uses a dark theme.")
+                Picker("Color vision", selection: $colorVisionRaw) {
+                    ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable. The interface uses a dark theme.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
