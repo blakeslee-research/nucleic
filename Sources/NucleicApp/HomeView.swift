@@ -298,18 +298,34 @@ struct HomeView: View {
 }
 
 /// A day-streak indicator aligned to the greeting: a flame and the run length.
-/// Dims to secondary when the streak is broken (0 days).
+/// The flame burns hotter — bigger, brighter, redder, with a stronger glow — as
+/// the streak lengthens. Dims to grey when the streak is broken (0 days).
 struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
-    @Environment(\.appPalette) private var palette
     let days: Int
+
+    /// 0 for a one-day streak, ramping to 1 around three weeks — how hot to burn.
+    private var intensity: Double { min(1, Double(max(0, days - 1)) / 20) }
+
+    /// Fire gradient from a red-orange tip down to a hot yellow base. Short streaks
+    /// read as a muted amber ember; long ones as a vivid yellow→red blaze.
+    private var flameGradient: LinearGradient {
+        func lerp(_ lo: Double, _ hi: Double) -> Double { lo + (hi - lo) * intensity }
+        let tip = Color(hue: lerp(0.05, 0.00), saturation: 0.90, brightness: lerp(0.80, 1.0))
+        let mid = Color(hue: lerp(0.07, 0.05), saturation: 0.92, brightness: lerp(0.82, 1.0))
+        let base = Color(hue: lerp(0.10, 0.14), saturation: lerp(0.80, 0.95), brightness: 1.0)
+        return LinearGradient(colors: [tip, mid, base], startPoint: .top, endPoint: .bottom)
+    }
 
     var body: some View {
         let active = days > 0
         return HStack(spacing: 8) {
             Image(systemName: "flame.fill")
-                .font(.title2)
-                .foregroundStyle(active ? palette.accent : Color.secondary)
+                // Grows from ~22pt to ~32pt as the blaze intensifies.
+                .font(.system(size: 22 + 10 * intensity))
+                .foregroundStyle(active ? AnyShapeStyle(flameGradient) : AnyShapeStyle(Color.secondary))
+                .shadow(color: active ? Color(hue: 0.04, saturation: 0.9, brightness: 1.0).opacity(0.25 + 0.45 * intensity) : .clear,
+                        radius: active ? 1 + 7 * intensity : 0)
             VStack(alignment: .leading, spacing: 0) {
                 Text("\(days)")
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
