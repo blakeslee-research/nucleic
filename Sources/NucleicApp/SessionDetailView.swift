@@ -24,6 +24,9 @@ struct SessionDetailView: View {
     /// by the same amount so it lines up with the transcript's trailing edge.
     private let transcriptInset: CGFloat = 28
     private let transcriptFontSize: CGFloat = 15
+    /// Room beneath the last response, before the composer / approval bar. Rendered
+    /// as a trailing spacer (see `transcript`) so it's part of the scrollable content.
+    private let transcriptBottomPadding: CGFloat = 36
 
     /// Caps the transcript to a word-processor-style measure, centered in the
     /// viewport, so prose lines stay a comfortable length on wide windows instead of
@@ -255,18 +258,23 @@ struct SessionDetailView: View {
                     if isBusy {
                         WorkingIndicator(text: progressText).id(Self.workingID)
                     }
+                    // The bottom padding is a real trailing element AND the scroll
+                    // target, so scrolling to the end reveals the full gap above the
+                    // composer — not just the last message's bottom edge (which left
+                    // this padding hidden just below the viewport on open).
+                    Color.clear
+                        .frame(height: transcriptBottomPadding)
+                        .id(Self.bottomAnchorID)
                 }
                 .font(.system(size: transcriptFontSize))
                 .frame(maxWidth: contentMaxWidth, alignment: .leading)
                 .padding(.horizontal, transcriptInset)
                 .padding(.top, 14)
-                // Extra room under the last response so it isn't crowded against
-                // the composer / approval bar below.
-                .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
             }
             .scrollContentBackground(.hidden)
             .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: store.openSessionID) { _, _ in scrollToEnd(proxy) }
             .onChange(of: isBusy) { _, busy in if busy { scrollToEnd(proxy) } }
         }
         // The visible summary floats in the top-right corner over the transcript;
@@ -283,14 +291,13 @@ struct SessionDetailView: View {
     }
 
     private static let workingID = "nucleic.working-indicator"
+    private static let bottomAnchorID = "nucleic.transcript-bottom"
 
     private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        // Always scroll to the trailing spacer, so the resting position shows the
+        // last message with the full bottom padding beneath it.
         withAnimation {
-            if isBusy {
-                proxy.scrollTo(Self.workingID, anchor: .bottom)
-            } else if let last = displayItems.last {
-                proxy.scrollTo(last.id, anchor: .bottom)
-            }
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
     }
 
@@ -361,7 +368,7 @@ struct SessionDetailView: View {
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
         }
-        .padding(.top, 18)
+        .padding(.top, 22)
         .padding(.bottom, 12)
         // Match the transcript's centered column so the input area and its
         // accessories never extend wider than the chat text above them.
