@@ -1,0 +1,109 @@
+import Foundation
+
+/// App-level coordinator for per-session sandbox containers (injected like
+/// `GitWorktreeManager`). Owns the lifecycle the `ContainerRuntime` is too low-level to
+/// track: keeping one long-lived container per session, an idle timer that stops it after
+/// inactivity, teardown on session end, and orphan reconciliation on launch.
+///
+/// Activity is reference-counted: `ensureRunning` (called at the start of every turn)
+/// marks the container busy and disarms the idle timer; `finished` marks the turn done and
+/// re-arms it. The container is only stopped when no turn is in flight, so a single
+/// long-running turn is never killed mid-flight.
+public actor ContainerManager {
+    private let runtime: ContainerRuntime
+
+    /// Live per-container bookkeeping, keyed by container name.
+    private var active: [String: Int] = [:]              // in-flight turn count
+    private var idleTimeouts: [String: TimeInterval] = [:]
+    private var idleTimers: [String: Task<Void, Never>] = [:]
+
+    public init(runtime: ContainerRuntime = ContainerRuntime()) {
+        self.runtime = runtime
+    }
+
+    /// Stable container name for a session. Lowercased because `UUID().uuidString` (hence
+    /// `SessionID.short`) is uppercase, while container names are conventionally lowercase
+    /// and our reconcile parser matches lowercase hex.
+    public nonisolated static func containerName(for session: SessionID) -> String {
+        "nucleic-\(session.short.lowercased())"
+    }
+
+    /// Ensure the session's container is up and return its name plus the host-gateway IP
+    /// (the container's view of the Mac, for routing the approval MCP server). Marks a turn
+    /// as in-flight; pair with `finished(name:)`.
+    public func ensureRunning(_ spec: ContainerSpec) async throws
+        -> (name: String, hostGateway: String)
+    {
+        cancelIdleTimer(spec.name)
+        active[spec.name, default: 0] += 1
+        idleTimeouts[spec.name] = spec.idleTimeout
+        do {
+            try await runtime.ensureRunning(spec)
+            let gateway = try await runtime.hostGateway(name: spec.name)
+            return (spec.name, gateway)
+        } catch {
+            // Roll back the activity bump so a failed start doesn't pin the container busy.
+            finishBookkeeping(spec.name)
+            throw error
+        }
+    }
+
+    /// Build the `ProcessSpec` that runs `argv` inside the named container (forwards to the
+    /// runtime; pure, no lifecycle effect).
+    public nonisolated func execProcessSpec(
+        name: String, workdir: String, env: [String: String], argv: [String]
+    ) -> ProcessSpec {
+        runtime.execProcessSpec(name: name, workdir: workdir, env: env, argv: argv)
+    }
+
+    /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
+    public func finished(name: String) {
+        finishBookkeeping(name)
+    }
+
+    private func finishBookkeeping(_ name: String) {
+        let remaining = max(0, (active[name] ?? 0) - 1)
+        active[name] = remaining
+        if remaining == 0 { armIdleTimer(name) }
+    }
+
+    /// Stop and remove the session's container (on shutdown/discard).
+    public func teardown(_ session: SessionID) async {
+        let name = Self.containerName(for: session)
+        cancelIdleTimer(name)
+        active[name] = nil
+        idleTimeouts[name] = nil
+        await runtime.remove(name: name)
+    }
+
+    /// On app launch, remove `nucleic-*` containers that don't correspond to a live session.
+    public func reconcile(activeSessions: [SessionID]) async {
+        let keep = Set(activeSessions.map { Self.containerName(for: $0) })
+        for name in await runtime.list() where !keep.contains(name) {
+            await runtime.remove(name: name)
+        }
+    }
+
+    // MARK: - Idle timer
+
+    private func armIdleTimer(_ name: String) {
+        cancelIdleTimer(name)
+        let timeout = idleTimeouts[name] ?? TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds)
+        idleTimers[name] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.stopIfIdle(name)
+        }
+    }
+
+    private func cancelIdleTimer(_ name: String) {
+        idleTimers[name]?.cancel()
+        idleTimers[name] = nil
+    }
+
+    private func stopIfIdle(_ name: String) async {
+        idleTimers[name] = nil
+        guard (active[name] ?? 0) == 0 else { return }  // a turn snuck in; leave it running
+        await runtime.stop(name: name)
+    }
+}

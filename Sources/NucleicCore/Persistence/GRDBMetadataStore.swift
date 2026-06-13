@@ -108,6 +108,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         migrator.registerMigration("v6-todo-summary") { db in
             try db.execute(sql: "ALTER TABLE todo ADD COLUMN summary TEXT;")
         }
+        migrator.registerMigration("v7-sandbox") { db in
+            try db.execute(sql: "ALTER TABLE project ADD COLUMN sandbox_config TEXT;")
+        }
         return migrator
     }
 
@@ -235,6 +238,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var worktree_base: String?
     var setup_script: String?
     var setup_policy: String
+    var sandbox_config: String?
     var created_at: Date
 
     init(_ p: Project) {
@@ -246,6 +250,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
         worktree_base = p.worktreeBase
         setup_script = p.setupScript
         setup_policy = p.setupPolicy.rawValue
+        sandbox_config = p.sandbox.flatMap { sandbox in
+            (try? JSONEncoder().encode(sandbox)).map { String(decoding: $0, as: UTF8.self) }
+        }
         created_at = p.createdAt
     }
 
@@ -259,6 +266,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             worktreeBase: worktree_base,
             setupScript: setup_script,
             setupPolicy: SetupPolicy(rawValue: setup_policy) ?? .block,
+            sandbox: sandbox_config.flatMap { json in
+                try? JSONDecoder().decode(ProjectSandbox.self, from: Data(json.utf8))
+            },
             createdAt: created_at)
     }
 }

@@ -35,6 +35,39 @@ public enum SetupPolicy: String, Sendable, Codable {
     case warn
 }
 
+/// Per-project execution-sandbox settings. When enabled, the project's sessions run
+/// `claude` inside an isolated Linux VM via Apple's `container` tool instead of on the
+/// host, with the worktree bind-mounted (CONTAINER_SANDBOX). `nil` on a Project means
+/// "off" — the default, host-spawned behavior.
+public struct ProjectSandbox: Sendable, Codable, Equatable {
+    public var enabled: Bool
+    /// Image reference to run. `nil` → the bundled default image (built on first use).
+    public var image: String?
+    /// Stop the per-session container after this many seconds of inactivity; the next
+    /// turn transparently restarts it.
+    public var idleTimeoutSeconds: Int
+
+    /// The bundled default image tag, used when `image` is nil.
+    public static let defaultImage = "nucleic-sandbox:latest"
+    public static let defaultIdleTimeoutSeconds = 900
+
+    public init(
+        enabled: Bool = false,
+        image: String? = nil,
+        idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds
+    ) {
+        self.enabled = enabled
+        self.image = image
+        self.idleTimeoutSeconds = idleTimeoutSeconds
+    }
+
+    /// The image actually used to run containers (resolved override or bundled default).
+    public var resolvedImage: String {
+        if let image, !image.trimmingCharacters(in: .whitespaces).isEmpty { return image }
+        return ProjectSandbox.defaultImage
+    }
+}
+
 /// A registered git repository plus per-project configuration.
 public struct Project: Identifiable, Sendable, Codable, Equatable {
     public let id: ProjectID
@@ -47,6 +80,8 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     public var worktreeBase: String?
     public var setupScript: String?
     public var setupPolicy: SetupPolicy
+    /// Execution-sandbox settings. `nil` → sessions run on the host (default).
+    public var sandbox: ProjectSandbox?
     public var createdAt: Date
 
     public init(
@@ -58,6 +93,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         worktreeBase: String? = nil,
         setupScript: String? = nil,
         setupPolicy: SetupPolicy = .block,
+        sandbox: ProjectSandbox? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -68,6 +104,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.worktreeBase = worktreeBase
         self.setupScript = setupScript
         self.setupPolicy = setupPolicy
+        self.sandbox = sandbox
         self.createdAt = createdAt
     }
 

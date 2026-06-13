@@ -69,8 +69,13 @@ public actor ClaudeCodeBackend: AgentBackend {
     private let processHost: ProcessHost
     private let approvalServer: MCPApprovalServer
     public let approvals: ApprovalCoordinator
+    /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
+    /// `RunSpec.container` is present and this is set, the run executes inside the container.
+    private let containerManager: ContainerManager?
 
     private var handle: (any ProcessHandle)?
+    /// Name of the container the current run executes in (for the `finished` callback).
+    private var activeContainerName: String?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     private var serverToken: String?
@@ -84,12 +89,14 @@ public actor ClaudeCodeBackend: AgentBackend {
         configuration: Configuration = Configuration(),
         processHost: ProcessHost = ProcessHost(),
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator()
+        approvals: ApprovalCoordinator = ApprovalCoordinator(),
+        containerManager: ContainerManager? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvalServer = approvalServer
         self.approvals = approvals
+        self.containerManager = containerManager
     }
 
     // MARK: - AgentBackend
@@ -107,7 +114,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             prompt: resume.prompt ?? AgentInput(parts: []),
             model: resume.model,
             effort: resume.effort,
-            autoApprove: resume.autoApprove)
+            autoApprove: resume.autoApprove,
+            container: resume.container)
         return makeStream(run: run, resumeArgs: args)
     }
 
@@ -165,15 +173,27 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.interruptRequested = false
 
         do {
-            // 1. Approval bridge: per-session bearer token → handler.
+            // 0. Sandbox: if this run is containerized, bring the per-session container up
+            // first so we know the host-gateway address the child must use to reach us.
+            let sandbox = (run.container != nil) ? containerManager : nil
+            var mcpHost = "127.0.0.1"
+            if let sandbox, let cspec = run.container {
+                let (name, gateway) = try await sandbox.ensureRunning(cspec)
+                activeContainerName = name
+                mcpHost = gateway
+            }
+
+            // 1. Approval bridge: per-session bearer token → handler. For a containerized
+            // child we bind on all interfaces (gated by the bearer token) so it can reach
+            // us over the VM gateway; otherwise loopback as before.
             let token = UUID().uuidString
             serverToken = token
-            let port = try await approvalServer.start()
+            let port = try await approvalServer.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
             await approvalServer.register(token: token) { [weak self] call in
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
-            let mcpConfig = approvalServer.mcpConfigJSON(port: port, token: token)
+            let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
 
             // 2. Spawn.
             var args = [
@@ -214,12 +234,21 @@ public actor ClaudeCodeBackend: AgentBackend {
             args += resumeArgs
             args += run.extraArgs
 
-            let spec = ProcessSpec(
-                executable: configuration.executable,
-                args: args,
-                cwd: run.worktree,
-                env: run.extraEnv,
-                stdinMode: .pipe)
+            // Spawn on the host, or wrap the same `claude` invocation in `container exec`.
+            let spec: ProcessSpec
+            if let sandbox, let cspec = run.container, let name = activeContainerName {
+                let env = cspec.env.merging(run.extraEnv) { _, new in new }
+                spec = sandbox.execProcessSpec(
+                    name: name, workdir: cspec.workdir, env: env,
+                    argv: [configuration.executable] + args)
+            } else {
+                spec = ProcessSpec(
+                    executable: configuration.executable,
+                    args: args,
+                    cwd: run.worktree,
+                    env: run.extraEnv,
+                    stdinMode: .pipe)
+            }
             let handle = try await processHost.launch(spec)
             self.handle = handle
 
@@ -289,6 +318,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         if let serverToken {
             await approvalServer.unregister(token: serverToken)
+        }
+        // Release the sandbox: the turn is done, so the container's idle timer can arm.
+        if let name = activeContainerName {
+            await containerManager?.finished(name: name)
+            activeContainerName = nil
         }
         self.handle = nil
     }

@@ -21,15 +21,22 @@ struct NucleicApp: App {
                 path: support.appendingPathComponent("nucleic.sqlite").path)
             let worktrees = GitWorktreeManager()
             let transcriptsDir = support.appendingPathComponent("sessions", isDirectory: true)
+            // Shared sandbox orchestrator: opt-in per project, dormant unless a session's
+            // project enables it. The same instance is handed to every backend so container
+            // lifecycle (idle stop, teardown, reconcile) stays consistent.
+            let containerManager = ContainerManager()
             let store = AppStore(
-                database: database, worktrees: worktrees, transcriptsDir: transcriptsDir
+                database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                containerManager: containerManager
             ) { _ in
                 // Each chat turn is a single-shot run (stdin closed), with follow-ups
                 // resumed via --resume. This is the only reliable way to use the
                 // approval server: Claude's streaming-input mode hangs alongside
                 // --permission-prompt-tool. Approval server is authoritative
                 // (--permission-mode default); child is hermetic (--strict-mcp-config).
-                ClaudeCodeBackend(configuration: .init(closeStdinAfterPrompt: true))
+                ClaudeCodeBackend(
+                    configuration: .init(closeStdinAfterPrompt: true),
+                    containerManager: containerManager)
             }
             store.intelligence = AppleIntelligenceProvider()
             store.defaultModel = ModelCatalog.storedDefaultModel

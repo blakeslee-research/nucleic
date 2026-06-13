@@ -49,3 +49,81 @@ struct AddProjectSheet: View {
         dismiss()
     }
 }
+
+/// Per-project settings — currently the execution sandbox. When enabled, the project's
+/// sessions run `claude` inside an isolated Apple `container` (a Linux VM) with the
+/// worktree bind-mounted, instead of directly on the host.
+struct ProjectSettingsSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    let project: Project
+
+    @State private var sandboxEnabled: Bool
+    @State private var image: String
+    @State private var idleMinutes: Int
+
+    init(project: Project) {
+        self.project = project
+        let sandbox = project.sandbox ?? ProjectSandbox()
+        _sandboxEnabled = State(initialValue: sandbox.enabled)
+        _image = State(initialValue: sandbox.image ?? "")
+        _idleMinutes = State(initialValue: max(1, sandbox.idleTimeoutSeconds / 60))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("\(project.name) Settings").font(.title2).bold()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(isOn: $sandboxEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Run sessions in a sandbox container")
+                        Text("Executes Claude inside an isolated Linux VM (Apple `container`) "
+                            + "with this repo's worktree mounted. Requires Apple Silicon + the "
+                            + "`container` tool installed.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                if sandboxEnabled {
+                    Divider()
+                    HStack {
+                        Text("Image")
+                        TextField(ProjectSandbox.defaultImage, text: $image)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    Text("Leave blank to use the bundled default image (built on first use).")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Stepper(
+                        "Stop container after \(idleMinutes) min idle",
+                        value: $idleMinutes, in: 1...240)
+                }
+            }
+            .padding(14)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") { Task { await save() } }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+
+    private func save() async {
+        var updated = project
+        let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.sandbox = ProjectSandbox(
+            enabled: sandboxEnabled,
+            image: trimmed.isEmpty ? nil : trimmed,
+            idleTimeoutSeconds: idleMinutes * 60)
+        await store.updateProject(updated)
+        dismiss()
+    }
+}

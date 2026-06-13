@@ -1,0 +1,257 @@
+import Foundation
+
+/// Errors surfaced from the `container` CLI wrapper.
+public enum ContainerError: Error, Sendable, CustomStringConvertible {
+    /// The `container` tool isn't installed / not on PATH.
+    case notInstalled
+    /// A `container` subcommand exited non-zero. Carries the joined stderr tail.
+    case commandFailed(command: String, status: Int32, stderr: String)
+    /// Couldn't determine the host gateway address from inside the container.
+    case gatewayUnavailable
+
+    public var description: String {
+        switch self {
+        case .notInstalled:
+            return "Apple's `container` tool isn't installed or isn't on PATH. "
+                + "Install it from https://github.com/apple/container and run `container system start`."
+        case let .commandFailed(command, status, stderr):
+            return "`container \(command)` failed (status \(status)): \(stderr)"
+        case .gatewayUnavailable:
+            return "Couldn't determine the host gateway address from inside the container."
+        }
+    }
+}
+
+/// Thin async wrapper over Apple's `container` CLI. Stateless except for a cached
+/// gateway-IP lookup per container name. Each method shells out via `ProcessHost`
+/// (so executable resolution and stdio handling match the rest of the app) and
+/// surfaces failures as `ContainerError`. Lifecycle orchestration (idle timers,
+/// per-session bookkeeping) lives one layer up in `ContainerManager`.
+public actor ContainerRuntime {
+    /// The `container` executable name (resolved via PATH) or an absolute path.
+    private let executable: String
+    private let processHost: ProcessHost
+    /// Cached host-gateway IP per running container (the container's view of the Mac).
+    private var gatewayCache: [String: String] = [:]
+
+    public init(executable: String = "container", processHost: ProcessHost = ProcessHost()) {
+        self.executable = executable
+        self.processHost = processHost
+    }
+
+    // MARK: - Preflight
+
+    /// True if the `container` tool can be invoked at all.
+    public func isAvailable() async -> Bool {
+        do {
+            _ = try await run(["--version"])
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Ensure the container subsystem is up. Idempotent; safe to call before every run.
+    public func ensureSystemStarted() async throws {
+        guard await isAvailable() else { throw ContainerError.notInstalled }
+        // `system start` is a no-op if already running; tolerate a non-zero exit so we
+        // don't wedge on "already started" diagnostics from some builds.
+        _ = try? await run(["system", "start"])
+    }
+
+    // MARK: - Images
+
+    /// True if an image with this reference already exists locally.
+    public func imageExists(_ reference: String) async -> Bool {
+        do {
+            _ = try await run(["image", "inspect", reference])
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Build the bundled default sandbox image (`ProjectSandbox.defaultImage`) from an
+    /// embedded Dockerfile. No-op if it already exists.
+    public func ensureDefaultImage() async throws {
+        let reference = ProjectSandbox.defaultImage
+        if await imageExists(reference) { return }
+        let context = try writeDefaultBuildContext()
+        defer { try? FileManager.default.removeItem(at: context) }
+        _ = try await run(["build", "--tag", reference, context.path])
+    }
+
+    /// Default image: a Node base with git + the Claude Code CLI preinstalled.
+    private func writeDefaultBuildContext() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-sandbox-build-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dockerfile = """
+            FROM node:22-bookworm-slim
+            RUN apt-get update \
+                && apt-get install -y --no-install-recommends git ca-certificates iproute2 \
+                && rm -rf /var/lib/apt/lists/*
+            RUN npm install -g @anthropic-ai/claude-code
+            WORKDIR /workspace
+            """
+        try dockerfile.write(
+            to: dir.appendingPathComponent("Dockerfile"), atomically: true, encoding: .utf8)
+        return dir
+    }
+
+    // MARK: - Lifecycle
+
+    /// Ensure the named container is running. Strategy avoids parsing `inspect` output:
+    /// 1. `exec … true` succeeds → already running.
+    /// 2. else `start` succeeds → existed but stopped.
+    /// 3. else `run -d …` to create it fresh, then seed the writable claude-home.
+    public func ensureRunning(_ spec: ContainerSpec) async throws {
+        try await ensureSystemStarted()
+        if spec.image == ProjectSandbox.defaultImage {
+            try await ensureDefaultImage()
+        }
+
+        if (try? await run(["exec", spec.name, "true"])) != nil { return }
+        if (try? await run(["start", spec.name])) != nil { return }
+
+        var args = ["run", "--detach", "--name", spec.name]
+        for mount in spec.mounts { args += mountArgs(mount) }
+        args += [spec.image, "sleep", "infinity"]
+        _ = try await run(args)
+        try await seedClaudeHome(spec)
+    }
+
+    /// Copy the read-only host `~/.claude` (mounted at the staging path) into the writable
+    /// claude-home so `claude` can persist native session/transcript files without ever
+    /// mutating the user's real credentials. Best-effort; missing source is tolerated.
+    private func seedClaudeHome(_ spec: ContainerSpec) async throws {
+        let script = "mkdir -p \(shellQuote(spec.claudeHomeWritable)); "
+            + "cp -a \(shellQuote(spec.claudeHomeStaging))/. \(shellQuote(spec.claudeHomeWritable))/ "
+            + "2>/dev/null || true"
+        _ = try? await run(["exec", spec.name, "sh", "-c", script])
+    }
+
+    /// Build the `ProcessSpec` that runs `argv` inside the container via `container exec`.
+    /// The caller launches it through its own `ProcessHost` so stdin/stdout streaming
+    /// (NDJSON) behaves exactly as a host spawn.
+    public nonisolated func execProcessSpec(
+        name: String, workdir: String, env: [String: String], argv: [String]
+    ) -> ProcessSpec {
+        var args = ["exec", "--interactive", "--workdir", workdir]
+        for key in env.keys.sorted() {
+            args += ["--env", "\(key)=\(env[key]!)"]
+        }
+        args.append(name)
+        args += argv
+        // cwd here is the *host* working dir for the `container` client itself; the
+        // container's cwd is controlled by --workdir. Use the host's temp dir, always valid.
+        return ProcessSpec(
+            executable: executable,
+            args: args,
+            cwd: NSTemporaryDirectory(),
+            env: [:],
+            stdinMode: .pipe)
+    }
+
+    /// The container's view of the host (the default-route gateway, e.g. 192.168.64.1),
+    /// discovered by reading the routing table inside the container. Cached per name.
+    public func hostGateway(name: String) async throws -> String {
+        if let cached = gatewayCache[name] { return cached }
+        let out = try await run(
+            ["exec", name, "sh", "-c", "ip route | awk '/default/ {print $3; exit}'"])
+        let ip = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { throw ContainerError.gatewayUnavailable }
+        gatewayCache[name] = ip
+        return ip
+    }
+
+    public func stop(name: String) async {
+        gatewayCache[name] = nil
+        _ = try? await run(["stop", name])
+    }
+
+    public func remove(name: String) async {
+        gatewayCache[name] = nil
+        _ = try? await run(["stop", name])
+        _ = try? await run(["delete", name])
+    }
+
+    /// All container names known to the runtime (running or stopped). Best-effort; an
+    /// empty list on error so reconcile never throws.
+    public func list() async -> [String] {
+        guard let out = try? await run(["list", "--all"]) else { return [] }
+        return parseContainerNames(out.stdout)
+    }
+
+    // MARK: - Helpers
+
+    /// `--volume host:container[:ro]`. Centralized so the exact mount syntax is one edit
+    /// away and unit-testable.
+    nonisolated func mountArgs(_ mount: ContainerSpec.Mount) -> [String] {
+        let suffix = mount.readOnly ? ":ro" : ""
+        return ["--volume", "\(mount.host):\(mount.container)\(suffix)"]
+    }
+
+    /// Pull our container names out of `container list --all` tabular output. Defensive
+    /// against column ordering (scans every token) but strict about shape — only
+    /// `nucleic-<8 hex>` (the session-short naming) so the `nucleic-sandbox` *image* tag in
+    /// the IMAGE column is never mistaken for a container.
+    nonisolated func parseContainerNames(_ output: String) -> [String] {
+        var names: Set<String> = []
+        for line in output.split(separator: "\n") {
+            for token in line.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
+                if Self.isContainerName(String(token)) { names.insert(String(token)) }
+            }
+        }
+        return Array(names)
+    }
+
+    /// True for a `nucleic-<8 lowercase-hex>` container name.
+    nonisolated static func isContainerName(_ token: String) -> Bool {
+        let prefix = "nucleic-"
+        guard token.hasPrefix(prefix) else { return false }
+        let suffix = token.dropFirst(prefix.count)
+        return suffix.count == 8 && suffix.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+    }
+
+    private func shellQuote(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private struct CommandResult { let status: Int32; let stdout: String; let stderr: String }
+
+    /// Run a `container` subcommand to completion, capturing stdout/stderr. Throws
+    /// `ContainerError` on spawn failure or non-zero exit.
+    @discardableResult
+    private func run(_ args: [String]) async throws -> CommandResult {
+        let spec = ProcessSpec(
+            executable: executable, args: args, cwd: NSTemporaryDirectory(),
+            env: [:], stdinMode: .closed)
+        let handle: any ProcessHandle
+        do {
+            handle = try await processHost.launch(spec)
+        } catch {
+            throw ContainerError.notInstalled
+        }
+        async let outData = collect(handle.stdoutLines)
+        async let errData = collect(handle.stderrLines)
+        let status = await handle.wait()
+        let stdout = await outData
+        let stderr = await errData
+        guard status == 0 else {
+            throw ContainerError.commandFailed(
+                command: args.joined(separator: " "), status: status, stderr: stderr)
+        }
+        return CommandResult(status: status, stdout: stdout, stderr: stderr)
+    }
+
+    private func collect(_ stream: AsyncThrowingStream<Data, Error>) async -> String {
+        var lines: [String] = []
+        do {
+            for try await line in stream { lines.append(String(decoding: line, as: UTF8.self)) }
+        } catch {
+            // Partial output is fine for our diagnostics.
+        }
+        return lines.joined(separator: "\n")
+    }
+}

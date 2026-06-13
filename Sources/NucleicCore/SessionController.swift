@@ -100,6 +100,51 @@ public actor SessionController {
 
     // MARK: - Lifecycle intents
 
+    /// The session's worktree path (live worktree, else the persisted path).
+    private var worktreePath: String { session.worktreePath ?? worktree?.path ?? "" }
+
+    /// Build the sandbox `ContainerSpec` for this session when its project opts in;
+    /// `nil` → run `claude` on the host (default). Mounts the repo root and the worktree
+    /// base at identical paths (so git-worktree links + the cwd-hash resolve), the host
+    /// `~/.claude` read-only into a staging path, and a per-session writable claude-home.
+    private func containerSpec() -> ContainerSpec? {
+        guard let project, let sandbox = project.sandbox, sandbox.enabled else { return nil }
+
+        let stagingPath = "/nucleic/host-claude"
+        let writablePath = "/root/.claude"
+        let writableHost = ((session.transcriptPath as NSString).deletingLastPathComponent
+            as NSString).appendingPathComponent("claude-home")
+        try? FileManager.default.createDirectory(
+            atPath: writableHost, withIntermediateDirectories: true)
+
+        var mounts: [ContainerSpec.Mount] = [
+            .init(host: project.rootPath, container: project.rootPath, readOnly: false),
+            .init(
+                host: project.resolvedWorktreeBase, container: project.resolvedWorktreeBase,
+                readOnly: false),
+            .init(host: writableHost, container: writablePath, readOnly: false),
+        ]
+        let hostClaude = (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
+        if FileManager.default.fileExists(atPath: hostClaude) {
+            mounts.append(.init(host: hostClaude, container: stagingPath, readOnly: true))
+        }
+
+        var env: [String: String] = ["HOME": "/root"]
+        if let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] {
+            env["ANTHROPIC_API_KEY"] = key
+        }
+
+        return ContainerSpec(
+            name: ContainerManager.containerName(for: session.id),
+            image: sandbox.resolvedImage,
+            mounts: mounts,
+            workdir: worktreePath,
+            env: env,
+            idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
+            claudeHomeStaging: stagingPath,
+            claudeHomeWritable: writablePath)
+    }
+
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
     public func start(prompt: AgentInput) {
         guard runTask == nil else { return }
@@ -107,12 +152,13 @@ public actor SessionController {
         session.updatedAt = now()
         let run = RunSpec(
             sessionID: session.id,
-            worktree: session.worktreePath ?? worktree?.path ?? "",
+            worktree: worktreePath,
             prompt: prompt,
             model: session.model,
             effort: session.effort,
             autoApprove: session.auto,
-            approvalPolicy: .interactive)
+            approvalPolicy: .interactive,
+            container: containerSpec())
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
 
@@ -124,7 +170,8 @@ public actor SessionController {
         let spec = ResumeSpec(
             sessionID: session.id,
             backendSessionID: backendSessionID,
-            worktree: session.worktreePath ?? worktree?.path ?? "")
+            worktree: worktreePath,
+            container: containerSpec())
         consume(backend.resume(spec), injectingUserText: nil)
     }
 
@@ -162,19 +209,21 @@ public actor SessionController {
             guard runTask == nil else { return }  // a turn is already running
             session.status = .running
             session.updatedAt = now()
-            let worktreePath = session.worktreePath ?? worktree?.path ?? ""
+            let container = containerSpec()
             if let backendSessionID = session.backendSessionID {
                 let spec = ResumeSpec(
                     sessionID: session.id, backendSessionID: backendSessionID,
                     worktree: worktreePath, prompt: input,
-                    model: session.model, effort: session.effort, autoApprove: session.auto)
+                    model: session.model, effort: session.effort, autoApprove: session.auto,
+                    container: container)
                 consume(backend.resume(spec), injectingUserText: nil)
             } else {
                 // No turn has run yet → this message starts the session.
                 let run = RunSpec(
                     sessionID: session.id, worktree: worktreePath, prompt: input,
                     model: session.model, effort: session.effort,
-                    autoApprove: session.auto, approvalPolicy: .interactive)
+                    autoApprove: session.auto, approvalPolicy: .interactive,
+                    container: container)
                 consume(backend.start(run), injectingUserText: nil)
             }
             return

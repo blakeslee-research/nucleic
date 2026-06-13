@@ -144,6 +144,9 @@ public final class AppStore {
     private let backendFactory: BackendFactory
     private let transcriptsDir: URL
     private let now: @Sendable () -> Date
+    /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
+    /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
+    private let containerManager: ContainerManager?
 
     private var controllers: [SessionID: SessionController] = [:]
     private var projectsByID: [ProjectID: Project] = [:]
@@ -153,12 +156,14 @@ public final class AppStore {
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
+        containerManager: ContainerManager? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
         self.database = database
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
+        self.containerManager = containerManager
         self.now = now
         self.backendFactory = backendFactory
     }
@@ -189,6 +194,8 @@ public final class AppStore {
                 upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
             }
         }
+        // Clean up any sandbox containers orphaned by a previous run/crash.
+        await containerManager?.reconcile(activeSessions: Array(controllers.keys))
     }
 
     private func reconstructController(for session: Session, in project: Project) -> SessionController? {
@@ -229,6 +236,17 @@ public final class AppStore {
         }
     }
 
+    /// Persist edits to a project's configuration (e.g. sandbox settings) and refresh the
+    /// in-memory list. Sandbox changes take effect on the next turn started in the project.
+    public func updateProject(_ project: Project) async {
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+        } catch {
+            lastError = "Update project failed: \(error)"
+        }
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
@@ -254,6 +272,7 @@ public final class AppStore {
                 observers[session.id] = nil
                 controllers[session.id] = nil
             }
+            await containerManager?.teardown(session.id)
             if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA {
                 let worktree = Worktree(
                     sessionID: session.id, path: path, branch: branch,
@@ -725,6 +744,7 @@ public final class AppStore {
             do { try await controller.discard(force: true) }
             catch { lastError = "Delete failed: \(error)" }
         }
+        await containerManager?.teardown(id)
         observers[id]?.cancel()
         observers[id] = nil
         controllers[id] = nil

@@ -13,6 +13,7 @@ struct ProjectView: View {
 
     /// Full session records (with cached summary blurbs), most-recent first.
     @State private var sessions: [Session] = []
+    @State private var showingSettings = false
 
     private var active: [Session] { sessions.filter { !$0.archived } }
     /// Chats blocked on the user — what to deal with first.
@@ -42,9 +43,12 @@ struct ProjectView: View {
         .scrollContentBackground(.hidden)
         .task(id: project.id) { sessions = await store.sessions(for: project.id) }
         .task { await store.loadTodos() }
+        .sheet(isPresented: $showingSettings) { ProjectSettingsSheet(project: project) }
     }
 
     // MARK: - Header
+
+    private var sandboxEnabled: Bool { project.sandbox?.enabled == true }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -52,6 +56,12 @@ struct ProjectView: View {
                 Text(project.name)
                     .font(.system(size: 34, weight: .bold))
                 Spacer()
+                Button {
+                    showingSettings = true
+                } label: {
+                    Label("Settings", systemImage: "gearshape")
+                }
+                .buttonStyle(.bordered)
                 Button {
                     Task { await store.newSession(in: project) }
                 } label: {
@@ -67,6 +77,11 @@ struct ProjectView: View {
                 Text("·")
                 Image(systemName: "arrow.triangle.branch")
                 Text(project.defaultBranch.value)
+                if sandboxEnabled {
+                    Text("·")
+                    Label("Sandboxed", systemImage: "shield.lefthalf.filled")
+                        .foregroundStyle(.tint)
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)

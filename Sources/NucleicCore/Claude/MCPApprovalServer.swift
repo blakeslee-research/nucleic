@@ -49,12 +49,15 @@ public actor MCPApprovalServer {
 
     public init() {}
 
-    /// Returns the bound ephemeral port.
+    /// Returns the bound ephemeral port. `host` is the local interface to bind to;
+    /// default loopback for host runs, `0.0.0.0` for sandbox runs so the containerized
+    /// `claude` can reach the approval server over the VM gateway (bearer-token gated).
     @discardableResult
-    public func start() async throws -> UInt16 {
+    public func start(host: String = "127.0.0.1") async throws -> UInt16 {
         if let _ = listener { return port }
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host(host), port: .any)
         let listener = try NWListener(using: parameters)
         self.listener = listener
 
@@ -100,13 +103,17 @@ public actor MCPApprovalServer {
         handlers.removeValue(forKey: token)
     }
 
-    /// The MCP server entry for `--mcp-config` (inline JSON).
-    public nonisolated func mcpConfigJSON(port: UInt16, token: String) -> String {
+    /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
+    /// child reaches the server at — loopback for host runs, the VM gateway IP for a
+    /// containerized child (which can't see the host's `127.0.0.1`).
+    public nonisolated func mcpConfigJSON(
+        host: String = "127.0.0.1", port: UInt16, token: String
+    ) -> String {
         JSONValue.object([
             "mcpServers": .object([
                 "nucleic": .object([
                     "type": .string("http"),
-                    "url": .string("http://127.0.0.1:\(port)/mcp"),
+                    "url": .string("http://\(host):\(port)/mcp"),
                     "headers": .object(["Authorization": .string("Bearer \(token)")]),
                 ])
             ])
