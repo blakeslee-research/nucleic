@@ -1,0 +1,299 @@
+import SwiftUI
+import AppKit
+import NucleicCore
+
+/// Wraps the chat (`SessionDetailView`) in a paneling system: the chat is always
+/// centered, with an optional left column, right column, and a row below it. Panels
+/// (file explorer, terminal) are dragged from the toolbar palette onto an edge, or
+/// added via the Panels menu; the arrangement is the global working layout held by
+/// `PanelLayoutStore` and can be saved as a named layout with a default.
+///
+/// Design: layouts are app-wide rather than per-session so a user settles on one
+/// cockpit and every chat opens into it. Each panel is keyed on session + instance
+/// id, so switching chats re-roots the file tree / shell at the new worktree while
+/// keeping a panel's state stable within a chat.
+struct PaneledChatView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(PanelLayoutStore.self) private var panels
+
+    @State private var savingLayout = false
+    @State private var layoutNameDraft = ""
+    @State private var managingLayouts = false
+
+    /// Thickness of an empty region's drop rail, and of a resize handle.
+    private let railThickness: CGFloat = 16
+    private let handleThickness: CGFloat = 8
+
+    private var session: Session? { store.openSession }
+    private var layout: PanelLayout { panels.working }
+
+    var body: some View {
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                leftRegion(container: geo.size)
+                centerStack(container: geo.size)
+                rightRegion(container: geo.size)
+            }
+        }
+        .toolbar { ToolbarItem { panelsMenu } }
+        .alert("Save Layout", isPresented: $savingLayout) {
+            TextField("Layout name", text: $layoutNameDraft)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") { panels.saveWorking(as: layoutNameDraft) }
+        } message: {
+            Text("Saves the current panel arrangement. Reusing a name overwrites that layout.")
+        }
+        .sheet(isPresented: $managingLayouts) { ManageLayoutsSheet() }
+    }
+
+    // MARK: - Regions
+
+    @ViewBuilder
+    private func leftRegion(container: CGSize) -> some View {
+        if layout.left.isEmpty {
+            edgeRail(.left)
+        } else {
+            panelStack(.left, axis: .vertical)
+                .frame(width: clampWidth(layout.leftWidth, container: container))
+            ResizeHandle(axis: .horizontal, sign: 1, value: layout.leftWidth,
+                         range: widthRange(container)) { panels.setWidth($0, for: .left) }
+                .frame(width: handleThickness)
+        }
+    }
+
+    @ViewBuilder
+    private func rightRegion(container: CGSize) -> some View {
+        if layout.right.isEmpty {
+            edgeRail(.right)
+        } else {
+            ResizeHandle(axis: .horizontal, sign: -1, value: layout.rightWidth,
+                         range: widthRange(container)) { panels.setWidth($0, for: .right) }
+                .frame(width: handleThickness)
+            panelStack(.right, axis: .vertical)
+                .frame(width: clampWidth(layout.rightWidth, container: container))
+        }
+    }
+
+    @ViewBuilder
+    private func centerStack(container: CGSize) -> some View {
+        VStack(spacing: 0) {
+            SessionDetailView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if layout.bottom.isEmpty {
+                edgeRail(.bottom)
+            } else {
+                ResizeHandle(axis: .vertical, sign: -1, value: layout.bottomHeight,
+                             range: heightRange(container)) { panels.setBottomHeight($0) }
+                    .frame(height: handleThickness)
+                panelStack(.bottom, axis: .horizontal)
+                    .frame(height: clampHeight(layout.bottomHeight, container: container))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// The panels in a slot, stacked along `axis`, sharing the region equally, with
+    /// the whole region acting as a drop target.
+    @ViewBuilder
+    private func panelStack(_ slot: PanelSlot, axis: Axis) -> some View {
+        let items = layout.instances(in: slot)
+        Group {
+            if axis == .vertical {
+                VStack(spacing: 8) { panelViews(items) }
+            } else {
+                HStack(spacing: 8) { panelViews(items) }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AppTheme.sidebar.opacity(0.5))
+        .dropDestination(for: PanelDrag.self) { drags, _ in
+            guard let drag = drags.first else { return false }
+            panels.drop(drag, into: slot)
+            return true
+        }
+    }
+
+    @ViewBuilder
+    private func panelViews(_ items: [PanelInstance]) -> some View {
+        ForEach(items) { instance in
+            PanelContainer(instance: instance, session: session) {
+                panels.remove(instance.id)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// A thin strip along an empty region's edge: a drop target that highlights when
+    /// a panel is dragged over it. Clicking it offers the same add menu as the
+    /// toolbar, so panels are reachable without a drag too.
+    private func edgeRail(_ slot: PanelSlot) -> some View {
+        EdgeRail(slot: slot, thickness: railThickness,
+                 onAdd: { panels.add($0, to: slot) },
+                 onDrop: { panels.drop($0, into: slot) })
+    }
+
+    // MARK: - Sizing
+
+    private func widthRange(_ container: CGSize) -> ClosedRange<CGFloat> {
+        160 ... max(200, container.width * 0.5)
+    }
+    private func heightRange(_ container: CGSize) -> ClosedRange<CGFloat> {
+        120 ... max(160, container.height * 0.6)
+    }
+    private func clampWidth(_ value: CGFloat, container: CGSize) -> CGFloat {
+        value.clamped(to: widthRange(container))
+    }
+    private func clampHeight(_ value: CGFloat, container: CGSize) -> CGFloat {
+        value.clamped(to: heightRange(container))
+    }
+
+    // MARK: - Toolbar
+
+    private var panelsMenu: some View {
+        Menu {
+            Section("Add panel") {
+                ForEach(PanelKind.allCases) { kind in
+                    Menu {
+                        ForEach(PanelSlot.allCases, id: \.self) { slot in
+                            Button { panels.add(kind, to: slot) } label: {
+                                Label(slot.label, systemImage: slot.systemImage)
+                            }
+                        }
+                    } label: {
+                        Label(kind.title, systemImage: kind.systemImage)
+                    }
+                }
+            }
+            if !panels.saved.isEmpty {
+                Section("Layouts") {
+                    ForEach(panels.saved) { saved in
+                        Button { panels.apply(saved) } label: {
+                            layoutMenuLabel(saved)
+                        }
+                    }
+                }
+            }
+            Section {
+                Button("Save Current Layout…", systemImage: "square.and.arrow.down") {
+                    layoutNameDraft = ""
+                    savingLayout = true
+                }
+                Button("Manage Layouts…", systemImage: "slider.horizontal.3") {
+                    managingLayouts = true
+                }
+                if !layout.left.isEmpty || !layout.right.isEmpty || !layout.bottom.isEmpty {
+                    Button("Clear Panels", systemImage: "xmark.rectangle", role: .destructive) {
+                        panels.clearAll()
+                    }
+                }
+            }
+        } label: {
+            Label("Panels", systemImage: "rectangle.split.3x1")
+        }
+        .help("Add panels around the chat, or apply a saved layout")
+    }
+
+    @ViewBuilder
+    private func layoutMenuLabel(_ saved: PanelLayout) -> some View {
+        let isDefault = panels.defaultLayoutID == saved.id
+        let isActive = panels.matchesWorking(saved)
+        if isActive {
+            Label(saved.name, systemImage: "checkmark")
+        } else if isDefault {
+            Label("\(saved.name)  (default)", systemImage: "house")
+        } else {
+            Text(saved.name)
+        }
+    }
+}
+
+// MARK: - Edge rail
+
+/// The thin drop/add strip shown along an empty region. Horizontal slots (left,
+/// right) get a vertical strip; the bottom slot a horizontal one.
+private struct EdgeRail: View {
+    let slot: PanelSlot
+    let thickness: CGFloat
+    let onAdd: (PanelKind) -> Void
+    let onDrop: (PanelDrag) -> Void
+
+    @State private var targeted = false
+    @Environment(\.appPalette) private var palette
+
+    private var isVerticalStrip: Bool { slot != .bottom }
+
+    var body: some View {
+        Menu {
+            ForEach(PanelKind.allCases) { kind in
+                Button { onAdd(kind) } label: { Label(kind.title, systemImage: kind.systemImage) }
+            }
+        } label: {
+            ZStack {
+                (targeted ? palette.accent.opacity(0.35) : Color.secondary.opacity(0.06))
+                Image(systemName: "plus")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(targeted ? palette.accent : Color.secondary)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: isVerticalStrip ? thickness : nil,
+               height: isVerticalStrip ? nil : thickness)
+        .help("Drop a panel here, or click to add one")
+        .dropDestination(for: PanelDrag.self) { drags, _ in
+            guard let drag = drags.first else { return false }
+            onDrop(drag)
+            return true
+        } isTargeted: { targeted = $0 }
+    }
+}
+
+// MARK: - Resize handle
+
+/// A draggable divider that adjusts a region's width or height. `sign` flips the
+/// drag direction so the same control works whether the region is leading
+/// (handle trails it) or trailing (handle leads it).
+private struct ResizeHandle: View {
+    enum Axis { case horizontal, vertical }
+    let axis: Axis
+    let sign: CGFloat
+    let value: CGFloat
+    let range: ClosedRange<CGFloat>
+    let onChange: (CGFloat) -> Void
+
+    @State private var base: CGFloat?
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.clear)
+            .overlay(
+                Rectangle().fill(AppTheme.hairline)
+                    .frame(width: axis == .horizontal ? 1 : nil,
+                           height: axis == .vertical ? 1 : nil))
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside {
+                    (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+            }
+            .gesture(
+                DragGesture()
+                    .onChanged { g in
+                        let start = base ?? value
+                        if base == nil { base = value }
+                        let raw = axis == .horizontal ? g.translation.width : g.translation.height
+                        onChange((start + sign * raw).clamped(to: range))
+                    }
+                    .onEnded { _ in base = nil }
+            )
+    }
+}
+
+extension Comparable {
+    func clamped(to range: ClosedRange<Self>) -> Self {
+        min(max(self, range.lowerBound), range.upperBound)
+    }
+}

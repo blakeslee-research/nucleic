@@ -12,12 +12,15 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
     ],
     targets: [
         .target(
             name: "NucleicCore",
             dependencies: [.product(name: "GRDB", package: "GRDB.swift")]),
-        .executableTarget(name: "NucleicApp", dependencies: ["NucleicCore"]),
+        .executableTarget(
+            name: "NucleicApp",
+            dependencies: ["NucleicCore", .product(name: "SwiftTerm", package: "SwiftTerm")]),
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),
         .testTarget(
