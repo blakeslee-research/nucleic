@@ -78,6 +78,9 @@ public final class AppStore {
             Task { await reloadOpen() }
         }
     }
+    /// When set (and no session is open), the detail pane shows the project
+    /// overview page instead of the home dashboard. Cleared by `goHome()`.
+    public var openProjectID: ProjectID?
     public private(set) var openTranscript: [AgentEvent] = []
     public private(set) var openApprovals: [ApprovalRequest] = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
@@ -286,7 +289,21 @@ public final class AppStore {
     }
 
     /// Return to the home dashboard.
-    public func goHome() { openSessionID = nil }
+    public func goHome() { openSessionID = nil; openProjectID = nil }
+
+    /// Show the project overview page in the detail pane (closing any open chat).
+    public func openProject(_ id: ProjectID) {
+        openSessionID = nil
+        openProjectID = id
+    }
+
+    /// Full session records for a project, most-recent first, for the overview
+    /// page. Carries the cached `summary` blurb that `SessionSummary` omits, so a
+    /// returning user can see what each chat was about at a glance.
+    public func sessions(for projectID: ProjectID) async -> [Session] {
+        let sessions = (try? await database.loadSessions(projectID: projectID)) ?? []
+        return sessions.sorted { $0.updatedAt > $1.updatedAt }
+    }
 
     // MARK: - Dashboard
 

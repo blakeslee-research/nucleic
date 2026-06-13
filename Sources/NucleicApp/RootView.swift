@@ -40,20 +40,26 @@ struct RootView: View {
                         }
                     } header: {
                         HStack {
-                            Text(project.name)
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .textCase(nil)
-                                .contextMenu {
-                                    Button("Rename…") {
-                                        renameProjectDraft = project.name
-                                        renamingProject = project
-                                    }
-                                    Divider()
-                                    Button("Delete Project…", role: .destructive) {
-                                        deletingProject = project
-                                    }
+                            Button {
+                                store.openProject(project.id)
+                            } label: {
+                                Text(project.name)
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .textCase(nil)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open \(project.name)'s overview")
+                            .contextMenu {
+                                Button("Rename…") {
+                                    renameProjectDraft = project.name
+                                    renamingProject = project
                                 }
+                                Divider()
+                                Button("Delete Project…", role: .destructive) {
+                                    deletingProject = project
+                                }
+                            }
                             Spacer()
                             Button {
                                 Task { await store.newSession(in: project) }
@@ -80,7 +86,7 @@ struct RootView: View {
                         Label("Home", systemImage: "house")
                     }
                     .help("Back to the dashboard")
-                    .disabled(store.openSessionID == nil)
+                    .disabled(store.openSessionID == nil && store.openProjectID == nil)
                 }
                 ToolbarItem {
                     Button { showingAddProject = true } label: {
@@ -92,6 +98,8 @@ struct RootView: View {
             Group {
                 if store.openSessionID != nil {
                     SessionDetailView()
+                } else if let projectID = store.openProjectID, let project = store.project(projectID) {
+                    ProjectView(project: project)
                 } else {
                     HomeView()
                 }
@@ -145,7 +153,12 @@ struct RootView: View {
     /// Window title: the app name on the dashboard, the project name once a chat is
     /// open within a project.
     private var windowTitle: String {
-        guard let sessionID = store.openSessionID else { return "Nucleic" }
+        guard let sessionID = store.openSessionID else {
+            if let projectID = store.openProjectID, let project = store.project(projectID) {
+                return project.name
+            }
+            return "Nucleic"
+        }
         let projectID = store.openSession?.projectID
             ?? store.summaries.first(where: { $0.id == sessionID })?.projectID
         if let projectID, let project = store.project(projectID) { return project.name }
