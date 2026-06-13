@@ -151,7 +151,7 @@ struct EditorHeaderControls: View {
 
     var body: some View {
         if editor.isEditing {
-            HStack(spacing: 12) {
+            HStack(spacing: 4) {
                 if editor.isMarkdown {
                     // Show the mode the button will switch *to*: a pencil to go edit
                     // the source, an eye to see the rendered preview.
@@ -181,7 +181,11 @@ struct EditorHeaderControls: View {
         disabled: Bool = false, action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Image(systemName: systemName).font(.system(size: 13))
+            Image(systemName: systemName)
+                .font(.system(size: 13))
+                // A roomy, fully-clickable target around the small glyph.
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(tint)
