@@ -21,7 +21,7 @@ struct ConversationSummaryCard: View {
                 HStack(spacing: 5) {
                     Image(systemName: completed ? "checkmark.circle.fill" : "sparkles")
                         .foregroundStyle(completed ? palette.success : palette.accent)
-                    Text(completed ? "Done" : "Summary").font(.subheadline.bold())
+                    Text(completed ? "Done" : "Summary").font(.title3.bold())
                     if summarizing { ProgressView().controlSize(.small) }
                     Spacer()
                     if isExpanded {
