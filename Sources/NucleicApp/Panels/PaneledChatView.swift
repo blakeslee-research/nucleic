@@ -28,6 +28,13 @@ struct PaneledChatView: View {
     private var session: Session? { store.openSession }
     private var layout: PanelLayout { panels.working }
 
+    /// Subtitle for the Files header — the worktree's folder name, echoing the chat
+    /// header's status line so the two headers are the same height.
+    private var worktreeName: String {
+        guard let path = session?.worktreePath else { return "No worktree" }
+        return (path as NSString).lastPathComponent
+    }
+
     var body: some View {
         GeometryReader { geo in
             HStack(spacing: 0) {
@@ -130,7 +137,8 @@ struct PaneledChatView: View {
             if index > 0 { Divider() }
             PanelContainer(
                 instance: instance, session: session,
-                showsHeader: instance.kind != .fileExplorer
+                headerStyle: instance.kind == .fileExplorer ? .prominent : .compact,
+                headerSubtitle: instance.kind == .fileExplorer ? worktreeName : nil
             ) {
                 panels.remove(instance.id)
             }

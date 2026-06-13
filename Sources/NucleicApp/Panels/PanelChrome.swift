@@ -33,33 +33,36 @@ struct PanelHost: View {
     }
 }
 
-/// A framed panel: a title bar (icon, name, drag handle, close button) over its
-/// content. The whole title bar is the drag source, so a panel can be dragged to
-/// another slot; the × removes it.
+/// How a pane draws its title bar.
+enum PanelHeaderStyle {
+    /// A slim flat strip in the sidebar tone (editor, terminal).
+    case compact
+    /// A taller header that mirrors the chat's own header band — `.headline` title
+    /// over a caption subtitle, on the chat background with a divider beneath — so
+    /// the pane's content starts on the same line as the chat transcript.
+    case prominent
+}
+
+/// A framed panel: a title bar (name, drag source, close button) over its content.
+/// The whole title bar is the drag source, so a panel can be dragged to another
+/// slot; the × removes it.
 struct PanelContainer: View {
     let instance: PanelInstance
     let session: Session?
-    /// When false, the pane drops its title strip and instead reveals move/close
-    /// controls on hover — used by the file explorer so it reads like part of the
-    /// chat interface rather than a chrome-heavy panel.
-    var showsHeader: Bool = true
+    var headerStyle: PanelHeaderStyle = .compact
+    /// Secondary line under the title in the prominent header (mirrors the chat
+    /// header's status line); keeps the header the same height as the chat's.
+    var headerSubtitle: String? = nil
     let onClose: () -> Void
 
-    @State private var hovering = false
-
     var body: some View {
-        if showsHeader {
-            VStack(spacing: 0) {
-                header
-                Divider()
-                content
+        VStack(spacing: 0) {
+            switch headerStyle {
+            case .compact: compactHeader
+            case .prominent: prominentHeader
             }
-        } else {
+            Divider()
             content
-                .overlay(alignment: .topTrailing) {
-                    hoverControls.opacity(hovering ? 1 : 0)
-                }
-                .onHover { hovering = $0 }
         }
     }
 
@@ -71,8 +74,7 @@ struct PanelContainer: View {
 
     /// A flat title strip, flush to the pane edges (no rounded card), mirroring the
     /// app's real sidebar tone so the pane reads as window chrome around the chat.
-    /// The whole strip is the drag source for moving the pane.
-    private var header: some View {
+    private var compactHeader: some View {
         HStack(spacing: 6) {
             Image(systemName: instance.kind.systemImage)
                 .font(.caption).foregroundStyle(.secondary)
@@ -81,45 +83,52 @@ struct PanelContainer: View {
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
             Spacer()
-            Button(action: onClose) {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-            }
-            .buttonStyle(.plain).foregroundStyle(.tertiary)
-            .help("Remove panel")
+            closeButton.font(.system(size: 9, weight: .semibold))
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .background(AppTheme.sidebar)
-        .contentShape(Rectangle())
-        .draggable(PanelDrag(instanceID: instance.id, kind: instance.kind)) {
-            dragPreview
-        }
-        .help("Drag to move this panel")
+        .asDragSource(instance: instance)
     }
 
-    /// Floating move/close controls for a headerless pane, revealed on hover.
-    private var hoverControls: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "line.3.horizontal")
-                .draggable(PanelDrag(instanceID: instance.id, kind: instance.kind)) { dragPreview }
-                .help("Drag to move this panel")
-            Button(action: onClose) {
-                Image(systemName: "xmark")
+    /// Matches `SessionDetailView`'s header: a headline title over a caption
+    /// subtitle, padded 12 on the chat background — so the Files header lines up
+    /// with the chat header and the tree starts at the transcript's top.
+    private var prominentHeader: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(instance.kind.title).font(.headline)
+                Text(headerSubtitle ?? " ")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-            .buttonStyle(.plain)
-            .help("Remove panel")
+            Spacer()
+            closeButton.font(.body)
         }
-        .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(.regularMaterial, in: .capsule)
-        .overlay(Capsule().strokeBorder(AppTheme.hairline, lineWidth: 1))
-        .padding(6)
+        .padding(12)
+        .frame(maxWidth: .infinity)
+        .background(AppTheme.background)
+        .asDragSource(instance: instance)
     }
 
-    private var dragPreview: some View {
-        Label(instance.kind.title, systemImage: instance.kind.systemImage)
-            .font(.caption).padding(6)
-            .background(AppTheme.surface, in: .rect(cornerRadius: 6))
+    private var closeButton: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .help("Remove panel")
+    }
+}
+
+private extension View {
+    /// Makes a header strip the drag source for moving its pane to another slot.
+    func asDragSource(instance: PanelInstance) -> some View {
+        self
+            .contentShape(Rectangle())
+            .draggable(PanelDrag(instanceID: instance.id, kind: instance.kind)) {
+                Label(instance.kind.title, systemImage: instance.kind.systemImage)
+                    .font(.caption).padding(6)
+                    .background(AppTheme.surface, in: .rect(cornerRadius: 6))
+            }
+            .help("Drag to move this panel")
     }
 }
