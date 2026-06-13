@@ -17,11 +17,22 @@ struct EditorPanel: View {
     @State private var text = ""
     @State private var status: Status = .empty
     @State private var errorMessage: String?
+    @State private var mode: Mode = .edit
 
     enum Status: Equatable {
         case empty            // nothing selected
         case editing          // text is editable
         case readOnly(String) // binary/oversized — note explains why
+    }
+
+    /// For markdown files, the editor can show the raw source or a rendered preview.
+    enum Mode { case edit, preview }
+
+    private static let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn"]
+
+    private var isMarkdown: Bool {
+        guard let url = loaded?.url else { return false }
+        return Self.markdownExtensions.contains(url.pathExtension.lowercased())
     }
 
     /// The file backing the current editor contents, captured at load time so Save
@@ -61,6 +72,13 @@ struct EditorPanel: View {
             }
             Spacer()
             if status == .editing {
+                if isMarkdown {
+                    Picker("", selection: $mode) {
+                        Text("Edit").tag(Mode.edit)
+                        Text("Preview").tag(Mode.preview)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+                }
                 Button("Revert") { text = loaded?.original ?? "" }
                     .controlSize(.small).disabled(!isDirty)
                 Button("Save") { save() }
@@ -82,10 +100,20 @@ struct EditorPanel: View {
             placeholder("doc.questionmark", note)
         case .editing:
             VStack(spacing: 0) {
-                TextEditor(text: $text)
-                    .font(.system(size: 12, design: .monospaced))
-                    .scrollContentBackground(.hidden)
+                if isMarkdown, mode == .preview {
+                    ScrollView {
+                        MarkdownText(markdown: text)
+                            .textSelection(.enabled)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     .background(AppTheme.background)
+                } else {
+                    TextEditor(text: $text)
+                        .font(.system(size: 12, design: .monospaced))
+                        .scrollContentBackground(.hidden)
+                        .background(AppTheme.background)
+                }
                 if let errorMessage {
                     Text(errorMessage)
                         .font(.caption).foregroundStyle(.white)
@@ -142,6 +170,8 @@ struct EditorPanel: View {
         loaded = LoadedFile(url: url, original: string)
         text = string
         status = .editing
+        // Markdown opens rendered; other files open in the plain editor.
+        mode = Self.markdownExtensions.contains(url.pathExtension.lowercased()) ? .preview : .edit
     }
 
     private func save() {

@@ -61,7 +61,9 @@ struct PaneledChatView: View {
             panelStack(.left, axis: .vertical)
                 .frame(width: clampWidth(layout.leftWidth, container: container))
             ResizeHandle(axis: .horizontal, sign: 1, value: layout.leftWidth,
-                         range: widthRange(container)) { panels.setWidth($0, for: .left) }
+                         range: widthRange(container),
+                         onChange: { panels.setWidth($0, for: .left) },
+                         onCommit: { panels.commitSizes() })
                 .frame(width: handleThickness)
         }
     }
@@ -72,7 +74,9 @@ struct PaneledChatView: View {
             edgeRail(.right)
         } else {
             ResizeHandle(axis: .horizontal, sign: -1, value: layout.rightWidth,
-                         range: widthRange(container)) { panels.setWidth($0, for: .right) }
+                         range: widthRange(container),
+                         onChange: { panels.setWidth($0, for: .right) },
+                         onCommit: { panels.commitSizes() })
                 .frame(width: handleThickness)
             panelStack(.right, axis: .vertical)
                 .frame(width: clampWidth(layout.rightWidth, container: container))
@@ -88,7 +92,9 @@ struct PaneledChatView: View {
                 edgeRail(.bottom)
             } else {
                 ResizeHandle(axis: .vertical, sign: -1, value: layout.bottomHeight,
-                             range: heightRange(container)) { panels.setBottomHeight($0) }
+                             range: heightRange(container),
+                             onChange: { panels.setBottomHeight($0) },
+                             onCommit: { panels.commitSizes() })
                     .frame(height: handleThickness)
                 panelStack(.bottom, axis: .horizontal)
                     .frame(height: clampHeight(layout.bottomHeight, container: container))
@@ -259,6 +265,12 @@ private struct EdgeRail: View {
 /// A draggable divider that adjusts a region's width or height. `sign` flips the
 /// drag direction so the same control works whether the region is leading
 /// (handle trails it) or trailing (handle leads it).
+///
+/// The gesture is measured in *global* coordinates on purpose: the handle moves as
+/// the region resizes, so a local-space `translation` would be measured against a
+/// frame that's shifting under it — a feedback loop that makes the drag jitter. A
+/// global translation is independent of the handle's own movement, so the drag
+/// tracks the cursor smoothly.
 private struct ResizeHandle: View {
     enum Axis { case horizontal, vertical }
     let axis: Axis
@@ -266,6 +278,7 @@ private struct ResizeHandle: View {
     let value: CGFloat
     let range: ClosedRange<CGFloat>
     let onChange: (CGFloat) -> Void
+    let onCommit: () -> Void
 
     @State private var base: CGFloat?
 
@@ -285,14 +298,14 @@ private struct ResizeHandle: View {
                 }
             }
             .gesture(
-                DragGesture()
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { g in
                         let start = base ?? value
                         if base == nil { base = value }
                         let raw = axis == .horizontal ? g.translation.width : g.translation.height
                         onChange((start + sign * raw).clamped(to: range))
                     }
-                    .onEnded { _ in base = nil }
+                    .onEnded { _ in base = nil; onCommit() }
             )
     }
 }

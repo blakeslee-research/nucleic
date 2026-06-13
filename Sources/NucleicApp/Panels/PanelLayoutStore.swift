@@ -92,19 +92,24 @@ final class PanelLayoutStore {
         }
     }
 
+    /// Live region-size updates during a divider drag. These deliberately do *not*
+    /// persist — a drag fires many per second, and synchronously re-encoding JSON on
+    /// each tick caused visible jitter (especially with a `TextEditor` in a panel).
+    /// Call `commitSizes()` once on drag end to persist the final size.
     func setWidth(_ width: CGFloat, for slot: PanelSlot) {
         switch slot {
         case .left: working.leftWidth = width
         case .right: working.rightWidth = width
         case .bottom: break
         }
-        persistWorking()
     }
 
     func setBottomHeight(_ height: CGFloat) {
         working.bottomHeight = height
-        persistWorking()
     }
+
+    /// Persist the working layout after a resize gesture finishes.
+    func commitSizes() { persistWorking() }
 
     func clearAll() {
         working = .empty
