@@ -196,6 +196,40 @@ struct AppStoreTests {
         #expect(store.todoGroups.first?.todos.map(\.id) == [first.id, third.id])
     }
 
+    @Test func triageReordersOpenTodosByImpactAndTogglesBack() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let clock = LockedBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let store = AppStore(
+            database: try! GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString).appendingPathComponent("t")),
+            now: { let date = clock.get(); clock.set(date.addingTimeInterval(1)); return date }
+        ) { _ in ScriptedBackend { _, _ in } }
+
+        let calm = try #require(await store.addTodo("rename a variable"))
+        let urgent = try #require(await store.addTodo("production outage: users hit a crash, data loss"))
+        let impactful = try #require(await store.addTodo("refactor the billing architecture for scale"))
+
+        // FIFO until triaged.
+        #expect(store.openTodos.map(\.id) == [calm.id, urgent.id, impactful.id])
+        #expect(store.triageSortEnabled == false)
+
+        // Uses the default HeuristicIntelligence provider.
+        await store.triageOpenTodos()
+        #expect(store.triageSortEnabled)
+        // Critical/urgent floats to the top; the calm rename sinks to the bottom.
+        #expect(store.openTodos.first?.id == urgent.id)
+        #expect(store.openTodos.last?.id == calm.id)
+        #expect(store.triageLevel(for: urgent.id) == .critical)
+        #expect(store.triageLevel(for: calm.id) == .low)
+
+        // Toggling triage off restores FIFO (verdicts are kept around).
+        store.clearTriageSort()
+        #expect(store.openTodos.map(\.id) == [calm.id, urgent.id, impactful.id])
+        #expect(store.triageLevel(for: urgent.id) == .critical)
+    }
+
     @Test func editingTodoTextRegeneratesSummary() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

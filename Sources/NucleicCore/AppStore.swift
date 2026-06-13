@@ -137,6 +137,15 @@ public final class AppStore {
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
 
+    /// Verdicts from the last AI triage pass, keyed by idea. Drives the inbox's ranked
+    /// order (when `triageSortEnabled`) and each row's level badge. In-memory only —
+    /// recomputed on demand, never persisted.
+    public private(set) var triageItems: [TodoID: TriageItem] = [:]
+    /// When true, `openTodos` is ordered by the triage ranking instead of FIFO.
+    public private(set) var triageSortEnabled = false
+    /// A triage pass is in flight (the Triage button shows a spinner).
+    public private(set) var triaging = false
+
     /// In-flight intelligence work, tracked so tests can deterministically await it
     /// (see `awaitOpenSessionSettled`) instead of sleeping. These chain: reopening a
     /// session can spawn a summary, and a turn's classification spawns a summary too.
@@ -590,9 +599,44 @@ public final class AppStore {
         regenerateTodoSummaries()
     }
 
-    /// Open ideas (not yet dispatched or done), oldest first (first-in at the top).
+    /// Open ideas (not yet dispatched or done). FIFO (oldest first) by default, or in
+    /// the AI triage ranking once `triageSortEnabled` (most-impactful first; ideas with
+    /// no verdict — e.g. captured after the last pass — fall back to FIFO at the end).
     public var openTodos: [Todo] {
-        todos.filter { $0.status == .open }.sorted { $0.createdAt < $1.createdAt }
+        let open = todos.filter { $0.status == .open }
+        guard triageSortEnabled else { return open.sorted { $0.createdAt < $1.createdAt } }
+        return open.sorted { a, b in
+            let ra = triageItems[a.id]?.rank ?? Int.max
+            let rb = triageItems[b.id]?.rank ?? Int.max
+            if ra != rb { return ra < rb }
+            return a.createdAt < b.createdAt
+        }
+    }
+
+    /// The triage verdict for an idea, if the last pass covered it (nil otherwise).
+    public func triageItem(for id: TodoID) -> TriageItem? { triageItems[id] }
+
+    /// Convenience: just the level (the row badge's color), if any.
+    public func triageLevel(for id: TodoID) -> TriageLevel? { triageItems[id]?.level }
+
+    /// Run an AI triage pass over the open ideas and switch the inbox from FIFO to the
+    /// resulting impact ranking. Levels and order come from the intelligence provider —
+    /// the on-device model when available, else a deterministic heuristic.
+    public func triageOpenTodos() async {
+        let open = todos.filter { $0.status == .open }.sorted { $0.createdAt < $1.createdAt }
+        guard !open.isEmpty else { return }
+        triaging = true
+        let inputs = open.map { TriageInput(id: $0.id, text: $0.text) }
+        let items = await intelligence.triageTodos(inputs)
+        triageItems = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        triageSortEnabled = true
+        triaging = false
+    }
+
+    /// Drop the triage ordering and go back to FIFO. Keeps the computed verdicts so
+    /// toggling triage back on is instant until the ideas change and a new pass runs.
+    public func clearTriageSort() {
+        triageSortEnabled = false
     }
 
     /// Dispatch an idea: start a chat in `project` seeded with the idea's text, mark
