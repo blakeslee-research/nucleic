@@ -37,19 +37,28 @@ struct ConversationSummaryCard: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                if summarizing && text.isEmpty {
-                    Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
-                } else if text.isEmpty {
-                    Text("No summary yet.").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    // A finished session collapses to a flat recap: merged Done/Just-now
-                    // bullets, no "Next", no section headings (the "Done" header above
-                    // stands in for them).
-                    MarkdownText(markdown: completed ? HeuristicSummary.completedRecap(text) : text)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                Group {
+                    if summarizing && text.isEmpty {
+                        Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
+                    } else if text.isEmpty {
+                        Text("No summary yet.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        // A finished session collapses to a flat recap: merged Done/Just-now
+                        // bullets, no "Next", no section headings (the "Done" header above
+                        // stands in for them).
+                        MarkdownText(markdown: completed ? HeuristicSummary.completedRecap(text) : text)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                // The card grows (frame width + intrinsic height) over 0.15s; hold the
+                // text back until there's a backing behind it, then fade it in. On collapse
+                // the text fades out first so it never floats outside the shrinking card.
+                .transition(.asymmetric(
+                    insertion: .opacity.animation(.easeInOut(duration: 0.2).delay(0.15)),
+                    removal: .opacity.animation(.easeInOut(duration: 0.1))
+                ))
             }
         }
         .padding(10)
