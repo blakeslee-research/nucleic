@@ -23,4 +23,10 @@ public protocol SessionMetadataStore: Sendable {
     /// Mark an approval resolved with the winning decision.
     func resolveApproval(_ resolved: ApprovalResolved) async throws
     func pendingApprovals(sessionID: SessionID) async throws -> [ApprovalRequest]
+
+    /// Insert-or-update a captured idea (the home "to-do" inbox).
+    func saveTodo(_ todo: Todo) async throws
+    /// All todos, most-recently-updated first.
+    func loadTodos() async throws -> [Todo]
+    func deleteTodo(id: TodoID) async throws
 }

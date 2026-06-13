@@ -61,6 +61,10 @@ public final class AppStore {
 
     public private(set) var projects: [Project] = []
     public private(set) var summaries: [SessionSummary] = []
+    /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
+    public private(set) var todos: [Todo] = []
+    /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
+    public var quickTodoPresented: Bool = false
     /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
     public private(set) var dashboard: DashboardStats = .empty
     /// User-message counts per calendar day, for the activity grid.
@@ -303,6 +307,93 @@ public final class AppStore {
     public func sessions(for projectID: ProjectID) async -> [Session] {
         let sessions = (try? await database.loadSessions(projectID: projectID)) ?? []
         return sessions.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    // MARK: - To-do inbox
+
+    public func loadTodos() async {
+        todos = (try? await database.loadTodos()) ?? []
+    }
+
+    /// Capture a new idea. `projectID` is optional — an unassigned idea picks its
+    /// project at dispatch time. Returns nil (and surfaces nothing) for blank text.
+    @discardableResult
+    public func addTodo(_ text: String, projectID: ProjectID? = nil) async -> Todo? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let todo = Todo(text: trimmed, projectID: projectID, createdAt: now(), updatedAt: now())
+        do {
+            try await database.saveTodo(todo)
+            upsertTodo(todo)
+            return todo
+        } catch {
+            lastError = "Add to-do failed: \(error)"
+            return nil
+        }
+    }
+
+    /// Edit an idea's text and/or assigned project (e.g. from the home list).
+    public func updateTodo(_ id: TodoID, text: String? = nil, projectID: ProjectID?? = nil) async {
+        guard var todo = todos.first(where: { $0.id == id }) else { return }
+        if let text {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            todo.text = trimmed
+        }
+        if let projectID { todo.projectID = projectID }
+        todo.updatedAt = now()
+        await persistTodo(todo)
+    }
+
+    public func setTodoStatus(_ id: TodoID, _ status: TodoStatus) async {
+        guard var todo = todos.first(where: { $0.id == id }) else { return }
+        todo.status = status
+        todo.updatedAt = now()
+        await persistTodo(todo)
+    }
+
+    public func deleteTodo(_ id: TodoID) async {
+        try? await database.deleteTodo(id: id)
+        todos.removeAll { $0.id == id }
+    }
+
+    /// Open ideas (not yet dispatched or done), for the home list.
+    public var openTodos: [Todo] {
+        todos.filter { $0.status == .open }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Dispatch an idea: start a chat in `project` seeded with the idea's text, mark
+    /// the idea dispatched (linking the spawned session), and open it. The user
+    /// chooses when to do this — e.g. once other agents are idle.
+    @discardableResult
+    public func dispatchTodo(_ id: TodoID, in project: Project) async -> SessionID? {
+        guard let todo = todos.first(where: { $0.id == id }) else { return nil }
+        guard let sessionID = await startChat(in: project, message: todo.text) else { return nil }
+        var updated = todo
+        updated.status = .dispatched
+        updated.projectID = project.id
+        updated.dispatchedSessionID = sessionID
+        updated.updatedAt = now()
+        await persistTodo(updated)
+        return sessionID
+    }
+
+    private func persistTodo(_ todo: Todo) async {
+        do {
+            try await database.saveTodo(todo)
+            upsertTodo(todo)
+        } catch {
+            lastError = "Save to-do failed: \(error)"
+        }
+    }
+
+    private func upsertTodo(_ todo: Todo) {
+        if let index = todos.firstIndex(where: { $0.id == todo.id }) {
+            todos[index] = todo
+        } else {
+            todos.insert(todo, at: 0)
+        }
+        todos.sort { $0.updatedAt > $1.updatedAt }
     }
 
     // MARK: - Dashboard

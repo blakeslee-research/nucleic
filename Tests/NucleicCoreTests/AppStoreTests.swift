@@ -85,6 +85,62 @@ struct AppStoreTests {
                 .appendingPathComponent(".nucleic-worktrees/repo/make-a-file/made.txt")))
     }
 
+    @Test func todoDispatchSpawnsAndOpensSession() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // Capture an unassigned idea.
+        let todo = try #require(await store.addTodo("make a file"))
+        #expect(store.openTodos.count == 1)
+        #expect(todo.projectID == nil)
+
+        // Dispatch it into the project.
+        let sessionID = try #require(await store.dispatchTodo(todo.id, in: project))
+        #expect(store.openSessionID == sessionID)
+
+        // The idea leaves the open list, now tagged + linked to the run.
+        #expect(store.openTodos.isEmpty)
+        let dispatched = try #require(store.todos.first { $0.id == todo.id })
+        #expect(dispatched.status == .dispatched)
+        #expect(dispatched.projectID == project.id)
+        #expect(dispatched.dispatchedSessionID == sessionID)
+
+        // The agent actually ran for the dispatched session.
+        await waitFor { store.summaries.first { $0.id == sessionID }?.status == .awaitingInput }
+        #expect(store.summaries.contains { $0.id == sessionID })
+
+        // Persisted across a reload.
+        await store.loadTodos()
+        #expect(store.todos.first { $0.id == todo.id }?.status == .dispatched)
+    }
+
+    @Test func todoEditDeleteAndComplete() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let a = try #require(await store.addTodo("first"))
+        let b = try #require(await store.addTodo("second"))
+        #expect(store.openTodos.count == 2)
+
+        // Blank text is ignored.
+        #expect(await store.addTodo("   ") == nil)
+        #expect(store.openTodos.count == 2)
+
+        await store.updateTodo(a.id, text: "edited", projectID: project.id)
+        #expect(store.todos.first { $0.id == a.id }?.text == "edited")
+        #expect(store.todos.first { $0.id == a.id }?.projectID == project.id)
+
+        await store.setTodoStatus(b.id, .done)
+        #expect(store.openTodos.map(\.id) == [a.id])  // done drops from the open list
+
+        await store.deleteTodo(a.id)
+        #expect(store.todos.contains { $0.id == a.id } == false)
+    }
+
     @Test func integrateOpenSessionLandsToMain() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

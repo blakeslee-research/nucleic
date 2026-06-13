@@ -91,6 +91,20 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         migrator.registerMigration("v4-summary") { db in
             try db.execute(sql: "ALTER TABLE session ADD COLUMN summary TEXT;")
         }
+        migrator.registerMigration("v5-todos") { db in
+            try db.execute(sql: """
+                CREATE TABLE todo (
+                  id TEXT PRIMARY KEY,
+                  text TEXT NOT NULL,
+                  project_id TEXT,
+                  status TEXT NOT NULL DEFAULT 'open',
+                  dispatched_session_id TEXT,
+                  created_at DATETIME NOT NULL,
+                  updated_at DATETIME NOT NULL
+                );
+                """)
+            try db.execute(sql: "CREATE INDEX idx_todo_updated ON todo(updated_at);")
+        }
         return migrator
     }
 
@@ -174,6 +188,26 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 .order(Column("created_at"))
                 .fetchAll(db)
                 .compactMap { try? $0.toRequest() }
+        }
+    }
+
+    // MARK: - Todos
+
+    public func saveTodo(_ todo: Todo) async throws {
+        try await writer.write { db in
+            try TodoRow(todo).upsert(db)
+        }
+    }
+
+    public func loadTodos() async throws -> [Todo] {
+        try await writer.read { db in
+            try TodoRow.order(Column("updated_at").desc).fetchAll(db).map { $0.toTodo() }
+        }
+    }
+
+    public func deleteTodo(id: TodoID) async throws {
+        _ = try await writer.write { db in
+            try TodoRow.deleteOne(db, key: id.rawValue)
         }
     }
 
@@ -308,6 +342,38 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             favorite: favorite,
             archived: archived,
             summary: summary,
+            createdAt: created_at,
+            updatedAt: updated_at)
+    }
+}
+
+private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
+    static let databaseTableName = "todo"
+    var id: String
+    var text: String
+    var project_id: String?
+    var status: String
+    var dispatched_session_id: String?
+    var created_at: Date
+    var updated_at: Date
+
+    init(_ t: Todo) {
+        id = t.id.rawValue
+        text = t.text
+        project_id = t.projectID?.rawValue
+        status = t.status.rawValue
+        dispatched_session_id = t.dispatchedSessionID?.rawValue
+        created_at = t.createdAt
+        updated_at = t.updatedAt
+    }
+
+    func toTodo() -> Todo {
+        Todo(
+            id: TodoID(rawValue: id),
+            text: text,
+            projectID: project_id.map(ProjectID.init(rawValue:)),
+            status: TodoStatus(rawValue: status) ?? .open,
+            dispatchedSessionID: dispatched_session_id.map(SessionID.init(rawValue:)),
             createdAt: created_at,
             updatedAt: updated_at)
     }

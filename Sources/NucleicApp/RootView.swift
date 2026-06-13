@@ -124,6 +124,7 @@ struct RootView: View {
         .tint(palette.accent)
         .environment(\.appPalette, palette)
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
+        .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
         .alert("Rename project", isPresented: .init(
             get: { renamingProject != nil },
             set: { if !$0 { renamingProject = nil } })

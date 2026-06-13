@@ -76,6 +76,39 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadSession(id: s2.id) != nil)
     }
 
+    @Test func todoRoundTripsAndDeletes() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+
+        let later = now.addingTimeInterval(60)
+        let a = Todo(text: "unassigned idea", createdAt: now, updatedAt: now)
+        let b = Todo(
+            text: "tagged idea", projectID: project.id, status: .dispatched,
+            dispatchedSessionID: .generate(), createdAt: later, updatedAt: later)
+        try await store.saveTodo(a)
+        try await store.saveTodo(b)
+
+        // Loaded most-recently-updated first.
+        let loaded = try await store.loadTodos()
+        #expect(loaded == [b, a])
+        #expect(loaded.first?.projectID == project.id)
+        #expect(loaded.first?.status == .dispatched)
+        #expect(loaded.last?.projectID == nil)
+
+        // Upsert: same id, mutated fields → still one row.
+        var updated = a
+        updated.status = .done
+        updated.text = "edited"
+        try await store.saveTodo(updated)
+        let afterUpsert = try await store.loadTodos()
+        #expect(afterUpsert.count == 2)
+        #expect(afterUpsert.first(where: { $0.id == a.id })?.text == "edited")
+
+        try await store.deleteTodo(id: b.id)
+        #expect(try await store.loadTodos().map(\.id) == [a.id])
+    }
+
     @Test func approvalPendingThenResolved() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let session = makeSession(projectID: .generate())

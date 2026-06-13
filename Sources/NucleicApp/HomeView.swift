@@ -46,6 +46,8 @@ struct HomeView: View {
                         StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
                     }
 
+                    TodoSection()
+
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Activity").font(.headline)
                         ActivityGrid(activityByDay: store.activityByDay)
@@ -68,6 +70,7 @@ struct HomeView: View {
             chatBar
         }
         .task { await store.loadDashboard() }
+        .task { await store.loadTodos() }
         .task(id: selectedProject?.id) { await loadBranches() }
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
     }
