@@ -121,13 +121,17 @@ public actor ContainerRuntime {
         try await seedClaudeHome(spec)
     }
 
-    /// Copy the read-only host `~/.claude` (mounted at the staging path) into the writable
-    /// claude-home so `claude` can persist native session/transcript files without ever
-    /// mutating the user's real credentials. Best-effort; missing source is tolerated.
+    /// One-time per-container setup: (1) copy the read-only host `~/.claude` (mounted at the
+    /// staging path) into the writable claude-home so `claude` can persist native
+    /// session/transcript files without ever mutating the user's real credentials, and
+    /// (2) mark the bind-mounted repo as a git "safe directory" — the container runs as root
+    /// (uid 0) while the host files are owned by the user, which otherwise trips git's
+    /// dubious-ownership guard and breaks every `git` call. Best-effort.
     private func seedClaudeHome(_ spec: ContainerSpec) async throws {
         let script = "mkdir -p \(shellQuote(spec.claudeHomeWritable)); "
             + "cp -a \(shellQuote(spec.claudeHomeStaging))/. \(shellQuote(spec.claudeHomeWritable))/ "
-            + "2>/dev/null || true"
+            + "2>/dev/null || true; "
+            + "git config --global --add safe.directory '*' 2>/dev/null || true"
         _ = try? await run(["exec", spec.name, "sh", "-c", script])
     }
 

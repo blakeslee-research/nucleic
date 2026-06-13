@@ -110,21 +110,26 @@ public actor SessionController {
     private func containerSpec() -> ContainerSpec? {
         guard let project, let sandbox = project.sandbox, sandbox.enabled else { return nil }
 
+        // Canonicalize so container paths match what git recorded in the worktree's `.git`
+        // gitdir link (git stores symlink-resolved absolute paths, e.g. `/private/tmp/...`);
+        // otherwise git inside the container can't find the repo.
+        let canon = GitWorktreeManager.canonical
+        let rootPath = canon(project.rootPath)
+        let worktreeBase = canon(project.resolvedWorktreeBase)
+
         let stagingPath = "/nucleic/host-claude"
         let writablePath = "/root/.claude"
-        let writableHost = ((session.transcriptPath as NSString).deletingLastPathComponent
-            as NSString).appendingPathComponent("claude-home")
+        let writableHost = canon(((session.transcriptPath as NSString).deletingLastPathComponent
+            as NSString).appendingPathComponent("claude-home"))
         try? FileManager.default.createDirectory(
             atPath: writableHost, withIntermediateDirectories: true)
 
         var mounts: [ContainerSpec.Mount] = [
-            .init(host: project.rootPath, container: project.rootPath, readOnly: false),
-            .init(
-                host: project.resolvedWorktreeBase, container: project.resolvedWorktreeBase,
-                readOnly: false),
+            .init(host: rootPath, container: rootPath, readOnly: false),
+            .init(host: worktreeBase, container: worktreeBase, readOnly: false),
             .init(host: writableHost, container: writablePath, readOnly: false),
         ]
-        let hostClaude = (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
+        let hostClaude = canon((NSHomeDirectory() as NSString).appendingPathComponent(".claude"))
         if FileManager.default.fileExists(atPath: hostClaude) {
             mounts.append(.init(host: hostClaude, container: stagingPath, readOnly: true))
         }
@@ -138,7 +143,7 @@ public actor SessionController {
             name: ContainerManager.containerName(for: session.id),
             image: sandbox.resolvedImage,
             mounts: mounts,
-            workdir: worktreePath,
+            workdir: canon(worktreePath),
             env: env,
             idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
             claudeHomeStaging: stagingPath,
