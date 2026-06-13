@@ -320,57 +320,56 @@ private struct TodoRow: View {
             .contentShape(Rectangle())
             .draggable(todo.id.rawValue)
             Spacer()
-            moveMenu
             dispatchControl
-            Button {
-                store.editingTodoID = todo.id
-            } label: {
-                Image(systemName: "pencil")
-            }
-            .buttonStyle(.borderless)
-            .help("Edit idea")
-            Button {
-                Task { await store.setTodoStatus(todo.id, .done) }
-            } label: {
-                Image(systemName: "checkmark.circle")
-            }
-            .buttonStyle(.borderless)
-            .help("Mark done")
-            Button {
-                Task { await store.deleteTodo(todo.id) }
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.borderless)
-            .help("Delete idea")
+            overflowMenu
         }
         .padding(12)
     }
 
-    /// Reassign the idea to another project (or unfile it) — for fixing a wrong or
-    /// forgotten project without re-creating the idea.
-    private var moveMenu: some View {
+    /// Secondary actions folded into a single "…" menu so the row stays uncluttered
+    /// with only Dispatch prominent: edit, move to another project, mark done, delete.
+    private var overflowMenu: some View {
         Menu {
             Button {
-                Task { await store.moveTodo(todo.id, toProject: nil) }
+                store.editingTodoID = todo.id
             } label: {
-                Label("Unassigned", systemImage: todo.projectID == nil ? "checkmark" : "tray")
+                Label("Edit…", systemImage: "pencil")
             }
-            if !store.projects.isEmpty { Divider() }
-            ForEach(store.projects) { project in
+            Menu {
                 Button {
-                    Task { await store.moveTodo(todo.id, toProject: project.id) }
+                    Task { await store.moveTodo(todo.id, toProject: nil) }
                 } label: {
-                    Label(project.name, systemImage: todo.projectID == project.id ? "checkmark" : "folder")
+                    Label("Unassigned", systemImage: todo.projectID == nil ? "checkmark" : "tray")
                 }
+                if !store.projects.isEmpty { Divider() }
+                ForEach(store.projects) { project in
+                    Button {
+                        Task { await store.moveTodo(todo.id, toProject: project.id) }
+                    } label: {
+                        Label(project.name, systemImage: todo.projectID == project.id ? "checkmark" : "folder")
+                    }
+                }
+            } label: {
+                Label("Move to", systemImage: "folder")
+            }
+            Button {
+                Task { await store.setTodoStatus(todo.id, .done) }
+            } label: {
+                Label("Mark done", systemImage: "checkmark.circle")
+            }
+            Divider()
+            Button(role: .destructive) {
+                Task { await store.deleteTodo(todo.id) }
+            } label: {
+                Label("Delete", systemImage: "trash")
             }
         } label: {
-            Image(systemName: "folder")
+            Image(systemName: "ellipsis")
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Move to another project")
+        .help("More actions")
     }
 
     /// "Dispatch" fires an agent on the idea. If a project is tagged, one click runs
