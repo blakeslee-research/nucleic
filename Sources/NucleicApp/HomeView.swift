@@ -7,7 +7,8 @@ import NucleicCore
 struct HomeView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
-    @State private var selectedProjectID: ProjectID?
+    /// Persisted so the home chat bar reopens on the last project you picked.
+    @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
@@ -87,10 +88,12 @@ struct HomeView: View {
         selectedBranch ?? selectedProject?.defaultBranch.value ?? "main"
     }
 
-    /// The project a new chat would start in: the explicit selection, else the
-    /// store's current/first project.
+    /// The project a new chat would start in: the last-picked project (persisted),
+    /// else the store's current/first project.
     private var selectedProject: Project? {
-        if let id = selectedProjectID, let project = store.project(id) { return project }
+        if !lastProjectID.isEmpty, let project = store.project(ProjectID(rawValue: lastProjectID)) {
+            return project
+        }
         return store.currentProject
     }
 
@@ -102,7 +105,7 @@ struct HomeView: View {
             HStack(spacing: 8) {
                 Menu {
                     ForEach(store.projects) { project in
-                        Button(project.name) { selectedProjectID = project.id }
+                        Button(project.name) { lastProjectID = project.id.rawValue }
                     }
                     if !store.projects.isEmpty { Divider() }
                     Button("New Project…", systemImage: "folder.badge.plus") {
