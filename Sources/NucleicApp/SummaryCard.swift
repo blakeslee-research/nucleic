@@ -18,7 +18,7 @@ struct ConversationSummaryCard: View {
                 withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: completed ? "checkmark.seal.fill" : "sparkles")
+                    Image(systemName: completed ? "checkmark.circle.fill" : "sparkles")
                         .foregroundStyle(completed ? .green : .purple)
                     Text(completed ? "Done" : "Summary").font(.caption.bold())
                     if summarizing { ProgressView().controlSize(.small) }
@@ -42,7 +42,10 @@ struct ConversationSummaryCard: View {
                 } else if text.isEmpty {
                     Text("No summary yet.").font(.caption).foregroundStyle(.secondary)
                 } else {
-                    MarkdownText(markdown: text)
+                    // A finished session collapses to a flat recap: merged Done/Just-now
+                    // bullets, no "Next", no section headings (the "Done" header above
+                    // stands in for them).
+                    MarkdownText(markdown: completed ? HeuristicSummary.completedRecap(text) : text)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

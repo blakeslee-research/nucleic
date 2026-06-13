@@ -86,37 +86,30 @@ struct IntelligenceTests {
         #expect(HeuristicTurnClassifier.classify("   \n ") == .completed)
     }
 
-    @Test func completedSessionSummaryIsDoneOnly() {
-        let sid = SessionID(rawValue: "S")
-        func ev(_ kind: AgentEvent.Kind) -> AgentEvent {
-            AgentEvent(sessionID: sid, seq: 0, at: Date(timeIntervalSince1970: 1_700_000_000),
-                       backend: .claudeCode, nativeType: nil, kind: kind)
-        }
-        let events = [
-            ev(.userText(TextChunk(messageID: "u", text: "add a license file", isPartial: false))),
-            ev(.toolCallCompleted(ToolCall(toolCallID: "t", name: "Write", input: ["file_path": "LICENSE"]))),
-            ev(.assistantText(TextChunk(messageID: "a", text: "Done — added the license.", isPartial: false))),
-            ev(.runFinished(RunFinished(outcome: .completed))),
-        ]
-        func summary(_ disposition: TurnDisposition?) -> String {
-            let session = Session(
-                id: sid, projectID: .generate(), backend: .claudeCode, title: "t",
-                status: .awaitingInput, transcriptPath: "/t", lastTurnDisposition: disposition,
-                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
-                updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
-            return HeuristicSummary.text(session: session, events: events)
-        }
+    @Test func completedRecapMergesDoneAndJustNowDropsNextAndHeadings() {
+        let sectioned = """
+            **Done:**
+            - Explored the codebase
+            - Edited 2 files (App.swift, Store.swift)
+            **Just now:**
+            - Edited 2 files (App.swift, Store.swift)
+            - Added a regression test
+            **Next:**
+            - Send your next instruction
+            """
+        let recap = HeuristicSummary.completedRecap(sectioned)
 
-        // Completed → a done-only recap: a Done section, and nothing else.
-        let done = summary(.completed)
-        #expect(done.contains("**Done:**"))
-        #expect(!done.contains("**Just now:**"))
-        #expect(!done.contains("**Next:**"))
+        // Headings gone, "Next" content gone.
+        #expect(!recap.contains("**"))
+        #expect(!recap.contains("Send your next instruction"))
+        // Done + Just now merged, with the shared bullet deduped to a single line.
+        #expect(recap.contains("- Explored the codebase"))
+        #expect(recap.contains("- Added a regression test"))
+        let edited = recap.components(separatedBy: "- Edited 2 files (App.swift, Store.swift)").count - 1
+        #expect(edited == 1)
 
-        // Not completed → the normal status format still carries Just now / Next.
-        let open = summary(.awaitingInput)
-        #expect(open.contains("**Just now:**"))
-        #expect(open.contains("**Next:**"))
+        // Degenerate input (no sections/bullets) passes through unchanged.
+        #expect(HeuristicSummary.completedRecap("All set.") == "All set.")
     }
 
     @Test func exportIncludesDebugFieldsAndRawEvents() {

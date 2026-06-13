@@ -274,22 +274,6 @@ public enum HeuristicSummary {
             return "**New chat** — send a message to get started."
         }
 
-        // A finished session collapses to a recap of what it accomplished — no "Just
-        // now" / "Next", since nothing is pending and the agent isn't waiting on anyone.
-        if session.lastTurnDisposition == .completed {
-            var done: [String] = ["**Done:**"]
-            let phrases = coarsePhrases(events[...])
-            if phrases.isEmpty {
-                done.append("- Completed the requested work")
-            } else {
-                for phrase in phrases.prefix(5) { done.append("- \(capitalizingFirst(phrase))") }
-            }
-            if let diff = session.diffStat, diff.filesChanged > 0 {
-                done.append("- \(diff.filesChanged) file\(diff.filesChanged == 1 ? "" : "s") changed (+\(diff.added) −\(diff.removed))")
-            }
-            return done.joined(separator: "\n")
-        }
-
         var lines: [String] = []
         // The whole-session "Done" overview only adds value once there's more than
         // one turn; on the first message it just duplicates "Just now", so skip it.
@@ -315,6 +299,30 @@ public enum HeuristicSummary {
             lines.append("- \(next)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Collapses a sectioned status summary into a flat recap of accomplishments, for a
+    /// finished session: merges the "Done" and "Just now" bullets (deduped), drops the
+    /// forward-looking "Next" section, and strips the section headings (the card's own
+    /// "Done" header replaces them). Deterministic — it never trusts the model to have
+    /// produced the exact shape, so a stale cached summary reformats correctly too.
+    public static func completedRecap(_ markdown: String) -> String {
+        var kept: [String] = []
+        var inNext = false
+        for raw in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            // A bold section heading (**Done:**, **Just now:**, **Next:**) — drop it,
+            // and skip the bullets under a "Next" heading until the next heading.
+            if line.hasPrefix("**"), !line.hasPrefix("- ") {
+                inNext = line.lowercased().contains("next")
+                continue
+            }
+            if inNext { continue }
+            if !kept.contains(line) { kept.append(line) }  // merge Done + Just now, deduped
+        }
+        let recap = kept.joined(separator: "\n")
+        return recap.isEmpty ? markdown : recap
     }
 
     /// A model-facing digest of the latest turn that foregrounds the agent's own
