@@ -98,7 +98,21 @@ struct RootView: View {
             .background(AppTheme.sidebar)
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
+            // Replace NavigationSplitView's built-in toggle with our own as the first
+            // leading item, so the sidebar button sits immediately right of the traffic
+            // lights. We toggle via AppKit's `toggleSidebar:` rather than a
+            // `columnVisibility` binding on purpose: a SwiftUI visibility binding makes
+            // these leading toolbar items reflow (the cluster reorders) when the column
+            // collapses, whereas the AppKit action leaves the toolbar untouched — the
+            // button stays pinned beside the traffic lights through open / close / resize.
+            .toolbar(removing: .sidebarToggle)
             .toolbar {
+                ToolbarItem {
+                    Button(action: toggleSidebar) {
+                        Label("Toggle Sidebar", systemImage: "sidebar.leading")
+                    }
+                    .help("Show or hide the sidebar")
+                }
                 ToolbarItem {
                     Button { store.goHome() } label: {
                         Label("Home", systemImage: "house")
@@ -110,6 +124,7 @@ struct RootView: View {
                     Button { showingAddProject = true } label: {
                         Label("Add Project", systemImage: "folder.badge.plus")
                     }
+                    .help("Add a project")
                 }
             }
         } detail: {
@@ -169,6 +184,14 @@ struct RootView: View {
                     .foregroundStyle(.white).padding()
             }
         }
+    }
+
+    /// Toggle the sidebar through AppKit's split-view action rather than a SwiftUI
+    /// `columnVisibility` binding — see the toolbar comment for why (keeps the leading
+    /// toolbar buttons from reflowing when the column collapses).
+    private func toggleSidebar() {
+        NSApp.keyWindow?.firstResponder?.tryToPerform(
+            #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
     }
 
     /// Window title: the app name on the dashboard, the project name once a chat is
