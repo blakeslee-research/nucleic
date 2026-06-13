@@ -9,6 +9,9 @@ struct RootView: View {
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
+    /// Current sidebar width, used to drop the second trailing swipe action (Delete)
+    /// when the column is too narrow to fit both buttons without clipping.
+    @State private var sidebarWidth: CGFloat = 0
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -101,6 +104,13 @@ struct RootView: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.sidebar)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { sidebarWidth = proxy.size.width }
+                        .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
+                }
+            }
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
             // Replace NavigationSplitView's built-in toggle with our own as the first
@@ -218,6 +228,10 @@ struct RootView: View {
         return "Nucleic"
     }
 
+    /// Below this sidebar width, the trailing swipe shows Archive only (no Delete),
+    /// so neither button clips. Above the 240 `minWidth` to leave a comfortable margin.
+    private let narrowSidebarThreshold: CGFloat = 300
+
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary) -> some View {
         SessionRow(summary: summary)
@@ -257,10 +271,15 @@ struct RootView: View {
                 .tint(.yellow)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button(role: .destructive) {
-                    Task { await store.deleteSession(summary.id) }
-                } label: {
-                    Label("Delete", systemImage: "trash")
+                // In a narrow sidebar both buttons can't fit, so the second one
+                // (Delete) clips off-screen. Keep only Archive there; Delete is
+                // still reachable from the context menu.
+                if sidebarWidth >= narrowSidebarThreshold {
+                    Button(role: .destructive) {
+                        Task { await store.deleteSession(summary.id) }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
                 }
                 Button {
                     Task { await store.setSessionArchived(summary.id, !summary.archived) }
