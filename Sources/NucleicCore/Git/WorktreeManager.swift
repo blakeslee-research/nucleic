@@ -178,7 +178,13 @@ public actor GitWorktreeManager: WorktreeManaging {
     ) async throws -> Worktree {
         let root = project.rootPath
         let topLevel = try await git.run(["rev-parse", "--show-toplevel"], in: root)
-        guard topLevel.ok else { throw GitError.notAGitRepo(root) }
+        if !topLevel.ok {
+            // The directory isn't a git repo yet (e.g. a brand-new project folder).
+            // Rather than fail the session with `.notAGitRepo`, initialize one on the
+            // chosen branch with an empty seed commit so there's a base to branch the
+            // worktree from.
+            try await initializeRepo(at: root, branch: base.value)
+        }
 
         let baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
         guard baseResult.ok else {
@@ -201,6 +207,34 @@ public actor GitWorktreeManager: WorktreeManaging {
                 command: "git worktree add \(path)", status: add.status, stderr: add.stderr)
         }
         return Worktree(sessionID: session, path: path, branch: branch, baseSHA: baseSHA, createdAt: now())
+    }
+
+    /// Initializes a fresh git repo at `root` on `branch` and seeds an empty commit so
+    /// `worktree add` has a base to branch from. Called from `create` when the target
+    /// directory isn't a git repo yet, instead of failing with `.notAGitRepo`.
+    private func initializeRepo(at root: String, branch: String) async throws {
+        let initResult = try await git.run(["init", "-b", branch], in: root)
+        guard initResult.ok else {
+            throw GitError.commandFailed(
+                command: "git init -b \(branch)", status: initResult.status, stderr: initResult.stderr)
+        }
+
+        // Seed an empty commit so the new branch has a base. Author it with the host's
+        // configured identity, falling back to a Nucleic placeholder so init can't fail
+        // on a machine with no global git identity; force gpgsign off so a configured-
+        // but-unusable signing key can't block the commit either.
+        var commit = ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial commit"]
+        let haveName = try await git.run(["config", "user.name"], in: root).ok
+        let haveEmail = try await git.run(["config", "user.email"], in: root).ok
+        if !haveName || !haveEmail {
+            commit = ["-c", "user.name=Nucleic", "-c", "user.email=nucleic@localhost"] + commit
+        }
+        let commitResult = try await git.run(commit, in: root)
+        guard commitResult.ok else {
+            throw GitError.commandFailed(
+                command: "git commit --allow-empty -m 'Initial commit'",
+                status: commitResult.status, stderr: commitResult.stderr)
+        }
     }
 
     /// Finds a free `(dir, branch)` pair, deduping with a numeric suffix on collision.

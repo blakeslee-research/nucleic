@@ -47,6 +47,30 @@ struct WorktreeManagerTests {
         #expect(first.path != second.path)
     }
 
+    @Test func createInitializesRepoWhenDirectoryIsNotAGitRepo() async throws {
+        // A plain directory that was never `git init`-ed — what a brand-new project
+        // folder looks like before its first session.
+        let container = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-tests-\(UUID().uuidString)")
+        let root = (container as NSString).appendingPathComponent("fresh")
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: container) }
+        let project = Project(name: "fresh", rootPath: root, defaultBranch: "main")
+
+        let wt = try await manager().create(
+            for: .generate(), in: project, base: "main", slug: "First Session")
+
+        // The directory is now a git repo on `main` with a seed commit to branch from.
+        let git = GitRunner()
+        #expect(try await git.run(["rev-parse", "--show-toplevel"], in: root).ok)
+        let head = try await git.checked(["rev-parse", "HEAD"], in: root)
+        #expect(!head.isEmpty)
+        // The worktree exists and branches off the seeded base.
+        #expect(wt.branch == "nucleic/first-session")
+        #expect(wt.baseSHA == head)
+        #expect(FileManager.default.fileExists(atPath: wt.path))
+    }
+
     @Test func createRejectsUnknownBase() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
