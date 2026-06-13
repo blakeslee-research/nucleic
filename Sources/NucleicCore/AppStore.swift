@@ -114,7 +114,8 @@ public final class AppStore {
             openSession = nil
             openSummary = ""
             summaryToken += 1  // invalidate any in-flight summary for the previous session
-            Task { await reloadOpen() }
+            intelligenceWorkSeq += 1
+            reloadTask = Task { await reloadOpen() }
         }
     }
     /// When set (and no session is open), the detail pane shows the project
@@ -135,6 +136,20 @@ public final class AppStore {
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
+
+    /// In-flight intelligence work, tracked so tests can deterministically await it
+    /// (see `awaitOpenSessionSettled`) instead of sleeping. These chain: reopening a
+    /// session can spawn a summary, and a turn's classification spawns a summary too.
+    private var reloadTask: Task<Void, Never>?
+    private var classifyTask: Task<Void, Never>?
+    private var summaryTask: Task<Void, Never>?
+    /// Bumped whenever any of the tasks above is (re)issued; lets the settle helper
+    /// detect work spawned while it was awaiting and loop until none remains.
+    private var intelligenceWorkSeq = 0
+    /// Highest canonical event seq the observer has finished ingesting, per session.
+    /// Lets the settle helper confirm the observer has caught up to a run's terminal
+    /// event (and thus spawned its classification) before draining tasks.
+    private var lastIngestedSeq: [SessionID: UInt64] = [:]
 
     /// Defaults applied to newly-created chats (set by the app from Settings).
     public var defaultModel: String?
@@ -923,6 +938,10 @@ public final class AppStore {
             openApprovals = snapshot.pendingApprovals
             if case .runFinished = event.kind { regenerateSummary() }  // turn ended
         }
+        // Record how far the observer has drained this session's event stream — any
+        // work this event spawned (e.g. classification on runFinished) has been issued
+        // by now, so awaitOpenSessionSettled can tell when it's safe to drain tasks.
+        lastIngestedSeq[sessionID] = max(lastIngestedSeq[sessionID] ?? 0, event.seq)
     }
 
     private func reloadOpen() async {
@@ -949,13 +968,43 @@ public final class AppStore {
     /// from the card's refresh button).
     public func regenerateOpenSummary() { regenerateSummary() }
 
+    /// Await the open session's latest run to be fully observed and all the async work
+    /// it feeds — transcript ingestion, turn classification, and summary generation —
+    /// to quiesce. A test hook so assertions on the open transcript, summary state, or
+    /// `intelligence` call counts don't race the async pipelines behind them.
+    ///
+    /// This is fully deterministic, not a sleep: it first joins the open session's run
+    /// so every event has been emitted, then waits for the event observer to actually
+    /// ingest up through that run's terminal seq (the observer lags the controller —
+    /// its `runFinished` ingestion is what fills `openTranscript` and spawns
+    /// classification). Once the observer has caught up, every follow-on task has been
+    /// *issued*; the final loop drains them, re-checking `intelligenceWorkSeq` because
+    /// they chain (a reload or a classification each spawns a summary) until none remain.
+    func awaitOpenSessionSettled() async {
+        if let sessionID = openSessionID, let controller = controllers[sessionID] {
+            await controller.join()  // run done at the source: all events fanned out
+            let finalSeq = await controller.snapshot.session.lastSeq
+            // The observer drains a buffered stream; yield until it has ingested the
+            // terminal event (finite work, so this completes — it is not a timed wait).
+            while (lastIngestedSeq[sessionID] ?? 0) < finalSeq { await Task.yield() }
+        }
+        var seq = intelligenceWorkSeq &- 1
+        while seq != intelligenceWorkSeq {
+            seq = intelligenceWorkSeq
+            await reloadTask?.value
+            await classifyTask?.value
+            await summaryTask?.value
+        }
+    }
+
     private func regenerateSummary() {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         summaryToken += 1
         let token = summaryToken
         summarizing = true
+        intelligenceWorkSeq += 1
         let intelligence = self.intelligence
-        Task {
+        summaryTask = Task {
             let snapshot = await controller.snapshot
             let events = await controller.transcriptSoFar()
             let text = await intelligence.summarize(session: snapshot.session, events: events)
@@ -974,7 +1023,8 @@ public final class AppStore {
     /// classification if a new turn has since started.
     private func classifyDisposition(_ sessionID: SessionID, _ controller: SessionController) {
         let intelligence = self.intelligence
-        Task {
+        intelligenceWorkSeq += 1
+        classifyTask = Task {
             let events = await controller.transcriptSoFar()
             // No assistant prose this turn → leave it as plain "awaiting input".
             guard let reply = HeuristicSummary.lastTurn(events).reply,
