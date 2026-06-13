@@ -122,7 +122,7 @@ struct AppPalette: Equatable {
         switch mode {
         case .standard:
             AppPalette(
-                accent: Color(red: 0.07, green: 0.74, blue: 0.70),     // teal
+                accent: Color(red: 0.04, green: 0.52, blue: 0.50),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
                 active: Color(red: 0.20, green: 0.55, blue: 0.95),      // blue
                 attention: Color(red: 1.00, green: 0.65, blue: 0.15),  // amber
@@ -133,7 +133,7 @@ struct AppPalette: Equatable {
         case .deuteranopia, .protanopia:
             // Okabe–Ito-derived: avoids relying on red↔green separation.
             AppPalette(
-                accent: Color(red: 0.00, green: 0.62, blue: 0.72),     // teal
+                accent: Color(red: 0.00, green: 0.50, blue: 0.58),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
                 active: Color(red: 0.00, green: 0.45, blue: 0.70),     // blue
                 attention: Color(red: 0.90, green: 0.62, blue: 0.00),  // orange
