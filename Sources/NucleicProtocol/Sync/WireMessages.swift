@@ -1,0 +1,199 @@
+import Foundation
+
+/// The Mac ↔ iPhone application message set (SYNC_PROTOCOL §5). A projection of the
+/// backend `AgentEvent` stream + approval round-trip: the host is the single authority,
+/// the phone subscribes and answers. Identifiers (`SessionID`, `ApprovalID`, `Decision`,
+/// `AgentEvent`) are the exact backend types — no parallel model.
+///
+/// Transport-agnostic: identical over LAN (v1) and the future Cloudflare relay; only the
+/// bytes-moving layer swaps. Encoded as CBOR inside an encrypted `Frame`.
+
+public enum SyncProtocol {
+    /// Bumped on any breaking change to the message set; `hello`/`welcome` exchange it.
+    public static let version = 1
+}
+
+/// What a paired device may do (SYNC §1.5). v1 iPhone is granted `approve`. Ordered so the
+/// host can check "scope ≥ approve".
+public enum DeviceScope: String, Sendable, Codable, Comparable {
+    case view      // read sessions + transcripts + diffs
+    case approve   // + answer approvals, send follow-up input
+    case control   // + start/merge/discard/interrupt (later)
+
+    private var rank: Int {
+        switch self {
+        case .view: 0
+        case .approve: 1
+        case .control: 2
+        }
+    }
+    public static func < (lhs: DeviceScope, rhs: DeviceScope) -> Bool { lhs.rank < rhs.rank }
+}
+
+/// Per-subscriber firehose level (SYNC §5.5). The host coalesces before encryption, per
+/// client, so each gets what it asked for without affecting others or the transcript.
+public enum Verbosity: String, Sendable, Codable {
+    case statusOnly   // only sessionUpdated / approvalRequested / runFinished
+    case coalesced    // partial deltas buffered + flushed on block boundary (default on cell/relay)
+    case full         // every AgentEvent including partial deltas (good on LAN)
+}
+
+// MARK: - Handshake payloads
+
+public struct Hello: Sendable, Codable, Equatable {
+    public let protocolVersion: Int
+    public let deviceID: String
+    public let deviceLabel: String
+    public let scopeClaim: DeviceScope
+    /// APNs token for background wake (SYNC §6); nil until push ships (M5).
+    public let pushToken: String?
+
+    public init(
+        protocolVersion: Int = SyncProtocol.version,
+        deviceID: String, deviceLabel: String,
+        scopeClaim: DeviceScope = .approve, pushToken: String? = nil
+    ) {
+        self.protocolVersion = protocolVersion
+        self.deviceID = deviceID
+        self.deviceLabel = deviceLabel
+        self.scopeClaim = scopeClaim
+        self.pushToken = pushToken
+    }
+}
+
+public struct HostInfo: Sendable, Codable, Equatable {
+    public let hostID: String
+    public let hostName: String
+
+    public init(hostID: String, hostName: String) {
+        self.hostID = hostID
+        self.hostName = hostName
+    }
+}
+
+/// The capability bits the phone UI reads to mirror the Mac's affordances (e.g. show
+/// "modify-and-allow" only when the backend supports it — UX_IOS §5.2).
+public struct WireCapabilities: Sendable, Codable, Equatable {
+    public let canModifyToolInput: Bool
+    public let allowAlwaysScopes: [AlwaysScope]
+
+    public init(canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope]) {
+        self.canModifyToolInput = canModifyToolInput
+        self.allowAlwaysScopes = allowAlwaysScopes
+    }
+}
+
+public struct Welcome: Sendable, Codable, Equatable {
+    public let protocolVersion: Int
+    public let grantedScope: DeviceScope
+    public let host: HostInfo
+    public let capabilities: WireCapabilities
+
+    public init(
+        protocolVersion: Int = SyncProtocol.version,
+        grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities
+    ) {
+        self.protocolVersion = protocolVersion
+        self.grantedScope = grantedScope
+        self.host = host
+        self.capabilities = capabilities
+    }
+}
+
+public struct Subscribe: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    /// nil → host sends a snapshot + tail, not full history (SYNC §5.3).
+    public let sinceSeq: UInt64?
+    public let verbosity: Verbosity
+
+    public init(sessionID: SessionID, sinceSeq: UInt64?, verbosity: Verbosity) {
+        self.sessionID = sessionID
+        self.sinceSeq = sinceSeq
+        self.verbosity = verbosity
+    }
+}
+
+// MARK: - Session projections
+
+public struct SessionSummary: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    public let projectName: String
+    public let backend: BackendID
+    public let status: SessionStatus
+    public let title: String
+    public let branch: String
+    public let lastSeq: UInt64
+    public let diffStat: DiffStat?
+    public let updatedAt: Date
+
+    public init(
+        sessionID: SessionID, projectName: String, backend: BackendID,
+        status: SessionStatus, title: String, branch: String, lastSeq: UInt64,
+        diffStat: DiffStat?, updatedAt: Date
+    ) {
+        self.sessionID = sessionID
+        self.projectName = projectName
+        self.backend = backend
+        self.status = status
+        self.title = title
+        self.branch = branch
+        self.lastSeq = lastSeq
+        self.diffStat = diffStat
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct SessionSnapshot: Sendable, Codable, Equatable {
+    public let summary: SessionSummary
+    /// Tail window, oldest→newest (not the whole transcript — SYNC §5.3).
+    public let recentEvents: [AgentEvent]
+    public let pendingApprovals: [ApprovalRequest]
+    /// Client continues (`subscribe sinceSeq`) from here.
+    public let cursor: UInt64
+
+    public init(
+        summary: SessionSummary, recentEvents: [AgentEvent],
+        pendingApprovals: [ApprovalRequest], cursor: UInt64
+    ) {
+        self.summary = summary
+        self.recentEvents = recentEvents
+        self.pendingApprovals = pendingApprovals
+        self.cursor = cursor
+    }
+}
+
+/// An ordered batch of transcript events for one session (`HostMsg.events`). Carries its
+/// seq range implicitly via the events; the client dedupes on `(sessionID, seq)`.
+public struct EventBatch: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    public let events: [AgentEvent]
+
+    public init(sessionID: SessionID, events: [AgentEvent]) {
+        self.sessionID = sessionID
+        self.events = events
+    }
+}
+
+// MARK: - Errors (SYNC §8)
+
+public struct WireError: Sendable, Codable, Equatable, Error {
+    public enum Code: String, Sendable, Codable {
+        case unauthorized        // bad/revoked device or insufficient scope
+        case unknownSession
+        case alreadyResolved     // lost the approval race
+        case unsupported         // e.g. interrupt on a non-control scope
+        case backpressure        // host overloaded; client should back off
+        case protocolVersion     // version mismatch; client must upgrade
+        case malformed           // undecodable frame
+    }
+
+    public let code: Code
+    public let message: String
+    public let sessionID: SessionID?
+
+    public init(code: Code, message: String, sessionID: SessionID? = nil) {
+        self.code = code
+        self.message = message
+        self.sessionID = sessionID
+    }
+}
