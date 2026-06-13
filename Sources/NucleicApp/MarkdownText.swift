@@ -7,7 +7,7 @@ struct MarkdownText: View {
     let markdown: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(Self.parse(markdown).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .code(let code):
@@ -125,11 +125,14 @@ struct MarkdownText: View {
     }
 
     private func textBlock(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 5) {
             ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, raw in
                 lineView(raw)
             }
         }
+        // Breathing room between the visual lines of a single wrapped paragraph,
+        // which the per-line VStack spacing above can't reach.
+        .lineSpacing(4)
     }
 
     @ViewBuilder

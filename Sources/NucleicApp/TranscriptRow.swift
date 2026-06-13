@@ -134,6 +134,7 @@ struct TranscriptRow: View {
                     Image(systemName: "sparkles").font(.caption2).foregroundStyle(.tertiary)
                     Text(trimmed)
                         .font(.callout).italic().foregroundStyle(.secondary)
+                        .lineSpacing(4)
                         .textSelection(.enabled)
                 }
             }
@@ -232,6 +233,7 @@ struct TranscriptRow: View {
             HStack {
                 Spacer(minLength: 40)
                 Text(chunk.text)
+                    .lineSpacing(4)
                     .textSelection(.enabled)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
