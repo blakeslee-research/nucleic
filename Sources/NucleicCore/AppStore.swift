@@ -1295,9 +1295,12 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
+    /// The QR carries this Mac's LAN IP + port so the phone dials directly (Bonjour is only a
+    /// fallback).
     public func beginPairing() async {
         guard let syncHost else { return }
-        let payload = await syncHost.beginPairing(lanPort: syncListener?.assignedPort)
+        let payload = await syncHost.beginPairing(
+            lanHost: LANAddress.primaryIPv4(), lanPort: syncListener?.assignedPort)
         pairingQR = try? payload.qrString()
     }
 
