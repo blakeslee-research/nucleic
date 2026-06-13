@@ -28,6 +28,12 @@ enum AppTheme {
     static let hairline = dynamic(
         light: NSColor(white: 0, alpha: 0.10),
         dark: NSColor(white: 1, alpha: 0.12))
+    /// Primary prose color for chat text. Deliberately *not* pure black/white:
+    /// a soft off-white on the deep dark background reads calmly at night instead
+    /// of glowing, and a near-black (not 0) keeps light mode from feeling harsh.
+    static let primaryText = dynamic(
+        light: NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 1),
+        dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1))
 
     /// A `Color` that resolves to `light`/`dark` against the view's effective
     /// appearance (driven by `.preferredColorScheme`).
@@ -125,6 +131,24 @@ struct AppPalette: Equatable {
     var activityBase: Color
 
     static func make(_ mode: ColorVisionMode) -> AppPalette {
+        // Cached so the resolved (dark-softened) colors keep a stable identity
+        // across re-renders — the palette is recomputed every `body`, and the
+        // appearance-aware colors below would otherwise compare unequal each time.
+        switch mode {
+        case .standard: return standard
+        case .deuteranopia: return deuteranopia
+        case .protanopia: return protanopia
+        case .tritanopia: return tritanopia
+        }
+    }
+
+    private static let standard = base(.standard).nightSoftened()
+    private static let deuteranopia = base(.deuteranopia).nightSoftened()
+    private static let protanopia = base(.protanopia).nightSoftened()
+    private static let tritanopia = base(.tritanopia).nightSoftened()
+
+    /// The vivid, light-mode categorical colors. `make` softens these for dark mode.
+    private static func base(_ mode: ColorVisionMode) -> AppPalette {
         switch mode {
         case .standard:
             AppPalette(
@@ -159,6 +183,36 @@ struct AppPalette: Equatable {
                 danger: Color(red: 0.79, green: 0.10, blue: 0.15),     // red
                 activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
         }
+    }
+
+    /// Returns a copy whose categorical colors stay vivid in light mode but resolve
+    /// to muted, lower-saturation/brightness versions in dark mode — so tool-call
+    /// accents, status labels, and "run complete" read softly at night instead of
+    /// glowing. `neutral` (gray) is already calm and is left untouched.
+    private func nightSoftened() -> AppPalette {
+        AppPalette(
+            accent: AppPalette.nightSoft(accent),
+            neutral: neutral,
+            active: AppPalette.nightSoft(active),
+            attention: AppPalette.nightSoft(attention),
+            success: AppPalette.nightSoft(success),
+            paused: AppPalette.nightSoft(paused),
+            danger: AppPalette.nightSoft(danger),
+            activityBase: AppPalette.nightSoft(activityBase))
+    }
+
+    /// Light mode keeps `base`; dark mode gets a desaturated, dimmed variant.
+    private static func nightSoft(_ base: Color) -> Color {
+        guard let ns = NSColor(base).usingColorSpace(.sRGB) else { return base }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let dark = NSColor(hue: h,
+                           saturation: s * 0.68,
+                           brightness: min(b, 0.80) * 0.82,
+                           alpha: a)
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : ns
+        })
     }
 
     /// The dot/accent color for a session's status, refined by the last turn's

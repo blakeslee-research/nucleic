@@ -148,7 +148,7 @@ struct TranscriptRow: View {
         HStack(spacing: 8) {
             Image(systemName: Self.toolIcon(call.name))
                 .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
-            Text(call.name).font(.callout.weight(.medium))
+            Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
             if let detail = toolDetail(call) {
                 Text(detail)
                     .font(.system(.caption, design: .monospaced))
@@ -234,6 +234,7 @@ struct TranscriptRow: View {
                 Spacer(minLength: 40)
                 Text(chunk.text)
                     .lineSpacing(4)
+                    .foregroundStyle(AppTheme.primaryText)
                     .textSelection(.enabled)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))

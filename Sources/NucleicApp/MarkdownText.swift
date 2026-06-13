@@ -26,6 +26,8 @@ struct MarkdownText: View {
         // Anchor the whole response to one base size; inline code and body text
         // inherit it, so nothing drifts smaller than the prose around it.
         .font(.system(size: bodySize))
+        // Soft off-white (vs. pure white) so chat prose reads calmly at night.
+        .foregroundStyle(AppTheme.primaryText)
     }
 
     // MARK: - blocks
