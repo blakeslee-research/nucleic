@@ -9,6 +9,7 @@ struct HomeView: View {
     @Environment(\.appPalette) private var palette
     /// Persisted so the home chat bar reopens on the last project you picked.
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
+    @AppStorage(StreakBadge.showKey) private var showStreak = true
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
@@ -57,8 +58,10 @@ struct HomeView: View {
                                 .font(.system(size: 36, weight: .bold))
                             Text(subtitle).foregroundStyle(.secondary)
                         }
-                        Spacer(minLength: 16)
-                        StreakBadge(days: streak)
+                        if showStreak {
+                            Spacer(minLength: 16)
+                            StreakBadge(days: streak)
+                        }
                     }
 
                     HStack(alignment: .top, spacing: 28) {
@@ -296,7 +299,8 @@ struct HomeView: View {
 
 /// A day-streak indicator aligned to the greeting: a flame and the run length.
 /// Dims to secondary when the streak is broken (0 days).
-private struct StreakBadge: View {
+struct StreakBadge: View {
+    static let showKey = "nucleic.home.showStreak"
     @Environment(\.appPalette) private var palette
     let days: Int
 
