@@ -1,0 +1,26 @@
+import Foundation
+
+/// Shared seam between the per-session backends and the one object that knows about
+/// every session (`AppStore`). Injected exactly like `ContainerManager`: created once
+/// in the app, captured by the backend factory, and handed to `AppStore`, which
+/// registers itself as the arbiter at startup. This breaks the AppStore↔backend cycle.
+///
+/// **Fail-open**: if no arbiter is attached (tests, early startup) it returns
+/// `.noConflict`, so a coordination gap can never block an agent.
+public actor ConflictCoordinator {
+    /// Held weakly: `AppStore` owns the app's lifetime, not this coordinator.
+    private weak var arbiter: (any ConflictArbiter)?
+
+    public init() {}
+
+    public func setArbiter(_ arbiter: any ConflictArbiter) {
+        self.arbiter = arbiter
+    }
+
+    /// Forward a candidate task to the arbiter for detection + (if needed) the user
+    /// prompt. Returns `.noConflict` when nothing is attached.
+    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution {
+        guard let arbiter else { return .noConflict }
+        return await arbiter.arbitrate(sessionID: sessionID, task: task, files: files)
+    }
+}

@@ -25,9 +25,12 @@ struct NucleicApp: App {
             // project enables it. The same instance is handed to every backend so container
             // lifecycle (idle stop, teardown, reconcile) stays consistent.
             let containerManager = ContainerManager()
+            // Shared conflict coordinator: every backend consults it from the `check_conflict`
+            // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
+            let conflictCoordinator = ConflictCoordinator()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-                containerManager: containerManager
+                containerManager: containerManager, conflictCoordinator: conflictCoordinator
             ) { _ in
                 // Each chat turn is a single-shot run (stdin closed), with follow-ups
                 // resumed via --resume. This is the only reliable way to use the
@@ -36,7 +39,8 @@ struct NucleicApp: App {
                 // (--permission-mode default); child is hermetic (--strict-mcp-config).
                 ClaudeCodeBackend(
                     configuration: .init(closeStdinAfterPrompt: true),
-                    containerManager: containerManager)
+                    containerManager: containerManager,
+                    conflictCoordinator: conflictCoordinator)
             }
             store.intelligence = AppleIntelligenceProvider()
             store.defaultModel = ModelCatalog.storedDefaultModel
@@ -54,6 +58,7 @@ struct NucleicApp: App {
                 .environment(store)
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
+                    await store.activateConflictArbitration()
                     await store.loadProjects()
                     await store.loadSessions()
                     await store.loadTodos()

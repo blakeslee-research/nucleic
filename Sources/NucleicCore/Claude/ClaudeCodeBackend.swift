@@ -72,6 +72,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
     /// `RunSpec.container` is present and this is set, the run executes inside the container.
     private let containerManager: ContainerManager?
+    /// Optional conflict coordinator. When set, the `check_conflict` MCP tool is exposed and
+    /// the agent is instructed to consult it before editing (internal project management).
+    private let conflictCoordinator: ConflictCoordinator?
 
     private var handle: (any ProcessHandle)?
     /// Name of the container the current run executes in (for the `finished` callback).
@@ -83,6 +86,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var interruptRequested = false
     private var terminating = false
     private var sawRunFinished = false
+    /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
+    /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
+    private var autoApprove = false
+    /// Set once the user chooses "Proceed Anyway" on a conflict this run, so subsequent edits
+    /// in the same turn don't re-prompt for the same overridden conflict.
+    private var conflictOverridden = false
     public private(set) var backendSessionID: String?
 
     public init(
@@ -90,13 +99,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         processHost: ProcessHost = ProcessHost(),
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
-        containerManager: ContainerManager? = nil
+        containerManager: ContainerManager? = nil,
+        conflictCoordinator: ConflictCoordinator? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvalServer = approvalServer
         self.approvals = approvals
         self.containerManager = containerManager
+        self.conflictCoordinator = conflictCoordinator
     }
 
     // MARK: - AgentBackend
@@ -171,6 +182,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.sessionID = run.sessionID
         self.sawRunFinished = false
         self.interruptRequested = false
+        self.autoApprove = run.autoApprove
+        self.conflictOverridden = false
 
         do {
             // 0. Sandbox: if this run is containerized, bring the per-session container up
@@ -193,6 +206,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
+            // Conflict-check bridge: the agent's `check_conflict` call suspends here until
+            // detection (and, if needed, the user) resolves it (internal project management).
+            if let conflictCoordinator {
+                let sid = run.sessionID
+                await approvalServer.registerConflict(token: token) { call in
+                    let resolution = await conflictCoordinator.arbitrate(
+                        sessionID: sid, task: call.task, files: call.files)
+                    return MCPApprovalServer.ConflictReply(resolution: resolution)
+                }
+            }
             let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
 
             // 2. Spawn.
@@ -207,12 +230,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             args += ["--permission-prompt-tool", MCPApprovalServer.qualifiedToolName]
             // Pin the mode explicitly: the host machine's defaultMode would otherwise
-            // leak in (M0 live-capture finding, 2026-06-12). In auto mode, Claude's
-            // own classifier auto-approves safe actions and routes the risky/
-            // destructive ones to our permission tool; otherwise everything routes to
-            // us (manual approvals).
+            // leak in (M0 live-capture finding, 2026-06-12). With conflict coordination we
+            // force `default` so EVERY tool call flows through our permission server (the
+            // only way to conflict-check edits — Claude's `auto` mode auto-accepts edits
+            // before we ever see them, confirmed empirically); we then reproduce auto-approve
+            // ourselves in `handleApprovalCall`. Without coordination, defer to Claude's own
+            // `auto` classifier as before.
             if case .interactive = run.approvalPolicy {
-                args += ["--permission-mode", run.autoApprove ? "auto" : "default"]
+                let mode = (conflictCoordinator == nil && run.autoApprove) ? "auto" : "default"
+                args += ["--permission-mode", mode]
             }
             args += ["--mcp-config", mcpConfig]
             // Hermetic child: only our approval server, none of the host's global
@@ -223,8 +249,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             if let settings = configuration.settings {
                 args += ["--settings", settings]
             }
-            if !configuration.allowedTools.isEmpty {
-                args += ["--allowedTools", configuration.allowedTools.joined(separator: ",")]
+            // Pre-allow `check_conflict` so an agent that consults it directly never
+            // round-trips through the approval prompt (it's a query, not a gated action).
+            var allowedTools = configuration.allowedTools
+            if conflictCoordinator != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedConflictToolName)
+            }
+            if !allowedTools.isEmpty {
+                args += ["--allowedTools", allowedTools.joined(separator: ",")]
             }
             if let model = run.model { args += ["--model", model] }
             if let effort = run.effort { args += ["--effort", effort] }
@@ -332,9 +364,44 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleApprovalCall(_ call: MCPApprovalServer.ApprovalCall) async
         -> MCPApprovalServer.Reply
     {
+        // Conflict pre-check (internal project management): edit-class tools are routed here
+        // even in auto mode. Before the edit lands, ask Nucleic whether the target file
+        // overlaps another active agent's work. Runs ahead of the always-rule cache so an
+        // "always allow" rule can't slip a conflicting edit past.
+        let editPaths = RiskClassifier.editedPaths(toolName: call.toolName, input: call.input)
+        if let conflictCoordinator, !editPaths.isEmpty, !conflictOverridden {
+            let resolution = await conflictCoordinator.arbitrate(
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths)
+            switch resolution {
+            case .deferred:
+                return .deny(message:
+                    "This edit conflicts with another active Nucleic agent and was added to the "
+                        + "to-do list. Stop now and do not edit — tell the user it was deferred.")
+            case .cancelled:
+                return .deny(message:
+                    "This edit conflicts with another active Nucleic agent and the user cancelled "
+                        + "it. Stop now and do not edit.")
+            case .proceed:
+                // User chose to override; don't re-prompt for further edits this turn.
+                conflictOverridden = true
+            case .noConflict:
+                break
+            }
+        }
+
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
         if let cached = await approvals.cachedDecision(toolName: call.toolName, input: call.input) {
             return ClaudeDecisionMapping.reply(for: cached.decision, originalInput: call.input)
+        }
+
+        // Nucleic-managed auto-approve: conflict coordination forces `default` mode (every
+        // call routes here), so we reproduce auto mode ourselves — approve everything except
+        // destructive actions, which still surface for explicit approval. The edit conflict
+        // pre-check above already ran, so an auto-approved edit is conflict-clean.
+        if conflictCoordinator != nil, autoApprove,
+            RiskClassifier.classify(toolName: call.toolName, input: call.input) != .destructive
+        {
+            return ClaudeDecisionMapping.reply(for: .allow(), originalInput: call.input)
         }
 
         let request = ApprovalRequest(
