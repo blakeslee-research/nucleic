@@ -157,6 +157,14 @@ struct RootView: View {
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
         .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
         .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
+        // App-level: the conflicting agent may not be the foreground session, so the
+        // prompt isn't scoped to the open chat. `pendingConflict` is private(set), hence
+        // a read-only isPresented binding; the content reads the live head of the queue.
+        .sheet(isPresented: .init(
+            get: { store.pendingConflict != nil }, set: { _ in })
+        ) {
+            if let prompt = store.pendingConflict { ConflictSheet(prompt: prompt) }
+        }
         .alert("Rename project", isPresented: .init(
             get: { renamingProject != nil },
             set: { if !$0 { renamingProject = nil } })

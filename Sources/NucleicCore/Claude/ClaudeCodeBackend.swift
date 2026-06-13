@@ -72,6 +72,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
     /// `RunSpec.container` is present and this is set, the run executes inside the container.
     private let containerManager: ContainerManager?
+    /// Optional conflict coordinator. When set, the `check_conflict` MCP tool is exposed and
+    /// the agent is instructed to consult it before editing (internal project management).
+    private let conflictCoordinator: ConflictCoordinator?
 
     private var handle: (any ProcessHandle)?
     /// Name of the container the current run executes in (for the `finished` callback).
@@ -90,14 +93,28 @@ public actor ClaudeCodeBackend: AgentBackend {
         processHost: ProcessHost = ProcessHost(),
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
-        containerManager: ContainerManager? = nil
+        containerManager: ContainerManager? = nil,
+        conflictCoordinator: ConflictCoordinator? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvalServer = approvalServer
         self.approvals = approvals
         self.containerManager = containerManager
+        self.conflictCoordinator = conflictCoordinator
     }
+
+    /// System-prompt addendum that teaches the agent the conflict-check protocol. Appended
+    /// only when a `conflictCoordinator` is wired (so plain test backends are unaffected).
+    static let conflictProtocolPrompt = """
+        Nucleic runs multiple agents in parallel, each in its own git worktree. Before you \
+        begin a distinct task that will edit files, call the `check_conflict` tool \
+        (mcp__nucleic__check_conflict) with a one-line `task` description and the \
+        repo-relative `files` (or directories) you expect to change. If the result's \
+        `action` is "deferred" or "cancelled", STOP immediately and do not edit anything — \
+        relay the message to the user. If it is "proceed" or there is no conflict, continue \
+        as normal. Skip the check for read-only investigation or trivial single-line tweaks.
+        """
 
     // MARK: - AgentBackend
 
@@ -193,6 +210,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
+            // Conflict-check bridge: the agent's `check_conflict` call suspends here until
+            // detection (and, if needed, the user) resolves it (internal project management).
+            if let conflictCoordinator {
+                let sid = run.sessionID
+                await approvalServer.registerConflict(token: token) { call in
+                    let resolution = await conflictCoordinator.arbitrate(
+                        sessionID: sid, task: call.task, files: call.files)
+                    return MCPApprovalServer.ConflictReply(resolution: resolution)
+                }
+            }
             let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
 
             // 2. Spawn.
@@ -223,13 +250,25 @@ public actor ClaudeCodeBackend: AgentBackend {
             if let settings = configuration.settings {
                 args += ["--settings", settings]
             }
-            if !configuration.allowedTools.isEmpty {
-                args += ["--allowedTools", configuration.allowedTools.joined(separator: ",")]
+            // Pre-allow `check_conflict` so consulting it never round-trips through the
+            // approval prompt (it's a coordination query, not a gated action).
+            var allowedTools = configuration.allowedTools
+            if conflictCoordinator != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedConflictToolName)
+            }
+            if !allowedTools.isEmpty {
+                args += ["--allowedTools", allowedTools.joined(separator: ",")]
             }
             if let model = run.model { args += ["--model", model] }
             if let effort = run.effort { args += ["--effort", effort] }
-            if let appendSystemPrompt = run.appendSystemPrompt {
-                args += ["--append-system-prompt", appendSystemPrompt]
+            // Combine the caller's system-prompt addendum (if any) with the conflict
+            // protocol instruction (only when conflict coordination is wired).
+            let systemPrompts = [
+                run.appendSystemPrompt,
+                conflictCoordinator != nil ? Self.conflictProtocolPrompt : nil,
+            ].compactMap { $0 }
+            if !systemPrompts.isEmpty {
+                args += ["--append-system-prompt", systemPrompts.joined(separator: "\n\n")]
             }
             args += resumeArgs
             args += run.extraArgs

@@ -35,14 +35,65 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `check_conflict` tool call: the agent's task and the files/areas it expects to
+    /// touch. The handler suspends (like `approve`) until Nucleic decides + the user
+    /// answers, then returns a `ConflictReply` the agent reads to know how to proceed.
+    public struct ConflictCall: Sendable {
+        public let task: String
+        public let files: [String]
+    }
+
+    public struct ConflictReply: Sendable {
+        public let resolution: ConflictResolution
+
+        public init(resolution: ConflictResolution) { self.resolution = resolution }
+
+        /// Text-block JSON the agent reads. `conflict` is true unless there was no
+        /// overlap; `action` + `message` tell it exactly what to do.
+        public func wireJSON() -> String {
+            switch resolution {
+            case .noConflict:
+                return JSONValue.object(["conflict": .bool(false)]).canonicalString()
+            case .deferred:
+                return conflictJSON(
+                    "deferred",
+                    "This task was added to the Nucleic to-do list because it conflicts with "
+                        + "another active agent. Stop now and do NOT work on it.")
+            case .cancelled:
+                return conflictJSON(
+                    "cancelled",
+                    "The user cancelled this task because it conflicts with another active "
+                        + "agent. Stop now and do NOT work on it.")
+            case .proceed:
+                return conflictJSON(
+                    "proceed",
+                    "This task conflicts with another active agent, but the user chose to "
+                        + "proceed. You may continue.")
+            }
+        }
+
+        private func conflictJSON(_ action: String, _ message: String) -> String {
+            JSONValue.object([
+                "conflict": .bool(true),
+                "action": .string(action),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
+    public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
 
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
     public static let qualifiedToolName = "mcp__nucleic__approve"
+    public static let conflictToolName = "check_conflict"
+    /// Fully-qualified name — pre-allowed so the agent calls it without an approval round-trip.
+    public static let qualifiedConflictToolName = "mcp__nucleic__check_conflict"
 
     private var listener: NWListener?
     private var handlers: [String: Handler] = [:]
+    private var conflictHandlers: [String: ConflictHandler] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
     public private(set) var port: UInt16 = 0
@@ -93,14 +144,21 @@ public actor MCPApprovalServer {
         for task in connectionTasks.values { task.cancel() }
         connectionTasks.removeAll()
         handlers.removeAll()
+        conflictHandlers.removeAll()
     }
 
     public func register(token: String, handler: @escaping Handler) {
         handlers[token] = handler
     }
 
+    /// Register the per-session `check_conflict` handler under the same bearer token.
+    public func registerConflict(token: String, handler: @escaping ConflictHandler) {
+        conflictHandlers[token] = handler
+    }
+
     public func unregister(token: String) {
         handlers.removeValue(forKey: token)
+        conflictHandlers.removeValue(forKey: token)
     }
 
     /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
@@ -305,35 +363,76 @@ public actor MCPApprovalServer {
                                 ]),
                                 "required": .array([.string("tool_name"), .string("input")]),
                             ]),
-                        ])
+                        ]),
+                        .object([
+                            "name": .string(Self.conflictToolName),
+                            "description": .string(
+                                "Before starting a distinct task that edits files, check whether it "
+                                    + "conflicts with another currently-active Nucleic agent. Pass a "
+                                    + "one-line task description and the repo-relative files/areas you "
+                                    + "expect to change. If the result says the task was deferred or "
+                                    + "cancelled, STOP and do not edit; if it says proceed (or there is "
+                                    + "no conflict), continue."),
+                            "inputSchema": .object([
+                                "type": .string("object"),
+                                "properties": .object([
+                                    "task": .object(["type": .string("string")]),
+                                    "files": .object([
+                                        "type": .string("array"),
+                                        "items": .object(["type": .string("string")]),
+                                    ]),
+                                ]),
+                                "required": .array([.string("task")]),
+                            ]),
+                        ]),
                     ])
                 ]))
 
         case "tools/call":
             let params = message["params"]
-            guard params?["name"]?.stringValue == Self.toolName else {
+            let toolName = params?["name"]?.stringValue
+            let arguments = params?["arguments"]
+            switch toolName {
+            case Self.toolName:
+                let call = ApprovalCall(
+                    toolName: arguments?["tool_name"]?.stringValue ?? "unknown",
+                    input: arguments?["input"] ?? .object([:]),
+                    toolUseID: arguments?["tool_use_id"]?.stringValue)
+                // This await is the bridge: it suspends the HTTP response until the
+                // human answers (ApprovalCoordinator), then returns the mapped reply.
+                let reply = await handler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.conflictToolName:
+                let files = (arguments?["files"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                let call = ConflictCall(
+                    task: arguments?["task"]?.stringValue ?? "", files: files)
+                // No handler registered (shouldn't happen) → fail open: no conflict.
+                guard let conflictHandler = conflictHandlers[token] else {
+                    return toolResult(id: id, text: ConflictReply(resolution: .noConflict).wireJSON())
+                }
+                let reply = await conflictHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
             }
-            let arguments = params?["arguments"]
-            let call = ApprovalCall(
-                toolName: arguments?["tool_name"]?.stringValue ?? "unknown",
-                input: arguments?["input"] ?? .object([:]),
-                toolUseID: arguments?["tool_use_id"]?.stringValue)
-            // This await is the bridge: it suspends the HTTP response until the
-            // human answers (ApprovalCoordinator), then returns the mapped reply.
-            let reply = await handler(call)
-            return rpcResult(
-                id: id,
-                result: .object([
-                    "content": .array([
-                        .object(["type": .string("text"), "text": .string(reply.wireJSON())])
-                    ]),
-                    "isError": .bool(false),
-                ]))
 
         default:
             return rpcError(id: id, code: -32601, message: "Method not found: \(method)")
         }
+    }
+
+    /// A successful `tools/call` result wrapping `text` in a single MCP text content block.
+    private func toolResult(id: JSONValue, text: String) -> HTTPResponse {
+        rpcResult(
+            id: id,
+            result: .object([
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string(text)])
+                ]),
+                "isError": .bool(false),
+            ]))
     }
 
     private func rpcResult(id: JSONValue, result: JSONValue) -> HTTPResponse {

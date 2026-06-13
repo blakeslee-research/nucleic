@@ -78,7 +78,7 @@ public struct TodoGroup: Identifiable, Sendable, Equatable {
 /// to this and sends intents; it never touches a backend or git directly.
 @MainActor
 @Observable
-public final class AppStore {
+public final class AppStore: ConflictArbiter {
     /// Builds the backend for a new session. The app injects a `ClaudeCodeBackend`
     /// factory; tests inject a scripted one.
     public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
@@ -130,6 +130,9 @@ public final class AppStore {
     public private(set) var summarizing: Bool = false
     /// Surfaced transient error for the UI; settable so views can post their own.
     public var lastError: String?
+    /// The conflict currently shown to the user (head of `conflictQueue`), or nil. The
+    /// asking agent is blocked until `resolveConflict` answers it.
+    public private(set) var pendingConflict: ConflictPrompt?
 
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
@@ -177,16 +180,23 @@ public final class AppStore {
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
     private let containerManager: ContainerManager?
+    /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
+    /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
+    private let conflictCoordinator: ConflictCoordinator?
 
     private var controllers: [SessionID: SessionController] = [:]
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
+    /// FIFO of unresolved conflict prompts, each paired with the suspended `arbitrate`
+    /// continuation it must resume. The head is mirrored to `pendingConflict` for the UI.
+    private var conflictQueue: [(prompt: ConflictPrompt, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
 
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
         containerManager: ContainerManager? = nil,
+        conflictCoordinator: ConflictCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
@@ -194,6 +204,7 @@ public final class AppStore {
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
+        self.conflictCoordinator = conflictCoordinator
         self.now = now
         self.backendFactory = backendFactory
     }
@@ -703,6 +714,83 @@ public final class AppStore {
             self.todos[index].summary = summary
             try? await self.database.saveTodo(self.todos[index])
         }
+    }
+
+    // MARK: - Conflict coordination (internal project management)
+
+    /// Register self as the conflict arbiter on the shared coordinator. Called once at
+    /// app startup (the coordinator holds it weakly).
+    public func activateConflictArbitration() async {
+        await conflictCoordinator?.setArbiter(self)
+    }
+
+    /// `ConflictArbiter`: an agent (in `sessionID`) is about to start `task` touching
+    /// `files`. Compare against every other active session's footprint; if nothing
+    /// overlaps, let it proceed silently. Otherwise surface a prompt and suspend until
+    /// the user answers Defer / Cancel / Override. Fail-open on any gap.
+    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution {
+        let trimmedTask = task.trimmingCharacters(in: .whitespacesAndNewlines)
+        let callerSession = await controllers[sessionID]?.snapshot.session
+        let candidateFiles = files.map { stripWorktreePrefix($0, callerSession?.worktreePath) }
+        let candidate = ConflictCandidate(task: trimmedTask, files: candidateFiles)
+
+        let active = await gatherActiveWork(excluding: sessionID)
+        let matches = ConflictDetector.detect(candidate, against: active)
+        guard !matches.isEmpty else { return .noConflict }
+
+        let prompt = ConflictPrompt(
+            id: UUID().uuidString, sessionID: sessionID, projectID: callerSession?.projectID,
+            sessionTitle: callerSession?.title ?? "an agent",
+            task: trimmedTask.isEmpty ? "(unnamed task)" : trimmedTask, matches: matches)
+        return await withCheckedContinuation { continuation in
+            conflictQueue.append((prompt, continuation))
+            if pendingConflict == nil { pendingConflict = prompt }
+        }
+    }
+
+    /// Resolve the conflict currently shown to the user, resuming the blocked agent and
+    /// advancing to the next queued prompt (if any).
+    public func resolveConflict(_ choice: ConflictChoice) async {
+        guard !conflictQueue.isEmpty else { return }
+        let (prompt, continuation) = conflictQueue.removeFirst()
+        let resolution: ConflictResolution
+        switch choice {
+        case .defer:
+            await addTodo(prompt.task, projectID: prompt.projectID)
+            resolution = .deferred
+        case .cancel:
+            resolution = .cancelled
+        case .proceed:
+            resolution = .proceed
+        }
+        pendingConflict = conflictQueue.first?.prompt
+        continuation.resume(returning: resolution)
+    }
+
+    /// Snapshot every other non-terminal session's task + changed-file footprint, the
+    /// input the detector reasons over. A transient git failure yields an empty footprint
+    /// (intent matching can still fire).
+    private func gatherActiveWork(excluding caller: SessionID) async -> [ActiveWork] {
+        var result: [ActiveWork] = []
+        for (sid, controller) in controllers where sid != caller {
+            let session = await controller.snapshot.session
+            guard !session.status.isTerminal else { continue }
+            let files = (try? await controller.diff().files.map(\.path)) ?? []
+            let task = [session.title, session.summary]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " — ")
+            result.append(ActiveWork(
+                sessionID: sid, title: session.title, task: task, changedFiles: files))
+        }
+        return result
+    }
+
+    /// Reduce an agent-supplied path to repo-relative by dropping its worktree prefix if
+    /// present (agents may report absolute paths inside their own worktree).
+    private func stripWorktreePrefix(_ path: String, _ worktree: String?) -> String {
+        guard let worktree, !worktree.isEmpty, path.hasPrefix(worktree) else { return path }
+        return String(path.dropFirst(worktree.count))
     }
 
     // MARK: - Dashboard

@@ -69,6 +69,42 @@ import Testing
         #expect(text == #"{"behavior":"allow","updatedInput":{"command":"rm -rf build/"}}"#)
     }
 
+    @Test func advertisesAndServesCheckConflict() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Both handlers register under the same token (auth keys off the approve handler).
+        await server.register(token: "tok-1") { _ in .deny(message: "n/a") }
+        await server.registerConflict(token: "tok-1") { call in
+            #expect(call.task == "rework auth")
+            #expect(call.files == ["src/auth/Login.swift"])
+            return MCPApprovalServer.ConflictReply(resolution: .deferred)
+        }
+
+        let toolsList = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "tok-1")
+        let names = (toolsList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(names.contains("approve"))
+        #expect(names.contains("check_conflict"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "check_conflict",
+                    "arguments": [
+                        "task": "rework auth",
+                        "files": ["src/auth/Login.swift"],
+                    ],
+                ],
+            ], port: port, token: "tok-1")
+        #expect(call.status == 200)
+        let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text == #"{"action":"deferred","conflict":true,"message":"This task was added to the Nucleic to-do list because it conflicts with another active agent. Stop now and do NOT work on it."}"#)
+    }
+
     @Test func rejectsBadBearerToken() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
