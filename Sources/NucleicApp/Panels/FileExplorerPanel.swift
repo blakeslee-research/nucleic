@@ -17,7 +17,7 @@ struct FileExplorerPanel: View {
                         node: FileNode(url: URL(fileURLWithPath: root), isDirectory: true),
                         depth: 0, selection: $selection)
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
@@ -48,7 +48,6 @@ private struct FileTree: View {
 
     @State private var expanded = false
     @State private var children: [FileNode]?
-    @Environment(\.appPalette) private var palette
     @Environment(FileSelectionStore.self) private var fileStore
 
     private var isSelected: Bool { selection == node }
@@ -66,24 +65,34 @@ private struct FileTree: View {
 
     private var row: some View {
         Button(action: activate) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
                     .rotationEffect(.degrees(expanded ? 90 : 0))
                     .opacity(node.isDirectory ? 1 : 0)
                 Image(systemName: node.isDirectory ? "folder" : icon(for: node.name))
-                    .font(.system(size: 11))
-                    .foregroundStyle(node.isDirectory ? palette.accent : .secondary)
-                    .frame(width: 14)
-                Text(node.name).font(.system(size: 12)).lineLimit(1)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18)
+                Text(node.name).lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(.vertical, 3)
-            .padding(.leading, CGFloat(depth) * 12 + 6)
-            .padding(.trailing, 6)
+            // The chat pane's prose size, so the tree reads as part of the same
+            // interface rather than a denser utility panel.
+            .font(.system(size: 15))
+            .padding(.vertical, 4)
+            .padding(.leading, CGFloat(depth) * 16 + 10)
+            .padding(.trailing, 8)
             .contentShape(Rectangle())
-            .background(isSelected ? palette.accent.opacity(0.18) : .clear)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(AppTheme.selection)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                }
+            }
         }
         .buttonStyle(.plain)
     }

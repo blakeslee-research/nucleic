@@ -128,7 +128,10 @@ struct PaneledChatView: View {
     private func panelViews(_ items: [PanelInstance]) -> some View {
         ForEach(Array(items.enumerated()), id: \.element.id) { index, instance in
             if index > 0 { Divider() }
-            PanelContainer(instance: instance, session: session) {
+            PanelContainer(
+                instance: instance, session: session,
+                showsHeader: instance.kind != .fileExplorer
+            ) {
                 panels.remove(instance.id)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

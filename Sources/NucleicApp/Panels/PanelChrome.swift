@@ -39,18 +39,34 @@ struct PanelHost: View {
 struct PanelContainer: View {
     let instance: PanelInstance
     let session: Session?
+    /// When false, the pane drops its title strip and instead reveals move/close
+    /// controls on hover — used by the file explorer so it reads like part of the
+    /// chat interface rather than a chrome-heavy panel.
+    var showsHeader: Bool = true
     let onClose: () -> Void
 
-    @Environment(\.appPalette) private var palette
+    @State private var hovering = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            PanelHost(instance: instance, session: session)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(AppTheme.background)
+        if showsHeader {
+            VStack(spacing: 0) {
+                header
+                Divider()
+                content
+            }
+        } else {
+            content
+                .overlay(alignment: .topTrailing) {
+                    hoverControls.opacity(hovering ? 1 : 0)
+                }
+                .onHover { hovering = $0 }
         }
+    }
+
+    private var content: some View {
+        PanelHost(instance: instance, session: session)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(AppTheme.background)
     }
 
     /// A flat title strip, flush to the pane edges (no rounded card), mirroring the
@@ -76,10 +92,34 @@ struct PanelContainer: View {
         .background(AppTheme.sidebar)
         .contentShape(Rectangle())
         .draggable(PanelDrag(instanceID: instance.id, kind: instance.kind)) {
-            Label(instance.kind.title, systemImage: instance.kind.systemImage)
-                .font(.caption).padding(6)
-                .background(AppTheme.surface, in: .rect(cornerRadius: 6))
+            dragPreview
         }
         .help("Drag to move this panel")
+    }
+
+    /// Floating move/close controls for a headerless pane, revealed on hover.
+    private var hoverControls: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal")
+                .draggable(PanelDrag(instanceID: instance.id, kind: instance.kind)) { dragPreview }
+                .help("Drag to move this panel")
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.plain)
+            .help("Remove panel")
+        }
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(.regularMaterial, in: .capsule)
+        .overlay(Capsule().strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .padding(6)
+    }
+
+    private var dragPreview: some View {
+        Label(instance.kind.title, systemImage: instance.kind.systemImage)
+            .font(.caption).padding(6)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 6))
     }
 }
