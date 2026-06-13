@@ -9,6 +9,7 @@ struct HomeView: View {
     @Environment(\.appPalette) private var palette
     /// Persisted so the home chat bar reopens on the last project you picked.
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
+    @AppStorage(StreakBadge.showKey) private var showStreak = true
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
@@ -22,6 +23,23 @@ struct HomeView: View {
     /// inset to line up with the text field's trailing edge.
     private let sendButtonWidth: CGFloat = 24
 
+    /// Consecutive days (ending today, or yesterday if today is still idle) that
+    /// have at least one message. Derived from the same activity data as the grid.
+    private var streak: Int {
+        let calendar = Calendar.current
+        var day = calendar.startOfDay(for: Date())
+        // Today not yet active doesn't break a streak that ran through yesterday.
+        if (store.activityByDay[day] ?? 0) == 0 {
+            day = calendar.date(byAdding: .day, value: -1, to: day)!
+        }
+        var count = 0
+        while (store.activityByDay[day] ?? 0) > 0 {
+            count += 1
+            day = calendar.date(byAdding: .day, value: -1, to: day)!
+        }
+        return count
+    }
+
     private var firstName: String {
         if let first = NSFullUserName().split(separator: " ").first, !first.isEmpty {
             return String(first)
@@ -34,10 +52,16 @@ struct HomeView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Hi, \(firstName)")
-                            .font(.system(size: 36, weight: .bold))
-                        Text(subtitle).foregroundStyle(.secondary)
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Hi, \(firstName)")
+                                .font(.system(size: 36, weight: .bold))
+                            Text(subtitle).foregroundStyle(.secondary)
+                        }
+                        if showStreak {
+                            Spacer(minLength: 16)
+                            StreakBadge(days: streak)
+                        }
                     }
 
                     HStack(alignment: .top, spacing: 28) {
@@ -270,6 +294,53 @@ struct HomeView: View {
         }
         let projectWord = stats.projects == 1 ? "project" : "projects"
         return "\(stats.activeChats) active of \(stats.chats) chats across \(stats.projects) \(projectWord)."
+    }
+}
+
+/// A day-streak indicator aligned to the greeting: a flame and the run length.
+/// The flame burns hotter — bigger, brighter, redder, with a stronger glow — as
+/// the streak lengthens. Dims to grey when the streak is broken (0 days).
+struct StreakBadge: View {
+    static let showKey = "nucleic.home.showStreak"
+    let days: Int
+
+    /// 0 for a one-day streak, ramping to 1 around three weeks — how hot to burn.
+    private var intensity: Double { min(1, Double(max(0, days - 1)) / 20) }
+
+    /// Fire gradient from a red-orange tip down to a hot yellow base. Short streaks
+    /// read as a muted amber ember; long ones as a vivid yellow→red blaze.
+    private var flameGradient: LinearGradient {
+        func lerp(_ lo: Double, _ hi: Double) -> Double { lo + (hi - lo) * intensity }
+        let tip = Color(hue: lerp(0.05, 0.00), saturation: 0.90, brightness: lerp(0.80, 1.0))
+        let mid = Color(hue: lerp(0.07, 0.05), saturation: 0.92, brightness: lerp(0.82, 1.0))
+        let base = Color(hue: lerp(0.10, 0.14), saturation: lerp(0.80, 0.95), brightness: 1.0)
+        return LinearGradient(colors: [tip, mid, base], startPoint: .top, endPoint: .bottom)
+    }
+
+    var body: some View {
+        let active = days > 0
+        return HStack(spacing: 8) {
+            Image(systemName: "flame.fill")
+                // Grows from ~22pt to ~32pt as the blaze intensifies.
+                .font(.system(size: 22 + 10 * intensity))
+                .foregroundStyle(active ? AnyShapeStyle(flameGradient) : AnyShapeStyle(Color.secondary))
+                .shadow(color: active ? Color(hue: 0.04, saturation: 0.9, brightness: 1.0).opacity(0.25 + 0.45 * intensity) : .clear,
+                        radius: active ? 1 + 7 * intensity : 0)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("\(days)")
+                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                Text("day streak")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .opacity(active ? 1 : 0.55)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .help(active
+            ? "\(days)-day activity streak — consecutive days with at least one message."
+            : "No active streak — send a message today to start one.")
     }
 }
 

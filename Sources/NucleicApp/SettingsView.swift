@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(StreakBadge.showKey) private var showStreak = true
 
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -33,6 +34,10 @@ struct SettingsView: View {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
                 Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Show streak counter", isOn: $showStreak)
+                Text("Shows a day-streak badge next to the home greeting, counting consecutive days with activity.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
