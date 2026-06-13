@@ -166,6 +166,60 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTurnClassifier.classify(lastReply)
     }
 
+    func triageTodos(_ items: [TriageInput]) async -> [TriageItem] {
+        guard !items.isEmpty else { return [] }
+        // One idea has nothing to rank against — skip the model, just label it.
+        guard items.count > 1 else { return HeuristicTriage.triage(items) }
+        let instructions = """
+            You triage a developer's backlog of captured ideas. Rank them by IMPACT — \
+            how much lasting value finishing the work delivers — NOT by how recent, \
+            easy, or small it is. But push genuinely urgent or risky work (crashes, \
+            data loss, security holes, outages, hard blockers) to the very top even \
+            when its scope is tiny. Assign each idea ONE level: CRITICAL, HIGH, MEDIUM, \
+            or LOW.
+            Output ONE line per idea, MOST important first, in EXACTLY this form:
+            <number>|<LEVEL>|<reason in 6 words or fewer>
+            Use only the numbers given, each exactly once. No headers, no preamble, no \
+            blank lines, no extra commentary.
+            """
+        let prompt = items.enumerated()
+            .map { "\($0.offset + 1). \($0.element.text)" }
+            .joined(separator: "\n")
+        guard let raw = await generate(instructions: instructions, prompt: prompt) else {
+            return HeuristicTriage.triage(items)
+        }
+        let parsed = Self.parseTriage(raw, items: items)
+        // The model returned nothing we could use — fall back to the heuristic.
+        return parsed.isEmpty ? HeuristicTriage.triage(items) : parsed
+    }
+
+    /// Parses the model's `number|LEVEL|reason` lines into ranked verdicts (line order =
+    /// rank). Tolerates leading list markers and stray text; ignores bad/duplicate
+    /// numbers. Any ideas the model dropped are appended in heuristic order so every
+    /// idea still gets a verdict.
+    static func parseTriage(_ raw: String, items: [TriageInput]) -> [TriageItem] {
+        var seen = Set<Int>()
+        var result: [TriageItem] = []
+        for line in raw.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count >= 2 else { continue }
+            let digits = parts[0].drop { !$0.isNumber }.prefix { $0.isNumber }
+            guard let n = Int(digits), n >= 1, n <= items.count, !seen.contains(n) else { continue }
+            guard let level = TriageLevel(token: parts[1]) else { continue }
+            seen.insert(n)
+            let reason = parts.count >= 3 && !parts[2].isEmpty ? parts[2] : nil
+            result.append(TriageItem(id: items[n - 1].id, level: level, rank: result.count, reason: reason))
+        }
+        guard !result.isEmpty else { return [] }
+        // Append ideas the model skipped, in heuristic order, after the ranked ones.
+        let missing = items.enumerated().filter { !seen.contains($0.offset + 1) }.map(\.element)
+        for extra in HeuristicTriage.triage(missing) {
+            result.append(TriageItem(id: extra.id, level: extra.level, rank: result.count, reason: extra.reason))
+        }
+        return result
+    }
+
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
     /// off, unavailable, or on any error (callers fall back to the heuristic).
     private func generate(instructions: String, prompt: String) async -> String? {

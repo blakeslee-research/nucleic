@@ -22,6 +22,10 @@ public protocol IntelligenceProviding: Sendable {
     /// last reply, so the sidebar can tell the two apart. Has a heuristic default;
     /// the model-backed provider overrides it.
     func classifyTurn(lastReply: String) async -> TurnDisposition
+    /// Triage a batch of captured ideas: rank them by IMPACT (urgent/risky work still
+    /// floats to the top) and assign each a level for the inbox's colored badges. Has
+    /// a heuristic default; the model-backed provider overrides it.
+    func triageTodos(_ items: [TriageInput]) async -> [TriageItem]
 }
 
 extension IntelligenceProviding {
@@ -42,6 +46,12 @@ extension IntelligenceProviding {
     /// for why this is both a requirement and an extension default).
     public func classifyTurn(lastReply: String) async -> TurnDisposition {
         HeuristicTurnClassifier.classify(lastReply)
+    }
+
+    /// Default: a dependency-free impact ranking (see `summarizeTodos` for why this is
+    /// both a requirement and an extension default).
+    public func triageTodos(_ items: [TriageInput]) async -> [TriageItem] {
+        HeuristicTriage.triage(items)
     }
 }
 

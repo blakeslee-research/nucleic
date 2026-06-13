@@ -150,6 +150,7 @@ struct TodoSection: View {
             HStack {
                 Text("To-Do").font(.headline)
                 Spacer()
+                if !groups.isEmpty { TriageButton() }
                 Button {
                     store.presentQuickTodo()
                 } label: {
@@ -197,6 +198,7 @@ struct ProjectTodoSection: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if !todos.isEmpty { TriageButton() }
                 Button {
                     store.presentQuickTodo(projectID: projectID)
                 } label: {
@@ -295,8 +297,14 @@ private struct TodoRow: View {
             // Leading content is the drag handle — drop a todo onto another project
             // group (home screen) to reassign it. The trailing buttons stay tappable.
             HStack(spacing: 10) {
-                Image(systemName: "lightbulb")
-                    .foregroundStyle(.secondary)
+                // The triage badge replaces the lightbulb once the inbox is triaged, so
+                // the impact level reads at a glance down the left edge.
+                if store.triageSortEnabled, let item = store.triageItem(for: todo.id) {
+                    TriageBadge(item: item)
+                } else {
+                    Image(systemName: "lightbulb")
+                        .foregroundStyle(.secondary)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     if let summary {
                         HStack(spacing: 4) {
@@ -402,6 +410,74 @@ private struct TodoRow: View {
             .menuStyle(.button)
             .fixedSize()
             .help("Pick a project to start an agent on this idea")
+        }
+    }
+}
+
+/// Toggles the inbox between FIFO and the AI impact ranking. Inactive it reads
+/// "Triage" and runs a pass; active it shows "Impact order" (accent-tinted) and a
+/// click returns to oldest-first. Shows a spinner while a pass is in flight.
+private struct TriageButton: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
+
+    var body: some View {
+        Button {
+            if store.triageSortEnabled {
+                store.clearTriageSort()
+            } else {
+                Task { await store.triageOpenTodos() }
+            }
+        } label: {
+            if store.triaging {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.small)
+                    Text("Triaging…")
+                }
+            } else {
+                Label(store.triageSortEnabled ? "Impact order" : "Triage",
+                      systemImage: "wand.and.stars")
+            }
+        }
+        .buttonStyle(.borderless)
+        .font(.callout)
+        .tint(store.triageSortEnabled ? palette.accent : nil)
+        .disabled(store.triaging)
+        .help(store.triageSortEnabled
+              ? "Showing impact order — click for oldest-first"
+              : "Rank ideas by impact using on-device AI")
+    }
+}
+
+/// A small colored badge showing an idea's triage level. The dot carries the hue (so
+/// any level reads clearly, even on light backgrounds); the reason shows on hover.
+private struct TriageBadge: View {
+    let item: TriageItem
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle().fill(item.level.tint).frame(width: 7, height: 7)
+            Text(item.level.label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(item.level.tint.opacity(0.14), in: .capsule)
+        .overlay(Capsule().strokeBorder(item.level.tint.opacity(0.35), lineWidth: 0.5))
+        .fixedSize()
+        .help(item.reason.map { "\(item.level.label): \($0)" } ?? "Impact: \(item.level.label)")
+    }
+}
+
+extension TriageLevel {
+    /// The badge hue per level: red (critical) → orange (high) → yellow (medium) →
+    /// gray (low).
+    var tint: Color {
+        switch self {
+        case .critical: .red
+        case .high: .orange
+        case .medium: .yellow
+        case .low: .gray
         }
     }
 }
