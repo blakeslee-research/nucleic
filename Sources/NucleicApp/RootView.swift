@@ -75,7 +75,7 @@ struct RootView: View {
                             Button {
                                 Task { await store.newSession(in: project) }
                             } label: {
-                                Image(systemName: "plus.circle.fill")
+                                Image(systemName: "plus.circle")
                                     .font(.title2)
                                     .foregroundStyle(.primary.opacity(0.85))
                             }
