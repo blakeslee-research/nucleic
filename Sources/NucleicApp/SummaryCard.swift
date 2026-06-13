@@ -21,7 +21,7 @@ struct ConversationSummaryCard: View {
                 HStack(spacing: 5) {
                     Image(systemName: completed ? "checkmark.circle.fill" : "sparkles")
                         .foregroundStyle(completed ? palette.success : palette.accent)
-                    Text(completed ? "Done" : "Summary").font(.caption.bold())
+                    Text(completed ? "Done" : "Summary").font(.subheadline.bold())
                     if summarizing { ProgressView().controlSize(.small) }
                     Spacer()
                     if isExpanded {
@@ -57,6 +57,9 @@ struct ConversationSummaryCard: View {
                 // it lays out once and doesn't reflow as the card animates wider — the
                 // card edge wipes across stable text instead of text rewrapping mid-grow.
                 .frame(width: 220, alignment: .leading)
+                // A little breathing room below the body so the text doesn't crowd the
+                // card's bottom edge.
+                .padding(.bottom, 6)
                 .transition(.identity)
             }
         }
