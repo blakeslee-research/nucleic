@@ -140,14 +140,13 @@ public final class AppStore: ConflictArbiter {
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
 
-    /// Verdicts from the last AI triage pass, keyed by idea. Drives the inbox's ranked
-    /// order (when `triageSortEnabled`) and each row's level badge. In-memory only —
-    /// recomputed on demand, never persisted.
-    public private(set) var triageItems: [TodoID: TriageItem] = [:]
-    /// When true, `openTodos` is ordered by the triage ranking instead of FIFO.
+    /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
-    /// A triage pass is in flight (the Triage button shows a spinner).
+    /// A background triage pass is in flight (the Triage button shows a spinner).
     public private(set) var triaging = false
+    /// Bumped each time a triage pass is issued; a pass stamps its verdicts only while
+    /// still current, so a later add/edit's pass supersedes an in-flight one.
+    private var triageToken = 0
 
     /// In-flight intelligence work, tracked so tests can deterministically await it
     /// (see `awaitOpenSessionSettled`) instead of sleeping. These chain: reopening a
@@ -497,6 +496,7 @@ public final class AppStore: ConflictArbiter {
         todos.sort { $0.createdAt < $1.createdAt }
         regenerateTodoSummaries()
         ensureTodoItemSummaries()
+        ensureTodoTriage()
     }
 
     /// Open ideas grouped by project (each project in display order, then the
@@ -565,6 +565,7 @@ public final class AppStore: ConflictArbiter {
             try await database.saveTodo(todo)
             upsertTodo(todo)
             summarizeTodoItem(todo.id)
+            retriageOpenTodos()  // a new idea reshuffles the relative ranking
             return todo
         } catch {
             lastError = "Add to-do failed: \(error)"
@@ -584,7 +585,10 @@ public final class AppStore: ConflictArbiter {
         if let projectID { todo.projectID = projectID }
         todo.updatedAt = now()
         await persistTodo(todo)
-        if textChanged { summarizeTodoItem(id) }  // re-summarize the new text
+        if textChanged {
+            summarizeTodoItem(id)   // re-summarize the new text
+            retriageOpenTodos()     // ...and re-triage, since impact may have changed
+        }
     }
 
     /// Reassign an idea to a different project, or `nil` to unfile it — for fixing a
@@ -599,15 +603,21 @@ public final class AppStore: ConflictArbiter {
 
     public func setTodoStatus(_ id: TodoID, _ status: TodoStatus) async {
         guard var todo = todos.first(where: { $0.id == id }) else { return }
+        let wasOpen = todo.status == .open
         todo.status = status
         todo.updatedAt = now()
         await persistTodo(todo)
+        // The open set changed (an idea left or rejoined it), so the relative ranking
+        // is stale — re-triage to keep stored levels and ranks consistent.
+        if wasOpen || status == .open { retriageOpenTodos() }
     }
 
     public func deleteTodo(_ id: TodoID) async {
+        let wasOpen = todos.first { $0.id == id }?.status == .open
         try? await database.deleteTodo(id: id)
         todos.removeAll { $0.id == id }
         regenerateTodoSummaries()
+        if wasOpen { retriageOpenTodos() }  // removing an open idea reshuffles the ranking
     }
 
     /// Open ideas (not yet dispatched or done). FIFO (oldest first) by default, or in
@@ -617,37 +627,79 @@ public final class AppStore: ConflictArbiter {
         let open = todos.filter { $0.status == .open }
         guard triageSortEnabled else { return open.sorted { $0.createdAt < $1.createdAt } }
         return open.sorted { a, b in
-            let ra = triageItems[a.id]?.rank ?? Int.max
-            let rb = triageItems[b.id]?.rank ?? Int.max
+            let ra = a.triageRank ?? Int.max
+            let rb = b.triageRank ?? Int.max
             if ra != rb { return ra < rb }
             return a.createdAt < b.createdAt
         }
     }
 
-    /// The triage verdict for an idea, if the last pass covered it (nil otherwise).
-    public func triageItem(for id: TodoID) -> TriageItem? { triageItems[id] }
-
-    /// Convenience: just the level (the row badge's color), if any.
-    public func triageLevel(for id: TodoID) -> TriageLevel? { triageItems[id]?.level }
-
-    /// Run an AI triage pass over the open ideas and switch the inbox from FIFO to the
-    /// resulting impact ranking. Levels and order come from the intelligence provider —
-    /// the on-device model when available, else a deterministic heuristic.
-    public func triageOpenTodos() async {
-        let open = todos.filter { $0.status == .open }.sorted { $0.createdAt < $1.createdAt }
-        guard !open.isEmpty else { return }
-        triaging = true
-        let inputs = open.map { TriageInput(id: $0.id, text: $0.text) }
-        let items = await intelligence.triageTodos(inputs)
-        triageItems = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        triageSortEnabled = true
-        triaging = false
+    /// The stored triage verdict for an idea, if it's been triaged (nil otherwise).
+    public func triageItem(for id: TodoID) -> TriageItem? {
+        guard let todo = todos.first(where: { $0.id == id }), let level = todo.triageLevel
+        else { return nil }
+        return TriageItem(id: id, level: level, rank: todo.triageRank ?? 0, reason: todo.triageReason)
     }
 
-    /// Drop the triage ordering and go back to FIFO. Keeps the computed verdicts so
-    /// toggling triage back on is instant until the ideas change and a new pass runs.
-    public func clearTriageSort() {
-        triageSortEnabled = false
+    /// Convenience: just the level (the row badge's color), if any.
+    public func triageLevel(for id: TodoID) -> TriageLevel? {
+        todos.first { $0.id == id }?.triageLevel
+    }
+
+    /// Switch the inbox to the stored impact ranking. The verdicts are computed and
+    /// persisted when ideas are added/edited (see `retriageOpenTodos`), so this is
+    /// instant — no pass runs on the click.
+    public func enableTriageSort() { triageSortEnabled = true }
+
+    /// Drop the impact ordering and go back to FIFO. The stored verdicts are untouched,
+    /// so toggling back on is instant.
+    public func clearTriageSort() { triageSortEnabled = false }
+
+    /// Flip between FIFO and the stored impact ranking (the Triage button's action).
+    public func toggleTriageSort() { triageSortEnabled.toggle() }
+
+    /// Re-triage the open ideas in the background and persist each verdict onto its
+    /// `Todo` (level, rank, reason). Issued whenever the open set changes — an idea
+    /// added, its text edited, or one leaving/rejoining the set — so the stored ranking
+    /// stays current without recomputing on every Triage-button click. Levels and order
+    /// come from the intelligence provider (the on-device model when available, else a
+    /// deterministic heuristic). A `triageToken` guards against an older pass clobbering
+    /// a newer one's verdicts.
+    private func retriageOpenTodos() {
+        let open = todos.filter { $0.status == .open }.sorted { $0.createdAt < $1.createdAt }
+        guard !open.isEmpty else { return }
+        let inputs = open.map { TriageInput(id: $0.id, text: $0.text) }
+        let intelligence = self.intelligence
+        triageToken += 1
+        let token = triageToken
+        triaging = true
+        Task {
+            let items = await intelligence.triageTodos(inputs)
+            // A newer pass started while this one ran — let it win.
+            guard token == self.triageToken else { return }
+            let verdicts = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            // Stamp every verdict synchronously (no await between writes) so the list
+            // re-orders atomically, then persist the updated rows.
+            var toPersist: [Todo] = []
+            for input in inputs {
+                guard let index = self.todos.firstIndex(where: { $0.id == input.id }),
+                      let v = verdicts[input.id] else { continue }
+                self.todos[index].triageLevel = v.level
+                self.todos[index].triageRank = v.rank
+                self.todos[index].triageReason = v.reason
+                toPersist.append(self.todos[index])
+            }
+            self.triaging = false
+            for todo in toPersist { try? await self.database.saveTodo(todo) }
+        }
+    }
+
+    /// After a load, triage the open ideas if any lacks a stored verdict (e.g. captured
+    /// before this feature, or freshly migrated). One pass covers the whole set.
+    private func ensureTodoTriage() {
+        if todos.contains(where: { $0.status == .open && $0.triageLevel == nil }) {
+            retriageOpenTodos()
+        }
     }
 
     /// Dispatch an idea: start a chat in `project` seeded with the idea's text, mark
@@ -663,6 +715,7 @@ public final class AppStore: ConflictArbiter {
         updated.dispatchedSessionID = sessionID
         updated.updatedAt = now()
         await persistTodo(updated)
+        retriageOpenTodos()  // the dispatched idea left the open set — reshuffle the rest
         return sessionID
     }
 

@@ -114,6 +114,11 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         migrator.registerMigration("v8-disposition") { db in
             try db.execute(sql: "ALTER TABLE session ADD COLUMN last_turn_disposition TEXT;")
         }
+        migrator.registerMigration("v9-todo-triage") { db in
+            try db.execute(sql: "ALTER TABLE todo ADD COLUMN triage_level TEXT;")
+            try db.execute(sql: "ALTER TABLE todo ADD COLUMN triage_rank INTEGER;")
+            try db.execute(sql: "ALTER TABLE todo ADD COLUMN triage_reason TEXT;")
+        }
         return migrator
     }
 
@@ -374,6 +379,9 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
     var status: String
     var dispatched_session_id: String?
     var summary: String?
+    var triage_level: String?
+    var triage_rank: Int?
+    var triage_reason: String?
     var created_at: Date
     var updated_at: Date
 
@@ -384,6 +392,9 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
         status = t.status.rawValue
         dispatched_session_id = t.dispatchedSessionID?.rawValue
         summary = t.summary
+        triage_level = t.triageLevel?.rawValue
+        triage_rank = t.triageRank
+        triage_reason = t.triageReason
         created_at = t.createdAt
         updated_at = t.updatedAt
     }
@@ -396,6 +407,9 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
             status: TodoStatus(rawValue: status) ?? .open,
             dispatchedSessionID: dispatched_session_id.map(SessionID.init(rawValue:)),
             summary: summary,
+            triageLevel: triage_level.flatMap(TriageLevel.init(rawValue:)),
+            triageRank: triage_rank,
+            triageReason: triage_reason,
             createdAt: created_at,
             updatedAt: updated_at)
     }

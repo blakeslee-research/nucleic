@@ -436,27 +436,21 @@ private struct TodoRow: View {
     }
 }
 
-/// Toggles the inbox between FIFO and the AI impact ranking. Inactive it reads
-/// "Triage" and runs a pass; active it shows "Impact order" (accent-tinted) and a
-/// click returns to oldest-first. Shows a spinner while a pass is in flight.
+/// Toggles the inbox between FIFO and the AI impact ranking. The ranking itself is
+/// computed and stored when ideas are added/edited, so this just flips the sort —
+/// inactive it reads "Triage"; active it shows "Impact order" (accent-tinted) and a
+/// click returns to oldest-first. A spinner rides alongside while a background pass
+/// refreshes the stored verdicts.
 private struct TriageButton: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
 
     var body: some View {
         Button {
-            if store.triageSortEnabled {
-                store.clearTriageSort()
-            } else {
-                Task { await store.triageOpenTodos() }
-            }
+            store.toggleTriageSort()
         } label: {
-            if store.triaging {
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.small)
-                    Text("Triaging…")
-                }
-            } else {
+            HStack(spacing: 5) {
+                if store.triaging { ProgressView().controlSize(.small) }
                 Label(store.triageSortEnabled ? "Impact order" : "Triage",
                       systemImage: "wand.and.stars")
             }
@@ -464,10 +458,9 @@ private struct TriageButton: View {
         .buttonStyle(.borderless)
         .font(.callout)
         .tint(store.triageSortEnabled ? palette.accent : nil)
-        .disabled(store.triaging)
         .help(store.triageSortEnabled
               ? "Showing impact order — click for oldest-first"
-              : "Rank ideas by impact using on-device AI")
+              : "Sort ideas by impact (AI-ranked as you add them)")
     }
 }
 
