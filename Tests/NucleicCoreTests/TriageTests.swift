@@ -51,6 +51,17 @@ struct TriageTests {
         #expect(single.first?.id == TodoID(rawValue: "solo"))
     }
 
+    @Test func levelsSpanRelativelyEvenWithoutKeywords() {
+        // None of these hit a keyword, so the old absolute thresholds collapsed them
+        // all to Low. Levels are relative now, so the spectrum must not collapse.
+        let items = (1...4).map { input("t\($0)", "todo number \($0)") }
+        let triaged = HeuristicTriage.triage(items)
+        #expect(Set(triaged.map(\.level)).count >= 2)  // a visible gradient, not all-Low
+        // Top of the list sits strictly above the bottom.
+        #expect(triaged.first!.level.severity > triaged.last!.level.severity)
+        #expect(triaged.last!.level == .low)
+    }
+
     @Test func levelTokenParsesLeniently() {
         #expect(TriageLevel(token: "CRITICAL") == .critical)
         #expect(TriageLevel(token: " high ") == .high)
