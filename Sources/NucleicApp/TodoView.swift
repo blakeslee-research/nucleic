@@ -13,13 +13,7 @@ struct QuickTodoSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("New idea").font(.headline)
-            TextField("What's on your mind?", text: $text, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(2...6)
-                .padding(10)
-                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                .focused($focused)
-                .onSubmit(save)
+            IdeaEditor(text: $text, focused: $focused)
             HStack {
                 Menu {
                     Button("No project") { projectID = nil }
@@ -37,17 +31,18 @@ struct QuickTodoSheet: View {
                 .menuStyle(.button)
                 .fixedSize()
                 Spacer()
+                Text("⌘↵ to add").font(.caption2).foregroundStyle(.tertiary)
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Add") { save() }
-                    .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .font(.callout)
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 460)
         .onAppear {
             projectID = store.quickTodoProjectID  // pre-select when opened from a project page
             focused = true
@@ -82,12 +77,7 @@ struct EditTodoSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Edit idea").font(.headline)
-            TextField("What's on your mind?", text: $text, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(2...8)
-                .padding(10)
-                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                .focused($focused)
+            IdeaEditor(text: $text, focused: $focused)
             HStack {
                 Menu {
                     Button("No project") { projectID = nil }
@@ -105,17 +95,18 @@ struct EditTodoSheet: View {
                 .menuStyle(.button)
                 .fixedSize()
                 Spacer()
+                Text("⌘↵ to save").font(.caption2).foregroundStyle(.tertiary)
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") { save() }
-                    .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .font(.callout)
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 460)
         .onAppear {
             if let todo = store.todo(todoID) { text = todo.text; projectID = todo.projectID }
             focused = true
@@ -134,6 +125,37 @@ struct EditTodoSheet: View {
         let pid = projectID
         Task { await store.updateTodo(id, text: value, projectID: pid) }
         dismiss()
+    }
+}
+
+/// A roomy multi-line composer for fleshing out an idea — a scrolling TextEditor
+/// (with a placeholder overlay, which TextEditor lacks natively) so a thought can
+/// grow into a few paragraphs instead of a cramped one-liner. The whole thing is
+/// the dispatched prompt, so there's room to explore before sending it off.
+private struct IdeaEditor: View {
+    @Binding var text: String
+    var placeholder = "What's on your mind? Jot the gist, then flesh it out…"
+    @FocusState.Binding var focused: Bool
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            // Native TextEditor has no placeholder, so float one behind the cursor
+            // until the user types. Insets match TextEditor's internal text container.
+            if text.isEmpty {
+                Text(placeholder)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 8)
+                    .allowsHitTesting(false)
+            }
+            TextEditor(text: $text)
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .focused($focused)
+                .frame(minHeight: 160, maxHeight: 360)
+        }
+        .padding(6)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
     }
 }
 
