@@ -160,8 +160,10 @@ struct ProjectTodoSection: View {
 }
 
 private struct TodoGroupView: View {
+    @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     let group: TodoGroup
+    @State private var dropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -188,8 +190,19 @@ private struct TodoGroupView: View {
                 }
             }
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(dropTargeted ? palette.accent : AppTheme.hairline,
+                              lineWidth: dropTargeted ? 2 : 1))
         }
+        // Drop a dragged todo here to reassign it to this group's project.
+        .dropDestination(for: String.self) { ids, _ in
+            guard !ids.isEmpty else { return false }
+            let target = group.projectID
+            for raw in ids {
+                Task { await store.moveTodo(TodoID(rawValue: raw), toProject: target) }
+            }
+            return true
+        } isTargeted: { dropTargeted = $0 }
     }
 }
 
@@ -210,28 +223,35 @@ private struct TodoRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "lightbulb")
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                if let summary {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                            .font(.caption2)
-                            .foregroundStyle(palette.accent)
-                            .help("Summarized — the full text below is used as the prompt")
-                        Text(summary).lineLimit(2)
+            // Leading content is the drag handle — drop a todo onto another project
+            // group (home screen) to reassign it. The trailing buttons stay tappable.
+            HStack(spacing: 10) {
+                Image(systemName: "lightbulb")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let summary {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.caption2)
+                                .foregroundStyle(palette.accent)
+                                .help("Summarized — the full text below is used as the prompt")
+                            Text(summary).lineLimit(2)
+                        }
+                        // The original prompt text: smaller and dimmer, but still shown
+                        // since it's what gets dispatched as the agent's prompt.
+                        Text(todo.text)
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(2)
+                    } else {
+                        Text(todo.text).lineLimit(2)
                     }
-                    // The original prompt text: smaller and dimmer, but still shown
-                    // since it's what gets dispatched as the agent's prompt.
-                    Text(todo.text)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(2)
-                } else {
-                    Text(todo.text).lineLimit(2)
                 }
             }
+            .contentShape(Rectangle())
+            .draggable(todo.id.rawValue)
             Spacer()
+            moveMenu
             dispatchControl
             Button {
                 Task { await store.setTodoStatus(todo.id, .done) }
@@ -249,6 +269,32 @@ private struct TodoRow: View {
             .help("Delete idea")
         }
         .padding(12)
+    }
+
+    /// Reassign the idea to another project (or unfile it) — for fixing a wrong or
+    /// forgotten project without re-creating the idea.
+    private var moveMenu: some View {
+        Menu {
+            Button {
+                Task { await store.moveTodo(todo.id, toProject: nil) }
+            } label: {
+                Label("Unassigned", systemImage: todo.projectID == nil ? "checkmark" : "tray")
+            }
+            if !store.projects.isEmpty { Divider() }
+            ForEach(store.projects) { project in
+                Button {
+                    Task { await store.moveTodo(todo.id, toProject: project.id) }
+                } label: {
+                    Label(project.name, systemImage: todo.projectID == project.id ? "checkmark" : "folder")
+                }
+            }
+        } label: {
+            Image(systemName: "folder")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Move to another project")
     }
 
     /// "Dispatch" fires an agent on the idea. If a project is tagged, one click runs

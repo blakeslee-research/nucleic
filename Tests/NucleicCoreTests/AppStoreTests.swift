@@ -191,6 +191,31 @@ struct AppStoreTests {
         #expect(store.todoGroups.first?.todos.map(\.id) == [first.id, third.id])
     }
 
+    @Test func moveTodoReassignsProject() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "alpha", rootPath: repo.root, defaultBranch: "main")!
+
+        let todo = try #require(await store.addTodo("misfiled idea"))  // unassigned
+        #expect(store.todoGroups.first?.projectID == nil)
+
+        // Unassigned → project.
+        await store.moveTodo(todo.id, toProject: project.id)
+        #expect(store.todos.first { $0.id == todo.id }?.projectID == project.id)
+        #expect(store.todoGroups.count == 1)
+        #expect(store.todoGroups.first?.projectID == project.id)
+
+        // Project → unassigned (unfiled).
+        await store.moveTodo(todo.id, toProject: nil)
+        #expect(store.todos.first { $0.id == todo.id }?.projectID == nil)
+        #expect(store.todoGroups.first?.projectID == nil)
+
+        // Persisted across a reload.
+        await store.loadTodos()
+        #expect(store.todos.first { $0.id == todo.id }?.projectID == nil)
+    }
+
     @Test func todosGroupByProjectWithSummaries() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

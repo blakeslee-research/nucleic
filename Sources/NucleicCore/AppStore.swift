@@ -449,6 +449,16 @@ public final class AppStore {
         if textChanged { summarizeTodoItem(id) }  // re-summarize the new text
     }
 
+    /// Reassign an idea to a different project, or `nil` to unfile it — for fixing a
+    /// wrong/forgotten project (via the row's move menu or a drag between groups).
+    /// Text and summary are unaffected.
+    public func moveTodo(_ id: TodoID, toProject projectID: ProjectID?) async {
+        guard var todo = todos.first(where: { $0.id == id }), todo.projectID != projectID else { return }
+        todo.projectID = projectID
+        todo.updatedAt = now()
+        await persistTodo(todo)
+    }
+
     public func setTodoStatus(_ id: TodoID, _ status: TodoStatus) async {
         guard var todo = todos.first(where: { $0.id == id }) else { return }
         todo.status = status
