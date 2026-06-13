@@ -738,10 +738,14 @@ public final class AppStore: ConflictArbiter {
         let matches = ConflictDetector.detect(candidate, against: active)
         guard !matches.isEmpty else { return .noConflict }
 
+        // Edit interception passes no task text; fall back to the session's title (its
+        // objective) so the prompt and any filed to-do are meaningful.
+        let promptTask = trimmedTask.isEmpty
+            ? (callerSession?.title ?? "this agent's work") : trimmedTask
         let prompt = ConflictPrompt(
             id: UUID().uuidString, sessionID: sessionID, projectID: callerSession?.projectID,
             sessionTitle: callerSession?.title ?? "an agent",
-            task: trimmedTask.isEmpty ? "(unnamed task)" : trimmedTask, matches: matches)
+            task: promptTask, matches: matches)
         return await withCheckedContinuation { continuation in
             conflictQueue.append((prompt, continuation))
             if pendingConflict == nil { pendingConflict = prompt }
@@ -787,10 +791,15 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Reduce an agent-supplied path to repo-relative by dropping its worktree prefix if
-    /// present (agents may report absolute paths inside their own worktree).
+    /// present (agents report absolute paths inside their own worktree). Tries both the raw
+    /// stored path and its canonical form, since a sandboxed agent's cwd is the canonicalized
+    /// (symlink-resolved) container path, not the raw host path.
     private func stripWorktreePrefix(_ path: String, _ worktree: String?) -> String {
-        guard let worktree, !worktree.isEmpty, path.hasPrefix(worktree) else { return path }
-        return String(path.dropFirst(worktree.count))
+        guard let worktree, !worktree.isEmpty else { return path }
+        for prefix in [worktree, GitWorktreeManager.canonical(worktree)] where path.hasPrefix(prefix) {
+            return String(path.dropFirst(prefix.count))
+        }
+        return path
     }
 
     // MARK: - Dashboard

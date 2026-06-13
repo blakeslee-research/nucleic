@@ -21,6 +21,19 @@ public enum RiskClassifier {
         }
     }
 
+    /// The file path(s) an edit-class tool call targets, for conflict detection. Empty for
+    /// non-editing tools. Edit/Write/MultiEdit use `file_path`; NotebookEdit uses `notebook_path`.
+    public static func editedPaths(toolName: String, input: JSONValue) -> [String] {
+        switch toolName {
+        case "Edit", "Write", "MultiEdit":
+            return [input["file_path"]?.stringValue].compactMap { $0 }
+        case "NotebookEdit":
+            return [input["notebook_path"]?.stringValue].compactMap { $0 }
+        default:
+            return []
+        }
+    }
+
     private static func classifyCommand(_ command: String) -> Risk {
         let destructive: [String] = [
             "rm ", "rm\t", "rmdir", "sudo ", "mkfs", "dd ", "shutdown", "reboot",
