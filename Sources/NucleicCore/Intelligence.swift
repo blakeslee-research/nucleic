@@ -10,6 +10,18 @@ public protocol IntelligenceProviding: Sendable {
     /// A concise title derived from the session's first user message, or nil to
     /// keep the existing (e.g. randomly generated) name.
     func sessionName(fromFirstMessage message: String) async -> String?
+    /// A one-line gist of a cluster of captured to-do ideas (the home to-do groups).
+    /// Has a heuristic default; the model-backed provider overrides it.
+    func summarizeTodos(_ items: [String]) async -> String
+}
+
+extension IntelligenceProviding {
+    /// Default: a dependency-free gist, so conformers (and tests) need not implement
+    /// it. Declared as a protocol requirement above so the model-backed provider's
+    /// override is dynamically dispatched.
+    public func summarizeTodos(_ items: [String]) async -> String {
+        HeuristicSummary.todoGist(items)
+    }
 }
 
 /// Pure, local fallback — no model required.
@@ -161,6 +173,26 @@ public enum HeuristicSummary {
     }
 
     private static func fileName(_ path: String) -> String { (path as NSString).lastPathComponent }
+
+    /// A glanceable, model-free gist of a cluster of captured ideas: their count and
+    /// the first few clipped to a clause each. The fallback for the to-do groups.
+    public static func todoGist(_ items: [String]) -> String {
+        let cleaned = items
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.count == 1 { return clause(cleaned[0]) }
+        let heads = cleaned.prefix(3).map(clause)
+        let more = cleaned.count > 3 ? "; +\(cleaned.count - 3) more" : ""
+        return "\(cleaned.count) ideas: " + heads.joined(separator: "; ") + more
+    }
+
+    /// First ~8 words of an idea, lower-cased lead, no trailing punctuation.
+    private static func clause(_ text: String) -> String {
+        let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+        let words = firstLine.split(separator: " ").prefix(8).joined(separator: " ")
+        return words.trimmingCharacters(in: CharacterSet(charactersIn: " .?!,:;\"'`"))
+    }
 
     private static func capitalizingFirst(_ string: String) -> String {
         guard let first = string.first else { return string }

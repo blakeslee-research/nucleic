@@ -65,14 +65,15 @@ struct QuickTodoSheet: View {
     }
 }
 
-/// The home dashboard's to-do inbox: open ideas, each dispatchable as an agent run
-/// when the user chooses (pick the project from the Dispatch menu).
+/// The home dashboard's to-do inbox: open ideas grouped by project, each group
+/// with a one-line summary, and each idea dispatchable as an agent run when the
+/// user chooses (pick the project from the Dispatch menu).
 struct TodoSection: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
 
     var body: some View {
-        let todos = store.openTodos
+        let groups = store.todoGroups
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("To-Do").font(.headline)
@@ -86,19 +87,50 @@ struct TodoSection: View {
                 .font(.callout)
                 .help("Capture a new idea (⌘T)")
             }
-            if todos.isEmpty {
+            if groups.isEmpty {
                 Text("No ideas yet — press ⌘T to jot one down.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(todos) { todo in
-                        TodoRow(todo: todo)
-                        if todo.id != todos.last?.id { Divider() }
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(groups) { group in
+                        TodoGroupView(group: group)
                     }
                 }
-                .background(AppTheme.surface, in: .rect(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
             }
+        }
+    }
+}
+
+private struct TodoGroupView: View {
+    @Environment(\.appPalette) private var palette
+    let group: TodoGroup
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: group.projectID == nil ? "tray" : "folder")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(group.projectName).font(.subheadline.weight(.semibold))
+                Text("\(group.todos.count)")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.6), in: .capsule)
+                    .foregroundStyle(.secondary)
+            }
+            if !group.summary.isEmpty {
+                Text(group.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(spacing: 0) {
+                ForEach(group.todos) { todo in
+                    TodoRow(todo: todo)
+                    if todo.id != group.todos.last?.id { Divider() }
+                }
+            }
+            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
         }
     }
 }
@@ -116,13 +148,7 @@ private struct TodoRow: View {
         HStack(spacing: 10) {
             Image(systemName: "lightbulb")
                 .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(todo.text).lineLimit(2)
-                if let project = taggedProject {
-                    Label(project.name, systemImage: "folder")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-            }
+            Text(todo.text).lineLimit(2)
             Spacer()
             dispatchControl
             Button {

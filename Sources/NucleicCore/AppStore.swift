@@ -47,6 +47,26 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     }
 }
 
+/// Open to-dos for one project (or the unassigned bucket), with a glanceable
+/// model/heuristic summary of the cluster — the home to-do inbox, grouped.
+public struct TodoGroup: Identifiable, Sendable, Equatable {
+    /// The project's id, or "" for the unassigned bucket.
+    public let id: String
+    public let projectID: ProjectID?
+    public let projectName: String
+    public var todos: [Todo]
+    /// One-line gist of the group's ideas ("" until generated).
+    public var summary: String
+
+    public init(id: String, projectID: ProjectID?, projectName: String, todos: [Todo], summary: String) {
+        self.id = id
+        self.projectID = projectID
+        self.projectName = projectName
+        self.todos = todos
+        self.summary = summary
+    }
+}
+
 /// The top-level UI state and object-graph root (RUNTIME §1). `@MainActor` +
 /// `@Observable`: it owns the projects/session list and spawns/owns a
 /// `SessionController` per live session, observing each one's canonical event
@@ -65,6 +85,12 @@ public final class AppStore {
     public private(set) var todos: [Todo] = []
     /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
     public var quickTodoPresented: Bool = false
+    /// Per-group to-do summaries, keyed by group id (project id, or "" unassigned).
+    /// Filled asynchronously; `todoGroups` reads it so the UI updates as they land.
+    private var todoSummaries: [String: String] = [:]
+    /// Content fingerprint per group so a group is only re-summarized when its ideas
+    /// actually change (avoids a model call on every unrelated mutation).
+    private var todoSummarySignatures: [String: Int] = [:]
     /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
     public private(set) var dashboard: DashboardStats = .empty
     /// User-message counts per calendar day, for the activity grid.
@@ -235,6 +261,13 @@ public final class AppStore {
             summaries.removeAll { $0.id == session.id }
             if openSessionID == session.id { openSessionID = nil }
         }
+        // Keep the project's captured ideas — just unassign them so they survive as
+        // unfiled to-dos rather than pointing at a project that no longer exists.
+        for var todo in todos where todo.projectID == id {
+            todo.projectID = nil
+            todo.updatedAt = now()
+            await persistTodo(todo)
+        }
         do {
             try await database.deleteProject(id: id)
             await loadProjects()
@@ -313,6 +346,62 @@ public final class AppStore {
 
     public func loadTodos() async {
         todos = (try? await database.loadTodos()) ?? []
+        regenerateTodoSummaries()
+    }
+
+    /// Open ideas grouped by project (each project in display order, then the
+    /// unassigned bucket last), with a glanceable summary per group.
+    public var todoGroups: [TodoGroup] {
+        let open = openTodos
+        guard !open.isEmpty else { return [] }
+
+        var byKey: [String: [Todo]] = [:]
+        for todo in open {
+            // Fold ideas pointing at a since-deleted project into "unassigned".
+            let key = todo.projectID.flatMap { projectsByID[$0] } != nil
+                ? todo.projectID!.rawValue : ""
+            byKey[key, default: []].append(todo)
+        }
+
+        var groups: [TodoGroup] = []
+        for project in projects {  // already sorted by name
+            guard let items = byKey[project.id.rawValue] else { continue }
+            groups.append(TodoGroup(
+                id: project.id.rawValue, projectID: project.id, projectName: project.name,
+                todos: items, summary: todoSummaries[project.id.rawValue] ?? ""))
+        }
+        if let unassigned = byKey[""] {
+            groups.append(TodoGroup(
+                id: "", projectID: nil, projectName: "Unassigned",
+                todos: unassigned, summary: todoSummaries[""] ?? ""))
+        }
+        return groups
+    }
+
+    /// Refresh each group's summary, skipping groups whose ideas are unchanged, and
+    /// dropping summaries for groups that no longer exist. Each summary is produced
+    /// off the main run loop and lands into `todoSummaries` as it completes.
+    private func regenerateTodoSummaries() {
+        let groups = todoGroups
+        let live = Set(groups.map(\.id))
+        todoSummaries = todoSummaries.filter { live.contains($0.key) }
+        todoSummarySignatures = todoSummarySignatures.filter { live.contains($0.key) }
+
+        let intelligence = self.intelligence
+        for group in groups {
+            let texts = group.todos.map(\.text)
+            let signature = texts.joined(separator: "\u{1}").hashValue
+            // Already summarized this exact set of ideas — leave it.
+            if todoSummarySignatures[group.id] == signature, todoSummaries[group.id] != nil { continue }
+            todoSummarySignatures[group.id] = signature
+            let id = group.id
+            Task {
+                let summary = await intelligence.summarizeTodos(texts)
+                // Only apply if this group still wants this exact signature.
+                guard self.todoSummarySignatures[id] == signature else { return }
+                self.todoSummaries[id] = summary
+            }
+        }
     }
 
     /// Capture a new idea. `projectID` is optional — an unassigned idea picks its
@@ -355,6 +444,7 @@ public final class AppStore {
     public func deleteTodo(_ id: TodoID) async {
         try? await database.deleteTodo(id: id)
         todos.removeAll { $0.id == id }
+        regenerateTodoSummaries()
     }
 
     /// Open ideas (not yet dispatched or done), for the home list.
@@ -394,6 +484,7 @@ public final class AppStore {
             todos.insert(todo, at: 0)
         }
         todos.sort { $0.updatedAt > $1.updatedAt }
+        regenerateTodoSummaries()
     }
 
     // MARK: - Dashboard

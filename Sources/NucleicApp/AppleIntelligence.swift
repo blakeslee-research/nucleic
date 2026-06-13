@@ -98,6 +98,27 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTitle.fromMessage(message)
     }
 
+    func summarizeTodos(_ items: [String]) async -> String {
+        let cleaned = items
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return "" }
+        // One idea needs no summary — show it verbatim (matches the heuristic).
+        guard cleaned.count > 1 else { return HeuristicSummary.todoGist(cleaned) }
+        let instructions = """
+            You summarize a developer's short list of captured to-do ideas into ONE \
+            glanceable sentence (max ~18 words) naming the common themes. The list is \
+            your only source of truth — never invent work. No preamble, no bullet list, \
+            no quotes — just the sentence.
+            """
+        let prompt = cleaned.map { "- \($0)" }.joined(separator: "\n")
+        if let text = await generate(instructions: instructions, prompt: prompt) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return HeuristicSummary.todoGist(cleaned)
+    }
+
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
     /// off, unavailable, or on any error (callers fall back to the heuristic).
     private func generate(instructions: String, prompt: String) async -> String? {

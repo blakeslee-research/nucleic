@@ -141,6 +141,50 @@ struct AppStoreTests {
         #expect(store.todos.contains { $0.id == a.id } == false)
     }
 
+    @Test func todosGroupByProjectWithSummaries() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "alpha", rootPath: repo.root, defaultBranch: "main")!
+
+        await store.addTodo("refactor the auth module to use tokens", projectID: project.id)
+        await store.addTodo("add a dark mode toggle to settings", projectID: project.id)
+        await store.addTodo("an unfiled stray idea")  // unassigned
+
+        let groups = store.todoGroups
+        #expect(groups.count == 2)
+        // Project group first, unassigned bucket last.
+        #expect(groups.first?.projectID == project.id)
+        #expect(groups.first?.projectName == "alpha")
+        #expect(groups.first?.todos.count == 2)
+        #expect(groups.last?.projectID == nil)
+        #expect(groups.last?.projectName == "Unassigned")
+        #expect(groups.last?.todos.count == 1)
+
+        // Summaries land asynchronously (heuristic gist when no model is configured).
+        await waitFor { store.todoGroups.allSatisfy { !$0.summary.isEmpty } }
+        #expect(store.todoGroups.first?.summary.contains("2 ideas") == true)
+        // A single-idea group shows the idea itself, not an "N ideas:" rollup.
+        #expect(store.todoGroups.last?.summary.contains("ideas:") == false)
+    }
+
+    @Test func deletingProjectUnassignsItsTodos() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "alpha", rootPath: repo.root, defaultBranch: "main")!
+        let todo = try #require(await store.addTodo("keep this idea", projectID: project.id))
+        #expect(store.todoGroups.first?.projectID == project.id)
+
+        await store.deleteProject(project.id)
+
+        // The idea survives the project's deletion, now unassigned.
+        #expect(store.todos.first { $0.id == todo.id }?.projectID == nil)
+        #expect(store.todoGroups.count == 1)
+        #expect(store.todoGroups.first?.projectID == nil)
+        #expect(store.todoGroups.first?.projectName == "Unassigned")
+    }
+
     @Test func integrateOpenSessionLandsToMain() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
