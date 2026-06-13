@@ -107,9 +107,14 @@ public enum HeuristicTriage {
             if a.score != b.score { return a.score > b.score }
             return a.offset < b.offset
         }
+        // Levels are RELATIVE to this batch: genuine urgency signals are pinned to
+        // Critical, and everything else is spread across High→Medium→Low so there's
+        // always a top and a bottom — even when every idea scores the same.
+        let nonCritLevels = spreadLevels(ordered.filter { !$0.critical }.map(\.score))
+        var nextLevel = nonCritLevels.makeIterator()
         return ordered.enumerated().map { rank, entry in
             TriageItem(id: entry.item.id,
-                       level: level(score: entry.score, critical: entry.critical),
+                       level: entry.critical ? .critical : (nextLevel.next() ?? .low),
                        rank: rank)
         }
     }
@@ -127,10 +132,29 @@ public enum HeuristicTriage {
         return (score, crit > 0)
     }
 
-    private static func level(score: Double, critical: Bool) -> TriageLevel {
-        if critical { return .critical }
-        if score >= 2.0 { return .high }
-        if score >= 1.0 { return .medium }
+    /// Maps an already-ordered (most→least impactful) run of scores onto a relative
+    /// High→Medium→Low gradient. When the scores genuinely differ they're normalized
+    /// to the batch's own range; when they don't (e.g. no keywords matched), the band
+    /// is taken from rank position so the spectrum never collapses to a single level.
+    static func spreadLevels(_ scoresDesc: [Double]) -> [TriageLevel] {
+        guard let maxS = scoresDesc.first, let minS = scoresDesc.last else { return [] }
+        guard maxS > minS else { return gradient(count: scoresDesc.count) }
+        return scoresDesc.map { band(($0 - minS) / (maxS - minS)) }
+    }
+
+    /// A purely positional High→Low gradient for `count` items already in priority
+    /// order — the floor that guarantees a relative spectrum when scores don't differ
+    /// (and the provider's fallback when a model bunches everything at one level).
+    public static func gradient(count: Int) -> [TriageLevel] {
+        guard count > 0 else { return [] }
+        guard count > 1 else { return [.medium] }  // one idea has no spectrum — neutral
+        return (0..<count).map { i in band(Double(count - 1 - i) / Double(count - 1)) }
+    }
+
+    /// Buckets a 0…1 position into the three non-critical bands.
+    private static func band(_ t: Double) -> TriageLevel {
+        if t >= 2.0 / 3.0 { return .high }
+        if t >= 1.0 / 3.0 { return .medium }
         return .low
     }
 }

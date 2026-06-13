@@ -177,6 +177,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             data loss, security holes, outages, hard blockers) to the very top even \
             when its scope is tiny. Assign each idea ONE level: CRITICAL, HIGH, MEDIUM, \
             or LOW.
+            Levels are RELATIVE to THIS list: spread them across the range so the \
+            most-impactful idea sits clearly above the least, even when the whole \
+            backlog is small or similar — do NOT give everything the same level. \
+            Reserve CRITICAL for genuinely urgent or risky work.
             Output ONE line per idea, MOST important first, in EXACTLY this form:
             <number>|<LEVEL>|<reason in 6 words or fewer>
             Use only the numbers given, each exactly once. No headers, no preamble, no \
@@ -216,6 +220,17 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         let missing = items.enumerated().filter { !seen.contains($0.offset + 1) }.map(\.element)
         for extra in HeuristicTriage.triage(missing) {
             result.append(TriageItem(id: extra.id, level: extra.level, rank: result.count, reason: extra.reason))
+        }
+        // Safety net for the user-visible "everything is Low" failure: if the model
+        // bunched every non-critical idea at one level, re-spread them across the
+        // range by rank so the badges always show a relative spectrum.
+        let nonCrit = result.indices.filter { result[$0].level != .critical }
+        if nonCrit.count >= 2, Set(nonCrit.map { result[$0].level }).count <= 1 {
+            let levels = HeuristicTriage.gradient(count: nonCrit.count)
+            for (k, idx) in nonCrit.enumerated() {
+                let r = result[idx]
+                result[idx] = TriageItem(id: r.id, level: levels[k], rank: r.rank, reason: r.reason)
+            }
         }
         return result
     }
