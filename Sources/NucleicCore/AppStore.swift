@@ -1036,6 +1036,23 @@ public final class AppStore {
             self.upsertSummary(SessionSummary(
                 snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
+            if disposition == .completed { await self.releaseSandboxIfCompleted(sessionID) }
+        }
+    }
+
+    /// A session classified `.completed` has finished its work, so free its sandbox
+    /// container now rather than holding it until the idle timer — a later follow-up
+    /// message transparently starts a fresh one. Re-checks the live state so a follow-up
+    /// turn that began in the meantime isn't torn down, and drains the just-finished turn
+    /// (waitForActive) before removing.
+    private func releaseSandboxIfCompleted(_ sessionID: SessionID) async {
+        guard let containerManager, let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard session.lastTurnDisposition == .completed, session.status == .awaitingInput,
+              projectsByID[session.projectID]?.sandbox?.enabled == true
+        else { return }
+        if let name = await containerManager.teardown(sessionID, waitForActive: true) {
+            reportSandboxCleanupFailures([name])
         }
     }
 
