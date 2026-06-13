@@ -34,9 +34,6 @@ struct ProjectView: View {
         active.compactMap { $0.diffStat?.filesChanged }.reduce(0, +)
     }
 
-    /// Below this content width the columns collapse into a single stack.
-    private let wideThreshold: CGFloat = 900
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
@@ -53,31 +50,14 @@ struct ProjectView: View {
         .sheet(isPresented: $showingSettings) { ProjectSettingsSheet(project: project) }
     }
 
-    /// The three sections, laid out as two columns when wide and a single stack
-    /// when narrow. Wide: left column holds Needs-your-attention (above) and the
-    /// to-do list; right column holds Recent work.
+    /// The three sections, stacked in a single column: Needs-your-attention, the
+    /// to-do list, then Recent work.
     @ViewBuilder
     private var columns: some View {
-        ViewThatFits(in: .horizontal) {
-            // Wide: two columns. The hidden spacer forces this branch to be
-            // chosen only when at least `wideThreshold` points are available.
-            HStack(alignment: .top, spacing: 28) {
-                VStack(alignment: .leading, spacing: 28) {
-                    if !needsAttention.isEmpty { attentionSection }
-                    ProjectTodoSection(projectID: project.id)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                recentSection
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(minWidth: wideThreshold, alignment: .leading)
-
-            // Narrow: single column.
-            VStack(alignment: .leading, spacing: 28) {
-                if !needsAttention.isEmpty { attentionSection }
-                ProjectTodoSection(projectID: project.id)
-                recentSection
-            }
+        VStack(alignment: .leading, spacing: 28) {
+            if !needsAttention.isEmpty { attentionSection }
+            ProjectTodoSection(projectID: project.id)
+            recentSection
         }
     }
 
