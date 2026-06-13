@@ -274,6 +274,22 @@ public enum HeuristicSummary {
             return "**New chat** — send a message to get started."
         }
 
+        // A finished session collapses to a recap of what it accomplished — no "Just
+        // now" / "Next", since nothing is pending and the agent isn't waiting on anyone.
+        if session.lastTurnDisposition == .completed {
+            var done: [String] = ["**Done:**"]
+            let phrases = coarsePhrases(events[...])
+            if phrases.isEmpty {
+                done.append("- Completed the requested work")
+            } else {
+                for phrase in phrases.prefix(5) { done.append("- \(capitalizingFirst(phrase))") }
+            }
+            if let diff = session.diffStat, diff.filesChanged > 0 {
+                done.append("- \(diff.filesChanged) file\(diff.filesChanged == 1 ? "" : "s") changed (+\(diff.added) −\(diff.removed))")
+            }
+            return done.joined(separator: "\n")
+        }
+
         var lines: [String] = []
         // The whole-session "Done" overview only adds value once there's more than
         // one turn; on the first message it just duplicates "Just now", so skip it.

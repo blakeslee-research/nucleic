@@ -190,6 +190,7 @@ struct SessionDetailView: View {
         ConversationSummaryCard(
             text: store.openSummary,
             summarizing: store.summarizing,
+            completed: store.openSession?.lastTurnDisposition == .completed,
             isExpanded: $summaryExpanded,
             onRefresh: { store.regenerateOpenSummary() })
     }

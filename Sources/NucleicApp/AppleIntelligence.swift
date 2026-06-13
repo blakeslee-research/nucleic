@@ -47,6 +47,28 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         else {
             return HeuristicSummary.text(session: session, events: events)
         }
+        // A finished session collapses to a recap of what it accomplished — no "Just
+        // now" / "Next", since nothing is pending and the agent isn't waiting on anyone.
+        if session.lastTurnDisposition == .completed {
+            let doneInstructions = """
+                You write a short recap of a coding session that has FINISHED its task, \
+                for someone scanning many sessions. The digest is your only source of \
+                truth. Describe what was ACCOMPLISHED at the level of TASKS and OUTCOMES \
+                — never quote raw shell commands, flags, or file-by-file steps. The work \
+                is done: do NOT suggest next steps or describe anything pending or \
+                in-progress. Output ONLY this Markdown, nothing else:
+
+                **Done:**
+                - <what the session accomplished>
+
+                Keep every bullet under ~12 words. Be concrete but high-level. No \
+                preamble, no code fences, no other sections.
+                """
+            if let text = await generate(instructions: doneInstructions, prompt: digest) {
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return HeuristicSummary.text(session: session, events: events)
+        }
         let instructions = """
             You write a glanceable status summary of a coding session, for someone \
             switching between many sessions. The digest is your only source of truth. \

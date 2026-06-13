@@ -7,6 +7,8 @@ import NucleicCore
 struct ConversationSummaryCard: View {
     let text: String
     let summarizing: Bool
+    /// The session's agent finished its task — the card becomes a "Done" recap.
+    var completed: Bool = false
     @Binding var isExpanded: Bool
     let onRefresh: () -> Void
 
@@ -16,8 +18,9 @@ struct ConversationSummaryCard: View {
                 withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "sparkles").foregroundStyle(.purple)
-                    Text("Summary").font(.caption.bold())
+                    Image(systemName: completed ? "checkmark.seal.fill" : "sparkles")
+                        .foregroundStyle(completed ? .green : .purple)
+                    Text(completed ? "Done" : "Summary").font(.caption.bold())
                     if summarizing { ProgressView().controlSize(.small) }
                     Spacer()
                     if isExpanded {
