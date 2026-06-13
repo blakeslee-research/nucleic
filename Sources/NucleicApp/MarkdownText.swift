@@ -138,11 +138,13 @@ struct MarkdownText: View {
         if trimmed.isEmpty {
             Color.clear.frame(height: 3)
         } else if trimmed.hasPrefix("### ") {
-            inline(String(trimmed.dropFirst(4))).font(.callout.bold())
+            // Headings scale above the inherited body size so the hierarchy still
+            // reads once the transcript bumps the base prose font.
+            inline(String(trimmed.dropFirst(4))).font(.system(size: 15, weight: .bold))
         } else if trimmed.hasPrefix("## ") {
-            inline(String(trimmed.dropFirst(3))).font(.body.bold())
+            inline(String(trimmed.dropFirst(3))).font(.system(size: 18, weight: .bold))
         } else if trimmed.hasPrefix("# ") {
-            inline(String(trimmed.dropFirst(2))).font(.title3.bold())
+            inline(String(trimmed.dropFirst(2))).font(.system(size: 22, weight: .bold))
         } else if let bullet = Self.bulletContent(trimmed) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("•").foregroundStyle(.secondary)

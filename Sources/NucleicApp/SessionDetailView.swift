@@ -18,6 +18,18 @@ struct SessionDetailView: View {
     /// inset to line up with the text field's trailing edge.
     private let sendButtonWidth: CGFloat = 24
 
+    /// Horizontal breathing room between transcript text and the column edges, and
+    /// the base prose size — chat is for reading, so it gets generous margins and a
+    /// larger default than the macOS 13pt body. The floating summary card is inset
+    /// by the same amount so it lines up with the transcript's trailing edge.
+    private let transcriptInset: CGFloat = 28
+    private let transcriptFontSize: CGFloat = 15
+
+    /// Caps the transcript to a word-processor-style measure, centered in the
+    /// viewport, so prose lines stay a comfortable length on wide windows instead of
+    /// running edge to edge.
+    private let contentMaxWidth: CGFloat = 720
+
     private var session: Session? { store.openSession }
 
     // Effective concrete values (never shows "Default"): the session's override, or
@@ -241,8 +253,11 @@ struct SessionDetailView: View {
                         WorkingIndicator(text: progressText).id(Self.workingID)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(.system(size: transcriptFontSize))
+                .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                .padding(.horizontal, transcriptInset)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity)
             }
             .scrollContentBackground(.hidden)
             .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
@@ -250,11 +265,13 @@ struct SessionDetailView: View {
         }
         // The visible summary floats in the top-right corner over the transcript;
         // the hidden twin above reserves the space it needs.
-        .overlay(alignment: .topTrailing) {
+        .overlay(alignment: .top) {
             if hasResponse {
                 summaryCardView()
-                    .padding(.horizontal, 12)
-                    .padding(.top, 12)
+                    .frame(maxWidth: contentMaxWidth, alignment: .trailing)
+                    .padding(.horizontal, transcriptInset)
+                    .padding(.top, 14)
+                    .frame(maxWidth: .infinity)
             }
         }
     }
