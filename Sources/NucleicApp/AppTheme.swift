@@ -160,7 +160,8 @@ struct AppPalette: Equatable {
         switch status {
         case .idle, .provisioning: neutral
         case .running: active
-        case .awaitingApproval, .awaitingInput: attention
+        case .awaitingApproval: attention      // urgent: blocked on your decision
+        case .awaitingInput: accent            // calm "ready for you" — matches the theme
         case .finished: success
         case .interrupted: paused
         case .error: danger
