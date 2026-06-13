@@ -43,10 +43,15 @@ struct RootView: View {
                             Button {
                                 store.openProject(project.id)
                             } label: {
-                                Text(project.name)
-                                    .font(.title3.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .textCase(nil)
+                                HStack(spacing: 4) {
+                                    Text(project.name)
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .textCase(nil)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                             .buttonStyle(.plain)
                             .help("Open \(project.name)'s overview")
