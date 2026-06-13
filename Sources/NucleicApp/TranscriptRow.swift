@@ -126,7 +126,7 @@ struct TranscriptRow: View {
     private func toolRow(_ call: ToolCall, finished: Bool) -> some View {
         HStack(spacing: 8) {
             Image(systemName: Self.toolIcon(call.name))
-                .font(.caption).foregroundStyle(.blue).frame(width: 15)
+                .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
             Text(call.name).font(.callout.weight(.medium))
             if let detail = toolDetail(call) {
                 Text(detail)
@@ -140,19 +140,19 @@ struct TranscriptRow: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.blue.opacity(0.06), in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.blue.opacity(0.14), lineWidth: 1))
+        .background(palette.accent.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
     }
 
     private func toolResultRow(_ result: ToolResult) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: result.isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
                 .font(.caption2)
-                .foregroundStyle(result.isError ? AnyShapeStyle(.red) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(result.isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
                 .frame(width: 15)
             Text(Self.resultText(result.content))
                 .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(result.isError ? .red : .secondary)
+                .foregroundStyle(result.isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
                 .lineLimit(4)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
@@ -214,7 +214,7 @@ struct TranscriptRow: View {
                 Text(chunk.text)
                     .textSelection(.enabled)
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(.blue.opacity(0.28), in: .rect(cornerRadius: 10))
+                    .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
                     .frame(alignment: .trailing)
             }
         case .assistantText(let chunk) where !chunk.isPartial:
@@ -225,7 +225,7 @@ struct TranscriptRow: View {
         case .toolResult(let result):
             toolResultRow(result)
         case .fileChange(let change):
-            label("doc.badge.gearshape", "\(change.kind.rawValue) \(change.path)", .purple)
+            label("doc.badge.gearshape", "\(change.kind.rawValue) \(change.path)", palette.paused)
         case .approvalRequested(let request):
             label("pause.circle", "Approval requested: \(request.title)", palette.attention)
         case .approvalResolved(let resolved):
@@ -237,9 +237,9 @@ struct TranscriptRow: View {
         case .turnCompleted:
             label("circle.dotted", "Turn completed", .secondary)
         case .runFinished(let finished):
-            label("flag.checkered", "Run \(finished.outcome.rawValue)", .green)
+            label("flag.checkered", "Run \(finished.outcome.rawValue)", palette.success)
         case .error(let error):
-            label("exclamationmark.triangle", error.message, .red)
+            label("exclamationmark.triangle", error.message, palette.danger)
         case .raw(let raw):
             label("questionmark.circle", "[\(event.nativeType ?? "?")] \(compact(raw.native))", .secondary)
         }

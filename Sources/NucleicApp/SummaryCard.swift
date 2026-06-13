@@ -11,6 +11,7 @@ struct ConversationSummaryCard: View {
     var completed: Bool = false
     @Binding var isExpanded: Bool
     let onRefresh: () -> Void
+    @Environment(\.appPalette) private var palette
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -19,7 +20,7 @@ struct ConversationSummaryCard: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: completed ? "checkmark.circle.fill" : "sparkles")
-                        .foregroundStyle(completed ? .green : .purple)
+                        .foregroundStyle(completed ? palette.success : palette.accent)
                     Text(completed ? "Done" : "Summary").font(.caption.bold())
                     if summarizing { ProgressView().controlSize(.small) }
                     Spacer()
