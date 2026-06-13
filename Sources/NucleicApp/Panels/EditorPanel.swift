@@ -33,6 +33,9 @@ final class EditorModel {
         guard let url else { return false }
         return Self.markdownExtensions.contains(url.pathExtension.lowercased())
     }
+    /// Syntax rules for the open file, derived from its extension (`.plain` when
+    /// unknown). Drives the editor's coloring.
+    var language: LanguageSyntax { LanguageSyntax.forFile(url) }
     var isEditing: Bool { status == .editing }
     var isDirty: Bool { status == .editing && text != original }
 
@@ -115,9 +118,7 @@ struct EditorPanel: View {
                     }
                     .background(AppTheme.background)
                 } else {
-                    TextEditor(text: $editor.text)
-                        .font(.system(size: 12, design: .monospaced))
-                        .scrollContentBackground(.hidden)
+                    CodeEditorView(text: $editor.text, language: editor.language)
                         .background(AppTheme.background)
                 }
                 if let errorMessage = editor.errorMessage {
