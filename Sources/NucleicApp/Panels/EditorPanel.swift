@@ -49,41 +49,41 @@ struct EditorPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            // The filename/title lives in the pane's chat-matching header
+            // (PanelContainer); this is just the editor's action toolbar, shown
+            // while a file is open for editing.
+            if status == .editing {
+                controlBar
+                Divider()
+            }
             content
         }
         .task(id: selection.selected) { await load(selection.selected) }
     }
 
-    // MARK: - Header
+    // MARK: - Controls
 
-    private var header: some View {
-        HStack(spacing: 6) {
-            if let url = loaded?.url ?? selection.selected {
-                Image(systemName: "doc.text").font(.caption).foregroundStyle(.secondary)
-                Text(url.lastPathComponent).font(.caption.weight(.medium)).lineLimit(1)
-                if isDirty {
-                    Circle().fill(palette.attention).frame(width: 6, height: 6)
-                        .help("Unsaved changes")
+    private var controlBar: some View {
+        HStack(spacing: 8) {
+            if isMarkdown {
+                Picker("", selection: $mode) {
+                    Text("Edit").tag(Mode.edit)
+                    Text("Preview").tag(Mode.preview)
                 }
-            } else {
-                Text("Editor").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+            }
+            if isDirty {
+                HStack(spacing: 4) {
+                    Circle().fill(palette.attention).frame(width: 6, height: 6)
+                    Text("Unsaved").font(.caption).foregroundStyle(.secondary)
+                }
+                .help("Unsaved changes")
             }
             Spacer()
-            if status == .editing {
-                if isMarkdown {
-                    Picker("", selection: $mode) {
-                        Text("Edit").tag(Mode.edit)
-                        Text("Preview").tag(Mode.preview)
-                    }
-                    .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
-                }
-                Button("Revert") { text = loaded?.original ?? "" }
-                    .controlSize(.small).disabled(!isDirty)
-                Button("Save") { save() }
-                    .controlSize(.small).buttonStyle(.borderedProminent).disabled(!isDirty)
-            }
+            Button("Revert") { text = loaded?.original ?? "" }
+                .controlSize(.small).disabled(!isDirty)
+            Button("Save") { save() }
+                .controlSize(.small).buttonStyle(.borderedProminent).disabled(!isDirty)
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
         .background(AppTheme.surface)

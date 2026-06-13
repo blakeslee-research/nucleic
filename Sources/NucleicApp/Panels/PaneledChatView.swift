@@ -28,11 +28,22 @@ struct PaneledChatView: View {
     private var session: Session? { store.openSession }
     private var layout: PanelLayout { panels.working }
 
-    /// Subtitle for the Files header — the worktree's folder name, echoing the chat
-    /// header's status line so the two headers are the same height.
+    /// The worktree's folder name — used as the subtitle for the Files and Terminal
+    /// headers (both are rooted there), echoing the chat header's status line so the
+    /// pane headers are the same height.
     private var worktreeName: String {
         guard let path = session?.worktreePath else { return "No worktree" }
         return (path as NSString).lastPathComponent
+    }
+
+    /// Per-kind subtitle shown under the title in each pane's chat-matching header.
+    private func subtitle(for kind: PanelKind) -> String {
+        switch kind {
+        case .fileExplorer, .terminal:
+            worktreeName
+        case .editor:
+            fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
+        }
     }
 
     var body: some View {
@@ -137,8 +148,8 @@ struct PaneledChatView: View {
             if index > 0 { Divider() }
             PanelContainer(
                 instance: instance, session: session,
-                headerStyle: instance.kind == .fileExplorer ? .prominent : .compact,
-                headerSubtitle: instance.kind == .fileExplorer ? worktreeName : nil
+                headerStyle: .prominent,
+                headerSubtitle: subtitle(for: instance.kind)
             ) {
                 panels.remove(instance.id)
             }
