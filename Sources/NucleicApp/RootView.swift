@@ -111,6 +111,10 @@ struct RootView: View {
                     }
                 }
             }
+            // Inset the row content from the column edges so text/icons aren't flush
+            // against the sides. Applied before `.background` so the sidebar fill stays
+            // full-bleed — only the scrollable content is padded.
+            .safeAreaPadding(.horizontal, 8)
             .scrollContentBackground(.hidden)
             .background(AppTheme.sidebar)
             .background {
