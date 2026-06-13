@@ -62,6 +62,58 @@ struct TriageTests {
         #expect(triaged.last!.level == .low)
     }
 
+    @Test func modelRankingDrivesOrderAndLevels() {
+        let items = (1...4).map { input("t\($0)", "idea \($0)") }
+        // Model ranks them 3, 1, 4, 2 with varied levels.
+        let ranked = [
+            HeuristicTriage.ModelVerdict(number: 3, level: "CRITICAL", reason: "data loss"),
+            HeuristicTriage.ModelVerdict(number: 1, level: "high", reason: "core flow"),
+            HeuristicTriage.ModelVerdict(number: 4, level: "Medium", reason: "nice win"),
+            HeuristicTriage.ModelVerdict(number: 2, level: "LOW", reason: "cosmetic"),
+        ]
+        let out = HeuristicTriage.fromModelRanking(ranked, items: items)
+        // Order follows the model, not the input.
+        #expect(out.map(\.id) == [TodoID(rawValue: "t3"), TodoID(rawValue: "t1"),
+                                  TodoID(rawValue: "t4"), TodoID(rawValue: "t2")])
+        #expect(out.map(\.rank) == [0, 1, 2, 3])
+        #expect(out.first?.level == .critical)
+        #expect(out.first?.reason == "data loss")
+    }
+
+    @Test func modelRankingAppendsDroppedAndIgnoresGarbage() {
+        let items = (1...3).map { input("t\($0)", "idea \($0)") }
+        // Model only ranked #2 (and emitted a bogus number + a duplicate to ignore).
+        let ranked = [
+            HeuristicTriage.ModelVerdict(number: 99, level: "HIGH", reason: "bogus"),
+            HeuristicTriage.ModelVerdict(number: 2, level: "HIGH", reason: "real"),
+            HeuristicTriage.ModelVerdict(number: 2, level: "LOW", reason: "dupe"),
+        ]
+        let out = HeuristicTriage.fromModelRanking(ranked, items: items)
+        // Every idea still gets exactly one verdict; the ranked one leads.
+        #expect(Set(out.map(\.id)) == Set(items.map(\.id)))
+        #expect(out.first?.id == TodoID(rawValue: "t2"))
+        #expect(out.map(\.rank) == [0, 1, 2])
+    }
+
+    @Test func modelRankingRespreadsWhenBunched() {
+        let items = (1...4).map { input("t\($0)", "idea \($0)") }
+        // Model ranked everything but flattened them all to MEDIUM.
+        let ranked = (1...4).map {
+            HeuristicTriage.ModelVerdict(number: $0, level: "MEDIUM", reason: "meh")
+        }
+        let out = HeuristicTriage.fromModelRanking(ranked, items: items)
+        // Re-spread so the spectrum doesn't collapse, preserving the model's order.
+        #expect(out.map(\.id) == items.map(\.id))
+        #expect(Set(out.map(\.level)).count >= 2)
+        #expect(out.first!.level.severity > out.last!.level.severity)
+    }
+
+    @Test func emptyModelRankingFallsBackToHeuristic() {
+        let items = (1...3).map { input("t\($0)", "idea \($0)") }
+        let out = HeuristicTriage.fromModelRanking([], items: items)
+        #expect(out.map(\.id) == HeuristicTriage.triage(items).map(\.id))
+    }
+
     @Test func levelTokenParsesLeniently() {
         #expect(TriageLevel(token: "CRITICAL") == .critical)
         #expect(TriageLevel(token: " high ") == .high)

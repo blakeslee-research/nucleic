@@ -157,4 +157,54 @@ public enum HeuristicTriage {
         if t >= 1.0 / 3.0 { return .medium }
         return .low
     }
+
+    /// One idea's verdict as returned by the model: the idea's number (1-based, as
+    /// labeled in the prompt), a level token ("HIGH"…), and a short reason.
+    public struct ModelVerdict: Sendable, Equatable {
+        public let number: Int
+        public let level: String
+        public let reason: String
+        public init(number: Int, level: String, reason: String) {
+            self.number = number
+            self.level = level
+            self.reason = reason
+        }
+    }
+
+    /// Turns a model's ranked verdicts (most-impactful first) into ordered
+    /// `TriageItem`s: validates and de-dupes the numbers (rank = line order), parses
+    /// the level tokens, appends any ideas the model dropped in heuristic order, and —
+    /// as a safety net — re-spreads the non-critical levels by rank if the model
+    /// bunched them all at one band. Falls back to a full heuristic pass when the model
+    /// returned nothing usable.
+    public static func fromModelRanking(_ ranked: [ModelVerdict], items: [TriageInput]) -> [TriageItem] {
+        var seen = Set<Int>()
+        var result: [TriageItem] = []
+        for verdict in ranked {
+            let n = verdict.number
+            guard n >= 1, n <= items.count, !seen.contains(n),
+                  let level = TriageLevel(token: verdict.level) else { continue }
+            seen.insert(n)
+            let reason = verdict.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(TriageItem(id: items[n - 1].id, level: level, rank: result.count,
+                                     reason: reason.isEmpty ? nil : reason))
+        }
+        guard !result.isEmpty else { return triage(items) }
+        // Append ideas the model skipped, in heuristic order, after the ranked ones.
+        let missing = items.enumerated().filter { !seen.contains($0.offset + 1) }.map(\.element)
+        for extra in triage(missing) {
+            result.append(TriageItem(id: extra.id, level: extra.level, rank: result.count, reason: extra.reason))
+        }
+        // If the model bunched every non-critical idea at one level, re-spread by rank
+        // so the badges still show a relative spectrum.
+        let nonCrit = result.indices.filter { result[$0].level != .critical }
+        if nonCrit.count >= 2, Set(nonCrit.map { result[$0].level }).count <= 1 {
+            let levels = gradient(count: nonCrit.count)
+            for (k, idx) in nonCrit.enumerated() {
+                let r = result[idx]
+                result[idx] = TriageItem(id: r.id, level: levels[k], rank: r.rank, reason: r.reason)
+            }
+        }
+        return result
+    }
 }
