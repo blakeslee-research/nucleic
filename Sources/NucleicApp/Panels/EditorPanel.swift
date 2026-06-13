@@ -1,124 +1,130 @@
 import SwiftUI
 import AppKit
 
-/// A preview/editor for the file currently selected in the Files explorer. Loads
-/// the selection from `FileSelectionStore`, shows it in an editable monospaced
-/// view, and writes changes back to disk on Save. Binary or oversized files are
-/// shown read-only with a note.
-struct EditorPanel: View {
-    @Environment(FileSelectionStore.self) private var selection
-    @Environment(\.appPalette) private var palette
-
-    /// Largest file we'll load into the editor; bigger files are too heavy for a
-    /// `TextEditor` and are reported instead of opened.
-    private static let editableCap = 2 * 1024 * 1024
-
-    @State private var loaded: LoadedFile?
-    @State private var text = ""
-    @State private var status: Status = .empty
-    @State private var errorMessage: String?
-    @State private var mode: Mode = .edit
-
+/// Editing state for the Editor pane, shared via the environment so the pane's
+/// header controls (which live in `PanelContainer`) and its body can both drive it.
+/// One model backs the workspace's editing — selection is already shared through
+/// `FileSelectionStore`, so a single buffer is the right granularity.
+@MainActor
+@Observable
+final class EditorModel {
     enum Status: Equatable {
         case empty            // nothing selected
         case editing          // text is editable
         case readOnly(String) // binary/oversized — note explains why
     }
 
-    /// For markdown files, the editor can show the raw source or a rendered preview.
+    /// For markdown files, show the raw source or a rendered preview.
     enum Mode { case edit, preview }
 
+    private(set) var url: URL?
+    private(set) var original = ""
+    var text = ""
+    private(set) var status: Status = .empty
+    var mode: Mode = .edit
+    var errorMessage: String?
+
+    /// Largest file we'll load into the editor; bigger files are too heavy for a
+    /// `TextEditor` and are reported instead of opened.
+    private static let editableCap = 2 * 1024 * 1024
     private static let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn"]
 
-    private var isMarkdown: Bool {
-        guard let url = loaded?.url else { return false }
+    var isMarkdown: Bool {
+        guard let url else { return false }
         return Self.markdownExtensions.contains(url.pathExtension.lowercased())
     }
+    var isEditing: Bool { status == .editing }
+    var isDirty: Bool { status == .editing && text != original }
 
-    /// The file backing the current editor contents, captured at load time so Save
-    /// writes back to the right place even if the selection changes meanwhile.
-    struct LoadedFile: Equatable {
-        let url: URL
-        let original: String
+    /// Load the file at `newURL`. A no-op if that file is already open, so reloads
+    /// don't clobber in-progress edits.
+    func load(_ newURL: URL?) {
+        errorMessage = nil
+        guard let newURL else { reset(.empty); return }
+        if url == newURL { return }
+
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: newURL.path, isDirectory: &isDir)
+        if isDir.boolValue { reset(.empty); return }
+
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: newURL.path),
+              let size = attrs[.size] as? Int else {
+            url = newURL; reset(.readOnly("Couldn't read this file.")); return
+        }
+        if size > Self.editableCap {
+            url = newURL; reset(.readOnly("File is too large to edit (\(size / 1024) KB).")); return
+        }
+        guard let data = try? Data(contentsOf: newURL),
+              let string = String(data: data, encoding: .utf8) else {
+            url = newURL; reset(.readOnly("Binary file — no text preview.")); return
+        }
+        url = newURL
+        original = string
+        text = string
+        status = .editing
+        mode = isMarkdown ? .preview : .edit
     }
 
-    private var isDirty: Bool {
-        guard status == .editing, let loaded else { return false }
-        return text != loaded.original
+    func revert() { text = original }
+
+    func save() {
+        guard let url, status == .editing else { return }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            original = text
+            errorMessage = nil
+        } catch {
+            errorMessage = "Save failed: \(error.localizedDescription)"
+        }
     }
+
+    private func reset(_ status: Status) {
+        original = ""; text = ""; self.status = status
+        if case .empty = status { url = nil }
+    }
+}
+
+/// A preview/editor for the file currently selected in the Files explorer. The
+/// title and the Edit/Preview/Revert/Save controls live in the pane header
+/// (`EditorHeaderControls`); this view is just the text/preview surface.
+struct EditorPanel: View {
+    @Environment(EditorModel.self) private var editor
+    @Environment(FileSelectionStore.self) private var selection
 
     var body: some View {
-        VStack(spacing: 0) {
-            // The filename/title lives in the pane's chat-matching header
-            // (PanelContainer); this is just the editor's action toolbar, shown
-            // while a file is open for editing.
-            if status == .editing {
-                controlBar
-                Divider()
-            }
-            content
-        }
-        .task(id: selection.selected) { await load(selection.selected) }
+        content
+            .task(id: selection.selected) { editor.load(selection.selected) }
     }
-
-    // MARK: - Controls
-
-    private var controlBar: some View {
-        HStack(spacing: 8) {
-            if isMarkdown {
-                Picker("", selection: $mode) {
-                    Text("Edit").tag(Mode.edit)
-                    Text("Preview").tag(Mode.preview)
-                }
-                .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
-            }
-            if isDirty {
-                HStack(spacing: 4) {
-                    Circle().fill(palette.attention).frame(width: 6, height: 6)
-                    Text("Unsaved").font(.caption).foregroundStyle(.secondary)
-                }
-                .help("Unsaved changes")
-            }
-            Spacer()
-            Button("Revert") { text = loaded?.original ?? "" }
-                .controlSize(.small).disabled(!isDirty)
-            Button("Save") { save() }
-                .controlSize(.small).buttonStyle(.borderedProminent).disabled(!isDirty)
-        }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(AppTheme.surface)
-    }
-
-    // MARK: - Content
 
     @ViewBuilder
     private var content: some View {
-        switch status {
+        @Bindable var editor = editor
+        switch editor.status {
         case .empty:
             placeholder("doc.text.magnifyingglass", "Select a file in the Files panel to open it here.")
         case .readOnly(let note):
             placeholder("doc.questionmark", note)
         case .editing:
             VStack(spacing: 0) {
-                if isMarkdown, mode == .preview {
+                if editor.isMarkdown, editor.mode == .preview {
                     ScrollView {
-                        MarkdownText(markdown: text)
+                        MarkdownText(markdown: editor.text)
                             .textSelection(.enabled)
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .background(AppTheme.background)
                 } else {
-                    TextEditor(text: $text)
+                    TextEditor(text: $editor.text)
                         .font(.system(size: 12, design: .monospaced))
                         .scrollContentBackground(.hidden)
                         .background(AppTheme.background)
                 }
-                if let errorMessage {
+                if let errorMessage = editor.errorMessage {
                     Text(errorMessage)
                         .font(.caption).foregroundStyle(.white)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(6).background(palette.danger.opacity(0.85))
+                        .padding(6).background(Color.red.opacity(0.85))
                 }
             }
         }
@@ -134,55 +140,50 @@ struct EditorPanel: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
 
-    // MARK: - Load / save
+/// Icon controls for the Editor pane's header: a markdown preview toggle, an
+/// unsaved-changes dot, and Revert/Save. Reads the shared `EditorModel`, so it
+/// works from inside the `PanelContainer` header.
+struct EditorHeaderControls: View {
+    @Environment(EditorModel.self) private var editor
+    @Environment(\.appPalette) private var palette
 
-    private func load(_ url: URL?) async {
-        errorMessage = nil
-        guard let url else {
-            loaded = nil; text = ""; status = .empty
-            return
+    var body: some View {
+        if editor.isEditing {
+            HStack(spacing: 12) {
+                if editor.isMarkdown {
+                    iconButton(
+                        editor.mode == .preview ? "eye.fill" : "eye",
+                        help: editor.mode == .preview ? "Show source" : "Show rendered preview",
+                        tint: editor.mode == .preview ? palette.accent : .secondary
+                    ) {
+                        editor.mode = editor.mode == .preview ? .edit : .preview
+                    }
+                }
+                if editor.isDirty {
+                    Circle().fill(palette.attention).frame(width: 6, height: 6)
+                        .help("Unsaved changes")
+                }
+                iconButton("arrow.uturn.backward", help: "Revert changes",
+                           tint: .secondary, disabled: !editor.isDirty) { editor.revert() }
+                iconButton("square.and.arrow.down", help: "Save",
+                           tint: editor.isDirty ? palette.accent : .secondary,
+                           disabled: !editor.isDirty) { editor.save() }
+            }
         }
-        // Don't reload (and lose edits) if the same file is already open.
-        if loaded?.url == url { return }
-
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-        if isDir.boolValue {
-            loaded = nil; text = ""; status = .empty
-            return
-        }
-
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? Int else {
-            loaded = nil; status = .readOnly("Couldn't read this file."); return
-        }
-        if size > Self.editableCap {
-            loaded = nil
-            status = .readOnly("File is too large to edit (\(size / 1024) KB).")
-            return
-        }
-        guard let data = try? Data(contentsOf: url), let string = String(data: data, encoding: .utf8) else {
-            loaded = nil
-            status = .readOnly("Binary file — no text preview.")
-            return
-        }
-        loaded = LoadedFile(url: url, original: string)
-        text = string
-        status = .editing
-        // Markdown opens rendered; other files open in the plain editor.
-        mode = Self.markdownExtensions.contains(url.pathExtension.lowercased()) ? .preview : .edit
     }
 
-    private func save() {
-        guard let loaded else { return }
-        do {
-            try text.write(to: loaded.url, atomically: true, encoding: .utf8)
-            // Reset the baseline so the dirty indicator clears.
-            self.loaded = LoadedFile(url: loaded.url, original: text)
-            errorMessage = nil
-        } catch {
-            errorMessage = "Save failed: \(error.localizedDescription)"
+    private func iconButton(
+        _ systemName: String, help: String, tint: Color,
+        disabled: Bool = false, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName).font(.system(size: 13))
         }
+        .buttonStyle(.plain)
+        .foregroundStyle(tint)
+        .disabled(disabled)
+        .help(help)
     }
 }

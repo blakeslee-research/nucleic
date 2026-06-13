@@ -53,6 +53,9 @@ struct PanelContainer: View {
     /// Secondary line under the title in the prominent header (mirrors the chat
     /// header's status line); keeps the header the same height as the chat's.
     var headerSubtitle: String? = nil
+    /// Pane-specific controls placed in the prominent header, left of the close
+    /// button (e.g. the editor's Save/Preview icons).
+    var headerAccessory: AnyView = AnyView(EmptyView())
     let onClose: () -> Void
 
     var body: some View {
@@ -101,7 +104,8 @@ struct PanelContainer: View {
                 Text(headerSubtitle ?? " ")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 12)
+            headerAccessory
             closeButton.font(.body)
         }
         .padding(12)

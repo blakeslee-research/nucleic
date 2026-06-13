@@ -46,6 +46,15 @@ struct PaneledChatView: View {
         }
     }
 
+    /// Pane-specific header controls: the editor surfaces its Save/Preview icons in
+    /// the header; other panes have none.
+    private func headerAccessory(for kind: PanelKind) -> AnyView {
+        switch kind {
+        case .editor: AnyView(EditorHeaderControls())
+        case .fileExplorer, .terminal: AnyView(EmptyView())
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             HStack(spacing: 0) {
@@ -149,7 +158,8 @@ struct PaneledChatView: View {
             PanelContainer(
                 instance: instance, session: session,
                 headerStyle: .prominent,
-                headerSubtitle: subtitle(for: instance.kind)
+                headerSubtitle: subtitle(for: instance.kind),
+                headerAccessory: headerAccessory(for: instance.kind)
             ) {
                 panels.remove(instance.id)
             }
