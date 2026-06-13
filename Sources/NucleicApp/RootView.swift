@@ -9,6 +9,15 @@ struct RootView: View {
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
+    /// Global panel-layout state (left/right/bottom panels around the chat), shared
+    /// by every open chat. Created here so it outlives navigation between sessions.
+    @State private var panels = PanelLayoutStore()
+    /// Shared "open file" selection, written by Files panels and read by Editor
+    /// panels so clicking a file opens it in the editor.
+    @State private var fileSelection = FileSelectionStore()
+    /// Shared editing buffer for the Editor pane, so its header controls and body
+    /// drive the same state.
+    @State private var editor = EditorModel()
     /// Current sidebar width, used to drop the second trailing swipe action (Delete)
     /// when the column is too narrow to fit both buttons without clipping.
     @State private var sidebarWidth: CGFloat = 0
@@ -149,7 +158,7 @@ struct RootView: View {
         } detail: {
             Group {
                 if store.openSessionID != nil {
-                    SessionDetailView()
+                    PaneledChatView()
                 } else if let projectID = store.openProjectID, let project = store.project(projectID) {
                     ProjectView(project: project)
                 } else {
@@ -163,6 +172,9 @@ struct RootView: View {
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
+        .environment(panels)
+        .environment(fileSelection)
+        .environment(editor)
         .environment(\.appPalette, palette)
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
         .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
