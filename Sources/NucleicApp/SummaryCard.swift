@@ -40,15 +40,15 @@ struct ConversationSummaryCard: View {
             if isExpanded {
                 Group {
                     if summarizing && text.isEmpty {
-                        Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
+                        Text("Summarizing…").font(.callout).foregroundStyle(.secondary)
                     } else if text.isEmpty {
-                        Text("No summary yet.").font(.caption).foregroundStyle(.secondary)
+                        Text("No summary yet.").font(.callout).foregroundStyle(.secondary)
                     } else {
                         // A finished session collapses to a flat recap: merged Done/Just-now
                         // bullets, no "Next", no section headings (the "Done" header above
                         // stands in for them).
                         MarkdownText(markdown: completed ? HeuristicSummary.completedRecap(text) : text)
-                            .font(.caption)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
