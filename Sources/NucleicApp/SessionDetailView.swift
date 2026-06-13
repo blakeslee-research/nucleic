@@ -12,6 +12,7 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
+    @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -203,7 +204,10 @@ struct SessionDetailView: View {
 
     /// The live, coalesced transcript: streaming deltas merged into single rows so
     /// thoughts, tool calls, and assistant text show as they're produced.
-    private var displayItems: [TranscriptItem] { TranscriptProjection.items(store.openTranscript) }
+    private var displayItems: [TranscriptItem] {
+        let items = TranscriptProjection.items(store.openTranscript)
+        return showDebugLines ? items : items.filter { !$0.isDebug }
+    }
 
     /// True once the agent's first turn has completed. The summary card stays hidden
     /// until then — before the first response there's nothing to summarize (and the
