@@ -57,7 +57,9 @@ struct RootView: View {
                                     Image(systemName: "chevron.right")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.tertiary)
+                                    Spacer(minLength: 0)
                                 }
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .help("Open \(project.name)'s overview")
@@ -71,7 +73,6 @@ struct RootView: View {
                                     deletingProject = project
                                 }
                             }
-                            Spacer()
                             Button {
                                 Task { await store.newSession(in: project) }
                             } label: {
