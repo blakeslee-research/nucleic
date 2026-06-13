@@ -100,11 +100,9 @@ struct ProjectView: View {
                             StatusBadge(status: session.status)
                         }
                         if let summary = session.summary, !summary.isEmpty {
-                            Text(summary)
+                            MarkdownText(markdown: summary)
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(4)
-                                .multilineTextAlignment(.leading)
                         } else {
                             Text("No summary yet — open the chat to see the transcript.")
                                 .font(.callout)
@@ -167,7 +165,7 @@ struct ProjectView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(recent.enumerated()), id: \.element.id) { index, session in
                         if index > 0 { Divider() }
-                        sessionRow(session)
+                        RecentWorkEntry(session: session) { store.openSessionID = session.id }
                     }
                 }
                 .background(AppTheme.surface, in: .rect(cornerRadius: 12))
@@ -204,7 +202,7 @@ struct ProjectView: View {
         HStack(spacing: 8) {
             Text(session.status.label)
             Text("·")
-            Text(Self.relative(session.updatedAt))
+            Text(relativeTime(session.updatedAt))
             if let branch = session.branch {
                 Text("·")
                 Image(systemName: "arrow.triangle.branch")
@@ -219,14 +217,122 @@ struct ProjectView: View {
         .foregroundStyle(.secondary)
     }
 
-    private static let relativeFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter
-    }()
-    private static func relative(_ date: Date) -> String {
-        relativeFormatter.localizedString(for: date, relativeTo: Date())
+}
+
+/// One recent chat in the "Recent work" feed: a clickable header plus the lines
+/// distilled from its cached summary, each of which also opens the chat — so a
+/// returning user can skim what every chat was up to and jump straight in.
+private struct RecentWorkEntry: View {
+    @Environment(\.appPalette) private var palette
+    let session: Session
+    let open: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button(action: open) {
+                HStack(spacing: 8) {
+                    Circle().fill(palette.status(session.status)).frame(width: 8, height: 8)
+                    Text(session.title).font(.callout.weight(.semibold)).lineLimit(1)
+                    Spacer()
+                    Text(relativeTime(session.updatedAt))
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            let lines = Self.digestLines(session.summary)
+            if lines.isEmpty {
+                Button(action: open) {
+                    Text("No summary yet — open to see the transcript.")
+                        .font(.caption).foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                ForEach(lines) { line in
+                    Button(action: open) {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            if line.isNext {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(palette.attention)
+                                    .frame(width: 12)
+                            } else {
+                                Text("•").foregroundStyle(.secondary).frame(width: 12)
+                            }
+                            inlineMarkdown(line.text)
+                                .font(.caption)
+                                .foregroundStyle(line.isNext ? .secondary : .primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    /// One distilled line from a summary; `isNext` flags a suggested next step
+    /// (the summary's "Next:" section) so it can be styled as a hint.
+    struct DigestLine: Identifiable {
+        let id = UUID()
+        let text: String
+        let isNext: Bool
+    }
+
+    /// Flattens a Markdown summary ("**Done:** / **Just now:** / **Next:**" with
+    /// `- ` bullets) into clickable lines, dropping the section headers but keeping
+    /// track of which lines were the "Next" suggestion.
+    static func digestLines(_ summary: String?) -> [DigestLine] {
+        guard let summary, !summary.isEmpty else { return [] }
+        var result: [DigestLine] = []
+        var inNext = false
+        for raw in summary.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            // A bold section header on its own line, e.g. "**Done:**" or "**Next:**".
+            if line.hasPrefix("**"), line.hasSuffix(":**") {
+                let name = line.replacingOccurrences(of: "*", with: "")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ": "))
+                inNext = name.lowercased().hasPrefix("next")
+                continue
+            }
+            let text = bulletContent(line) ?? line
+            result.append(DigestLine(text: text, isNext: inNext))
+        }
+        return Array(result.prefix(6))
+    }
+
+    /// Content after a `- `, `* ` or `+ ` list marker, else nil.
+    private static func bulletContent(_ line: String) -> String? {
+        for marker in ["- ", "* ", "+ "] where line.hasPrefix(marker) {
+            return String(line.dropFirst(marker.count))
+        }
+        return nil
+    }
+}
+
+private func relativeTime(_ date: Date) -> String {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.unitsStyle = .abbreviated
+    return formatter.localizedString(for: date, relativeTo: Date())
+}
+
+/// Renders a single line of inline Markdown (bold, `code`, em-dashes) as `Text`.
+private func inlineMarkdown(_ string: String) -> Text {
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    if let attributed = try? AttributedString(markdown: string, options: options) {
+        return Text(attributed)
+    }
+    return Text(string)
 }
 
 /// A compact stat tile for the project overview, mirroring the home dashboard's
