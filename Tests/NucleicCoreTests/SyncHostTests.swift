@@ -7,9 +7,9 @@ import NucleicProtocol
 @Suite struct SyncHostTests {
     private func summary(_ id: String, status: SessionStatus = .running) -> WireSessionSummary {
         WireSessionSummary(
-            sessionID: SessionID(rawValue: id), projectName: "ProjA", backend: .claudeCode,
-            status: status, title: "auth-refactor", branch: "nucleic/auth", lastSeq: 10,
-            diffStat: DiffStat(filesChanged: 2, added: 30, removed: 4),
+            sessionID: SessionID(rawValue: id), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: status, title: "auth-refactor", branch: "nucleic/auth",
+            lastSeq: 10, diffStat: DiffStat(filesChanged: 2, added: 30, removed: 4),
             updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
     }
 
@@ -46,13 +46,13 @@ import NucleicProtocol
         return (host, hostIdentity, client, recorder, phoneIdentity)
     }
 
-    @Test func pairsAndWelcomesWithApproveScope() async throws {
+    @Test func pairsAndWelcomesWithControlScope() async throws {
         let bridge = FakeSyncBridge(sessions: [summary("s1")])
         let (host, _, _, recorder, phone) = try await makePaired(bridge: bridge)
 
         let ready = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
         guard case .ready(let welcome) = ready else { Issue.record("no welcome"); return }
-        #expect(welcome.grantedScope == .approve)
+        #expect(welcome.grantedScope == .control)
         #expect(welcome.host.hostName == "Andrew's Mac")
         #expect(welcome.capabilities.canModifyToolInput)
 
@@ -123,6 +123,46 @@ import NucleicProtocol
         await host.stop()
     }
 
+    @Test func controlActionsReachHostAndGrantControlScope() async throws {
+        let bridge = FakeSyncBridge(sessions: [summary("s1")])
+        let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
+        let ready = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        guard case .ready(let welcome) = ready else { Issue.record("no welcome"); return }
+        // Default pairing now grants full control parity.
+        #expect(welcome.grantedScope == .control)
+
+        let pid = ProjectID(rawValue: "p1")
+        await client.send(.startChat(StartChatRequest(projectID: pid, message: "go")))
+        await client.send(.captureTodo(CaptureTodoRequest(text: "idea", projectID: pid)))
+        await client.send(.dispatchTodo(TodoID(rawValue: "t1"), pid))
+        await client.send(.integrate(SessionID(rawValue: "s1"), .squash))
+        await client.send(.setArchived(SessionID(rawValue: "s1"), true))
+
+        let chats = await poll { await bridge.startedChats }
+        #expect(chats.first?.message == "go")
+        #expect(await poll { await bridge.capturedTodos }.first?.text == "idea")
+        #expect(await poll { await bridge.dispatchedTodos }.first?.1 == pid)
+        #expect(await poll { await bridge.integrations }.first?.1 == .squash)
+        #expect(await poll { await bridge.archives }.first?.1 == true)
+        await host.stop()
+    }
+
+    @Test func dashboardRequestReturnsSnapshot() async throws {
+        let bridge = FakeSyncBridge(sessions: [summary("s1")])
+        let snapshot = DashboardSnapshot(
+            counts: DashboardCounts(projects: 1, chats: 1, activeChats: 1, messages: 3, activeDays: 1),
+            activity: [], projects: [], todos: [])
+        await bridge.setDashboard(snapshot)
+        let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        await client.send(.listDashboard)
+        let got = await recorder.waitFor { if case .dashboard = $0 { return true } else { return false } }
+        guard case .dashboard(let d) = got else { Issue.record("no dashboard"); return }
+        #expect(d.counts.messages == 3)
+        await host.stop()
+    }
+
     @Test func lostApprovalRaceReturnsError() async throws {
         let sid = SessionID(rawValue: "s1")
         let bridge = FakeSyncBridge(sessions: [summary("s1")], snapshots: [sid: snapshot(for: "s1")])
@@ -169,7 +209,7 @@ import NucleicProtocol
         await rec2.consume(reconnectClient.start())
         let ready = await rec2.waitFor { if case .ready = $0 { return true } else { return false } }
         guard case .ready(let welcome) = ready else { Issue.record("no reconnect welcome"); return }
-        #expect(welcome.grantedScope == .approve)
+        #expect(welcome.grantedScope == .control)
         await host.stop()
     }
 }

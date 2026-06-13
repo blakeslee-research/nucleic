@@ -151,8 +151,9 @@ actor ConnectionHandler {
             await store.upsert(updated)
             grantedScope = existing.scope
         } else {
-            // First pairing (TOFU): pin the peer static we just authenticated.
-            grantedScope = min(hello.scopeClaim, .approve)  // v1 ceiling
+            // First pairing (TOFU): pin the peer static we just authenticated. The phone is
+            // a full control-scope client (parity with the Mac), so grant up to control.
+            grantedScope = min(hello.scopeClaim, .control)
             await store.upsert(PairedDevice(
                 deviceID: deviceID, label: hello.deviceLabel,
                 staticPublicKey: session!.remoteStaticKey, scope: grantedScope,
@@ -206,11 +207,53 @@ actor ConnectionHandler {
             }
             await guardedCall(sessionID: id) { try await self.bridge.sendInput(id, input) }
         case .interrupt(let id):
-            guard grantedScope >= .control else {
-                send(.error(WireError(code: .unsupported, message: "interrupt needs control scope", sessionID: id))); return
-            }
+            guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.interrupt(id) }
+        case .listDashboard:
+            send(.dashboard(await bridge.dashboardSnapshot()))
+        case .startChat(let request):
+            guard requireControl() else { return }
+            await guardedCall { try await self.bridge.startChat(request) }
+        case .captureTodo(let request):
+            guard requireControl() else { return }
+            await guardedCall { try await self.bridge.captureTodo(request) }
+        case .dispatchTodo(let todo, let project):
+            guard requireControl() else { return }
+            await guardedCall { try await self.bridge.dispatchTodo(todo, in: project) }
+        case .setTodoStatus(let todo, let status):
+            guard requireControl() else { return }
+            await guardedCall { try await self.bridge.remoteSetTodoStatus(todo, status) }
+        case .deleteTodo(let todo):
+            guard requireControl() else { return }
+            await guardedCall { try await self.bridge.remoteDeleteTodo(todo) }
+        case .renameSession(let id, let title):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.renameSession(id, to: title) }
+        case .setFavorite(let id, let flag):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.setFavorite(id, flag) }
+        case .setArchived(let id, let flag):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.setArchived(id, flag) }
+        case .deleteSession(let id):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.deleteSessionRemote(id) }
+        case .integrate(let id, let mode):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.integrate(id, mode) }
+        case .discard(let id):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.discard(id) }
         }
+    }
+
+    /// Gate a control-scope action; emits an `unauthorized` error and returns false if denied.
+    private func requireControl(_ sessionID: SessionID? = nil) -> Bool {
+        guard grantedScope >= .control else {
+            send(.error(WireError(code: .unauthorized, message: "control scope required", sessionID: sessionID)))
+            return false
+        }
+        return true
     }
 
     private func guardedCall(sessionID: SessionID? = nil, _ body: () async throws -> Void) async {
@@ -241,6 +284,8 @@ actor ConnectionHandler {
             send(.approvalResolved(resolved))  // harmless to all; clients dismiss by id
         case .sessionUpdated(let summary):
             send(.sessionUpdated(summary))
+        case .dashboard(let snapshot):
+            send(.dashboard(snapshot))  // Home/Projects/To-Dos refresh
         }
     }
 

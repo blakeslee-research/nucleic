@@ -96,11 +96,39 @@ actor FakeSyncBridge: SyncHostBridge {
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws { sentInputs.append((id, input)) }
     func interrupt(_ id: SessionID) async throws { interrupts.append(id) }
 
+    // Control-scope stubs that record calls.
+    private(set) var startedChats: [StartChatRequest] = []
+    private(set) var capturedTodos: [CaptureTodoRequest] = []
+    private(set) var dispatchedTodos: [(TodoID, ProjectID)] = []
+    private(set) var todoStatuses: [(TodoID, TodoStatus)] = []
+    private(set) var deletedTodos: [TodoID] = []
+    private(set) var renamedSessions: [(SessionID, String)] = []
+    private(set) var favorites: [(SessionID, Bool)] = []
+    private(set) var archives: [(SessionID, Bool)] = []
+    private(set) var deletedSessions: [SessionID] = []
+    private(set) var integrations: [(SessionID, IntegrationMode)] = []
+    private(set) var discards: [SessionID] = []
+    var dashboard = DashboardSnapshot.empty
+
+    func dashboardSnapshot() async -> DashboardSnapshot { dashboard }
+    func startChat(_ request: StartChatRequest) async throws { startedChats.append(request) }
+    func captureTodo(_ request: CaptureTodoRequest) async throws { capturedTodos.append(request) }
+    func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws { dispatchedTodos.append((id, projectID)) }
+    func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws { todoStatuses.append((id, status)) }
+    func remoteDeleteTodo(_ id: TodoID) async throws { deletedTodos.append(id) }
+    func renameSession(_ id: SessionID, to title: String) async throws { renamedSessions.append((id, title)) }
+    func setFavorite(_ id: SessionID, _ favorite: Bool) async throws { favorites.append((id, favorite)) }
+    func setArchived(_ id: SessionID, _ archived: Bool) async throws { archives.append((id, archived)) }
+    func deleteSessionRemote(_ id: SessionID) async throws { deletedSessions.append(id) }
+    func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws { integrations.append((id, mode)) }
+    func discard(_ id: SessionID) async throws { discards.append(id) }
+
     func broadcasts() -> AsyncStream<HostBroadcast> {
         AsyncStream { continuation in broadcastContinuation = continuation }
     }
     func push(_ broadcast: HostBroadcast) { broadcastContinuation?.yield(broadcast) }
     func setFailApproval(_ error: WireError?) { failApprovalWith = error }
+    func setDashboard(_ snapshot: DashboardSnapshot) { dashboard = snapshot }
 }
 
 /// Buffers a `SyncClient` event stream (single-iterator) so a test can await successive

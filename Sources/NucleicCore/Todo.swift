@@ -1,33 +1,7 @@
 import Foundation
 
 // MARK: - To-do (idea inbox) domain model
-
-public struct TodoID: Hashable, Sendable, Codable, Identifiable, CustomStringConvertible {
-    public let rawValue: String
-
-    public init(rawValue: String) { self.rawValue = rawValue }
-    public static func generate() -> TodoID { TodoID(rawValue: UUID().uuidString) }
-    public var id: String { rawValue }
-
-    public init(from decoder: Decoder) throws {
-        rawValue = try decoder.singleValueContainer().decode(String.self)
-    }
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
-    }
-    public var description: String { rawValue }
-}
-
-/// Lifecycle of a captured idea.
-public enum TodoStatus: String, Sendable, Codable {
-    /// Captured, not yet acted on.
-    case open
-    /// An agent was dispatched for it (see `dispatchedSessionID`).
-    case dispatched
-    /// Manually completed / dismissed by the user.
-    case done
-}
+// TodoID and TodoStatus moved to NucleicProtocol/CoreIdentifiers.swift (shared with iOS).
 
 /// A quickly-captured idea the user can later "dispatch" as an agent run. Lets the
 /// user jot something down (Cmd-T) while other agents are busy, then choose when to

@@ -1,16 +1,30 @@
 import Foundation
 
-/// Client → Host messages (SYNC_PROTOCOL §5.1). The phone subscribes and acts; structural
-/// git actions (`startSession`/`merge`/`discard`) stay reserved for `scope=control`, later.
+/// Client → Host messages (SYNC_PROTOCOL §5.1). The phone subscribes, approves, and — at
+/// `control` scope — drives the same actions the Mac can (start chats, manage to-dos, manage
+/// and integrate sessions).
 public enum ClientMsg: Sendable, Equatable {
     case hello(Hello)
     case listSessions
+    case listDashboard                        // request Home/Projects/To-Dos state
     case subscribe(Subscribe)
     case unsubscribe(SessionID)
     case approvalRespond(ApprovalID, Decision)
     case sendInput(SessionID, AgentInput)     // scope ≥ approve
     case interrupt(SessionID)                 // scope ≥ control
     case ping
+    // Control scope:
+    case startChat(StartChatRequest)
+    case captureTodo(CaptureTodoRequest)
+    case dispatchTodo(TodoID, ProjectID)
+    case setTodoStatus(TodoID, TodoStatus)
+    case deleteTodo(TodoID)
+    case renameSession(SessionID, String)
+    case setFavorite(SessionID, Bool)
+    case setArchived(SessionID, Bool)
+    case deleteSession(SessionID)
+    case integrate(SessionID, IntegrationMode)
+    case discard(SessionID)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -24,6 +38,7 @@ public enum HostMsg: Sendable, Equatable {
     case approvalRequested(ApprovalRequest)
     case approvalResolved(ApprovalResolved)
     case sessionUpdated(SessionSummary)
+    case dashboard(DashboardSnapshot)
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -32,7 +47,10 @@ public enum HostMsg: Sendable, Equatable {
 
 // MARK: - Codable (tagged: {"t": <tag>, ...payload})
 
-private enum EnvelopeKey: String, CodingKey { case t, sessionID, approvalID, decision, input, tag }
+private enum EnvelopeKey: String, CodingKey {
+    case t, sessionID, approvalID, decision, input, tag
+    case request, todoID, projectID, todoStatus, title, flag, mode
+}
 
 extension ClientMsg: Codable {
     public init(from decoder: Decoder) throws {
@@ -52,6 +70,36 @@ extension ClientMsg: Codable {
                 try c.decode(AgentInput.self, forKey: .input))
         case "interrupt": self = .interrupt(try c.decode(SessionID.self, forKey: .sessionID))
         case "ping": self = .ping
+        case "listDashboard": self = .listDashboard
+        case "startChat": self = .startChat(try c.decode(StartChatRequest.self, forKey: .request))
+        case "captureTodo": self = .captureTodo(try c.decode(CaptureTodoRequest.self, forKey: .request))
+        case "dispatchTodo":
+            self = .dispatchTodo(
+                try c.decode(TodoID.self, forKey: .todoID),
+                try c.decode(ProjectID.self, forKey: .projectID))
+        case "setTodoStatus":
+            self = .setTodoStatus(
+                try c.decode(TodoID.self, forKey: .todoID),
+                try c.decode(TodoStatus.self, forKey: .todoStatus))
+        case "deleteTodo": self = .deleteTodo(try c.decode(TodoID.self, forKey: .todoID))
+        case "renameSession":
+            self = .renameSession(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(String.self, forKey: .title))
+        case "setFavorite":
+            self = .setFavorite(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(Bool.self, forKey: .flag))
+        case "setArchived":
+            self = .setArchived(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(Bool.self, forKey: .flag))
+        case "deleteSession": self = .deleteSession(try c.decode(SessionID.self, forKey: .sessionID))
+        case "integrate":
+            self = .integrate(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(IntegrationMode.self, forKey: .mode))
+        case "discard": self = .discard(try c.decode(SessionID.self, forKey: .sessionID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -81,6 +129,42 @@ extension ClientMsg: Codable {
             try c.encode("interrupt", forKey: .t); try c.encode(id, forKey: .sessionID)
         case .ping:
             try c.encode("ping", forKey: .t)
+        case .listDashboard:
+            try c.encode("listDashboard", forKey: .t)
+        case .startChat(let r):
+            try c.encode("startChat", forKey: .t); try c.encode(r, forKey: .request)
+        case .captureTodo(let r):
+            try c.encode("captureTodo", forKey: .t); try c.encode(r, forKey: .request)
+        case .dispatchTodo(let todo, let project):
+            try c.encode("dispatchTodo", forKey: .t)
+            try c.encode(todo, forKey: .todoID)
+            try c.encode(project, forKey: .projectID)
+        case .setTodoStatus(let todo, let status):
+            try c.encode("setTodoStatus", forKey: .t)
+            try c.encode(todo, forKey: .todoID)
+            try c.encode(status, forKey: .todoStatus)
+        case .deleteTodo(let todo):
+            try c.encode("deleteTodo", forKey: .t); try c.encode(todo, forKey: .todoID)
+        case .renameSession(let id, let title):
+            try c.encode("renameSession", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(title, forKey: .title)
+        case .setFavorite(let id, let flag):
+            try c.encode("setFavorite", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(flag, forKey: .flag)
+        case .setArchived(let id, let flag):
+            try c.encode("setArchived", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(flag, forKey: .flag)
+        case .deleteSession(let id):
+            try c.encode("deleteSession", forKey: .t); try c.encode(id, forKey: .sessionID)
+        case .integrate(let id, let mode):
+            try c.encode("integrate", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(mode, forKey: .mode)
+        case .discard(let id):
+            try c.encode("discard", forKey: .t); try c.encode(id, forKey: .sessionID)
         }
     }
 }
@@ -97,6 +181,7 @@ extension HostMsg: Codable {
         case "approvalRequested": self = .approvalRequested(try ApprovalRequest(from: decoder))
         case "approvalResolved": self = .approvalResolved(try ApprovalResolved(from: decoder))
         case "sessionUpdated": self = .sessionUpdated(try SessionSummary(from: decoder))
+        case "dashboard": self = .dashboard(try DashboardSnapshot(from: decoder))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -120,6 +205,8 @@ extension HostMsg: Codable {
             try c.encode("approvalResolved", forKey: .t); try r.encode(to: encoder)
         case .sessionUpdated(let s):
             try c.encode("sessionUpdated", forKey: .t); try s.encode(to: encoder)
+        case .dashboard(let d):
+            try c.encode("dashboard", forKey: .t); try d.encode(to: encoder)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

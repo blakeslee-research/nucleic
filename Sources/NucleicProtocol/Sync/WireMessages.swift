@@ -117,30 +117,48 @@ public struct Subscribe: Sendable, Codable, Equatable {
 
 public struct SessionSummary: Sendable, Codable, Equatable {
     public let sessionID: SessionID
+    public let projectID: String
     public let projectName: String
     public let backend: BackendID
     public let status: SessionStatus
+    /// Refines `.awaitingInput` into "done" vs "needs you" (matches the Mac sidebar).
+    public let disposition: TurnDisposition?
     public let title: String
     public let branch: String
     public let lastSeq: UInt64
     public let diffStat: DiffStat?
+    public let pendingApprovalCount: Int
+    public let favorite: Bool
+    public let archived: Bool
     public let updatedAt: Date
 
     public init(
-        sessionID: SessionID, projectName: String, backend: BackendID,
-        status: SessionStatus, title: String, branch: String, lastSeq: UInt64,
-        diffStat: DiffStat?, updatedAt: Date
+        sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
+        status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
+        lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
+        favorite: Bool = false, archived: Bool = false, updatedAt: Date
     ) {
         self.sessionID = sessionID
+        self.projectID = projectID
         self.projectName = projectName
         self.backend = backend
         self.status = status
+        self.disposition = disposition
         self.title = title
         self.branch = branch
         self.lastSeq = lastSeq
         self.diffStat = diffStat
+        self.pendingApprovalCount = pendingApprovalCount
+        self.favorite = favorite
+        self.archived = archived
         self.updatedAt = updatedAt
     }
+}
+
+/// How the phone asks the host to land a session's branch (control scope). Mirrors the Mac's
+/// integrate strategies.
+public enum IntegrationMode: String, Sendable, Codable {
+    case merge, squash, rebase
 }
 
 public struct SessionSnapshot: Sendable, Codable, Equatable {
