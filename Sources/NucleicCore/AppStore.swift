@@ -687,10 +687,11 @@ public final class AppStore {
             }
         }
 
-        let active = sessions.filter { !$0.status.isTerminal }.count
+        let visible = sessions.filter { !$0.archived }
+        let active = visible.filter { !$0.status.isTerminal }.count
         dashboard = DashboardStats(
             projects: projects.count,
-            chats: sessions.count,
+            chats: visible.count,
             activeChats: active,
             messages: messages,
             activeDays: activity.count)

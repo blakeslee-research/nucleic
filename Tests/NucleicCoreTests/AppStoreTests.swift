@@ -548,6 +548,12 @@ struct AppStoreTests {
         #expect(store.dashboard.messages >= 1)         // the injected user turn
         #expect(store.dashboard.activeChats == 1)      // awaitingInput is non-terminal
         #expect(!store.activityByDay.isEmpty)          // at least today has activity
+
+        // Archived chats drop out of both the chats and active counts.
+        await store.setSessionArchived(sessionID, true)
+        await store.loadDashboard()
+        #expect(store.dashboard.chats == 0)
+        #expect(store.dashboard.activeChats == 0)
     }
 
     @Test func newChatsInheritDefaults() async throws {
