@@ -21,8 +21,12 @@ public struct DeviceIdentity: Sendable {
 
     /// Stable fingerprint of the static key for display / TXT-record advertising
     /// (structural metadata only — safe to log/show).
-    public var fingerprint: String {
-        let digest = SHA256.hash(data: staticPublicKey)
+    public var fingerprint: String { Self.fingerprint(ofStaticKey: staticPublicKey) }
+
+    /// Fingerprint of any static public key — the phone uses this to match a Bonjour result
+    /// against the host key it pinned at pairing.
+    public static func fingerprint(ofStaticKey key: Data) -> String {
+        let digest = SHA256.hash(data: key)
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
