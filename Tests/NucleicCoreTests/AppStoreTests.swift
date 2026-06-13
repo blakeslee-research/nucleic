@@ -67,9 +67,10 @@ struct AppStoreTests {
             in: store.project(projectID)!, title: "make a file", prompt: "go")
         store.openSessionID = sessionID
 
-        await waitFor { store.summaries.first?.status == .awaitingInput }
-        // Settle the live diffstat deterministically (the in-stream refresh is
-        // best-effort and can be skipped under heavy parallel git load).
+        // Wait for the run to be fully observed (terminal event ingested into the
+        // transcript), then settle the live diffstat deterministically (the in-stream
+        // refresh is best-effort and can be skipped under heavy parallel git load).
+        await store.awaitOpenSessionSettled()
         await store.refreshOpenStatus()
 
         let summary = try #require(store.summaries.first)
@@ -79,7 +80,7 @@ struct AppStoreTests {
         #expect(store.summaries(for: projectID).count == 1)
 
         // Open transcript was populated for the selected session.
-        await waitFor { !store.openTranscript.isEmpty }
+        #expect(!store.openTranscript.isEmpty)
         #expect(store.openTranscript.contains {
             if case .runFinished = $0.kind { return true } else { return false }
         })
@@ -595,12 +596,10 @@ struct AppStoreTests {
         let id = try await store.createSession(in: project, title: "c", prompt: "go")
         store.openSessionID = id
         await waitFor { store.summaries.first?.status == .awaitingInput }
-        // Summary generated and cached onto the session.
-        await waitFor { store.openSession?.summary?.isEmpty == false }
+        // Drain all in-flight intelligence work (classification → summary) so the count
+        // is stable, then confirm the summary was generated and cached on the session.
+        await store.awaitOpenSessionSettled()
         #expect(store.openSession?.summary?.isEmpty == false)  // cached on the session
-
-        // Let any in-flight generation settle, then record the count.
-        try? await Task.sleep(for: .milliseconds(100))
         let callsAfterRun = counter.calls.get()
         #expect(callsAfterRun >= 1)
 
@@ -608,8 +607,8 @@ struct AppStoreTests {
         store.openSessionID = nil
         await waitFor { store.openSession == nil }
         store.openSessionID = id
-        await waitFor { !store.openSummary.isEmpty }
-        try? await Task.sleep(for: .milliseconds(100))
+        await store.awaitOpenSessionSettled()
+        #expect(!store.openSummary.isEmpty)
         #expect(counter.calls.get() == callsAfterRun)
     }
 
