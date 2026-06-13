@@ -31,7 +31,13 @@ struct SessionDetailView: View {
             transcript
             if let approval = store.openApprovals.first {
                 Divider()
-                ApprovalBar(request: approval)
+                if approval.toolName == AskUserQuestion.toolName,
+                    let questions = AskUserQuestion.questions(from: approval.input)
+                {
+                    AskUserQuestionBar(request: approval, questions: questions)
+                } else {
+                    ApprovalBar(request: approval)
+                }
             }
             Divider()
             composer
@@ -416,6 +422,151 @@ struct ApprovalBar: View {
         }
         .padding(12)
         .background(palette.attention.opacity(0.08))
+    }
+
+    private func respond(_ decision: Decision) {
+        let id = request.id
+        Task { await store.respondToOpenApproval(id, decision) }
+    }
+}
+
+/// Answer UI for the built-in `AskUserQuestion` tool. Unlike a permission gate,
+/// this collects the user's choice per question and folds the selections into the
+/// approval reply's `updatedInput` (see `AskUserQuestion`); replying with a plain
+/// allow makes the CLI report "the user did not answer the questions".
+struct AskUserQuestionBar: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
+    let request: ApprovalRequest
+    let questions: [AskUserQuestion.Question]
+
+    /// Selected option labels per question text.
+    @State private var selected: [String: Set<String>] = [:]
+    /// Whether the free-text "Other" answer is active per question text.
+    @State private var otherActive: [String: Bool] = [:]
+    /// The free-text "Other" answer per question text.
+    @State private var otherText: [String: String] = [:]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(questions) { question in
+                VStack(alignment: .leading, spacing: 6) {
+                    if let header = question.header, !header.isEmpty {
+                        Text(header.uppercased())
+                            .font(.caption2).bold().foregroundStyle(.secondary)
+                    }
+                    Text(question.question).font(.subheadline).bold()
+                    ForEach(question.options) { option in
+                        optionRow(question, label: option.label, description: option.description)
+                    }
+                    otherRow(question)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
+                Button("Submit") { submit() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!allAnswered)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.attention.opacity(0.08))
+    }
+
+    @ViewBuilder
+    private func optionRow(_ question: AskUserQuestion.Question, label: String, description: String?)
+        -> some View
+    {
+        let isOn = selected[question.question]?.contains(label) ?? false
+        Button { toggle(question, label) } label: {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: symbol(multiSelect: question.multiSelect, on: isOn))
+                    .foregroundStyle(isOn ? palette.attention : .secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(label).font(.callout)
+                    if let description, !description.isEmpty {
+                        Text(description).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func otherRow(_ question: AskUserQuestion.Question) -> some View {
+        let isOn = otherActive[question.question] ?? false
+        HStack(alignment: .center, spacing: 8) {
+            Button { toggleOther(question) } label: {
+                Image(systemName: symbol(multiSelect: question.multiSelect, on: isOn))
+                    .foregroundStyle(isOn ? palette.attention : .secondary)
+            }
+            .buttonStyle(.plain)
+            TextField(
+                "Other…",
+                text: Binding(
+                    get: { otherText[question.question] ?? "" },
+                    set: { newValue in
+                        otherText[question.question] = newValue
+                        if !newValue.isEmpty { activateOther(question) }
+                    })
+            )
+            .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private func symbol(multiSelect: Bool, on: Bool) -> String {
+        if multiSelect { return on ? "checkmark.square.fill" : "square" }
+        return on ? "largecircle.fill.circle" : "circle"
+    }
+
+    private func toggle(_ question: AskUserQuestion.Question, _ label: String) {
+        var set = selected[question.question] ?? []
+        if question.multiSelect {
+            if set.contains(label) { set.remove(label) } else { set.insert(label) }
+        } else {
+            set = set.contains(label) ? [] : [label]
+            otherActive[question.question] = false
+        }
+        selected[question.question] = set
+    }
+
+    private func toggleOther(_ question: AskUserQuestion.Question) {
+        let next = !(otherActive[question.question] ?? false)
+        otherActive[question.question] = next
+        if next, !question.multiSelect { selected[question.question] = [] }
+    }
+
+    private func activateOther(_ question: AskUserQuestion.Question) {
+        otherActive[question.question] = true
+        if !question.multiSelect { selected[question.question] = [] }
+    }
+
+    /// Chosen labels for a question: picked options plus any non-empty "Other".
+    private func answers(for question: AskUserQuestion.Question) -> [String] {
+        var labels = Array(selected[question.question] ?? [])
+        if otherActive[question.question] ?? false {
+            let custom = (otherText[question.question] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !custom.isEmpty { labels.append(custom) }
+        }
+        return labels
+    }
+
+    private var allAnswered: Bool {
+        questions.allSatisfy { !answers(for: $0).isEmpty }
+    }
+
+    private func submit() {
+        var selections: [String: [String]] = [:]
+        for question in questions { selections[question.question] = answers(for: question) }
+        let updatedInput = AskUserQuestion.updatedInput(
+            original: request.input, selections: selections)
+        respond(.allow(updatedInput: updatedInput))
     }
 
     private func respond(_ decision: Decision) {
