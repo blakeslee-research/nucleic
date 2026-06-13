@@ -43,16 +43,19 @@ struct SessionDetailView: View {
             Divider()
             transcript
             if let approval = store.openApprovals.first {
-                Divider()
-                if approval.toolName == AskUserQuestion.toolName,
-                    let questions = AskUserQuestion.questions(from: approval.input)
-                {
-                    AskUserQuestionBar(request: approval, questions: questions)
-                } else {
-                    ApprovalBar(request: approval)
+                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+                Group {
+                    if approval.toolName == AskUserQuestion.toolName,
+                        let questions = AskUserQuestion.questions(from: approval.input)
+                    {
+                        AskUserQuestionBar(request: approval, questions: questions)
+                    } else {
+                        ApprovalBar(request: approval)
+                    }
                 }
+                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
             }
-            Divider()
+            Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
             composer
         }
         .onChange(of: session?.status) { _, newStatus in
@@ -355,7 +358,10 @@ struct SessionDetailView: View {
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
         }
-        .padding(10)
+        .padding(.vertical, 10)
+        // Match the transcript's centered column so the input area and its
+        // accessories never extend wider than the chat text above them.
+        .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
     }
 
     private func send() {
@@ -593,5 +599,17 @@ struct AskUserQuestionBar: View {
     private func respond(_ decision: Decision) {
         let id = request.id
         Task { await store.respondToOpenApproval(id, decision) }
+    }
+}
+
+private extension View {
+    /// Constrains a view to the transcript's centered reading column: capped at
+    /// `maxWidth`, padded by `inset`, then centered — so the composer, approval
+    /// bars, and their dividers line up with the chat text and never run wider.
+    func chatColumn(maxWidth: CGFloat, inset: CGFloat) -> some View {
+        self
+            .frame(maxWidth: maxWidth, alignment: .leading)
+            .padding(.horizontal, inset)
+            .frame(maxWidth: .infinity)
     }
 }

@@ -153,10 +153,12 @@ struct EditorHeaderControls: View {
         if editor.isEditing {
             HStack(spacing: 12) {
                 if editor.isMarkdown {
+                    // Show the mode the button will switch *to*: a pencil to go edit
+                    // the source, an eye to see the rendered preview.
                     iconButton(
-                        editor.mode == .preview ? "eye.fill" : "eye",
-                        help: editor.mode == .preview ? "Show source" : "Show rendered preview",
-                        tint: editor.mode == .preview ? palette.accent : .secondary
+                        editor.mode == .preview ? "pencil" : "eye",
+                        help: editor.mode == .preview ? "Edit source" : "Preview rendered markdown",
+                        tint: .secondary
                     ) {
                         editor.mode = editor.mode == .preview ? .edit : .preview
                     }
@@ -167,7 +169,7 @@ struct EditorHeaderControls: View {
                 }
                 iconButton("arrow.uturn.backward", help: "Revert changes",
                            tint: .secondary, disabled: !editor.isDirty) { editor.revert() }
-                iconButton("square.and.arrow.down", help: "Save",
+                iconButton("internaldrive", help: "Save",
                            tint: editor.isDirty ? palette.accent : .secondary,
                            disabled: !editor.isDirty) { editor.save() }
             }
