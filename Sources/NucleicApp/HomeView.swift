@@ -22,6 +22,23 @@ struct HomeView: View {
     /// inset to line up with the text field's trailing edge.
     private let sendButtonWidth: CGFloat = 24
 
+    /// Consecutive days (ending today, or yesterday if today is still idle) that
+    /// have at least one message. Derived from the same activity data as the grid.
+    private var streak: Int {
+        let calendar = Calendar.current
+        var day = calendar.startOfDay(for: Date())
+        // Today not yet active doesn't break a streak that ran through yesterday.
+        if (store.activityByDay[day] ?? 0) == 0 {
+            day = calendar.date(byAdding: .day, value: -1, to: day)!
+        }
+        var count = 0
+        while (store.activityByDay[day] ?? 0) > 0 {
+            count += 1
+            day = calendar.date(byAdding: .day, value: -1, to: day)!
+        }
+        return count
+    }
+
     private var firstName: String {
         if let first = NSFullUserName().split(separator: " ").first, !first.isEmpty {
             return String(first)
@@ -34,10 +51,14 @@ struct HomeView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Hi, \(firstName)")
-                            .font(.system(size: 36, weight: .bold))
-                        Text(subtitle).foregroundStyle(.secondary)
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Hi, \(firstName)")
+                                .font(.system(size: 36, weight: .bold))
+                            Text(subtitle).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 16)
+                        StreakBadge(days: streak)
                     }
 
                     HStack(alignment: .top, spacing: 28) {
@@ -270,6 +291,36 @@ struct HomeView: View {
         }
         let projectWord = stats.projects == 1 ? "project" : "projects"
         return "\(stats.activeChats) active of \(stats.chats) chats across \(stats.projects) \(projectWord)."
+    }
+}
+
+/// A day-streak indicator aligned to the greeting: a flame and the run length.
+/// Dims to secondary when the streak is broken (0 days).
+private struct StreakBadge: View {
+    @Environment(\.appPalette) private var palette
+    let days: Int
+
+    var body: some View {
+        let active = days > 0
+        return HStack(spacing: 8) {
+            Image(systemName: "flame.fill")
+                .font(.title2)
+                .foregroundStyle(active ? palette.accent : Color.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("\(days)")
+                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                Text("day streak")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .opacity(active ? 1 : 0.55)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .help(active
+            ? "\(days)-day activity streak — consecutive days with at least one message."
+            : "No active streak — send a message today to start one.")
     }
 }
 
