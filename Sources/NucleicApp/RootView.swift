@@ -57,7 +57,7 @@ struct RootView: View {
                                     if project.sandbox?.enabled == true {
                                         Image(systemName: "shield.lefthalf.filled")
                                             .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tint)
+                                            .foregroundStyle(palette.accent)
                                             .help("\(project.name) runs sessions in a sandbox container")
                                     }
                                     Image(systemName: "chevron.right")
@@ -96,6 +96,10 @@ struct RootView: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.sidebar)
+            // Override the inherited accent tint for the sidebar only, so the
+            // selected-row highlight is a neutral gray (icons/status dots stay
+            // legible through it) rather than a saturated accent capsule.
+            .tint(AppTheme.selection)
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
             // Replace NavigationSplitView's built-in toggle with our own as the first

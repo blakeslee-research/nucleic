@@ -18,6 +18,12 @@ enum AppTheme {
     static let surface = dynamic(
         light: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
         dark: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.15, alpha: 1))
+    /// Neutral gray for the sidebar's selected-row highlight. A saturated accent
+    /// capsule drowns out the status dot and icons in the row; a gray lets that
+    /// per-row iconography read through while still marking the active chat.
+    static let selection = dynamic(
+        light: NSColor(srgbRed: 0.60, green: 0.61, blue: 0.64, alpha: 1),
+        dark: NSColor(srgbRed: 0.34, green: 0.35, blue: 0.38, alpha: 1))
     /// Subtle hairline for borders/dividers.
     static let hairline = dynamic(
         light: NSColor(white: 0, alpha: 0.10),
