@@ -54,6 +54,12 @@ struct RootView: View {
                                         .font(.title3.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .textCase(nil)
+                                    if project.sandbox?.enabled == true {
+                                        Image(systemName: "shield.lefthalf.filled")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tint)
+                                            .help("\(project.name) runs sessions in a sandbox container")
+                                    }
                                     Image(systemName: "chevron.right")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.tertiary)

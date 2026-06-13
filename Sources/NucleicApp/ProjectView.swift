@@ -55,6 +55,12 @@ struct ProjectView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(project.name)
                     .font(.system(size: 34, weight: .bold))
+                if sandboxEnabled {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .font(.title3)
+                        .foregroundStyle(.tint)
+                        .help("Sessions run in a sandbox container")
+                }
                 Spacer()
                 Button {
                     showingSettings = true
@@ -77,11 +83,6 @@ struct ProjectView: View {
                 Text("·")
                 Image(systemName: "arrow.triangle.branch")
                 Text(project.defaultBranch.value)
-                if sandboxEnabled {
-                    Text("·")
-                    Label("Sandboxed", systemImage: "shield.lefthalf.filled")
-                        .foregroundStyle(.tint)
-                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
