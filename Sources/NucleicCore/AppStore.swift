@@ -85,6 +85,9 @@ public final class AppStore {
     public private(set) var todos: [Todo] = []
     /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
     public var quickTodoPresented: Bool = false
+    /// Project to pre-select in the quick-add sheet (set when capturing from a
+    /// project page; nil for a global Cmd-T capture).
+    public var quickTodoProjectID: ProjectID?
     /// Per-group to-do summaries, keyed by group id (project id, or "" unassigned).
     /// Filled asynchronously; `todoGroups` reads it so the UI updates as they land.
     private var todoSummaries: [String: String] = [:]
@@ -343,6 +346,13 @@ public final class AppStore {
     }
 
     // MARK: - To-do inbox
+
+    /// Open the quick-add sheet, optionally pre-tagging a project (from a project
+    /// page). Pass nil for a plain global capture.
+    public func presentQuickTodo(projectID: ProjectID? = nil) {
+        quickTodoProjectID = projectID
+        quickTodoPresented = true
+    }
 
     public func loadTodos() async {
         todos = (try? await database.loadTodos()) ?? []

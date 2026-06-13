@@ -48,7 +48,10 @@ struct QuickTodoSheet: View {
         }
         .padding(20)
         .frame(width: 420)
-        .onAppear { focused = true }
+        .onAppear {
+            projectID = store.quickTodoProjectID  // pre-select when opened from a project page
+            focused = true
+        }
     }
 
     private var selectedProjectName: String {
@@ -79,7 +82,7 @@ struct TodoSection: View {
                 Text("To-Do").font(.headline)
                 Spacer()
                 Button {
-                    store.quickTodoPresented = true
+                    store.presentQuickTodo()
                 } label: {
                     Label("Add idea", systemImage: "plus")
                 }
@@ -96,6 +99,61 @@ struct TodoSection: View {
                         TodoGroupView(group: group)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The to-do inbox scoped to a single project, for the project overview page:
+/// just that project's open ideas (with the group summary), and an add button
+/// that pre-tags the project.
+struct ProjectTodoSection: View {
+    @Environment(AppStore.self) private var store
+    let projectID: ProjectID
+
+    private var group: TodoGroup? {
+        store.todoGroups.first { $0.projectID == projectID }
+    }
+
+    var body: some View {
+        let todos = group?.todos ?? []
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Text("To-Do").font(.headline)
+                if !todos.isEmpty {
+                    Text("\(todos.count)")
+                        .font(.caption2.monospacedDigit())
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(.quaternary.opacity(0.6), in: .capsule)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    store.presentQuickTodo(projectID: projectID)
+                } label: {
+                    Label("Add idea", systemImage: "plus")
+                }
+                .buttonStyle(.borderless)
+                .font(.callout)
+                .help("Capture an idea for this project (⌘T)")
+            }
+            if todos.isEmpty {
+                Text("No ideas for this project yet — press ⌘T to jot one down.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                if let summary = group?.summary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(spacing: 0) {
+                    ForEach(todos) { todo in
+                        TodoRow(todo: todo)
+                        if todo.id != todos.last?.id { Divider() }
+                    }
+                }
+                .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
             }
         }
     }

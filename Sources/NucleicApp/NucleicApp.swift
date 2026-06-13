@@ -63,7 +63,7 @@ struct NucleicApp: App {
                 .keyboardShortcut("n", modifiers: .command)
                 // Cmd-T captures a quick idea into the home to-do inbox from anywhere.
                 Button("New To-Do") {
-                    store.quickTodoPresented = true
+                    store.presentQuickTodo()
                 }
                 .keyboardShortcut("t", modifiers: .command)
             }

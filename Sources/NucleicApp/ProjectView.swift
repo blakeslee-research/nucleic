@@ -36,12 +36,14 @@ struct ProjectView: View {
                 resumeCard
                 if !needsAttention.isEmpty { attentionSection }
                 recentSection
+                ProjectTodoSection(projectID: project.id)
             }
             .padding(32)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollContentBackground(.hidden)
         .task(id: project.id) { sessions = await store.sessions(for: project.id) }
+        .task { await store.loadTodos() }
     }
 
     // MARK: - Header
