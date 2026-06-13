@@ -3,9 +3,9 @@ import Foundation
 import NucleicCore
 
 /// The project overview page, shown in the detail pane when a project name is
-/// clicked. Built for a user returning after a break: at-a-glance cards for where
-/// to pick up, what needs their attention, and recent work — so they don't have to
-/// reconstruct what they were doing.
+/// clicked. Built for a user returning after a break: at-a-glance cards for what
+/// needs their attention and recent work — so they don't have to reconstruct what
+/// they were doing.
 struct ProjectView: View {
     let project: Project
     @Environment(AppStore.self) private var store
@@ -15,13 +15,12 @@ struct ProjectView: View {
     @State private var sessions: [Session] = []
 
     private var active: [Session] { sessions.filter { !$0.archived } }
-    private var resumeSession: Session? { active.first }
     /// Chats blocked on the user — what to deal with first.
     private var needsAttention: [Session] {
         active.filter { $0.status == .awaitingApproval || $0.status == .awaitingInput }
     }
-    /// Recent chats below the headline "pick up" card.
-    private var recent: [Session] { Array(active.dropFirst().prefix(8)) }
+    /// Recent chats, most-recent first.
+    private var recent: [Session] { Array(active.prefix(8)) }
 
     private var activeCount: Int { active.filter { !$0.status.isTerminal }.count }
     private var changedFiles: Int {
@@ -34,7 +33,6 @@ struct ProjectView: View {
                 header
                 statRow
                 ProjectTodoSection(projectID: project.id)
-                resumeCard
                 if !needsAttention.isEmpty { attentionSection }
                 recentSection
             }
@@ -87,43 +85,6 @@ struct ProjectView: View {
         }
     }
 
-    // MARK: - Resume
-
-    @ViewBuilder
-    private var resumeCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Pick up where you left off").font(.headline)
-            if let session = resumeSession {
-                Button { store.openSessionID = session.id } label: {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text(session.title).font(.title3.weight(.semibold))
-                            Spacer()
-                            StatusBadge(status: session.status)
-                        }
-                        if let summary = session.summary, !summary.isEmpty {
-                            MarkdownText(markdown: summary)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("No summary yet — open the chat to see the transcript.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        metaRow(for: session)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(18)
-                    .background(AppTheme.surface, in: .rect(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(palette.accent.opacity(0.4), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            } else {
-                emptyState
-            }
-        }
-    }
-
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("No chats yet")
@@ -160,9 +121,7 @@ struct ProjectView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Recent work").font(.headline)
             if recent.isEmpty {
-                Text(resumeSession == nil ? "Nothing yet." : "That's everything for now.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                emptyState
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(recent.enumerated()), id: \.element.id) { index, session in
@@ -356,23 +315,5 @@ private struct ProjectStat: View {
         .padding(16)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
-    }
-}
-
-/// A pill showing a session's status with its semantic color.
-private struct StatusBadge: View {
-    @Environment(\.appPalette) private var palette
-    let status: SessionStatus
-
-    var body: some View {
-        let color = palette.status(status)
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(status.label).font(.caption.weight(.medium))
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(color.opacity(0.15), in: Capsule())
-        .overlay(Capsule().strokeBorder(color.opacity(0.3), lineWidth: 1))
     }
 }
