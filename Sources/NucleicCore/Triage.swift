@@ -10,13 +10,14 @@ public enum TriageLevel: String, Sendable, Codable, CaseIterable {
     case medium
     case low
 
-    /// Short, capitalized label for the badge.
+    /// Short, upbeat label for the badge. Framed as opportunity, not alarm — these are
+    /// what the user *sees*; the case names / model tokens stay the technical vocabulary.
     public var label: String {
         switch self {
-        case .critical: "Critical"
-        case .high: "High"
-        case .medium: "Medium"
-        case .low: "Low"
+        case .critical: "Big Win"
+        case .high: "High Impact"
+        case .medium: "Worthwhile"
+        case .low: "Someday"
         }
     }
 
