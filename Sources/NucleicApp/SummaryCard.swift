@@ -52,19 +52,22 @@ struct ConversationSummaryCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                // The card grows (frame width + intrinsic height) over 0.15s; hold the
-                // text back until there's a backing behind it, then fade it in. On collapse
-                // the text fades out first so it never floats outside the shrinking card.
-                .transition(.asymmetric(
-                    insertion: .opacity.animation(.easeInOut(duration: 0.2).delay(0.15)),
-                    removal: .opacity.animation(.easeInOut(duration: 0.1))
-                ))
+                // Pin the body to the expanded inner width (240 frame − 2×10 padding) so
+                // it lays out once and doesn't reflow as the card animates wider — the
+                // card edge wipes across stable text instead of text rewrapping mid-grow.
+                .frame(width: 220, alignment: .leading)
+                .transition(.identity)
             }
         }
         .padding(10)
         .frame(width: isExpanded ? 240 : 150, alignment: .leading)
         .background(.regularMaterial, in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary, lineWidth: 1))
+        // Use the card itself as a mask: clip the body to the rounded rect so the text
+        // is revealed *by* the growing card and can never paint outside it. Geometry
+        // and reveal stay in lockstep by construction — no opacity timing to drift.
+        // Shadow comes after the clip so it isn't clipped away.
+        .clipShape(.rect(cornerRadius: 10))
         .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
     }
 }
