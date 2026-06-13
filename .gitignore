@@ -1,4 +1,9 @@
 .build/
 .nucleic-spike/
 *.xcodeproj
+# …but the iPhone client's project IS a tracked deliverable.
+!ios/NucleicRemote/NucleicRemote.xcodeproj
+xcuserdata/
+*.xcuserstate
+DerivedData/
 .DS_Store

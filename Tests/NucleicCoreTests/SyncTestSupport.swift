@@ -1,0 +1,138 @@
+import Foundation
+import NucleicProtocol
+
+@testable import NucleicCore
+
+/// In-memory bidirectional frame pipe — a `socketpair` for `FrameChannel`. Each endpoint's
+/// `send` delivers a whole frame to the peer's inbound stream (modeling post-framing
+/// delivery), so the full Noise + CBOR path is exercised without real TCP.
+final class MemoryChannel: FrameChannel, @unchecked Sendable {
+    let peerDescription: String
+    private let stream: AsyncStream<Data>
+    private let continuation: AsyncStream<Data>.Continuation
+    private var peer: MemoryChannel?
+
+    private init(name: String) {
+        peerDescription = name
+        var cont: AsyncStream<Data>.Continuation!
+        stream = AsyncStream(bufferingPolicy: .unbounded) { cont = $0 }
+        continuation = cont
+    }
+
+    func frames() -> AsyncStream<Data> { stream }
+    func send(_ frame: Data) { peer?.continuation.yield(frame) }
+    func close() { continuation.finish(); peer?.continuation.finish() }
+
+    static func pair() -> (client: MemoryChannel, server: MemoryChannel) {
+        let a = MemoryChannel(name: "client")
+        let b = MemoryChannel(name: "server")
+        a.peer = b
+        b.peer = a
+        return (a, b)
+    }
+}
+
+/// Yields a single, already-accepted connection (the in-memory server endpoint).
+final class OneShotListener: SyncListener, @unchecked Sendable {
+    private let connection: any FrameChannel
+    init(_ connection: any FrameChannel) { self.connection = connection }
+
+    func start() throws -> AsyncStream<any FrameChannel> {
+        let conn = connection
+        return AsyncStream { continuation in
+            continuation.yield(conn)
+            continuation.finish()
+        }
+    }
+    func stop() {}
+}
+
+/// A listener the test pushes connections into on demand (for multi-connection scenarios
+/// like reconnect). `start()` runs synchronously inside `SyncHost.start`, so the
+/// continuation is set before any `push`.
+final class ManualListener: SyncListener, @unchecked Sendable {
+    private var continuation: AsyncStream<any FrameChannel>.Continuation?
+    func start() throws -> AsyncStream<any FrameChannel> {
+        AsyncStream { self.continuation = $0 }
+    }
+    func push(_ connection: any FrameChannel) { continuation?.yield(connection) }
+    func stop() { continuation?.finish() }
+}
+
+/// Scriptable host authority for sync tests: fixed session list/snapshot, a broadcast
+/// channel, and recorded approval/input/interrupt calls.
+actor FakeSyncBridge: SyncHostBridge {
+    let hostInfo: HostInfo
+    let capabilities: WireCapabilities
+
+    private var sessions: [WireSessionSummary]
+    private var snapshots: [SessionID: SessionSnapshot]
+    private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
+
+    private(set) var respondedApprovals: [(ApprovalID, Decision)] = []
+    private(set) var sentInputs: [(SessionID, AgentInput)] = []
+    private(set) var interrupts: [SessionID] = []
+    var failApprovalWith: WireError?
+
+    init(
+        hostInfo: HostInfo = HostInfo(hostID: "host", hostName: "Andrew's Mac"),
+        capabilities: WireCapabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName]),
+        sessions: [WireSessionSummary] = [],
+        snapshots: [SessionID: SessionSnapshot] = [:]
+    ) {
+        self.hostInfo = hostInfo
+        self.capabilities = capabilities
+        self.sessions = sessions
+        self.snapshots = snapshots
+    }
+
+    func sessionSummaries() async -> [WireSessionSummary] { sessions }
+    func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { snapshots[id] }
+
+    func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+        if let failApprovalWith { throw failApprovalWith }
+        respondedApprovals.append((id, decision))
+    }
+    func sendInput(_ id: SessionID, _ input: AgentInput) async throws { sentInputs.append((id, input)) }
+    func interrupt(_ id: SessionID) async throws { interrupts.append(id) }
+
+    func broadcasts() -> AsyncStream<HostBroadcast> {
+        AsyncStream { continuation in broadcastContinuation = continuation }
+    }
+    func push(_ broadcast: HostBroadcast) { broadcastContinuation?.yield(broadcast) }
+    func setFailApproval(_ error: WireError?) { failApprovalWith = error }
+}
+
+/// Buffers a `SyncClient` event stream (single-iterator) so a test can await successive
+/// matches without re-iterating. `waitFor` resolves from the buffer or suspends until a
+/// matching event arrives.
+actor EventRecorder {
+    private var buffer: [SyncClient.Event] = []
+    private var pendingPredicate: (@Sendable (SyncClient.Event) -> Bool)?
+    private var continuation: CheckedContinuation<SyncClient.Event, Never>?
+
+    func consume(_ stream: AsyncStream<SyncClient.Event>) {
+        Task { [weak self] in
+            for await event in stream { await self?.record(event) }
+        }
+    }
+
+    private func record(_ event: SyncClient.Event) {
+        if let predicate = pendingPredicate, predicate(event), let cont = continuation {
+            pendingPredicate = nil; continuation = nil
+            cont.resume(returning: event)
+        } else {
+            buffer.append(event)
+        }
+    }
+
+    func waitFor(_ predicate: @escaping @Sendable (SyncClient.Event) -> Bool) async -> SyncClient.Event {
+        if let index = buffer.firstIndex(where: predicate) {
+            return buffer.remove(at: index)
+        }
+        return await withCheckedContinuation { cont in
+            pendingPredicate = predicate
+            continuation = cont
+        }
+    }
+}

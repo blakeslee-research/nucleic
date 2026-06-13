@@ -1,45 +1,7 @@
 import Foundation
 
-/// Derived session status (PLAN "Core domain model"; RUNTIME §2 state machine).
-/// The `SessionController` is the only writer; everyone else observes.
-public enum SessionStatus: String, Sendable, Codable {
-    /// Created, not yet started.
-    case idle
-    /// Worktree being created / setup script running.
-    case provisioning
-    /// Agent actively working a turn.
-    case running
-    /// Blocked on a human approval decision.
-    case awaitingApproval
-    /// Turn finished; waiting for the user's next input (interactive run still open).
-    case awaitingInput
-    /// Run completed normally.
-    case finished
-    /// Interrupted (cooperative) — resumable.
-    case interrupted
-    /// Fatal error.
-    case error
-
-    public var isTerminal: Bool {
-        switch self {
-        case .finished, .interrupted, .error: return true
-        default: return false
-        }
-    }
-
-    public var displayName: String {
-        switch self {
-        case .idle: "Idle"
-        case .provisioning: "Provisioning"
-        case .running: "Running"
-        case .awaitingApproval: "Awaiting approval"
-        case .awaitingInput: "Awaiting input"
-        case .finished: "Finished"
-        case .interrupted: "Interrupted"
-        case .error: "Error"
-        }
-    }
-}
+// SessionStatus moved to NucleicProtocol/CoreIdentifiers.swift (shared with the iOS client).
+// Its event-driven `transition(_:on:)` state machine stays below, in NucleicCore.
 
 /// How an agent's most recent turn *ended*, refining the `.awaitingInput` status so
 /// the sidebar can tell "the agent is done" apart from "the agent needs you". Derived

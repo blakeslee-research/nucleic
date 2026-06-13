@@ -187,6 +187,23 @@ public final class AppStore: ConflictArbiter {
     private var controllers: [SessionID: SessionController] = [:]
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
+
+    /// Sync server fan-out (SYNC_PROTOCOL): the host projects every controller event to any
+    /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
+    /// `hostBroadcasts()` call; `broadcast(_:)` is a no-op until then.
+    private var syncBroadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
+    /// Display name advertised to paired devices (the Mac's name).
+    public var syncHostName: String = "Mac"
+
+    /// The running LAN sync server (nil when remote access is off).
+    private var syncHost: SyncHost?
+    private var syncListener: LANListener?
+    /// Whether the iPhone remote server is currently listening.
+    public private(set) var syncRunning = false
+    /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
+    public private(set) var pairingQR: String?
+    /// Labels of currently paired devices (for the Settings list).
+    public private(set) var pairedDevices: [PairedDevice] = []
     /// FIFO of unresolved conflict prompts, each paired with the suspended `arbitrate`
     /// continuation it must resume. The head is mirrored to `pendingConflict` for the UI.
     private var conflictQueue: [(prompt: ConflictPrompt, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
@@ -1071,6 +1088,17 @@ public final class AppStore: ConflictArbiter {
         if case .runFinished = event.kind { classifyDisposition(sessionID, controller) }
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+
+        // Project to any connected iPhone (SYNC §5): the event itself, the dedicated
+        // approval push for approval kinds, and the updated session summary.
+        broadcast(.events(sessionID, [event]))
+        switch event.kind {
+        case .approvalRequested(let req): broadcast(.approvalRequested(req))
+        case .approvalResolved(let res): broadcast(.approvalResolved(res))
+        default: break
+        }
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session)))
+
         if sessionID == openSessionID {
             openSession = snapshot.session
             // Pull the full authoritative history rather than appending the single
@@ -1235,5 +1263,154 @@ public final class AppStore: ConflictArbiter {
         } else {
             summaries.append(summary)
         }
+    }
+
+    // MARK: - Sync server lifecycle (iPhone remote access)
+
+    /// Start advertising + listening for iPhone clients (SYNC §3.1). Idempotent.
+    public func startSyncServer() async {
+        guard syncHost == nil else { return }
+        if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
+        let identity = HostIdentityStore.loadOrCreate()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: identity, bridge: self, store: store)
+        let listener = LANListener(identityFingerprint: identity.fingerprint)
+        do {
+            try await host.start(listener: listener)
+            syncHost = host
+            syncListener = listener
+            syncRunning = true
+            await refreshPairedDevices()
+        } catch {
+            lastError = "Couldn't start remote access: \(error)"
+        }
+    }
+
+    public func stopSyncServer() async {
+        await syncHost?.stop()
+        syncHost = nil
+        syncListener = nil
+        syncRunning = false
+        pairingQR = nil
+    }
+
+    /// Begin a pairing window and publish the QR string for the Settings sheet to render.
+    /// The QR carries this Mac's LAN IP + port so the phone dials directly (Bonjour is only a
+    /// fallback).
+    public func beginPairing() async {
+        guard let syncHost else { return }
+        let payload = await syncHost.beginPairing(
+            lanHost: LANAddress.primaryIPv4(), lanPort: syncListener?.assignedPort)
+        pairingQR = try? payload.qrString()
+    }
+
+    public func endPairing() async {
+        await syncHost?.cancelPairing()
+        pairingQR = nil
+        await refreshPairedDevices()
+    }
+
+    public func revokeDevice(_ deviceID: String) async {
+        await syncHost?.revoke(deviceID: deviceID)
+        await refreshPairedDevices()
+    }
+
+    private func refreshPairedDevices() async {
+        pairedDevices = (await syncHost?.pairedDevices() ?? []).sorted { $0.pairedAt < $1.pairedAt }
+    }
+
+    // MARK: - Sync host bridge support
+
+    private func broadcast(_ event: HostBroadcast) {
+        syncBroadcastContinuation?.yield(event)
+    }
+
+    /// Map a host `Session` to the wire `SessionSummary` the phone renders.
+    fileprivate func wireSummary(for session: Session) -> WireSessionSummary {
+        WireSessionSummary(
+            sessionID: session.id,
+            projectName: projectsByID[session.projectID]?.name ?? "",
+            backend: session.backend,
+            status: session.status,
+            title: session.title,
+            branch: session.branch ?? "",
+            lastSeq: session.lastSeq,
+            diffStat: session.diffStat,
+            updatedAt: session.updatedAt)
+    }
+}
+
+/// `AppStore` is the host authority the iPhone projects (SYNC_PROTOCOL §1). Conformance lives
+/// in this file so it can reach `controllers` and the broadcast continuation; everything is
+/// `@MainActor`, satisfying the protocol's `async` requirements via cross-actor hops.
+extension AppStore: SyncHostBridge {
+    public var hostInfo: HostInfo {
+        HostInfo(hostID: syncHostName, hostName: syncHostName)
+    }
+
+    public var capabilities: WireCapabilities {
+        // Mirrors ClaudeCodeBackend (BACKEND_PROTOCOL §2.1): modify-and-allow + the
+        // always-rule scopes the Mac offers.
+        WireCapabilities(
+            canModifyToolInput: true,
+            allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern])
+    }
+
+    public func sessionSummaries() async -> [WireSessionSummary] {
+        var result: [WireSessionSummary] = []
+        for (_, controller) in controllers {
+            let session = await controller.snapshot.session
+            result.append(wireSummary(for: session))
+        }
+        return result.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    public func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
+        guard let controller = controllers[id] else { return nil }
+        let snap = await controller.snapshot
+        let all = await controller.transcriptSoFar()
+        let events: [AgentEvent]
+        if let sinceSeq {
+            events = all.filter { $0.seq > sinceSeq }   // warm resubscribe (SYNC §5.3)
+        } else {
+            events = Array(all.suffix(200))             // cold subscribe: a tail window
+        }
+        let cursor = all.last?.seq ?? snap.session.lastSeq
+        return SessionSnapshot(
+            summary: wireSummary(for: snap.session),
+            recentEvents: events,
+            pendingApprovals: snap.pendingApprovals,
+            cursor: cursor)
+    }
+
+    public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+        // Route by finding the controller whose pending set holds this approval. If none
+        // do, it was already resolved (likely answered on the Mac) — first-responder-wins.
+        for (_, controller) in controllers {
+            let pending = await controller.snapshot.pendingApprovals
+            if pending.contains(where: { $0.id == id }) {
+                try await controller.respondToApproval(id, decision)
+                return
+            }
+        }
+        throw WireError(code: .alreadyResolved, message: "approval already resolved")
+    }
+
+    public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        try await controller.sendInput(input)
+    }
+
+    public func interrupt(_ id: SessionID) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        await controller.interrupt()
+    }
+
+    public func broadcasts() async -> AsyncStream<HostBroadcast> {
+        AsyncStream { continuation in syncBroadcastContinuation = continuation }
     }
 }

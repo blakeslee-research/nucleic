@@ -77,6 +77,8 @@ struct SettingsView: View {
                 LabeledContent("Private Cloud Compute", value: IntelligenceAvailability.status(for: .privateCloudCompute))
             }
             .font(.callout)
+
+            RemoteAccessSection()
         }
         .formStyle(.grouped)
         .frame(width: 480)

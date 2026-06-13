@@ -19,19 +19,7 @@ public struct Worktree: Sendable, Codable, Equatable {
     }
 }
 
-public struct DiffStat: Sendable, Codable, Equatable {
-    public let filesChanged: Int
-    public let added: Int
-    public let removed: Int
-
-    public init(filesChanged: Int, added: Int, removed: Int) {
-        self.filesChanged = filesChanged
-        self.added = added
-        self.removed = removed
-    }
-
-    public static let empty = DiffStat(filesChanged: 0, added: 0, removed: 0)
-}
+// DiffStat moved to NucleicProtocol/CoreIdentifiers.swift (shared with the iOS client).
 
 public struct WorktreeStatus: Sendable, Codable, Equatable {
     public let isDirty: Bool
