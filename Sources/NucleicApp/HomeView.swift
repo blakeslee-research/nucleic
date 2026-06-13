@@ -54,8 +54,7 @@ struct HomeView: View {
                                 Text("More").font(.caption2).foregroundStyle(.secondary)
                             }
                         }
-
-                        Spacer(minLength: 28)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
                             StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
@@ -63,7 +62,7 @@ struct HomeView: View {
                             StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
                             StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
                         }
-                        .frame(width: 320)
+                        .frame(maxWidth: .infinity)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -297,7 +296,6 @@ struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
     private let weeks = 16
-    private let cell: CGFloat = 13
     private let gap: CGFloat = 3
 
     var body: some View {
@@ -315,6 +313,7 @@ struct ActivityGrid: View {
                         cellView(date: date, today: today)
                     }
                 }
+                .frame(maxWidth: .infinity)
             }
         }
     }
@@ -324,7 +323,8 @@ struct ActivityGrid: View {
         let count = activityByDay[date] ?? 0
         return RoundedRectangle(cornerRadius: 2)
             .fill(isFuture ? Color.clear : palette.activity(level: Self.level(count)))
-            .frame(width: cell, height: cell)
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: .infinity)
             .help(isFuture ? "" : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
     }
 
