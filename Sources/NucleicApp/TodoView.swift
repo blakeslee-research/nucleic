@@ -68,6 +68,75 @@ struct QuickTodoSheet: View {
     }
 }
 
+/// Edit a captured idea's text and project (from the home or project page). The
+/// text is what gets dispatched as the prompt, so it edits the original — the
+/// summary regenerates from the new text.
+struct EditTodoSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let todoID: TodoID
+    @State private var text = ""
+    @State private var projectID: ProjectID?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Edit idea").font(.headline)
+            TextField("What's on your mind?", text: $text, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(2...8)
+                .padding(10)
+                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                .focused($focused)
+            HStack {
+                Menu {
+                    Button("No project") { projectID = nil }
+                    if !store.projects.isEmpty { Divider() }
+                    ForEach(store.projects) { project in
+                        Button(project.name) { projectID = project.id }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                        Text(selectedProjectName)
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                }
+                .menuStyle(.button)
+                .fixedSize()
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .font(.callout)
+        }
+        .padding(20)
+        .frame(width: 420)
+        .onAppear {
+            if let todo = store.todo(todoID) { text = todo.text; projectID = todo.projectID }
+            focused = true
+        }
+    }
+
+    private var selectedProjectName: String {
+        guard let projectID, let project = store.project(projectID) else { return "No project" }
+        return project.name
+    }
+
+    private func save() {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        let id = todoID
+        let pid = projectID
+        Task { await store.updateTodo(id, text: value, projectID: pid) }
+        dismiss()
+    }
+}
+
 /// The home dashboard's to-do inbox: open ideas grouped by project, each group
 /// with a one-line summary, and each idea dispatchable as an agent run when the
 /// user chooses (pick the project from the Dispatch menu).
@@ -253,6 +322,13 @@ private struct TodoRow: View {
             Spacer()
             moveMenu
             dispatchControl
+            Button {
+                store.editingTodoID = todo.id
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .buttonStyle(.borderless)
+            .help("Edit idea")
             Button {
                 Task { await store.setTodoStatus(todo.id, .done) }
             } label: {

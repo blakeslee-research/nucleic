@@ -88,6 +88,8 @@ public final class AppStore {
     /// Project to pre-select in the quick-add sheet (set when capturing from a
     /// project page; nil for a global Cmd-T capture).
     public var quickTodoProjectID: ProjectID?
+    /// When set, the edit-to-do sheet is shown for this idea (home or project page).
+    public var editingTodoID: TodoID?
     /// Per-group to-do summaries, keyed by group id (project id, or "" unassigned).
     /// Filled asynchronously; `todoGroups` reads it so the UI updates as they land.
     private var todoSummaries: [String: String] = [:]
@@ -387,6 +389,8 @@ public final class AppStore {
         quickTodoProjectID = projectID
         quickTodoPresented = true
     }
+
+    public func todo(_ id: TodoID) -> Todo? { todos.first { $0.id == id } }
 
     public func loadTodos() async {
         todos = (try? await database.loadTodos()) ?? []

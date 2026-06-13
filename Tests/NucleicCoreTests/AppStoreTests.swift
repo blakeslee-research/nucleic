@@ -191,6 +191,24 @@ struct AppStoreTests {
         #expect(store.todoGroups.first?.todos.map(\.id) == [first.id, third.id])
     }
 
+    @Test func editingTodoTextRegeneratesSummary() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let todo = try #require(await store.addTodo(
+            "draft a long detailed plan for migrating the database to the new schema safely"))
+        await waitFor { store.todo(todo.id)?.summary?.isEmpty == false }
+        let original = try #require(store.todo(todo.id)?.summary)
+
+        // Editing the text updates it and regenerates the summary from the new text.
+        await store.updateTodo(todo.id, text:
+            "investigate and fix the flaky integration tests that fail intermittently on CI")
+        #expect(store.todo(todo.id)?.text.contains("flaky") == true)
+        await waitFor { store.todo(todo.id)?.summary?.isEmpty == false }
+        #expect(store.todo(todo.id)?.summary != original)
+    }
+
     @Test func quickTodoSeedsCurrentProjectContext() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

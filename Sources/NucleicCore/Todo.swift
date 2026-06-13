@@ -2,11 +2,12 @@ import Foundation
 
 // MARK: - To-do (idea inbox) domain model
 
-public struct TodoID: Hashable, Sendable, Codable, CustomStringConvertible {
+public struct TodoID: Hashable, Sendable, Codable, Identifiable, CustomStringConvertible {
     public let rawValue: String
 
     public init(rawValue: String) { self.rawValue = rawValue }
     public static func generate() -> TodoID { TodoID(rawValue: UUID().uuidString) }
+    public var id: String { rawValue }
 
     public init(from decoder: Decoder) throws {
         rawValue = try decoder.singleValueContainer().decode(String.self)
