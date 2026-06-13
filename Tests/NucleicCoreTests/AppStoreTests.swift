@@ -442,6 +442,51 @@ struct AppStoreTests {
         })
     }
 
+    @Test func backfillsDispositionForUnclassifiedSessionOnLoad() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "The worktree is quiet. Nothing left to push.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        // First launch: run a turn, then simulate a pre-feature session by clearing the
+        // persisted disposition (as if it had finished before classification existed).
+        let sessionID: SessionID
+        let db = try GRDBMetadataStore(path: dbPath)
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            sessionID = try await store.createSession(in: project, title: "done-chat", prompt: "hi")
+            await waitFor { store.summaries.first?.status == .awaitingInput }
+        }
+        var stored = try #require(await db.loadSession(id: sessionID))
+        stored.lastTurnDisposition = nil
+        try await db.saveSession(stored)
+
+        // Relaunch: loadSessions backfills the disposition from the transcript's last reply.
+        let store2 = AppStore(
+            database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+        #expect(store2.summaries.first { $0.id == sessionID }?.disposition == .completed)
+    }
+
     @Test func classifiesTurnDispositionForSidebar() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

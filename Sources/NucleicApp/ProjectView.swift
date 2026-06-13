@@ -16,9 +16,15 @@ struct ProjectView: View {
     @State private var showingSettings = false
 
     private var active: [Session] { sessions.filter { !$0.archived } }
-    /// Chats blocked on the user — what to deal with first.
+    /// Chats blocked on the user — what to deal with first. A chat whose agent simply
+    /// finished its task (disposition `.completed`) isn't waiting on anyone, so it's
+    /// excluded; only genuinely-blocked chats (awaiting approval, or awaiting input the
+    /// agent actually asked for) surface here.
     private var needsAttention: [Session] {
-        active.filter { $0.status == .awaitingApproval || $0.status == .awaitingInput }
+        active.filter {
+            $0.status == .awaitingApproval
+                || ($0.status == .awaitingInput && $0.lastTurnDisposition != .completed)
+        }
     }
     /// Recent chats, most-recent first.
     private var recent: [Session] { Array(active.prefix(8)) }

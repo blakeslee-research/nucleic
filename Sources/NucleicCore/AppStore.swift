@@ -197,6 +197,15 @@ public final class AppStore {
                     session.status = .awaitingInput
                     session.lastTurnDisposition = nil
                 }
+                // Backfill: a session idle at awaitingInput with no disposition (e.g. it
+                // finished before classification existed) gets a cheap heuristic verdict
+                // from its last reply now, so the sidebar shows "Done" vs "Awaiting input"
+                // immediately rather than waiting for a fresh turn. Live turns still use
+                // the full Intelligence provider via classifyDisposition.
+                if session.status == .awaitingInput, session.lastTurnDisposition == nil,
+                   let reply = lastReply(ofTranscriptAt: session.transcriptPath) {
+                    session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
+                }
                 guard let controller = reconstructController(for: session, in: project) else { continue }
                 controllers[session.id] = controller
                 namedSessions.insert(session.id)  // already named; don't rename on resume
@@ -207,6 +216,16 @@ public final class AppStore {
         }
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
+    }
+
+    /// The last complete assistant reply in a transcript, or nil if unreadable/empty —
+    /// the input the turn classifier reasons over.
+    private func lastReply(ofTranscriptAt path: String) -> String? {
+        let events = (try? TranscriptReader(url: URL(fileURLWithPath: path)).read().events) ?? []
+        guard let reply = HeuristicSummary.lastTurn(events).reply,
+              !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return reply
     }
 
     private func reconstructController(for session: Session, in project: Project) -> SessionController? {
