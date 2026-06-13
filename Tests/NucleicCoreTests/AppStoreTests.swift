@@ -191,6 +191,34 @@ struct AppStoreTests {
         #expect(store.todoGroups.first?.todos.map(\.id) == [first.id, third.id])
     }
 
+    @Test func quickTodoSeedsCurrentProjectContext() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "alpha", rootPath: repo.root, defaultBranch: "main")!
+
+        // On the home dashboard there is no context — a plain global capture.
+        store.presentQuickTodo()
+        #expect(store.quickTodoPresented)
+        #expect(store.quickTodoProjectID == nil)
+
+        // Inside a session, Cmd-T pre-tags that session's project.
+        let sessionID = try await store.createSession(in: project, title: "work", prompt: "go")
+        store.openSessionID = sessionID
+        await waitFor { store.openSession?.projectID == project.id }
+        store.presentQuickTodo()
+        #expect(store.quickTodoProjectID == project.id)
+
+        // On the project overview page, the same project is seeded.
+        store.openProject(project.id)
+        store.presentQuickTodo()
+        #expect(store.quickTodoProjectID == project.id)
+
+        // An explicit unfiled capture still wins.
+        store.presentQuickTodo(projectID: nil)
+        #expect(store.quickTodoProjectID == nil)
+    }
+
     @Test func moveTodoReassignsProject() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

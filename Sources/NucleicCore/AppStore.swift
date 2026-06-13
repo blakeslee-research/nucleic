@@ -366,9 +366,24 @@ public final class AppStore {
 
     // MARK: - To-do inbox
 
-    /// Open the quick-add sheet, optionally pre-tagging a project (from a project
-    /// page). Pass nil for a plain global capture.
-    public func presentQuickTodo(projectID: ProjectID? = nil) {
+    /// The project the user is currently working in — the open chat's project, or
+    /// the open project page — else nil on the home dashboard.
+    public var contextProjectID: ProjectID? {
+        if let sessionID = openSessionID {
+            return openSession?.projectID
+                ?? summaries.first(where: { $0.id == sessionID })?.projectID
+        }
+        return openProjectID
+    }
+
+    /// Open the quick-add sheet seeded with the project the user is currently in
+    /// (e.g. Cmd-T inside a session pre-tags that session's project); nil on home.
+    public func presentQuickTodo() {
+        presentQuickTodo(projectID: contextProjectID)
+    }
+
+    /// Open the quick-add sheet pre-tagging a specific project (nil = unfiled).
+    public func presentQuickTodo(projectID: ProjectID?) {
         quickTodoProjectID = projectID
         quickTodoPresented = true
     }
