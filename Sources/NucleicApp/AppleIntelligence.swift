@@ -3,6 +3,27 @@ import NucleicCore
 
 #if canImport(FoundationModels)
 import FoundationModels
+
+/// One idea's triage verdict, produced by the model via guided generation — the
+/// schema is enforced by Foundation Models, so the model can't return malformed text.
+@available(macOS 26, *)
+@Generable
+private struct TriageVerdict {
+    @Guide(description: "The idea's number, exactly as labeled in the list")
+    let number: Int
+    @Guide(description: "Exactly one of: CRITICAL, HIGH, MEDIUM, LOW")
+    let level: String
+    @Guide(description: "Why it ranks here, in 6 words or fewer")
+    let reason: String
+}
+
+/// The full ranked backlog: every idea, ordered most-impactful first.
+@available(macOS 26, *)
+@Generable
+private struct TriageRanking {
+    @Guide(description: "Every idea exactly once, ordered MOST impactful first")
+    let items: [TriageVerdict]
+}
 #endif
 
 /// Which model backs the soft-AI features. Persisted in UserDefaults; read live by
@@ -171,68 +192,30 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         // One idea has nothing to rank against — skip the model, just label it.
         guard items.count > 1 else { return HeuristicTriage.triage(items) }
         let instructions = """
-            You triage a developer's backlog of captured ideas. Rank them by IMPACT — \
-            how much lasting value finishing the work delivers — NOT by how recent, \
-            easy, or small it is. But push genuinely urgent or risky work (crashes, \
-            data loss, security holes, outages, hard blockers) to the very top even \
-            when its scope is tiny. Assign each idea ONE level: CRITICAL, HIGH, MEDIUM, \
-            or LOW.
-            Levels are RELATIVE to THIS list: spread them across the range so the \
-            most-impactful idea sits clearly above the least, even when the whole \
-            backlog is small or similar — do NOT give everything the same level. \
-            Reserve CRITICAL for genuinely urgent or risky work.
-            Output ONE line per idea, MOST important first, in EXACTLY this form:
-            <number>|<LEVEL>|<reason in 6 words or fewer>
-            Use only the numbers given, each exactly once. No headers, no preamble, no \
-            blank lines, no extra commentary.
+            You triage a developer's backlog of captured ideas by IMPACT — how much \
+            lasting value finishing the work delivers — NOT by how recent, easy, or \
+            small it is. Push genuinely urgent or risky work (crashes, data loss, \
+            security holes, outages, hard blockers) to the very top even when its scope \
+            is tiny. Order EVERY idea from most to least impactful, and assign each a \
+            level. Levels are RELATIVE to this list: spread them so the top sits clearly \
+            above the bottom — never give everything the same level. Reserve CRITICAL \
+            for genuinely urgent or risky work.
             """
         let prompt = items.enumerated()
             .map { "\($0.offset + 1). \($0.element.text)" }
             .joined(separator: "\n")
-        guard let raw = await generate(instructions: instructions, prompt: prompt) else {
-            return HeuristicTriage.triage(items)
-        }
-        let parsed = Self.parseTriage(raw, items: items)
-        // The model returned nothing we could use — fall back to the heuristic.
-        return parsed.isEmpty ? HeuristicTriage.triage(items) : parsed
-    }
-
-    /// Parses the model's `number|LEVEL|reason` lines into ranked verdicts (line order =
-    /// rank). Tolerates leading list markers and stray text; ignores bad/duplicate
-    /// numbers. Any ideas the model dropped are appended in heuristic order so every
-    /// idea still gets a verdict.
-    static func parseTriage(_ raw: String, items: [TriageInput]) -> [TriageItem] {
-        var seen = Set<Int>()
-        var result: [TriageItem] = []
-        for line in raw.split(whereSeparator: \.isNewline) {
-            let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count >= 2 else { continue }
-            let digits = parts[0].drop { !$0.isNumber }.prefix { $0.isNumber }
-            guard let n = Int(digits), n >= 1, n <= items.count, !seen.contains(n) else { continue }
-            guard let level = TriageLevel(token: parts[1]) else { continue }
-            seen.insert(n)
-            let reason = parts.count >= 3 && !parts[2].isEmpty ? parts[2] : nil
-            result.append(TriageItem(id: items[n - 1].id, level: level, rank: result.count, reason: reason))
-        }
-        guard !result.isEmpty else { return [] }
-        // Append ideas the model skipped, in heuristic order, after the ranked ones.
-        let missing = items.enumerated().filter { !seen.contains($0.offset + 1) }.map(\.element)
-        for extra in HeuristicTriage.triage(missing) {
-            result.append(TriageItem(id: extra.id, level: extra.level, rank: result.count, reason: extra.reason))
-        }
-        // Safety net for the user-visible "everything is Low" failure: if the model
-        // bunched every non-critical idea at one level, re-spread them across the
-        // range by rank so the badges always show a relative spectrum.
-        let nonCrit = result.indices.filter { result[$0].level != .critical }
-        if nonCrit.count >= 2, Set(nonCrit.map { result[$0].level }).count <= 1 {
-            let levels = HeuristicTriage.gradient(count: nonCrit.count)
-            for (k, idx) in nonCrit.enumerated() {
-                let r = result[idx]
-                result[idx] = TriageItem(id: r.id, level: levels[k], rank: r.rank, reason: r.reason)
+        #if canImport(FoundationModels)
+        if #available(macOS 26, *),
+           let ranking = await rankTriage(instructions: instructions, prompt: prompt),
+           !ranking.items.isEmpty {
+            let verdicts = ranking.items.map {
+                HeuristicTriage.ModelVerdict(number: $0.number, level: $0.level, reason: $0.reason)
             }
+            return HeuristicTriage.fromModelRanking(verdicts, items: items)
         }
-        return result
+        #endif
+        // Off / unavailable / errored — deterministic heuristic.
+        return HeuristicTriage.triage(items)
     }
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
@@ -262,6 +245,32 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         #endif
         return nil
     }
+
+    #if canImport(FoundationModels)
+    /// Asks the selected model to rank + level the backlog using guided generation, so
+    /// it returns a validated structured list (not free-form text the on-device model
+    /// formats unreliably). Returns nil if off / unavailable / on error.
+    @available(macOS 26, *)
+    private func rankTriage(instructions: String, prompt: String) async -> TriageRanking? {
+        switch IntelligenceChoice.current {
+        case .onDevice:
+            let model = SystemLanguageModel.default
+            guard model.isAvailable else { return nil }
+            return try? await LanguageModelSession(model: model, instructions: instructions)
+                .respond(to: prompt, generating: TriageRanking.self).content
+        case .privateCloudCompute:
+            if #available(macOS 27, *) {
+                let model = PrivateCloudComputeLanguageModel()
+                guard model.isAvailable else { return nil }
+                return try? await LanguageModelSession(model: model, instructions: instructions)
+                    .respond(to: prompt, generating: TriageRanking.self).content
+            }
+            return nil
+        case .off:
+            return nil
+        }
+    }
+    #endif
 
     static func sanitizeName(_ raw: String) -> String? {
         var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
