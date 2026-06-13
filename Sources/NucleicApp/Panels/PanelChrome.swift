@@ -49,37 +49,37 @@ struct PanelContainer: View {
             Divider()
             PanelHost(instance: instance, session: session)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AppTheme.background)
         }
-        .background(AppTheme.background)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
 
+    /// A flat title strip, flush to the pane edges (no rounded card), mirroring the
+    /// app's real sidebar tone so the pane reads as window chrome around the chat.
+    /// The whole strip is the drag source for moving the pane.
     private var header: some View {
         HStack(spacing: 6) {
             Image(systemName: instance.kind.systemImage)
-                .font(.caption).foregroundStyle(palette.accent)
-            Text(instance.kind.title).font(.caption.weight(.semibold))
+                .font(.caption).foregroundStyle(.secondary)
+            Text(instance.kind.title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
             Spacer()
-            Image(systemName: "line.3.horizontal")
-                .font(.caption2).foregroundStyle(.tertiary)
-                .help("Drag to move this panel")
             Button(action: onClose) {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .buttonStyle(.plain).foregroundStyle(.tertiary)
             .help("Remove panel")
         }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(AppTheme.surface)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(AppTheme.sidebar)
         .contentShape(Rectangle())
         .draggable(PanelDrag(instanceID: instance.id, kind: instance.kind)) {
-            // Drag preview.
             Label(instance.kind.title, systemImage: instance.kind.systemImage)
                 .font(.caption).padding(6)
                 .background(AppTheme.surface, in: .rect(cornerRadius: 6))
         }
+        .help("Drag to move this panel")
     }
 }

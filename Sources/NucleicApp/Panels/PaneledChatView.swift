@@ -22,8 +22,8 @@ struct PaneledChatView: View {
     @State private var managingLayouts = false
 
     /// Thickness of an empty region's drop rail, and of a resize handle.
-    private let railThickness: CGFloat = 16
-    private let handleThickness: CGFloat = 8
+    private let railThickness: CGFloat = 12
+    private let handleThickness: CGFloat = 7
 
     private var session: Session? { store.openSession }
     private var layout: PanelLayout { panels.working }
@@ -103,21 +103,20 @@ struct PaneledChatView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The panels in a slot, stacked along `axis`, sharing the region equally, with
-    /// the whole region acting as a drop target.
+    /// The panels in a slot, stacked flush along `axis` and separated by hairline
+    /// dividers (no insets/cards), with the whole region acting as a drop target.
     @ViewBuilder
     private func panelStack(_ slot: PanelSlot, axis: Axis) -> some View {
         let items = layout.instances(in: slot)
         Group {
             if axis == .vertical {
-                VStack(spacing: 8) { panelViews(items) }
+                VStack(spacing: 0) { panelViews(items) }
             } else {
-                HStack(spacing: 8) { panelViews(items) }
+                HStack(spacing: 0) { panelViews(items) }
             }
         }
-        .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppTheme.sidebar.opacity(0.5))
+        .background(AppTheme.background)
         .dropDestination(for: PanelDrag.self) { drags, _ in
             guard let drag = drags.first else { return false }
             panels.drop(drag, into: slot)
@@ -127,7 +126,8 @@ struct PaneledChatView: View {
 
     @ViewBuilder
     private func panelViews(_ items: [PanelInstance]) -> some View {
-        ForEach(items) { instance in
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, instance in
+            if index > 0 { Divider() }
             PanelContainer(instance: instance, session: session) {
                 panels.remove(instance.id)
             }
@@ -221,8 +221,11 @@ struct PaneledChatView: View {
 
 // MARK: - Edge rail
 
-/// The thin drop/add strip shown along an empty region. Horizontal slots (left,
-/// right) get a vertical strip; the bottom slot a horizontal one.
+/// The slim strip shown along an empty region: it looks like an ordinary split
+/// divider (a hairline against the chat) until you hover or drag a panel over it,
+/// when it reveals a `+` and tints — so the chat reads as flush to the window edge
+/// rather than boxed in by gutters. Clicking offers the same add menu as the
+/// toolbar; it's also a drop target.
 private struct EdgeRail: View {
     let slot: PanelSlot
     let thickness: CGFloat
@@ -230,9 +233,20 @@ private struct EdgeRail: View {
     let onDrop: (PanelDrag) -> Void
 
     @State private var targeted = false
+    @State private var hovering = false
     @Environment(\.appPalette) private var palette
 
     private var isVerticalStrip: Bool { slot != .bottom }
+    private var active: Bool { targeted || hovering }
+
+    /// The edge of the strip that faces the chat, where the hairline divider sits.
+    private var hairlineAlignment: Alignment {
+        switch slot {
+        case .left: .trailing
+        case .right: .leading
+        case .bottom: .top
+        }
+    }
 
     var body: some View {
         Menu {
@@ -241,16 +255,23 @@ private struct EdgeRail: View {
             }
         } label: {
             ZStack {
-                (targeted ? palette.accent.opacity(0.35) : Color.secondary.opacity(0.06))
+                (targeted ? palette.accent.opacity(0.25) : Color.clear)
                 Image(systemName: "plus")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(targeted ? palette.accent : Color.secondary)
+                    .foregroundStyle(active ? palette.accent : Color.secondary)
+                    .opacity(active ? 1 : 0.35)
             }
+            .overlay(alignment: hairlineAlignment) {
+                Rectangle().fill(AppTheme.hairline)
+                    .frame(width: isVerticalStrip ? 1 : nil, height: isVerticalStrip ? nil : 1)
+            }
+            .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: isVerticalStrip ? thickness : nil,
                height: isVerticalStrip ? nil : thickness)
+        .onHover { hovering = $0 }
         .help("Drop a panel here, or click to add one")
         .dropDestination(for: PanelDrag.self) { drags, _ in
             guard let drag = drags.first else { return false }
