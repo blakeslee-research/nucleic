@@ -20,6 +20,7 @@ public actor SyncClient {
         case approvalRequested(ApprovalRequest)
         case approvalResolved(ApprovalResolved)
         case sessionUpdated(SessionSummary)
+        case dashboard(DashboardSnapshot)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -45,7 +46,7 @@ public actor SyncClient {
     public init(
         channel: any FrameChannel, identity: DeviceIdentity, hostStaticKey: Data,
         mode: Mode, deviceID: String, deviceLabel: String,
-        scopeClaim: DeviceScope = .approve, pushToken: String? = nil
+        scopeClaim: DeviceScope = .control, pushToken: String? = nil
     ) {
         self.channel = channel
         self.identity = identity
@@ -145,6 +146,7 @@ public actor SyncClient {
             case .approvalRequested(let r): emit?.yield(.approvalRequested(r))
             case .approvalResolved(let r): emit?.yield(.approvalResolved(r))
             case .sessionUpdated(let s): emit?.yield(.sessionUpdated(s))
+            case .dashboard(let d): emit?.yield(.dashboard(d))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

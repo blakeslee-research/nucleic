@@ -51,6 +51,42 @@ public enum BackendID: String, Sendable, Codable {
     case codexExec
 }
 
+public struct ProjectID: Hashable, Sendable, Codable, CustomStringConvertible {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static func generate() -> ProjectID { ProjectID(rawValue: UUID().uuidString) }
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+    public var description: String { rawValue }
+}
+
+public struct TodoID: Hashable, Sendable, Codable, Identifiable, CustomStringConvertible {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static func generate() -> TodoID { TodoID(rawValue: UUID().uuidString) }
+    public var id: String { rawValue }
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+    public var description: String { rawValue }
+}
+
+/// Lifecycle of a captured idea (the to-do inbox).
+public enum TodoStatus: String, Sendable, Codable {
+    case open        // captured, not yet acted on
+    case dispatched  // an agent was dispatched for it
+    case done        // manually completed / dismissed
+}
+
 public typealias WorktreePath = String
 
 // MARK: - AgentInput (user turn payload; carried over the wire by `sendInput`)
@@ -149,6 +185,16 @@ public enum SessionStatus: String, Sendable, Codable {
         case .error: "Error"
         }
     }
+}
+
+/// How an agent's most recent turn *ended*, refining `.awaitingInput` so the UI can tell
+/// "the agent is done" from "the agent needs you". A soft, presentation-only signal (not part
+/// of the state machine); `nil` = not-yet-classified.
+public enum TurnDisposition: String, Sendable, Codable {
+    /// The turn ended by asking the user something or needing a decision from them.
+    case awaitingInput
+    /// The turn finished the requested work; nothing is required from the user.
+    case completed
 }
 
 // MARK: - DiffStat (worktree diff summary; carried in SessionSummary)

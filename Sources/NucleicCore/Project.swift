@@ -1,22 +1,7 @@
 import Foundation
 
 // MARK: - Project domain model (RUNTIME §4, PLAN "Core domain model")
-
-public struct ProjectID: Hashable, Sendable, Codable, CustomStringConvertible {
-    public let rawValue: String
-
-    public init(rawValue: String) { self.rawValue = rawValue }
-    public static func generate() -> ProjectID { ProjectID(rawValue: UUID().uuidString) }
-
-    public init(from decoder: Decoder) throws {
-        rawValue = try decoder.singleValueContainer().decode(String.self)
-    }
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
-    }
-    public var description: String { rawValue }
-}
+// ProjectID moved to NucleicProtocol/CoreIdentifiers.swift (shared with the iOS client).
 
 /// A git ref: a branch name, tag, or commit-ish. A thin wrapper so call sites read
 /// intentionally (`GitRef("main")`) rather than passing bare strings everywhere.

@@ -9,9 +9,11 @@ import Testing
     }
 
     private let summary = SessionSummary(
-        sessionID: SessionID(rawValue: "s1"), projectName: "ProjA", backend: .claudeCode,
-        status: .awaitingApproval, title: "auth-refactor", branch: "nucleic/auth",
-        lastSeq: 120, diffStat: DiffStat(filesChanged: 3, added: 312, removed: 40),
+        sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
+        backend: .claudeCode, status: .awaitingApproval, disposition: .completed,
+        title: "auth-refactor", branch: "nucleic/auth", lastSeq: 120,
+        diffStat: DiffStat(filesChanged: 3, added: 312, removed: 40),
+        pendingApprovalCount: 1, favorite: true, archived: false,
         updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
 
     @Test func clientMessagesRoundTrip() throws {
@@ -29,8 +31,33 @@ import Testing
             .sendInput(sid, AgentInput(text: "keep going")),
             .interrupt(sid),
             .ping,
+            // Control scope:
+            .listDashboard,
+            .startChat(StartChatRequest(projectID: ProjectID(rawValue: "p1"), message: "go", auto: true)),
+            .captureTodo(CaptureTodoRequest(text: "fix the thing", projectID: ProjectID(rawValue: "p1"))),
+            .dispatchTodo(TodoID(rawValue: "t1"), ProjectID(rawValue: "p1")),
+            .setTodoStatus(TodoID(rawValue: "t1"), .done),
+            .deleteTodo(TodoID(rawValue: "t1")),
+            .renameSession(sid, "new title"),
+            .setFavorite(sid, true),
+            .setArchived(sid, false),
+            .deleteSession(sid),
+            .integrate(sid, .squash),
+            .discard(sid),
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    @Test func dashboardRoundTrips() throws {
+        let snapshot = DashboardSnapshot(
+            counts: DashboardCounts(projects: 2, chats: 7, activeChats: 3, messages: 140, activeDays: 5),
+            activity: [ActivityDay(day: Date(timeIntervalSince1970: 1_700_000_000), count: 4)],
+            projects: [WireProject(id: ProjectID(rawValue: "p1"), name: "ProjA", defaultBranch: "main", sessionCount: 3, activeCount: 1)],
+            todos: [WireTodo(
+                id: TodoID(rawValue: "t1"), text: "ship it", summary: "ship",
+                projectID: ProjectID(rawValue: "p1"), projectName: "ProjA", status: .open,
+                dispatchedSessionID: nil, updatedAt: Date(timeIntervalSince1970: 1))])
+        #expect(try roundTrip(HostMsg.dashboard(snapshot)) == .dashboard(snapshot))
     }
 
     @Test func hostMessagesRoundTrip() throws {

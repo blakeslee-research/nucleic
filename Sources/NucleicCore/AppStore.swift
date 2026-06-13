@@ -1097,7 +1097,13 @@ public final class AppStore: ConflictArbiter {
         case .approvalResolved(let res): broadcast(.approvalResolved(res))
         default: break
         }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        // A finished turn shifts the aggregate counts (active chats, messages); refresh the
+        // dashboard caches and push so the phone's Home/Projects stay live without polling.
+        if case .runFinished = event.kind, syncBroadcastContinuation != nil {
+            await loadDashboard()
+            broadcast(.dashboard(await dashboardSnapshot()))
+        }
 
         if sessionID == openSessionID {
             openSession = snapshot.session
@@ -1326,16 +1332,21 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Map a host `Session` to the wire `SessionSummary` the phone renders.
-    fileprivate func wireSummary(for session: Session) -> WireSessionSummary {
+    fileprivate func wireSummary(for session: Session, pendingApprovals: Int = 0) -> WireSessionSummary {
         WireSessionSummary(
             sessionID: session.id,
+            projectID: session.projectID.rawValue,
             projectName: projectsByID[session.projectID]?.name ?? "",
             backend: session.backend,
             status: session.status,
+            disposition: session.lastTurnDisposition,
             title: session.title,
             branch: session.branch ?? "",
             lastSeq: session.lastSeq,
             diffStat: session.diffStat,
+            pendingApprovalCount: pendingApprovals,
+            favorite: session.favorite,
+            archived: session.archived,
             updatedAt: session.updatedAt)
     }
 }
@@ -1359,8 +1370,8 @@ extension AppStore: SyncHostBridge {
     public func sessionSummaries() async -> [WireSessionSummary] {
         var result: [WireSessionSummary] = []
         for (_, controller) in controllers {
-            let session = await controller.snapshot.session
-            result.append(wireSummary(for: session))
+            let snap = await controller.snapshot
+            result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count))
         }
         return result.sorted { $0.updatedAt > $1.updatedAt }
     }
@@ -1377,10 +1388,107 @@ extension AppStore: SyncHostBridge {
         }
         let cursor = all.last?.seq ?? snap.session.lastSeq
         return SessionSnapshot(
-            summary: wireSummary(for: snap.session),
+            summary: wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count),
             recentEvents: events,
             pendingApprovals: snap.pendingApprovals,
             cursor: cursor)
+    }
+
+    // MARK: Dashboard + control actions (control scope)
+
+    public func dashboardSnapshot() async -> DashboardSnapshot {
+        let counts = DashboardCounts(
+            projects: dashboard.projects, chats: dashboard.chats, activeChats: dashboard.activeChats,
+            messages: dashboard.messages, activeDays: dashboard.activeDays)
+        let activity = activityByDay
+            .map { ActivityDay(day: $0.key, count: $0.value) }
+            .sorted { $0.day < $1.day }
+        let projects = self.projects.map { project -> WireProject in
+            let sessions = summaries.filter { $0.projectID == project.id && !$0.archived }
+            let active = sessions.filter { !$0.status.isTerminal && $0.status != .idle }.count
+            return WireProject(
+                id: project.id, name: project.name, defaultBranch: project.defaultBranch.value,
+                sessionCount: sessions.count, activeCount: active)
+        }
+        let todos = self.todos.map { todo in
+            WireTodo(
+                id: todo.id, text: todo.text, summary: todo.summary,
+                projectID: todo.projectID,
+                projectName: todo.projectID.flatMap { projectsByID[$0]?.name },
+                status: todo.status, dispatchedSessionID: todo.dispatchedSessionID,
+                updatedAt: todo.updatedAt)
+        }
+        return DashboardSnapshot(counts: counts, activity: activity, projects: projects, todos: todos)
+    }
+
+    public func startChat(_ request: StartChatRequest) async throws {
+        guard let project = projectsByID[request.projectID] else {
+            throw WireError(code: .unknownSession, message: "no such project")
+        }
+        _ = await startChat(
+            in: project, message: request.message, model: request.model, effort: request.effort,
+            base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree, auto: request.auto)
+        await pushDashboard()
+    }
+
+    public func captureTodo(_ request: CaptureTodoRequest) async throws {
+        _ = await addTodo(request.text, projectID: request.projectID)
+        await pushDashboard()
+    }
+
+    public func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {
+        guard let project = projectsByID[projectID] else {
+            throw WireError(code: .unknownSession, message: "no such project")
+        }
+        _ = await dispatchTodo(id, in: project)
+        await pushDashboard()
+    }
+
+    public func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {
+        await setTodoStatus(id, status)
+        await pushDashboard()
+    }
+
+    public func remoteDeleteTodo(_ id: TodoID) async throws {
+        await deleteTodo(id)
+        await pushDashboard()
+    }
+
+    public func renameSession(_ id: SessionID, to title: String) async throws {
+        await controllers[id]?.rename(title)
+    }
+    public func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {
+        await controllers[id]?.setFavorite(favorite)
+    }
+    public func setArchived(_ id: SessionID, _ archived: Bool) async throws {
+        await controllers[id]?.setArchived(archived)
+    }
+    public func deleteSessionRemote(_ id: SessionID) async throws {
+        await deleteSession(id)
+        await pushDashboard()
+    }
+    public func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        let strategy: IntegrationStrategy
+        switch mode {
+        case .merge: strategy = .merge
+        case .squash: strategy = .squash
+        case .rebase: strategy = .rebase
+        }
+        do { _ = try await controller.integrate(strategy: strategy) }
+        catch { throw WireError(code: .backpressure, message: "integrate failed: \(error)", sessionID: id) }
+        await pushDashboard()
+    }
+    public func discard(_ id: SessionID) async throws {
+        await deleteSession(id)
+        await pushDashboard()
+    }
+
+    /// Re-broadcast the dashboard so subscribed phones refresh Home/Projects/To-Dos.
+    private func pushDashboard() async {
+        broadcast(.dashboard(await dashboardSnapshot()))
     }
 
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {

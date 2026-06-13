@@ -28,6 +28,20 @@ public protocol SyncHostBridge: Sendable {
     /// Cooperative interrupt (scope ≥ control).
     func interrupt(_ id: SessionID) async throws
 
+    // Control scope: the same actions the Mac can take (UX_IOS §10, lifted to control).
+    func dashboardSnapshot() async -> DashboardSnapshot
+    func startChat(_ request: StartChatRequest) async throws
+    func captureTodo(_ request: CaptureTodoRequest) async throws
+    func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws
+    func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws
+    func remoteDeleteTodo(_ id: TodoID) async throws
+    func renameSession(_ id: SessionID, to title: String) async throws
+    func setFavorite(_ id: SessionID, _ favorite: Bool) async throws
+    func setArchived(_ id: SessionID, _ archived: Bool) async throws
+    func deleteSessionRemote(_ id: SessionID) async throws
+    func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws
+    func discard(_ id: SessionID) async throws
+
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
@@ -44,4 +58,5 @@ public enum HostBroadcast: Sendable {
     case approvalRequested(ApprovalRequest)
     case approvalResolved(ApprovalResolved)
     case sessionUpdated(WireSessionSummary)
+    case dashboard(DashboardSnapshot)
 }
