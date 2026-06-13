@@ -55,6 +55,8 @@ struct HomeView: View {
                             }
                         }
 
+                        Spacer(minLength: 28)
+
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
                             StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
                             StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
@@ -63,6 +65,7 @@ struct HomeView: View {
                         }
                         .frame(width: 320)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     TodoSection()
                 }
