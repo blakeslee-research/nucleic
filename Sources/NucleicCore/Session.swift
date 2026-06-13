@@ -41,6 +41,18 @@ public enum SessionStatus: String, Sendable, Codable {
     }
 }
 
+/// How an agent's most recent turn *ended*, refining the `.awaitingInput` status so
+/// the sidebar can tell "the agent is done" apart from "the agent needs you". Derived
+/// from the agent's last reply by the Intelligence provider (AFM, heuristic fallback),
+/// so — unlike `status` — it's a soft, presentation-only signal, not part of the state
+/// machine. `nil` means not-yet-classified (render as plain awaiting input).
+public enum TurnDisposition: String, Sendable, Codable {
+    /// The turn ended by asking the user something or needing a decision from them.
+    case awaitingInput
+    /// The turn finished the requested work; nothing is required from the user.
+    case completed
+}
+
 extension SessionStatus {
     /// Pure state-machine transition from an ingested event (RUNTIME §2). Terminal
     /// states are sticky within a run — a fresh `start`/`resume` resets status
@@ -108,6 +120,10 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var archived: Bool
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?
+    /// How the last turn ended (asking vs. done), refining `.awaitingInput` for the
+    /// sidebar. `nil` until the Intelligence provider classifies the turn; cleared
+    /// when a new turn starts. See `TurnDisposition`.
+    public var lastTurnDisposition: TurnDisposition?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -133,6 +149,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         favorite: Bool = false,
         archived: Bool = false,
         summary: String? = nil,
+        lastTurnDisposition: TurnDisposition? = nil,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -157,6 +174,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.favorite = favorite
         self.archived = archived
         self.summary = summary
+        self.lastTurnDisposition = lastTurnDisposition
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

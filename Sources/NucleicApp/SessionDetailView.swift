@@ -163,8 +163,10 @@ struct SessionDetailView: View {
                 Text(session?.title ?? "Session").font(.headline)
                 if let s = session {
                     HStack(spacing: 6) {
-                        Circle().fill(palette.status(s.status)).frame(width: 7, height: 7)
-                        Text(s.status.label).font(.caption).foregroundStyle(.secondary)
+                        Circle().fill(palette.status(s.status, disposition: s.lastTurnDisposition))
+                            .frame(width: 7, height: 7)
+                        Text(s.status.label(disposition: s.lastTurnDisposition))
+                            .font(.caption).foregroundStyle(.secondary)
                         if let diff = s.diffStat, diff.filesChanged > 0 {
                             Text("· \(diff.filesChanged) files +\(diff.added) −\(diff.removed)")
                                 .font(.caption.monospaced()).foregroundStyle(.secondary)

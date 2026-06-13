@@ -190,6 +190,7 @@ public actor SessionController {
     public func start(prompt: AgentInput) {
         guard runTask == nil else { return }
         session.status = .running
+        session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
         let run = RunSpec(
             sessionID: session.id,
@@ -207,6 +208,7 @@ public actor SessionController {
     public func resume() {
         guard runTask == nil, let backendSessionID = session.backendSessionID else { return }
         session.status = .running
+        session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
         let spec = ResumeSpec(
             sessionID: session.id,
@@ -242,6 +244,7 @@ public actor SessionController {
     /// single-shot run: the first starts the session, later ones `resume` it (which
     /// also carries the message), so context is retained across turns.
     public func sendInput(_ input: AgentInput) async throws {
+        session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
         if let text = input.plainText, !text.isEmpty {
             await ingest(synthetic(.userText(makeUserChunk(text))))
         }
@@ -331,6 +334,18 @@ public actor SessionController {
     /// Cache a generated summary on the session (persisted so it survives reopen).
     public func setSummary(_ summary: String) async {
         session.summary = summary
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Record the Intelligence provider's classification of the last turn. Applied
+    /// only while the session is idle at `.awaitingInput` (the state the disposition
+    /// refines); ignored if a new turn has since started or the run reached a terminal
+    /// state, so a slow/late classification can never clobber fresher state.
+    public func setDisposition(_ disposition: TurnDisposition) async {
+        guard session.status == .awaitingInput else { return }
+        guard session.lastTurnDisposition != disposition else { return }
+        session.lastTurnDisposition = disposition
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

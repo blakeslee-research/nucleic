@@ -44,16 +44,20 @@ struct GRDBMetadataStoreTests {
         #expect(loaded?.model == "opus")
         #expect(loaded?.effort == "high")  // v2 migration column
 
-        // Upsert: change status + lastSeq + diffstat.
+        #expect(loaded?.lastTurnDisposition == nil)  // v8 migration column, default null
+
+        // Upsert: change status + lastSeq + diffstat + disposition.
         session.status = .finished
         session.lastSeq = 42
         session.diffStat = DiffStat(filesChanged: 3, added: 20, removed: 5)
+        session.lastTurnDisposition = .completed
         try await store.saveSession(session)
 
         let reloaded = try await store.loadSession(id: session.id)
         #expect(reloaded?.status == .finished)
         #expect(reloaded?.lastSeq == 42)
         #expect(reloaded?.diffStat == DiffStat(filesChanged: 3, added: 20, removed: 5))
+        #expect(reloaded?.lastTurnDisposition == .completed)  // v8 round-trip
         // Still a single row.
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }

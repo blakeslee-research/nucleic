@@ -155,16 +155,19 @@ struct AppPalette: Equatable {
         }
     }
 
-    /// The dot/accent color for a session's status.
-    func status(_ status: SessionStatus) -> Color {
+    /// The dot/accent color for a session's status, refined by the last turn's
+    /// disposition: a finished-the-work turn reads as "done" (success) rather than the
+    /// calm "ready for you" accent used when the agent is genuinely waiting on you.
+    func status(_ status: SessionStatus, disposition: TurnDisposition? = nil) -> Color {
+        if status == .awaitingInput, disposition == .completed { return success }
         switch status {
-        case .idle, .provisioning: neutral
-        case .running: active
-        case .awaitingApproval: attention      // urgent: blocked on your decision
-        case .awaitingInput: accent            // calm "ready for you" — matches the theme
-        case .finished: success
-        case .interrupted: paused
-        case .error: danger
+        case .idle, .provisioning: return neutral
+        case .running: return active
+        case .awaitingApproval: return attention   // urgent: blocked on your decision
+        case .awaitingInput: return accent         // calm "ready for you" — matches the theme
+        case .finished: return success
+        case .interrupted: return paused
+        case .error: return danger
         }
     }
 

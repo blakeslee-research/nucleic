@@ -26,6 +26,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public let projectID: ProjectID
     public var title: String
     public var status: SessionStatus
+    /// Refines `.awaitingInput`: whether the last turn ended asking the user
+    /// something vs. finishing the work. `nil` until classified.
+    public var disposition: TurnDisposition?
     public var diffStat: DiffStat?
     public var pendingApprovalCount: Int
     public var auto: Bool
@@ -38,6 +41,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.projectID = session.projectID
         self.title = session.title
         self.status = session.status
+        self.disposition = session.lastTurnDisposition
         self.diffStat = session.diffStat
         self.pendingApprovalCount = pendingApprovalCount
         self.auto = session.auto
@@ -186,8 +190,13 @@ public final class AppStore {
             let stored = (try? await database.loadSessions(projectID: project.id)) ?? []
             for var session in stored where controllers[session.id] == nil {
                 // A session that was mid-run when the app last quit has no live
-                // process now; make it resumable rather than stuck "running".
-                if !session.status.isTerminal { session.status = .awaitingInput }
+                // process now; make it resumable rather than stuck "running". The
+                // interrupted turn's outcome is unknown, so drop any stale disposition
+                // — but a session already idle at awaitingInput keeps its classification.
+                if !session.status.isTerminal && session.status != .awaitingInput {
+                    session.status = .awaitingInput
+                    session.lastTurnDisposition = nil
+                }
                 guard let controller = reconstructController(for: session, in: project) else { continue }
                 controllers[session.id] = controller
                 namedSessions.insert(session.id)  // already named; don't rename on resume
@@ -570,12 +579,14 @@ public final class AppStore {
             let summary = (trimmed.isEmpty || trimmed.caseInsensitiveCompare(text) == .orderedSame)
                 ? "" : trimmed
             // Bail if the idea was edited (newer summarize will run) or already current.
-            guard var current = self.todos.first(where: { $0.id == id }), current.text == text,
-                  current.summary != summary
+            // Stamp only the summary onto the CURRENT row synchronously (no stale write
+            // back after the save's await), so a concurrent move/edit/delete of this todo
+            // during persistence isn't clobbered.
+            guard let index = self.todos.firstIndex(where: { $0.id == id }),
+                  self.todos[index].text == text, self.todos[index].summary != summary
             else { return }
-            current.summary = summary
-            try? await self.database.saveTodo(current)
-            if let index = self.todos.firstIndex(where: { $0.id == id }) { self.todos[index] = current }
+            self.todos[index].summary = summary
+            try? await self.database.saveTodo(self.todos[index])
         }
     }
 
@@ -833,6 +844,10 @@ public final class AppStore {
         default:
             break
         }
+        // A finished turn left the session idle at .awaitingInput; classify (for every
+        // session, not just the open one) whether the agent is actually waiting on the
+        // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
+        if case .runFinished = event.kind { classifyDisposition(sessionID, controller) }
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
         if sessionID == openSessionID {
@@ -885,6 +900,27 @@ public final class AppStore {
             self.openSummary = text
             self.summarizing = false
             self.openSession = await controller.snapshot.session  // reflect the cached summary
+        }
+    }
+
+    /// Classify the just-finished turn (asking vs. done) from the agent's last reply
+    /// and stamp it on the session, so the sidebar can distinguish "the agent needs
+    /// you" from "the agent finished". Runs off the main loop; the controller ignores
+    /// the result if a new turn has since started, and lands a fresh summary either way.
+    private func classifyDisposition(_ sessionID: SessionID, _ controller: SessionController) {
+        let intelligence = self.intelligence
+        Task {
+            let events = await controller.transcriptSoFar()
+            // No assistant prose this turn → leave it as plain "awaiting input".
+            guard let reply = HeuristicSummary.lastTurn(events).reply,
+                  !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return }
+            let disposition = await intelligence.classifyTurn(lastReply: reply)
+            await controller.setDisposition(disposition)
+            let snapshot = await controller.snapshot
+            self.upsertSummary(SessionSummary(
+                snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+            if sessionID == self.openSessionID { self.openSession = snapshot.session }
         }
     }
 

@@ -111,6 +111,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         migrator.registerMigration("v7-sandbox") { db in
             try db.execute(sql: "ALTER TABLE project ADD COLUMN sandbox_config TEXT;")
         }
+        migrator.registerMigration("v8-disposition") { db in
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN last_turn_disposition TEXT;")
+        }
         return migrator
     }
 
@@ -298,6 +301,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var favorite: Bool
     var archived: Bool
     var summary: String?
+    var last_turn_disposition: String?
     var created_at: Date
     var updated_at: Date
 
@@ -325,6 +329,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         favorite = s.favorite
         archived = s.archived
         summary = s.summary
+        last_turn_disposition = s.lastTurnDisposition?.rawValue
         created_at = s.createdAt
         updated_at = s.updatedAt
     }
@@ -355,6 +360,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             favorite: favorite,
             archived: archived,
             summary: summary,
+            lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),
             createdAt: created_at,
             updatedAt: updated_at)
     }

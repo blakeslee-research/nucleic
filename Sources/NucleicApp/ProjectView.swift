@@ -157,7 +157,8 @@ struct ProjectView: View {
     private func sessionRow(_ session: Session) -> some View {
         Button { store.openSessionID = session.id } label: {
             HStack(spacing: 10) {
-                Circle().fill(palette.status(session.status)).frame(width: 8, height: 8)
+                Circle().fill(palette.status(session.status, disposition: session.lastTurnDisposition))
+                    .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.title).lineLimit(1)
                     metaRow(for: session)
@@ -177,7 +178,7 @@ struct ProjectView: View {
     /// Status label · relative time · branch · diff — the at-a-glance line.
     private func metaRow(for session: Session) -> some View {
         HStack(spacing: 8) {
-            Text(session.status.label)
+            Text(session.status.label(disposition: session.lastTurnDisposition))
             Text("·")
             Text(relativeTime(session.updatedAt))
             if let branch = session.branch {

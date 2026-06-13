@@ -236,7 +236,8 @@ struct SessionRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Circle().fill(palette.status(summary.status)).frame(width: 8, height: 8)
+            Circle().fill(palette.status(summary.status, disposition: summary.disposition))
+                .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     if summary.favorite {
@@ -245,7 +246,8 @@ struct SessionRow: View {
                     Text(summary.title).lineLimit(1)
                 }
                 HStack(spacing: 4) {
-                    Text(summary.status.label).font(.caption2).foregroundStyle(.secondary)
+                    Text(summary.status.label(disposition: summary.disposition))
+                        .font(.caption2).foregroundStyle(.secondary)
                     if summary.auto {
                         Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(palette.accent)
                     }
@@ -266,4 +268,11 @@ struct SessionRow: View {
 
 extension SessionStatus {
     var label: String { displayName }
+
+    /// Sidebar label, refined by the last turn's disposition: an idle session whose
+    /// agent finished the work reads as "Done" rather than "Awaiting input".
+    func label(disposition: TurnDisposition?) -> String {
+        if self == .awaitingInput, disposition == .completed { return "Done" }
+        return displayName
+    }
 }

@@ -141,6 +141,31 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicSummary.todoLine(trimmed)
     }
 
+    func classifyTurn(lastReply: String) async -> TurnDisposition {
+        let trimmed = lastReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .completed }
+        // The ask, if any, lands at the end — show the model just the tail, both to
+        // focus it and to keep the prompt small for the on-device model.
+        let tail = String(trimmed.suffix(600))
+        let instructions = """
+            A coding agent just finished a turn. From the END of its message, decide \
+            whether it is WAITING on the user or DONE. Reply with exactly one word: \
+            AWAITING or DONE.
+            AWAITING — it asks a question, offers options, or needs the user to \
+            confirm, decide, or answer before it can continue.
+            DONE — it reports completed work or gives a final answer and needs nothing \
+            back from the user.
+            If you are genuinely unsure, answer DONE.
+            """
+        if let raw = await generate(instructions: instructions, prompt: tail) {
+            let upper = raw.uppercased()
+            if upper.contains("AWAIT") { return .awaitingInput }
+            if upper.contains("DONE") { return .completed }
+        }
+        // Off / unavailable / ambiguous — fall back to the shape-based heuristic.
+        return HeuristicTurnClassifier.classify(lastReply)
+    }
+
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
     /// off, unavailable, or on any error (callers fall back to the heuristic).
     private func generate(instructions: String, prompt: String) async -> String? {

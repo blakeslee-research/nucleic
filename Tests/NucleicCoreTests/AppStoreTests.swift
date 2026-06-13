@@ -18,7 +18,11 @@ private final class CountingIntelligence: IntelligenceProviding, @unchecked Send
 }
 
 @MainActor
-@Suite("AppStore — object-graph root")
+// Serialized: every test here drives an @MainActor AppStore and polls async state via
+// `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
+// main-actor contention that stretches turn pipelines past the poll timeouts and flakes
+// the timing-based assertions.
+@Suite("AppStore — object-graph root", .serialized)
 struct AppStoreTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
@@ -436,6 +440,49 @@ struct AppStoreTests {
         #expect(store2.openTranscript.contains {
             if case .assistantText(let c) = $0.kind { return c.text == "hello" } else { return false }
         })
+    }
+
+    @Test func classifiesTurnDispositionForSidebar() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // The agent's final reply varies by the session title, so one chat ends by
+        // asking and the other by reporting done — the heuristic classifier (default
+        // intelligence) then drives the sidebar disposition.
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let asking = session.title.contains("ask")
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: session.worktreePath ?? "", toolNames: [])))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: asking ? "I found two options. Which would you prefer?"
+                                 : "Fixed the bug and added a test. All tests pass.",
+                    isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let asker = try await store.createSession(in: project, title: "ask-chat", prompt: "go")
+        let doer = try await store.createSession(in: project, title: "done-chat", prompt: "go")
+
+        // Status settles to awaitingInput for both; the disposition refines which kind.
+        // (Both the turn pipeline and classification are async, so wait generously.)
+        await waitFor({
+            store.summaries.first { $0.id == asker }?.disposition == .awaitingInput
+                && store.summaries.first { $0.id == doer }?.disposition == .completed
+        }, timeoutMs: 8000)
+        #expect(store.summaries.first { $0.id == asker }?.status == .awaitingInput)
+        #expect(store.summaries.first { $0.id == asker }?.disposition == .awaitingInput)
+        #expect(store.summaries.first { $0.id == doer }?.status == .awaitingInput)
+        #expect(store.summaries.first { $0.id == doer }?.disposition == .completed)
     }
 
     @Test func dashboardCountsProjectsChatsAndMessages() async throws {

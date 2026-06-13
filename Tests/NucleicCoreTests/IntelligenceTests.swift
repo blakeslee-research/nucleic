@@ -65,6 +65,27 @@ struct IntelligenceTests {
         #expect(!sessionDigest.contains("ls -la"))
     }
 
+    @Test func turnClassifierTellsAskingApartFromDone() {
+        // Ends with a question / an ask → the agent is waiting on the user.
+        #expect(HeuristicTurnClassifier.classify(
+            "I found two approaches. Which would you prefer?") == .awaitingInput)
+        #expect(HeuristicTurnClassifier.classify(
+            "I can refactor this now. Want me to go ahead?") == .awaitingInput)
+        #expect(HeuristicTurnClassifier.classify(
+            "There are unstaged changes. Let me know how you'd like to proceed.") == .awaitingInput)
+        // Ends by reporting finished work → done, nothing required from the user.
+        #expect(HeuristicTurnClassifier.classify(
+            "Fixed the login bug and added a regression test. All tests pass.") == .completed)
+        #expect(HeuristicTurnClassifier.classify("Done.") == .completed)
+        // A long completion (question-free tail) still reads as done — the classifier
+        // weighs the ending, not the full reply.
+        #expect(HeuristicTurnClassifier.classify(
+            String(repeating: "I traced the failure through the call stack. ", count: 12)
+            + "Root cause was a nil unwrap; patched and verified, all green.") == .completed)
+        // Empty / whitespace → treat as done rather than spuriously "awaiting".
+        #expect(HeuristicTurnClassifier.classify("   \n ") == .completed)
+    }
+
     @Test func exportIncludesDebugFieldsAndRawEvents() {
         let session = Session(
             id: SessionID(rawValue: "S1"), projectID: .generate(), backend: .claudeCode,

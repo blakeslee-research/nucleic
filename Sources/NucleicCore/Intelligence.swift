@@ -17,6 +17,11 @@ public protocol IntelligenceProviding: Sendable {
     /// text on the list). Has a heuristic default; the model-backed provider
     /// overrides it.
     func summarizeTodo(_ text: String) async -> String
+    /// Classifies how the agent's most recent turn ended — asking the user
+    /// something (`.awaitingInput`) vs. finishing the work (`.completed`) — from its
+    /// last reply, so the sidebar can tell the two apart. Has a heuristic default;
+    /// the model-backed provider overrides it.
+    func classifyTurn(lastReply: String) async -> TurnDisposition
 }
 
 extension IntelligenceProviding {
@@ -31,6 +36,34 @@ extension IntelligenceProviding {
     /// is both a requirement and an extension default).
     public func summarizeTodo(_ text: String) async -> String {
         HeuristicSummary.todoLine(text)
+    }
+
+    /// Default: a dependency-free guess from the reply's shape (see `summarizeTodos`
+    /// for why this is both a requirement and an extension default).
+    public func classifyTurn(lastReply: String) async -> TurnDisposition {
+        HeuristicTurnClassifier.classify(lastReply)
+    }
+}
+
+/// Decides — without a model — whether an agent's final reply ends by asking the
+/// user something (`.awaitingInput`) or by reporting finished work (`.completed`).
+/// The fallback when Intelligence is off/unavailable, and the basis the model refines.
+public enum HeuristicTurnClassifier {
+    public static func classify(_ reply: String) -> TurnDisposition {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .completed }
+        // An agent's ask, if any, almost always lands at the very end — so weigh the
+        // tail rather than the whole (often long) reply. `suffix` keeps punctuation,
+        // so a trailing question mark still counts.
+        let tail = String(trimmed.suffix(400)).lowercased()
+        if tail.contains("?") { return .awaitingInput }
+        let askMarkers = [
+            "let me know", "would you like", "do you want", "want me to", "should i",
+            "shall i", "could you", "can you", "please confirm", "please let me",
+            "which would you", "which one", "how would you", "what would you",
+            "your call", "up to you", "or should", "go ahead and let",
+        ]
+        return askMarkers.contains(where: tail.contains) ? .awaitingInput : .completed
     }
 }
 
