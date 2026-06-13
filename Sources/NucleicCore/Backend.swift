@@ -1,48 +1,8 @@
 import Foundation
 
-// MARK: - Identifiers
-
-public struct SessionID: Hashable, Sendable, Codable, CustomStringConvertible {
-    public let rawValue: String
-
-    public init(rawValue: String) { self.rawValue = rawValue }
-    public static func generate() -> SessionID { SessionID(rawValue: UUID().uuidString) }
-
-    public init(from decoder: Decoder) throws {
-        rawValue = try decoder.singleValueContainer().decode(String.self)
-    }
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
-    }
-    public var description: String { rawValue }
-    /// Short prefix for logs — structural metadata only (OBSERVABILITY A.1).
-    public var short: String { String(rawValue.prefix(8)) }
-}
-
-public struct ApprovalID: Hashable, Sendable, Codable, CustomStringConvertible {
-    public let rawValue: String
-
-    public init(rawValue: String) { self.rawValue = rawValue }
-    public static func generate() -> ApprovalID { ApprovalID(rawValue: UUID().uuidString) }
-
-    public init(from decoder: Decoder) throws {
-        rawValue = try decoder.singleValueContainer().decode(String.self)
-    }
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
-    }
-    public var description: String { rawValue }
-}
-
-public enum BackendID: String, Sendable, Codable {
-    case claudeCode
-    case codex
-    case codexExec
-}
-
-public typealias WorktreePath = String
+// Identifiers (SessionID/ApprovalID/BackendID/WorktreePath) and AgentInput now live in
+// NucleicProtocol/CoreIdentifiers.swift so the sync wire layer shares them with iOS.
+// NucleicCore re-exports NucleicProtocol (ProtocolExports.swift), so they stay in scope here.
 
 // MARK: - Capabilities (BACKEND_PROTOCOL §2.1)
 
@@ -244,28 +204,7 @@ public struct ResumeSpec: Sendable {
     }
 }
 
-public struct AgentInput: Sendable {
-    public enum Part: Sendable {
-        case text(String)
-        case context(label: String, body: String)
-    }
-    public let parts: [Part]
-
-    public init(parts: [Part]) { self.parts = parts }
-    public init(text: String) { self.parts = [.text(text)] }
-
-    /// Flattened user-facing text (for the injected `userText` transcript event).
-    public var plainText: String? {
-        let pieces = parts.map { part -> String in
-            switch part {
-            case .text(let text): return text
-            case .context(let label, let body): return "[\(label)]\n\(body)"
-            }
-        }
-        let joined = pieces.joined(separator: "\n")
-        return joined.isEmpty ? nil : joined
-    }
-}
+// AgentInput moved to NucleicProtocol/CoreIdentifiers.swift (now Codable for the wire).
 
 // MARK: - The backend protocol (BACKEND_PROTOCOL §2)
 

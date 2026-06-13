@@ -3,8 +3,12 @@ import PackageDescription
 
 let package = Package(
     name: "Nucleic",
-    platforms: [.macOS(.v14)],
+    // NucleicProtocol (the shared sync wire layer) must build for iOS too — that's what the
+    // NucleicRemote iPhone client links. The host-only targets (NucleicCore/App/spike) use
+    // macOS-only APIs and are simply never built for iOS.
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
+        .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
         .executable(name: "NucleicApp", targets: ["NucleicApp"]),
         .executable(name: "nucleic-spike", targets: ["nucleic-spike"]),
@@ -14,12 +18,23 @@ let package = Package(
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
     ],
     targets: [
+        // Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
+        // protocol (ClientMsg/HostMsg), CBOR framing, and the Noise SecureChannel.
+        // No GRDB / Process / Network — compiles for macOS and iOS alike.
+        .target(name: "NucleicProtocol"),
         .target(
             name: "NucleicCore",
-            dependencies: [.product(name: "GRDB", package: "GRDB.swift")]),
+            dependencies: [
+                "NucleicProtocol",
+                .product(name: "GRDB", package: "GRDB.swift"),
+            ]),
         .executableTarget(name: "NucleicApp", dependencies: ["NucleicCore"]),
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),
+        .testTarget(
+            name: "NucleicProtocolTests",
+            dependencies: ["NucleicProtocol"]
+        ),
         .testTarget(
             name: "NucleicCoreTests",
             dependencies: ["NucleicCore"],
