@@ -8,6 +8,9 @@ struct SessionDetailView: View {
     let sessionID: SessionID
     @State private var tab = 0
     @State private var draft = ""
+    @State private var showRename = false
+    @State private var renameDraft = ""
+    @State private var showIntegrate = false
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
@@ -35,8 +38,52 @@ struct SessionDetailView: View {
         }
         .navigationTitle(summary?.title ?? "Session")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let summary, store.canControl {
+                ToolbarItem(placement: .topBarTrailing) { sessionMenu(summary) }
+            }
+        }
+        .alert("Rename chat", isPresented: $showRename) {
+            TextField("Title", text: $renameDraft)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") { store.renameSession(sessionID, to: renameDraft) }
+        }
+        .confirmationDialog("Integrate this branch", isPresented: $showIntegrate, titleVisibility: .visible) {
+            Button("Merge") { store.integrate(sessionID, .merge) }
+            Button("Squash & merge") { store.integrate(sessionID, .squash) }
+            Button("Rebase") { store.integrate(sessionID, .rebase) }
+            Button("Cancel", role: .cancel) {}
+        }
         .onAppear { store.open(sessionID) }
         .onDisappear { store.closeOpen() }
+    }
+
+    @ViewBuilder
+    private func sessionMenu(_ summary: WireSessionSummary) -> some View {
+        Menu {
+            Button { renameDraft = summary.title; showRename = true } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+            Button { store.setFavorite(sessionID, !summary.favorite) } label: {
+                Label(summary.favorite ? "Unfavorite" : "Favorite",
+                      systemImage: summary.favorite ? "star.slash" : "star")
+            }
+            if summary.status == .running {
+                Button { store.interrupt(sessionID) } label: { Label("Interrupt", systemImage: "stop.circle") }
+            }
+            Section {
+                Button { showIntegrate = true } label: { Label("Integrate…", systemImage: "arrow.triangle.merge") }
+                Button { store.setArchived(sessionID, !summary.archived) } label: {
+                    Label(summary.archived ? "Unarchive" : "Archive",
+                          systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
+                }
+            }
+            Button(role: .destructive) { store.deleteSession(sessionID) } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
     }
 
     @ViewBuilder
