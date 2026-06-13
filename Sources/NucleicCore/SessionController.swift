@@ -124,6 +124,13 @@ public actor SessionController {
         try? FileManager.default.createDirectory(
             atPath: writableHost, withIntermediateDirectories: true)
 
+        // On macOS the Claude Code login (OAuth) lives in the Keychain, not in a file, so
+        // the read-only ~/.claude mount carries no credentials into the Linux container —
+        // claude would report "Not logged in". Export the Keychain item into the writable
+        // claude-home as `.credentials.json` (the file claude reads on Linux), refreshed
+        // each turn so a rotated token stays valid. Never touches the host's real creds.
+        Self.exportLoginCredentials(into: writableHost)
+
         var mounts: [ContainerSpec.Mount] = [
             .init(host: rootPath, container: rootPath, readOnly: false),
             .init(host: worktreeBase, container: worktreeBase, readOnly: false),
@@ -148,6 +155,35 @@ public actor SessionController {
             idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
             claudeHomeStaging: stagingPath,
             claudeHomeWritable: writablePath)
+    }
+
+    /// Export the macOS Keychain Claude Code login into `<claudeHome>/.credentials.json`
+    /// (0600) so the containerized `claude` authenticates as the user. Best-effort and
+    /// host-side only — the secret is written into the bind-mounted per-session claude-home,
+    /// never passed on a command line, and the host Keychain is only read, never modified.
+    private static func exportLoginCredentials(into claudeHome: String) {
+        guard let json = readKeychainCredentials(), !json.isEmpty else { return }
+        let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
+        guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+    }
+
+    /// The raw `Claude Code-credentials` Keychain generic-password value (the OAuth JSON),
+    /// or nil if there's no such item (e.g. API-key auth, or not logged in).
+    private static func readKeychainCredentials() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = Pipe()
+        do { try process.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
