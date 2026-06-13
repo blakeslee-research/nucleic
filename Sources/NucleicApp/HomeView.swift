@@ -47,8 +47,6 @@ struct HomeView: View {
                         StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
                     }
 
-                    TodoSection()
-
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Activity").font(.headline)
                         ActivityGrid(activityByDay: store.activityByDay)
@@ -62,6 +60,8 @@ struct HomeView: View {
                             Text("More").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
+
+                    TodoSection()
                 }
                 .padding(32)
                 .frame(maxWidth: .infinity, alignment: .leading)
