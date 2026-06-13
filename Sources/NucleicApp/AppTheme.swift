@@ -1,17 +1,60 @@
 import SwiftUI
+import AppKit
 import NucleicCore
 
-/// App-wide appearance: a deep, high-contrast dark palette (darker than the system
-/// dark material) and a user-adjustable global text size.
+/// App-wide surface colors. Each adapts to the active appearance (a deep,
+/// high-contrast dark — darker than the system dark material — and a clean light),
+/// so the same `AppTheme.x` works in light, dark, or system mode.
 enum AppTheme {
-    /// Near-black background for the main (detail) surface.
-    static let background = Color(red: 0.04, green: 0.045, blue: 0.055)
-    /// A distinctly lifted panel for the sidebar so it reads as a separate column.
-    static let sidebar = Color(red: 0.085, green: 0.09, blue: 0.105)
+    /// Background for the main (detail) surface.
+    static let background = dynamic(
+        light: NSColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 1),
+        dark: NSColor(srgbRed: 0.04, green: 0.045, blue: 0.055, alpha: 1))
+    /// A distinctly different panel for the sidebar so it reads as a separate column.
+    static let sidebar = dynamic(
+        light: NSColor(srgbRed: 0.92, green: 0.925, blue: 0.94, alpha: 1),
+        dark: NSColor(srgbRed: 0.085, green: 0.09, blue: 0.105, alpha: 1))
     /// A lifted surface for cards/rows so they separate cleanly from the background.
-    static let surface = Color(red: 0.12, green: 0.13, blue: 0.15)
-    /// Subtle hairline for borders/dividers against the dark background.
-    static let hairline = Color.white.opacity(0.12)
+    static let surface = dynamic(
+        light: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
+        dark: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.15, alpha: 1))
+    /// Subtle hairline for borders/dividers.
+    static let hairline = dynamic(
+        light: NSColor(white: 0, alpha: 0.10),
+        dark: NSColor(white: 1, alpha: 0.12))
+
+    /// A `Color` that resolves to `light`/`dark` against the view's effective
+    /// appearance (driven by `.preferredColorScheme`).
+    private static func dynamic(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        })
+    }
+}
+
+/// The user's preferred appearance (Settings → Appearance). `system` follows macOS.
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    var id: String { rawValue }
+    static let storageKey = "nucleic.appearance"
+
+    var label: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+
+    /// `nil` means follow the system setting.
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
 }
 
 /// User-selectable global text size (Settings → Appearance), applied app-wide via

@@ -11,8 +11,10 @@ struct RootView: View {
     @State private var deletingProject: Project?
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
 
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
+    private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var palette: AppPalette {
         AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard)
     }
@@ -117,7 +119,7 @@ struct RootView: View {
             .background(AppTheme.background)
             .navigationTitle(windowTitle)
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
         .environment(\.appPalette, palette)

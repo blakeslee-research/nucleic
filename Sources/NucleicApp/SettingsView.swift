@@ -12,20 +12,26 @@ struct SettingsView: View {
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
 
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
+    private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
 
     var body: some View {
         Form {
             Section("Appearance") {
+                Picker("Theme", selection: $appearanceRaw) {
+                    ForEach(AppAppearance.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
                 Picker("Text size", selection: $textSizeRaw) {
                     ForEach(AppTextSize.allCases) { Text($0.label).tag($0.rawValue) }
                 }
                 Picker("Color vision", selection: $colorVisionRaw) {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable. The interface uses a dark theme.")
+                Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -62,7 +68,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 480)
         .padding()
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .onAppear { pushDefaults() }
         .onChange(of: defaultModel) { _, _ in pushDefaults() }
