@@ -20,6 +20,26 @@ enum TranscriptItem: Identifiable {
         case .tool(let id, _, _): return "tool-\(id)"
         }
     }
+
+    /// Diagnostic, debug-level rows: rate-limit notices, token-usage tallies, turn
+    /// markers, and unrecognized raw passthrough events. Hidden by default to keep
+    /// the transcript clean; shown when "advanced detail" is enabled. Prose,
+    /// thinking, tool calls, results, file changes, approvals, and errors are never
+    /// treated as debug.
+    var isDebug: Bool {
+        guard case .event(let event) = self else { return false }
+        switch event.kind {
+        case .usage, .rateLimit, .turnCompleted, .raw: return true
+        default: return false
+        }
+    }
+}
+
+/// Transcript display preferences.
+enum TranscriptDisplay {
+    /// When `false` (default), debug-level rows are hidden for a clean transcript;
+    /// when `true`, advanced diagnostic detail is shown inline.
+    static let showDebugKey = "nucleic.showDebugLines"
 }
 
 /// Collapses the raw canonical event stream into live, display-ready items: partial

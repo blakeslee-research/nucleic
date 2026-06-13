@@ -13,6 +13,7 @@ struct SettingsView: View {
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
+    @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
 
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -32,6 +33,13 @@ struct SettingsView: View {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
                 Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Transcript") {
+                Toggle("Show advanced detail", isOn: $showDebugLines)
+                Text("Adds debug-level lines like rate limits, token usage, and turn markers to the chat. Thinking and tool calls always show.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
