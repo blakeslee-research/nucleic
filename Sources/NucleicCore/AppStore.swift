@@ -194,6 +194,16 @@ public final class AppStore: ConflictArbiter {
     private var syncBroadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
+
+    /// The running LAN sync server (nil when remote access is off).
+    private var syncHost: SyncHost?
+    private var syncListener: LANListener?
+    /// Whether the iPhone remote server is currently listening.
+    public private(set) var syncRunning = false
+    /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
+    public private(set) var pairingQR: String?
+    /// Labels of currently paired devices (for the Settings list).
+    public private(set) var pairedDevices: [PairedDevice] = []
     /// FIFO of unresolved conflict prompts, each paired with the suspended `arbitrate`
     /// continuation it must resume. The head is mirrored to `pendingConflict` for the UI.
     private var conflictQueue: [(prompt: ConflictPrompt, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
@@ -1253,6 +1263,57 @@ public final class AppStore: ConflictArbiter {
         } else {
             summaries.append(summary)
         }
+    }
+
+    // MARK: - Sync server lifecycle (iPhone remote access)
+
+    /// Start advertising + listening for iPhone clients (SYNC §3.1). Idempotent.
+    public func startSyncServer() async {
+        guard syncHost == nil else { return }
+        if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
+        let identity = HostIdentityStore.loadOrCreate()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: identity, bridge: self, store: store)
+        let listener = LANListener(identityFingerprint: identity.fingerprint)
+        do {
+            try await host.start(listener: listener)
+            syncHost = host
+            syncListener = listener
+            syncRunning = true
+            await refreshPairedDevices()
+        } catch {
+            lastError = "Couldn't start remote access: \(error)"
+        }
+    }
+
+    public func stopSyncServer() async {
+        await syncHost?.stop()
+        syncHost = nil
+        syncListener = nil
+        syncRunning = false
+        pairingQR = nil
+    }
+
+    /// Begin a pairing window and publish the QR string for the Settings sheet to render.
+    public func beginPairing() async {
+        guard let syncHost else { return }
+        let payload = await syncHost.beginPairing(lanPort: syncListener?.assignedPort)
+        pairingQR = try? payload.qrString()
+    }
+
+    public func endPairing() async {
+        await syncHost?.cancelPairing()
+        pairingQR = nil
+        await refreshPairedDevices()
+    }
+
+    public func revokeDevice(_ deviceID: String) async {
+        await syncHost?.revoke(deviceID: deviceID)
+        await refreshPairedDevices()
+    }
+
+    private func refreshPairedDevices() async {
+        pairedDevices = (await syncHost?.pairedDevices() ?? []).sorted { $0.pairedAt < $1.pairedAt }
     }
 
     // MARK: - Sync host bridge support
