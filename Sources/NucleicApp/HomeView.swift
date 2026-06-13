@@ -283,7 +283,7 @@ private struct StatCard: View {
             Text("\(value)").font(.system(size: 30, weight: .semibold).monospacedDigit())
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
-        .frame(minWidth: 96, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
@@ -295,17 +295,26 @@ private struct StatCard: View {
 struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
-    private let weeks = 16
+    private let cell: CGFloat = 13
     private let gap: CGFloat = 3
+    private let minWeeks = 16
 
     var body: some View {
+        GeometryReader { geo in
+            let weeks = max(minWeeks, Int((geo.size.width + gap) / (cell + gap)))
+            grid(weeks: weeks)
+        }
+        .frame(height: cell * 7 + gap * 6)
+    }
+
+    private func grid(weeks: Int) -> some View {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         let weekday = calendar.component(.weekday, from: today)  // 1 = Sun … 7 = Sat
         let startOfThisWeek = calendar.date(byAdding: .day, value: -(weekday - 1), to: today)!
         let gridStart = calendar.date(byAdding: .day, value: -7 * (weeks - 1), to: startOfThisWeek)!
 
-        HStack(alignment: .top, spacing: gap) {
+        return HStack(alignment: .top, spacing: gap) {
             ForEach(0..<weeks, id: \.self) { column in
                 VStack(spacing: gap) {
                     ForEach(0..<7, id: \.self) { row in
@@ -313,9 +322,9 @@ struct ActivityGrid: View {
                         cellView(date: date, today: today)
                     }
                 }
-                .frame(maxWidth: .infinity)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func cellView(date: Date, today: Date) -> some View {
@@ -323,8 +332,7 @@ struct ActivityGrid: View {
         let count = activityByDay[date] ?? 0
         return RoundedRectangle(cornerRadius: 2)
             .fill(isFuture ? Color.clear : palette.activity(level: Self.level(count)))
-            .aspectRatio(1, contentMode: .fit)
-            .frame(maxWidth: .infinity)
+            .frame(width: cell, height: cell)
             .help(isFuture ? "" : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
     }
 
