@@ -240,6 +240,9 @@ struct TranscriptRow: View {
                     .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
                     .frame(alignment: .trailing)
             }
+            // Set the user's message apart from the surrounding turn with extra
+            // breathing room above and below the bubble.
+            .padding(.vertical, 8)
         case .assistantText(let chunk) where !chunk.isPartial:
             // Only reached for replayed transcripts not run through the projection.
             MarkdownText(markdown: chunk.text).textSelection(.enabled)
