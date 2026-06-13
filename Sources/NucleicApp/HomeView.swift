@@ -40,25 +40,28 @@ struct HomeView: View {
                         Text(subtitle).foregroundStyle(.secondary)
                     }
 
-                    HStack(spacing: 16) {
-                        StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
-                        StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
-                        StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
-                        StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
-                    }
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Activity").font(.headline)
-                        ActivityGrid(activityByDay: store.activityByDay)
-                        HStack(spacing: 5) {
-                            Text("Less").font(.caption2).foregroundStyle(.secondary)
-                            ForEach(0..<4, id: \.self) { level in
-                                RoundedRectangle(cornerRadius: 2)
-                                    .fill(palette.activity(level: level))
-                                    .frame(width: 11, height: 11)
+                    HStack(alignment: .top, spacing: 28) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Activity").font(.headline)
+                            ActivityGrid(activityByDay: store.activityByDay)
+                            HStack(spacing: 5) {
+                                Text("Less").font(.caption2).foregroundStyle(.secondary)
+                                ForEach(0..<4, id: \.self) { level in
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .fill(palette.activity(level: level))
+                                        .frame(width: 11, height: 11)
+                                }
+                                Text("More").font(.caption2).foregroundStyle(.secondary)
                             }
-                            Text("More").font(.caption2).foregroundStyle(.secondary)
                         }
+
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
+                            StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
+                            StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
+                            StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
+                            StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
+                        }
+                        .frame(width: 320)
                     }
 
                     TodoSection()
