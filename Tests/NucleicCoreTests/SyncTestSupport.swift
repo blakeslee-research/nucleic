@@ -136,3 +136,20 @@ actor EventRecorder {
         }
     }
 }
+
+/// Poll an async accessor until it returns a non-empty collection, or the timeout elapses.
+/// Robust to scheduler load (the full parallel suite) where bare `Task.yield()` spins aren't
+/// enough time for a client→host round-trip to settle.
+func poll<C: Collection>(
+    timeout: Duration = .seconds(3),
+    every interval: Duration = .milliseconds(10),
+    _ read: @Sendable () async -> C
+) async -> C {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while ContinuousClock.now < deadline {
+        let value = await read()
+        if !value.isEmpty { return value }
+        try? await Task.sleep(for: interval)
+    }
+    return await read()
+}

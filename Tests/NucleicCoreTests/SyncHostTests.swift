@@ -103,13 +103,8 @@ import NucleicProtocol
         #expect(req.id == approval.id)
 
         await client.send(.approvalRespond(approval.id, .deny(reason: "nope")))
-        // Give the host a beat to process; assert the decision reached the bridge.
-        var recorded: [(ApprovalID, Decision)] = []
-        for _ in 0..<100 {
-            recorded = await bridge.respondedApprovals
-            if !recorded.isEmpty { break }
-            await Task.yield()
-        }
+        // Wait (bounded) for the decision to traverse seal→decrypt→dispatch→bridge.
+        let recorded = await poll { await bridge.respondedApprovals }
         #expect(recorded.count == 1)
         #expect(recorded.first?.0 == approval.id)
         await host.stop()
@@ -122,12 +117,7 @@ import NucleicProtocol
         _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
 
         await client.send(.sendInput(sid, AgentInput(text: "keep going")))
-        var inputs: [(SessionID, AgentInput)] = []
-        for _ in 0..<100 {
-            inputs = await bridge.sentInputs
-            if !inputs.isEmpty { break }
-            await Task.yield()
-        }
+        let inputs = await poll { await bridge.sentInputs }
         #expect(inputs.first?.0 == sid)
         #expect(inputs.first?.1.plainText == "keep going")
         await host.stop()
