@@ -56,15 +56,16 @@ struct HomeView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
-                            StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
-                            StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
-                            StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
-                            StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
-                        }
-                        .frame(maxWidth: .infinity)
+                        Color.clear.frame(maxWidth: .infinity)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 16) {
+                        StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
+                        StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
+                        StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
+                        StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
+                    }
 
                     TodoSection()
                 }
