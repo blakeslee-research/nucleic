@@ -22,7 +22,12 @@ struct RootView: View {
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
-            List(selection: $store.openSessionID) {
+            // We drive selection manually (tap sets `openSessionID`) and draw our own
+            // gray highlight via `.listRowBackground` below, rather than binding
+            // `List(selection:)`. On macOS the built-in sidebar selection paints a
+            // capsule in the *system* accent color (a saturated blue), which `.tint`
+            // cannot override and which drowns out each row's status dot and icons.
+            List {
                 if store.projects.isEmpty {
                     Text("Add a project to begin").foregroundStyle(.secondary)
                 }
@@ -96,10 +101,6 @@ struct RootView: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.sidebar)
-            // Override the inherited accent tint for the sidebar only, so the
-            // selected-row highlight is a neutral gray (icons/status dots stay
-            // legible through it) rather than a saturated accent capsule.
-            .tint(AppTheme.selection)
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
             // Replace NavigationSplitView's built-in toggle with our own as the first
@@ -220,7 +221,18 @@ struct RootView: View {
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary) -> some View {
         SessionRow(summary: summary)
-            .tag(Optional(summary.id))
+            .contentShape(Rectangle())
+            .onTapGesture { store.openSessionID = summary.id }
+            .listRowBackground(
+                Group {
+                    if store.openSessionID == summary.id {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(AppTheme.selection)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                    }
+                }
+            )
             .contextMenu {
                 Button(summary.favorite ? "Unfavorite" : "Favorite",
                        systemImage: summary.favorite ? "star.slash" : "star") {
