@@ -269,12 +269,45 @@ public final class AppStore {
     /// Persist edits to a project's configuration (e.g. sandbox settings) and refresh the
     /// in-memory list. Sandbox changes take effect on the next turn started in the project.
     public func updateProject(_ project: Project) async {
+        let wasSandboxed = projectsByID[project.id]?.sandbox?.enabled == true
         do {
             try await database.saveProject(project)
             await loadProjects()
         } catch {
             lastError = "Update project failed: \(error)"
+            return
         }
+        // Sandboxing turned off → tear down every container in the project now. The save
+        // above means new turns are already host-spawned, so we only need to drain and
+        // remove the existing ones. Done in the background (it waits for in-flight turns to
+        // finish) so the settings UI isn't blocked; failures still surface via lastError.
+        if wasSandboxed, project.sandbox?.enabled != true {
+            Task { await cleanupProjectContainers(project.id, waitForActive: true) }
+        }
+    }
+
+    /// Tear down all of a project's session containers, collecting any that couldn't be
+    /// removed into a single user-facing warning. `waitForActive` drains in-flight turns
+    /// first (used when disabling sandboxing); pass false to remove immediately.
+    private func cleanupProjectContainers(_ id: ProjectID, waitForActive: Bool) async {
+        guard let containerManager else { return }
+        let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        var failed: [String] = []
+        for session in sessions {
+            if let name = await containerManager.teardown(session.id, waitForActive: waitForActive) {
+                failed.append(name)
+            }
+        }
+        reportSandboxCleanupFailures(failed)
+    }
+
+    /// Surface a clear, actionable warning when one or more sandbox containers survived a
+    /// cleanup attempt, so the user can remove them by hand right away.
+    private func reportSandboxCleanupFailures(_ names: [String]) {
+        guard !names.isEmpty else { return }
+        let list = names.joined(separator: " ")
+        lastError = "Couldn't remove sandbox container(s): \(list). "
+            + "Remove manually with: container delete -f \(list)"
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {
@@ -295,6 +328,7 @@ public final class AppStore {
     public func deleteProject(_ id: ProjectID) async {
         guard let project = projectsByID[id] else { return }
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        var failedContainers: [String] = []
         for session in sessions {
             if let controller = controllers[session.id] {
                 await controller.shutdown()
@@ -302,7 +336,9 @@ public final class AppStore {
                 observers[session.id] = nil
                 controllers[session.id] = nil
             }
-            await containerManager?.teardown(session.id)
+            if let name = await containerManager?.teardown(session.id, waitForActive: false) {
+                failedContainers.append(name)
+            }
             if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA {
                 let worktree = Worktree(
                     sessionID: session.id, path: path, branch: branch,
@@ -313,6 +349,7 @@ public final class AppStore {
             summaries.removeAll { $0.id == session.id }
             if openSessionID == session.id { openSessionID = nil }
         }
+        reportSandboxCleanupFailures(failedContainers)
         // Keep the project's captured ideas — just unassign them so they survive as
         // unfiled to-dos rather than pointing at a project that no longer exists.
         for var todo in todos where todo.projectID == id {
@@ -783,7 +820,13 @@ public final class AppStore {
 
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
         await mutateSession(id) { await $0.setArchived(archived) }
-        if archived, openSessionID == id { openSessionID = nil }
+        if archived {
+            if openSessionID == id { openSessionID = nil }
+            // Archiving puts the chat away — free its sandbox container immediately.
+            if let name = await containerManager?.teardown(id, waitForActive: false) {
+                reportSandboxCleanupFailures([name])
+            }
+        }
     }
 
     /// Delete a chat (any row, not just the open one): stop it, remove its worktree +
@@ -793,7 +836,9 @@ public final class AppStore {
             do { try await controller.discard(force: true) }
             catch { lastError = "Delete failed: \(error)" }
         }
-        await containerManager?.teardown(id)
+        if let name = await containerManager?.teardown(id, waitForActive: false) {
+            reportSandboxCleanupFailures([name])
+        }
         observers[id]?.cancel()
         observers[id] = nil
         controllers[id] = nil

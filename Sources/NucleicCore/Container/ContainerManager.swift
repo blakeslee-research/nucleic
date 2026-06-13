@@ -67,13 +67,33 @@ public actor ContainerManager {
         if remaining == 0 { armIdleTimer(name) }
     }
 
-    /// Stop and remove the session's container (on shutdown/discard).
-    public func teardown(_ session: SessionID) async {
+    /// Stop and remove the session's container. When `waitForActive` is true, first wait for
+    /// any in-flight turn in that container to finish (graceful — used when sandboxing is
+    /// turned off for a project); otherwise remove immediately (archive/delete). Returns the
+    /// container name if it could NOT be removed, so the caller can warn the user; `nil` on
+    /// success (including when no such container existed).
+    @discardableResult
+    public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
         let name = Self.containerName(for: session)
+        if waitForActive { await waitUntilIdle(name) }
         cancelIdleTimer(name)
         active[name] = nil
         idleTimeouts[name] = nil
-        await runtime.remove(name: name)
+        let removed = await runtime.remove(name: name)
+        return removed ? nil : name
+    }
+
+    /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
+    /// turn can't block cleanup forever). Awaiting releases the actor, letting `finished`
+    /// run and decrement the count.
+    private func waitUntilIdle(_ name: String) async {
+        let pollNanos: UInt64 = 200_000_000  // 0.2s
+        let maxPolls = 3_000                  // ~10 min ceiling
+        var polls = 0
+        while (active[name] ?? 0) > 0 && polls < maxPolls {
+            try? await Task.sleep(nanoseconds: pollNanos)
+            polls += 1
+        }
     }
 
     /// On app launch, remove `nucleic-*` containers that don't correspond to a live session.

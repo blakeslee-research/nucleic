@@ -174,10 +174,20 @@ public actor ContainerRuntime {
         _ = try? await run(["stop", name])
     }
 
-    public func remove(name: String) async {
+    /// Stop and delete the container. Returns `true` if it's gone afterward (including the
+    /// case where it never existed), `false` if it stubbornly remains — so callers can warn
+    /// the user instead of silently leaking a container.
+    @discardableResult
+    public func remove(name: String) async -> Bool {
         gatewayCache[name] = nil
         _ = try? await run(["stop", name])
         _ = try? await run(["delete", name])
+        return await !containerExists(name)
+    }
+
+    /// True if a container with this name exists (running or stopped).
+    public func containerExists(_ name: String) async -> Bool {
+        (try? await run(["inspect", name])) != nil
     }
 
     /// All container names known to the runtime (running or stopped). Best-effort; an
