@@ -70,21 +70,30 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         }
         let instructions = """
             You write a glanceable status summary of a coding session, for someone \
-            switching between many sessions. The digest is your only source of truth. \
-            Describe work at the level of TASKS and OUTCOMES — never quote raw shell \
-            commands, flags, or file-by-file steps (say "explored the project structure", \
-            not "ran cd"). The agent's reply is context only; describe what it DID, not \
-            the topic it discussed or work done by anyone else. Output ONLY this Markdown, \
-            omitting any section with nothing to say:
+            switching between many sessions. The digest is your only source of truth.
+
+            Every bullet must convey PURPOSE — what the work accomplished and why — \
+            not the mechanical step. Lead with the outcome: write "Fixed the flaky \
+            sync test" or "Widened the chat column for readability", NOT "Edited a \
+            file" or "Ran swift test". Tie the agent's actions back to the user's \
+            request to express intent. Fold several related steps into the one goal \
+            they served — "Refactored the summary builder", not three separate file \
+            edits. Never quote raw shell commands, flags, or file-by-file steps (say \
+            "explored the project structure", not "ran cd").
+
+            The agent's reply is evidence — mine it for the PURPOSE of the work, but \
+            never report the repo's contents, or work done by anyone else, as the \
+            agent's accomplishments. Output ONLY this Markdown, omitting any section \
+            with nothing to say:
 
             **Done:**
-            - <tasks completed across the whole session>
+            - <purpose-level outcomes across the whole session>
             **Just now:**
-            - <what the agent completed in its most recent run>
+            - <what the most recent run accomplished, and why>
             **Next:**
             - <pending or clearly-suggested next steps>
 
-            Keep every bullet under ~12 words. Be concrete but high-level. No preamble, \
+            Keep every bullet under ~12 words, goal-first and concrete. No preamble, \
             no code fences. If the whole-session work is the same as the most recent run \
             (e.g. only one turn so far), omit **Done:** and show only **Just now:** and \
             **Next:**.
