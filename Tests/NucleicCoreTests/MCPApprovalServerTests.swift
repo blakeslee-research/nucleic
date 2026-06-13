@@ -105,6 +105,52 @@ import Testing
         #expect(text == #"{"action":"deferred","conflict":true,"message":"This task was added to the Nucleic to-do list because it conflicts with another active agent. Stop now and do NOT work on it."}"#)
     }
 
+    @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Token without a host-exec handler: tool is hidden, and a direct call is refused.
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("host_exec"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "host_exec", "arguments": ["command": "echo hi"]],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"denied":true,"message":"Host execution is not enabled."}"#)
+
+        // Token with a host-exec handler: tool is advertised and routed to the handler.
+        await server.register(token: "host") { _ in .deny(message: "n/a") }
+        await server.registerHostExec(token: "host") { call in
+            #expect(call.command == "swift build && swift run Tool")
+            return .ran(exitCode: 0, stdout: "built\n", stderr: "")
+        }
+        let hostList = try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "host")
+        let hostNames = (hostList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(hostNames.contains("host_exec"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "host_exec",
+                    "arguments": ["command": "swift build && swift run Tool"],
+                ],
+            ], port: port, token: "host")
+        #expect(call.status == 200)
+        let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text == #"{"exit_code":0,"stderr":"","stdout":"built\n"}"#)
+    }
+
     @Test func rejectsBadBearerToken() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

@@ -92,6 +92,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Set once the user chooses "Proceed Anyway" on a conflict this run, so subsequent edits
     /// in the same turn don't re-prompt for the same overridden conflict.
     private var conflictOverridden = false
+    /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
+    /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
+    /// only an explicit user choice does. Persists across turns (actor lives for the session).
+    private var hostExecSessionGranted = false
     public private(set) var backendSessionID: String?
 
     public init(
@@ -126,7 +130,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             model: resume.model,
             effort: resume.effort,
             autoApprove: resume.autoApprove,
-            container: resume.container)
+            container: resume.container,
+            allowHostExec: resume.allowHostExec)
         return makeStream(run: run, resumeArgs: args)
     }
 
@@ -216,6 +221,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return MCPApprovalServer.ConflictReply(resolution: resolution)
                 }
             }
+            // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
+            // tool. Its handler is the sole gate — every call surfaces an approval (never
+            // auto-approved) and, once granted, runs on the host outside the container.
+            if run.allowHostExec {
+                let workdir = run.container?.workdir ?? run.worktree
+                await approvalServer.registerHostExec(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleHostExecCall(call, workdir: workdir)
+                }
+            }
             let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
 
             // 2. Spawn.
@@ -254,6 +269,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             var allowedTools = configuration.allowedTools
             if conflictCoordinator != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedConflictToolName)
+            }
+            // Pre-allow `host_exec` so the call reaches our handler directly instead of
+            // Claude's permission path — our handler is the sole gate, so `auto` mode can
+            // never auto-approve it (HOST_EXEC).
+            if run.allowHostExec {
+                allowedTools.append(MCPApprovalServer.qualifiedHostExecToolName)
             }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]
@@ -423,6 +444,101 @@ public actor ClaudeCodeBackend: AgentBackend {
             handle?.sendSignal(SIGINT)
         }
         return ClaudeDecisionMapping.reply(for: resolved.decision, originalInput: call.input)
+    }
+
+    // MARK: - Host exec bridge (HOST_EXEC)
+
+    /// Gate + run a `host_exec` call. This path NEVER consults the auto-approve blanket or
+    /// the always-rule cache: it surfaces an explicit approval every time, unless the user
+    /// previously chose "Allow for this session" (which only an explicit choice can set).
+    private func handleHostExecCall(_ call: MCPApprovalServer.HostExecCall, workdir: String) async
+        -> MCPApprovalServer.HostExecReply
+    {
+        if !hostExecSessionGranted {
+            let request = ApprovalRequest(
+                id: .generate(),
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+                toolCallID: nil,
+                toolName: MCPApprovalServer.qualifiedHostExecToolName,
+                input: .object(["command": .string(call.command)]),
+                title: "Run on host: \(Self.oneLine(call.command))",
+                risk: .hostExec,
+                createdAt: configuration.now())
+
+            emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+            let resolved = await approvals.waitForDecision(request)
+            emit(.approvalResolved(resolved), nativeType: nil)
+
+            switch resolved.decision {
+            case .deny(let reason):
+                return .denied(message: reason ?? "The user denied host execution.")
+            case .cancelRun:
+                interruptRequested = true
+                handle?.sendSignal(SIGINT)
+                return .denied(message: "The user cancelled the run.")
+            case .allowAlways:
+                // "Allow for this session" — grant the rest of the session without re-prompting.
+                hostExecSessionGranted = true
+            case .allow:
+                break
+            }
+        }
+        return await runOnHost(command: call.command, workdir: workdir)
+    }
+
+    /// Run `command` on the host via the login shell in the session's worktree, capturing
+    /// stdout/stderr (each capped) and the exit code. Runs OUTSIDE the container — this is
+    /// the deliberate sandbox escape, reached only after explicit approval.
+    private func runOnHost(command: String, workdir: String) async
+        -> MCPApprovalServer.HostExecReply
+    {
+        let spec = ProcessSpec(
+            executable: "/bin/zsh",
+            args: ["-lc", command],
+            cwd: workdir,
+            env: [:],
+            stdinMode: .closed)
+        do {
+            let handle = try await processHost.launch(spec)
+            // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
+            async let out = Self.collect(handle.stdoutLines)
+            async let err = Self.collect(handle.stderrLines)
+            let code = await handle.wait()
+            let (stdout, stderr) = await (out, err)
+            return .ran(exitCode: code, stdout: stdout, stderr: stderr)
+        } catch {
+            return .ran(
+                exitCode: -1, stdout: "",
+                stderr: "Failed to launch host command: \(error)")
+        }
+    }
+
+    /// Collect a line stream into one string, capped so a runaway build log can't blow up
+    /// the tool result the agent reads back.
+    private static func collect(_ stream: AsyncThrowingStream<Data, Error>, cap: Int = 64 * 1024)
+        async -> String
+    {
+        var data = Data()
+        var truncated = false
+        do {
+            for try await line in stream {
+                if data.count < cap {
+                    data.append(line)
+                    data.append(0x0A)
+                } else {
+                    truncated = true
+                }
+            }
+        } catch {}
+        var text = String(decoding: data, as: UTF8.self)
+        if truncated { text += "\n…(output truncated)" }
+        return text
+    }
+
+    private static func oneLine(_ command: String, max: Int = 80) -> String {
+        let flat = command.replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return flat.count <= max ? flat : String(flat.prefix(max - 1)) + "…"
     }
 
     // MARK: - Helpers
