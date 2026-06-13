@@ -118,7 +118,11 @@ struct RootView: View {
                         Label("Home", systemImage: "house")
                     }
                     .help("Back to the dashboard")
-                    .disabled(store.openSessionID == nil && store.openProjectID == nil)
+                    // Intentionally always enabled. A conditional `.disabled` here makes
+                    // the icon flicker — a disabled toolbar item cross-fades between its
+                    // dimmed and active appearance every time the toolbar re-renders
+                    // (which is often, as the sidebar tracks live session state). On the
+                    // dashboard goHome() is a harmless no-op, so there's nothing to guard.
                 }
                 ToolbarItem {
                     Button { showingAddProject = true } label: {
