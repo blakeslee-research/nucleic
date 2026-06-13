@@ -33,10 +33,10 @@ struct ProjectView: View {
             VStack(alignment: .leading, spacing: 28) {
                 header
                 statRow
+                ProjectTodoSection(projectID: project.id)
                 resumeCard
                 if !needsAttention.isEmpty { attentionSection }
                 recentSection
-                ProjectTodoSection(projectID: project.id)
             }
             .padding(32)
             .frame(maxWidth: .infinity, alignment: .leading)
