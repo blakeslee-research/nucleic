@@ -62,6 +62,7 @@ struct HomeView: View {
                 .padding(32)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollContentBackground(.hidden)
             Divider()
             chatBar
         }
@@ -272,7 +273,8 @@ private struct StatCard: View {
         }
         .frame(minWidth: 96, alignment: .leading)
         .padding(16)
-        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 12))
+        .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
 }
 

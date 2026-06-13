@@ -9,6 +9,9 @@ struct RootView: View {
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
+    @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+
+    private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
 
     var body: some View {
         @Bindable var store = store
@@ -67,6 +70,8 @@ struct RootView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AppTheme.background)
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
             .toolbar {
@@ -91,8 +96,13 @@ struct RootView: View {
                     HomeView()
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(AppTheme.background)
             .navigationTitle(windowTitle)
         }
+        .preferredColorScheme(.dark)
+        .dynamicTypeSize(textSize.dynamicTypeSize)
+        .tint(.orange)
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
         .alert("Rename project", isPresented: .init(
             get: { renamingProject != nil },

@@ -230,6 +230,7 @@ struct SessionDetailView: View {
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollContentBackground(.hidden)
             .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
             .onChange(of: isBusy) { _, busy in if busy { scrollToEnd(proxy) } }
         }

@@ -10,11 +10,22 @@ struct SettingsView: View {
     @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
+    @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
 
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
+    private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
 
     var body: some View {
         Form {
+            Section("Appearance") {
+                Picker("Text size", selection: $textSizeRaw) {
+                    ForEach(AppTextSize.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text("Scales text throughout the app. The interface uses a dark theme.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Section("New chat defaults") {
                 Picker("Default model", selection: $defaultModel) {
                     ForEach(ModelCatalog.models, id: \.self) { Text(ModelCatalog.displayName($0)).tag($0) }
@@ -47,6 +58,8 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 480)
         .padding()
+        .preferredColorScheme(.dark)
+        .dynamicTypeSize(textSize.dynamicTypeSize)
         .onAppear { pushDefaults() }
         .onChange(of: defaultModel) { _, _ in pushDefaults() }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }

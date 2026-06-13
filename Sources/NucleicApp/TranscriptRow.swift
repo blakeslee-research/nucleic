@@ -213,7 +213,7 @@ struct TranscriptRow: View {
                 Text(chunk.text)
                     .textSelection(.enabled)
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(.blue.opacity(0.15), in: .rect(cornerRadius: 10))
+                    .background(.blue.opacity(0.28), in: .rect(cornerRadius: 10))
                     .frame(alignment: .trailing)
             }
         case .assistantText(let chunk) where !chunk.isPartial:
