@@ -5,6 +5,10 @@ import SwiftUI
 /// implementation — just the constructs agents actually emit.
 struct MarkdownText: View {
     let markdown: String
+    /// Base prose size; every other size (headings, code, tables) is derived from
+    /// it so a response renders on one consistent scale. Defaults to the transcript
+    /// prose size (`SessionDetailView.transcriptFontSize`).
+    var bodySize: CGFloat = 15
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -19,6 +23,9 @@ struct MarkdownText: View {
                 }
             }
         }
+        // Anchor the whole response to one base size; inline code and body text
+        // inherit it, so nothing drifts smaller than the prose around it.
+        .font(.system(size: bodySize))
     }
 
     // MARK: - blocks
@@ -99,7 +106,7 @@ struct MarkdownText: View {
                 GridRow {
                     ForEach(0..<columns, id: \.self) { col in
                         inline(col < row.count ? row[col] : "")
-                            .font(rowIndex == 0 ? .callout.weight(.semibold) : .callout)
+                            .font(.system(size: bodySize, weight: rowIndex == 0 ? .semibold : .regular))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
@@ -116,7 +123,9 @@ struct MarkdownText: View {
     private func codeBlock(_ code: String) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             Text(code)
-                .font(.system(.caption, design: .monospaced))
+                // Same point size as body/inline code, just monospaced — so code
+                // doesn't shrink relative to the prose.
+                .font(.system(size: bodySize, design: .monospaced))
                 .textSelection(.enabled)
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -138,13 +147,13 @@ struct MarkdownText: View {
         if trimmed.isEmpty {
             Color.clear.frame(height: 3)
         } else if trimmed.hasPrefix("### ") {
-            // Headings scale above the inherited body size so the hierarchy still
-            // reads once the transcript bumps the base prose font.
-            inline(String(trimmed.dropFirst(4))).font(.system(size: 15, weight: .bold))
+            // Headings scale relative to the base prose size so the hierarchy holds
+            // at any base and never collapses to the body size.
+            inline(String(trimmed.dropFirst(4))).font(.system(size: bodySize * 1.13, weight: .semibold))
         } else if trimmed.hasPrefix("## ") {
-            inline(String(trimmed.dropFirst(3))).font(.system(size: 18, weight: .bold))
+            inline(String(trimmed.dropFirst(3))).font(.system(size: bodySize * 1.28, weight: .bold))
         } else if trimmed.hasPrefix("# ") {
-            inline(String(trimmed.dropFirst(2))).font(.system(size: 22, weight: .bold))
+            inline(String(trimmed.dropFirst(2))).font(.system(size: bodySize * 1.5, weight: .bold))
         } else if let bullet = Self.bulletContent(trimmed) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("•").foregroundStyle(.secondary)

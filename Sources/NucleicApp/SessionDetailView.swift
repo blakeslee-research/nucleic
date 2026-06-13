@@ -259,7 +259,10 @@ struct SessionDetailView: View {
                 .font(.system(size: transcriptFontSize))
                 .frame(maxWidth: contentMaxWidth, alignment: .leading)
                 .padding(.horizontal, transcriptInset)
-                .padding(.vertical, 14)
+                .padding(.top, 14)
+                // Extra room under the last response so it isn't crowded against
+                // the composer / approval bar below.
+                .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
             }
             .scrollContentBackground(.hidden)
@@ -358,7 +361,8 @@ struct SessionDetailView: View {
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
         }
-        .padding(.vertical, 10)
+        .padding(.top, 18)
+        .padding(.bottom, 12)
         // Match the transcript's centered column so the input area and its
         // accessories never extend wider than the chat text above them.
         .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
