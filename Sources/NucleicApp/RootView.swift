@@ -77,7 +77,7 @@ struct RootView: View {
                             } label: {
                                 Image(systemName: "plus.circle.fill")
                                     .font(.title2)
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(.primary.opacity(0.85))
                             }
                             .buttonStyle(.plain)
                             .padding(.trailing, 6)
