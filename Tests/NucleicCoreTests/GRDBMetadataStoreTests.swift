@@ -84,8 +84,8 @@ struct GRDBMetadataStoreTests {
         let later = now.addingTimeInterval(60)
         let a = Todo(text: "unassigned idea", createdAt: now, updatedAt: now)
         let b = Todo(
-            text: "tagged idea", projectID: project.id, status: .dispatched,
-            dispatchedSessionID: .generate(), createdAt: later, updatedAt: later)
+            text: "tagged idea with a much longer body", projectID: project.id, status: .dispatched,
+            dispatchedSessionID: .generate(), summary: "tagged idea", createdAt: later, updatedAt: later)
         try await store.saveTodo(a)
         try await store.saveTodo(b)
 
@@ -94,6 +94,8 @@ struct GRDBMetadataStoreTests {
         #expect(loaded == [b, a])
         #expect(loaded.first?.projectID == project.id)
         #expect(loaded.first?.status == .dispatched)
+        #expect(loaded.first?.summary == "tagged idea")  // v6 migration column
+        #expect(loaded.last?.summary == nil)
         #expect(loaded.last?.projectID == nil)
 
         // Upsert: same id, mutated fields → still one row.

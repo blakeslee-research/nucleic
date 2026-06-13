@@ -105,6 +105,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 """)
             try db.execute(sql: "CREATE INDEX idx_todo_updated ON todo(updated_at);")
         }
+        migrator.registerMigration("v6-todo-summary") { db in
+            try db.execute(sql: "ALTER TABLE todo ADD COLUMN summary TEXT;")
+        }
         return migrator
     }
 
@@ -354,6 +357,7 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
     var project_id: String?
     var status: String
     var dispatched_session_id: String?
+    var summary: String?
     var created_at: Date
     var updated_at: Date
 
@@ -363,6 +367,7 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
         project_id = t.projectID?.rawValue
         status = t.status.rawValue
         dispatched_session_id = t.dispatchedSessionID?.rawValue
+        summary = t.summary
         created_at = t.createdAt
         updated_at = t.updatedAt
     }
@@ -374,6 +379,7 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
             projectID: project_id.map(ProjectID.init(rawValue:)),
             status: TodoStatus(rawValue: status) ?? .open,
             dispatchedSessionID: dispatched_session_id.map(SessionID.init(rawValue:)),
+            summary: summary,
             createdAt: created_at,
             updatedAt: updated_at)
     }

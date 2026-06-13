@@ -141,6 +141,56 @@ struct AppStoreTests {
         #expect(store.todos.contains { $0.id == a.id } == false)
     }
 
+    @Test func longTodoGetsItemSummaryShortDoesNot() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let long = try #require(await store.addTodo(
+            "refactor the authentication module so it issues short-lived tokens and refreshes them automatically before they expire"))
+        let short = try #require(await store.addTodo("fix typo"))
+
+        // Per-item summaries are generated asynchronously (heuristic, no model here).
+        await waitFor {
+            store.todos.first { $0.id == long.id }?.summary != nil
+                && store.todos.first { $0.id == short.id }?.summary != nil
+        }
+        let longTodo = try #require(store.todos.first { $0.id == long.id })
+        let shortTodo = try #require(store.todos.first { $0.id == short.id })
+        #expect(longTodo.summary?.isEmpty == false)      // long → a distinct summary
+        #expect(longTodo.summary != longTodo.text)
+        #expect(shortTodo.summary == "")                 // short → no distinct summary
+
+        // Persisted: a reload keeps the generated summary (no re-summarize needed).
+        await store.loadTodos()
+        #expect(store.todos.first { $0.id == long.id }?.summary?.isEmpty == false)
+        #expect(store.todos.first { $0.id == short.id }?.summary == "")
+    }
+
+    @Test func openTodosSortedOldestFirst() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let clock = LockedBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let store = AppStore(
+            database: try! GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString).appendingPathComponent("t")),
+            now: { let date = clock.get(); clock.set(date.addingTimeInterval(1)); return date }
+        ) { _ in ScriptedBackend { _, _ in } }
+
+        let first = try #require(await store.addTodo("first in"))
+        let second = try #require(await store.addTodo("second in"))
+        let third = try #require(await store.addTodo("third in"))
+        // First-in at the top.
+        #expect(store.openTodos.map(\.id) == [first.id, second.id, third.id])
+
+        // Grouping preserves oldest-first within a group.
+        let project = await store.addProject(name: "p", rootPath: repo.root, defaultBranch: "main")!
+        await store.updateTodo(third.id, projectID: project.id)
+        await store.updateTodo(first.id, projectID: project.id)
+        #expect(store.todoGroups.first?.todos.map(\.id) == [first.id, third.id])
+    }
+
     @Test func todosGroupByProjectWithSummaries() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

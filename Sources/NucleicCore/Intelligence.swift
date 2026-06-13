@@ -13,6 +13,10 @@ public protocol IntelligenceProviding: Sendable {
     /// A one-line gist of a cluster of captured to-do ideas (the home to-do groups).
     /// Has a heuristic default; the model-backed provider overrides it.
     func summarizeTodos(_ items: [String]) async -> String
+    /// A short, glanceable summary of a single captured idea (shown above its full
+    /// text on the list). Has a heuristic default; the model-backed provider
+    /// overrides it.
+    func summarizeTodo(_ text: String) async -> String
 }
 
 extension IntelligenceProviding {
@@ -21,6 +25,12 @@ extension IntelligenceProviding {
     /// override is dynamically dispatched.
     public func summarizeTodos(_ items: [String]) async -> String {
         HeuristicSummary.todoGist(items)
+    }
+
+    /// Default: a dependency-free single-line clip (see `summarizeTodos` for why this
+    /// is both a requirement and an extension default).
+    public func summarizeTodo(_ text: String) async -> String {
+        HeuristicSummary.todoLine(text)
     }
 }
 
@@ -185,6 +195,16 @@ public enum HeuristicSummary {
         let heads = cleaned.prefix(3).map(clause)
         let more = cleaned.count > 3 ? "; +\(cleaned.count - 3) more" : ""
         return "\(cleaned.count) ideas: " + heads.joined(separator: "; ") + more
+    }
+
+    /// A single-line clip of one idea (first line, first ~12 words, no trailing
+    /// punctuation) — the model-free fallback for a per-item to-do summary. Short
+    /// ideas come back unchanged; the caller treats "equals the original" as "no
+    /// distinct summary".
+    public static func todoLine(_ text: String) -> String {
+        let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+        let words = firstLine.split(separator: " ").prefix(12).joined(separator: " ")
+        return words.trimmingCharacters(in: CharacterSet(charactersIn: " .?!,:;\"'`"))
     }
 
     /// First ~8 words of an idea, lower-cased lead, no trailing punctuation.

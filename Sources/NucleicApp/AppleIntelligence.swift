@@ -119,6 +119,28 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicSummary.todoGist(cleaned)
     }
 
+    func summarizeTodo(_ text: String) async -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        // Already short — no summary adds value (the caller folds an unchanged result
+        // into "no distinct summary").
+        guard trimmed.split(whereSeparator: { $0 == " " || $0.isNewline }).count > 8 else {
+            return HeuristicSummary.todoLine(trimmed)
+        }
+        let instructions = """
+            You compress a developer's to-do note into a SHORT imperative title \
+            (max ~10 words) naming the core task. The note is your only source of \
+            truth — never invent detail. No quotes, no preamble, no trailing \
+            punctuation — output only the title.
+            """
+        if let out = await generate(instructions: instructions, prompt: trimmed) {
+            let line = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            if !line.isEmpty { return line }
+        }
+        return HeuristicSummary.todoLine(trimmed)
+    }
+
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
     /// off, unavailable, or on any error (callers fall back to the heuristic).
     private func generate(instructions: String, prompt: String) async -> String? {

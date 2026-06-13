@@ -346,7 +346,9 @@ public final class AppStore {
 
     public func loadTodos() async {
         todos = (try? await database.loadTodos()) ?? []
+        todos.sort { $0.createdAt < $1.createdAt }
         regenerateTodoSummaries()
+        ensureTodoItemSummaries()
     }
 
     /// Open ideas grouped by project (each project in display order, then the
@@ -414,6 +416,7 @@ public final class AppStore {
         do {
             try await database.saveTodo(todo)
             upsertTodo(todo)
+            summarizeTodoItem(todo.id)
             return todo
         } catch {
             lastError = "Add to-do failed: \(error)"
@@ -424,14 +427,16 @@ public final class AppStore {
     /// Edit an idea's text and/or assigned project (e.g. from the home list).
     public func updateTodo(_ id: TodoID, text: String? = nil, projectID: ProjectID?? = nil) async {
         guard var todo = todos.first(where: { $0.id == id }) else { return }
+        var textChanged = false
         if let text {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
-            todo.text = trimmed
+            if trimmed != todo.text { todo.text = trimmed; todo.summary = nil; textChanged = true }
         }
         if let projectID { todo.projectID = projectID }
         todo.updatedAt = now()
         await persistTodo(todo)
+        if textChanged { summarizeTodoItem(id) }  // re-summarize the new text
     }
 
     public func setTodoStatus(_ id: TodoID, _ status: TodoStatus) async {
@@ -447,9 +452,9 @@ public final class AppStore {
         regenerateTodoSummaries()
     }
 
-    /// Open ideas (not yet dispatched or done), for the home list.
+    /// Open ideas (not yet dispatched or done), oldest first (first-in at the top).
     public var openTodos: [Todo] {
-        todos.filter { $0.status == .open }.sorted { $0.updatedAt > $1.updatedAt }
+        todos.filter { $0.status == .open }.sorted { $0.createdAt < $1.createdAt }
     }
 
     /// Dispatch an idea: start a chat in `project` seeded with the idea's text, mark
@@ -481,10 +486,39 @@ public final class AppStore {
         if let index = todos.firstIndex(where: { $0.id == todo.id }) {
             todos[index] = todo
         } else {
-            todos.insert(todo, at: 0)
+            todos.append(todo)
         }
-        todos.sort { $0.updatedAt > $1.updatedAt }
+        // Oldest first; a stable sort keeps insertion order for equal timestamps.
+        todos.sort { $0.createdAt < $1.createdAt }
         regenerateTodoSummaries()
+    }
+
+    /// Generate per-item summaries for any open ideas that lack one (after a load).
+    private func ensureTodoItemSummaries() {
+        for todo in todos where todo.summary == nil && todo.status == .open {
+            summarizeTodoItem(todo.id)
+        }
+    }
+
+    /// Summarize one idea's text off the main run loop and store the result. Stores
+    /// `""` when the text needs no distinct summary, so it isn't retried every load.
+    private func summarizeTodoItem(_ id: TodoID) {
+        guard let todo = todos.first(where: { $0.id == id }) else { return }
+        let text = todo.text
+        let intelligence = self.intelligence
+        Task {
+            let raw = await intelligence.summarizeTodo(text)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = (trimmed.isEmpty || trimmed.caseInsensitiveCompare(text) == .orderedSame)
+                ? "" : trimmed
+            // Bail if the idea was edited (newer summarize will run) or already current.
+            guard var current = self.todos.first(where: { $0.id == id }), current.text == text,
+                  current.summary != summary
+            else { return }
+            current.summary = summary
+            try? await self.database.saveTodo(current)
+            if let index = self.todos.firstIndex(where: { $0.id == id }) { self.todos[index] = current }
+        }
     }
 
     // MARK: - Dashboard

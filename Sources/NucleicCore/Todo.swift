@@ -39,6 +39,10 @@ public struct Todo: Identifiable, Sendable, Codable, Equatable {
     public var status: TodoStatus
     /// The session spawned for this idea once dispatched.
     public var dispatchedSessionID: SessionID?
+    /// A short, glanceable summary of `text` for display. `nil` = not yet summarized;
+    /// `""` = summarized but no distinct summary (text was already short). `text`
+    /// itself stays canonical — it's what gets used as the dispatch prompt.
+    public var summary: String?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -48,6 +52,7 @@ public struct Todo: Identifiable, Sendable, Codable, Equatable {
         projectID: ProjectID? = nil,
         status: TodoStatus = .open,
         dispatchedSessionID: SessionID? = nil,
+        summary: String? = nil,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -56,6 +61,7 @@ public struct Todo: Identifiable, Sendable, Codable, Equatable {
         self.projectID = projectID
         self.status = status
         self.dispatchedSessionID = dispatchedSessionID
+        self.summary = summary
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

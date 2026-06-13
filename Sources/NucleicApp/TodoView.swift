@@ -144,11 +144,35 @@ private struct TodoRow: View {
         todo.projectID.flatMap { store.project($0) }
     }
 
+    /// A model/heuristic summary distinct from the raw text (nil/"" → none).
+    private var summary: String? {
+        guard let summary = todo.summary, !summary.isEmpty else { return nil }
+        return summary
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "lightbulb")
                 .foregroundStyle(.secondary)
-            Text(todo.text).lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                if let summary {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.caption2)
+                            .foregroundStyle(palette.accent)
+                            .help("Summarized — the full text below is used as the prompt")
+                        Text(summary).lineLimit(2)
+                    }
+                    // The original prompt text: smaller and dimmer, but still shown
+                    // since it's what gets dispatched as the agent's prompt.
+                    Text(todo.text)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                } else {
+                    Text(todo.text).lineLimit(2)
+                }
+            }
             Spacer()
             dispatchControl
             Button {
