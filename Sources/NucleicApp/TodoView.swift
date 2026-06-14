@@ -528,9 +528,10 @@ extension TriageLevel {
     ///
     /// - Classic (`encouraging == false`): a red → orange → yellow → gray urgency
     ///   scale, matching the Critical/High/Medium/Low severity words.
-    /// - Encouraging (`encouraging == true`): a jewel-tone reward scale — calm slate →
-    ///   emerald → blue → vivid violet — so the top tier (Max Impact) reads as a prize
-    ///   to chase rather than an emergency, while still being an ordered scale.
+    /// - Encouraging (`encouraging == true`): a reward scale across four distinct hue
+    ///   families — slate → green → blue → magenta — with saturation climbing toward
+    ///   the top, so the tiers stay easy to tell apart (even at the 7pt dot) and the
+    ///   top tier (Max Impact) pops as a prize rather than an emergency.
     func tint(encouraging: Bool) -> Color {
         if !encouraging {
             switch self {
@@ -541,10 +542,10 @@ extension TriageLevel {
             }
         }
         switch self {
-        case .critical: return Color(red: 0.62, green: 0.35, blue: 0.98)  // vivid violet — the standout
-        case .high: return Color(red: 0.27, green: 0.56, blue: 0.99)       // bright blue
-        case .medium: return Color(red: 0.13, green: 0.74, blue: 0.55)     // emerald
-        case .low: return Color(red: 0.53, green: 0.58, blue: 0.66)        // calm slate
+        case .critical: return Color(red: 0.95, green: 0.33, blue: 0.78)  // vivid magenta — the standout
+        case .high: return Color(red: 0.26, green: 0.54, blue: 1.00)       // bright blue
+        case .medium: return Color(red: 0.18, green: 0.78, blue: 0.45)     // green
+        case .low: return Color(red: 0.56, green: 0.60, blue: 0.67)        // calm slate
         }
     }
 }
