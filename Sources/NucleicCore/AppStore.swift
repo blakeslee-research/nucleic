@@ -1290,6 +1290,13 @@ public final class AppStore: ConflictArbiter {
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
     }
 
+    /// Append a system log line to the open session's chat (e.g. header git actions).
+    /// No-op if there's no open session.
+    public func noteToOpenSession(_ text: String, icon: String? = nil) async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        await controller.note(text, icon: icon)
+    }
+
     @discardableResult
     public func integrateOpenSession(strategy: IntegrationStrategy) async -> IntegrationResult? {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
