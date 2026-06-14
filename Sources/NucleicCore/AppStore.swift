@@ -248,6 +248,14 @@ public final class AppStore: ConflictArbiter {
     /// entry counts down `ttl` cycles and is also superseded once the session's real
     /// footprint appears in `gatherActiveWork`.
     private var grantedFootprints: [(sessionID: SessionID, work: ActiveWork, ttl: Int)] = []
+    /// Sessions whose conflict footprint the user has force-released. A session normally
+    /// "holds" its unmerged files as an implicit lock that blocks overlapping work (via
+    /// `gatherActiveWork`); if that work stalls without merging, the lock persists and can
+    /// block others indefinitely. Membership here makes `gatherActiveWork` treat the session
+    /// as holding nothing, so queued waiters and future `check_conflict` calls stop seeing it.
+    /// The override auto-clears once the session's footprint genuinely empties (it merged or
+    /// reverted) or the session ends, so later edits re-lock normally.
+    private var forciblyReleased: Set<SessionID> = []
 
     public init(
         database: any SessionMetadataStore,
@@ -960,6 +968,29 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Force-release every file lock a session is holding: clear its conflict footprint so
+    /// it stops blocking other agents. A session's unmerged files act as an implicit lock
+    /// (other sessions' `check_conflict` calls and queued "Wait for Access" waiters see them
+    /// via `gatherActiveWork`); when that work stalls without merging, the lock persists and
+    /// can block others indefinitely. This is the manual escape hatch. The release lasts until
+    /// the footprint genuinely empties or the session ends, then re-arms automatically. Any
+    /// queued waiters this was blocking are granted on the next poll cycle (≤ a couple seconds).
+    public func forceReleaseLocks(_ sessionID: SessionID) async {
+        forciblyReleased.insert(sessionID)
+    }
+
+    /// Whether `sessionID` is currently force-released (its footprint suppressed), so the UI
+    /// can reflect the override.
+    public func locksForceReleased(_ sessionID: SessionID) -> Bool {
+        forciblyReleased.contains(sessionID)
+    }
+
+    /// Force-release the open session's file locks (UI convenience over `forceReleaseLocks`).
+    public func releaseOpenSessionLocks() async {
+        guard let sessionID = openSessionID else { return }
+        await forceReleaseLocks(sessionID)
+    }
+
     /// Re-check interval for queued "Wait for Access" agents. Two seconds is responsive
     /// without hammering git, and the implicit lock only changes on merge anyway. Internal
     /// (not private) so tests can shorten it for deterministic grants.
@@ -1048,8 +1079,17 @@ public final class AppStore: ConflictArbiter {
         var result: [ActiveWork] = []
         for (sid, controller) in controllers where sid != caller {
             let session = await controller.snapshot.session
-            guard !session.status.isTerminal else { continue }
+            guard !session.status.isTerminal else {
+                forciblyReleased.remove(sid)  // a dead session holds nothing; drop any override
+                continue
+            }
             let files = (try? await controller.unmergedFiles()) ?? []
+            if forciblyReleased.contains(sid) {
+                // Force-released: suppress this footprint. Re-arm once the lock genuinely
+                // clears so subsequent edits register normally.
+                if files.isEmpty { forciblyReleased.remove(sid) }
+                continue
+            }
             let task = [session.title, session.summary]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
