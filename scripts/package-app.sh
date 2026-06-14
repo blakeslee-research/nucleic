@@ -2,17 +2,18 @@
 #
 # Assemble a macOS .app bundle for a Nucleic build channel.
 #
-#   scripts/package-app.sh {dev|beta|stable}
+#   scripts/package-app.sh {dev|beta|rc|stable}
 #
 # Wraps the channel's bare SwiftPM executable in a proper .app: writes Info.plist,
 # ships the SwiftPM resource bundles (GRDB / SwiftTerm) inside Contents/Resources,
-# and ad-hoc code-signs so it launches locally. The three channels build to distinct
+# and ad-hoc code-signs so it launches locally. The channels build to distinct
 # app names + bundle IDs, so they coexist:
 #
-#   channel  product (process)  app bundle         bundle id
-#   dev      nucleic-local      Nucleic Dev.app    com.abkslm.nucleic.dev
-#   beta     nucleic-tf         Nucleic Beta.app   com.abkslm.nucleic.beta
-#   stable   nucleic            Nucleic.app        com.abkslm.nucleic
+#   channel  product (process)  app bundle               bundle id
+#   dev      nucleic-local      Nucleic Dev.app          com.abkslm.nucleic.dev
+#   beta     nucleic-beta       Nucleic Beta.app         com.abkslm.nucleic.beta
+#   rc       nucleic-rc         Nucleic RC.app           com.abkslm.nucleic.rc
+#   stable   nucleic            Nucleic.app              com.abkslm.nucleic
 #
 # Env overrides:
 #   NUCLEIC_CONFIG   build configuration (default: release)
@@ -32,9 +33,10 @@ SIGN_ID="${NUCLEIC_SIGN_ID:--}"
 
 case "$CHANNEL" in
   dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="com.abkslm.nucleic.dev" ;;
-  beta)   PRODUCT=nucleic-tf;    APP_NAME="Nucleic Beta"; BUNDLE_ID="com.abkslm.nucleic.beta" ;;
+  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="com.abkslm.nucleic.beta" ;;
+  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="com.abkslm.nucleic.rc" ;;
   stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="com.abkslm.nucleic" ;;
-  *) echo "usage: $0 {dev|beta|stable}" >&2; exit 2 ;;
+  *) echo "usage: $0 {dev|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
