@@ -410,10 +410,10 @@ struct SessionRow: View {
             }
         }
         .padding(.vertical, 5)
-        // Leading content sits flush at the column gutter so the status dot lines up
-        // under the project name with no indent; only a trailing inset keeps the
-        // diff stats off the edge. The selection highlight below spans the full width.
-        .padding(.trailing, 8)
+        // A small leading inset keeps the status dot off the selection highlight's
+        // left edge; the trailing inset keeps the diff stats off the right edge.
+        // The selection highlight below spans the full width.
+        .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             if isSelected {
