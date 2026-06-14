@@ -276,19 +276,15 @@ struct RootView: View {
 
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary) -> some View {
-        SessionRow(summary: summary)
+        // The selection background lives inside SessionRow (not in
+        // `.listRowBackground`) so it travels with the content when swiped —
+        // a `.listRowBackground` is anchored to the cell and would stay fixed
+        // while `.swipeActions` slides only the row content.
+        SessionRow(summary: summary, isSelected: store.openSessionID == summary.id)
             .contentShape(Rectangle())
             .onTapGesture { store.openSessionID = summary.id }
-            .listRowBackground(
-                Group {
-                    if store.openSessionID == summary.id {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(AppTheme.selection)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                    }
-                }
-            )
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
             .contextMenu {
                 Button(summary.favorite ? "Unfavorite" : "Favorite",
                        systemImage: summary.favorite ? "star.slash" : "star") {
@@ -337,6 +333,7 @@ struct RootView: View {
 struct SessionRow: View {
     @Environment(\.appPalette) private var palette
     let summary: SessionSummary
+    var isSelected: Bool = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -366,7 +363,18 @@ struct SessionRow: View {
                     .font(.caption2.monospaced()).foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 5)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(AppTheme.selection)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1)
+        .contentShape(Rectangle())
     }
 }
 
