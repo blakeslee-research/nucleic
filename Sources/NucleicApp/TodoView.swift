@@ -489,11 +489,17 @@ private struct TriageLabelCell: View {
 /// any level reads clearly, even on light backgrounds); the reason shows on hover.
 private struct TriageBadge: View {
     let item: TriageItem
+    // Encouraging vs classic severity wording (Settings → Appearance). The hidden
+    // sizers in TriageLabelCell read the same key, so the column width tracks whichever
+    // labels are active.
+    @AppStorage(TriageLabelStyle.encouragingKey) private var encouraging = true
+
+    private var label: String { item.level.label(encouraging: encouraging) }
 
     var body: some View {
         HStack(spacing: 4) {
             Circle().fill(item.level.tint).frame(width: 7, height: 7)
-            Text(item.level.label)
+            Text(label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
@@ -501,7 +507,7 @@ private struct TriageBadge: View {
         .background(item.level.tint.opacity(0.14), in: .capsule)
         .overlay(Capsule().strokeBorder(item.level.tint.opacity(0.35), lineWidth: 0.5))
         .fixedSize()
-        .help(item.reason.map { "\(item.level.label): \($0)" } ?? "Impact: \(item.level.label)")
+        .help(item.reason.map { "\(label): \($0)" } ?? "Impact: \(label)")
     }
 }
 

@@ -15,6 +15,7 @@ struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(StreakBadge.showKey) private var showStreak = true
+    @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
 
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -38,6 +39,12 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Toggle("Show streak counter", isOn: $showStreak)
                 Text("Shows a day-streak badge next to the home greeting, counting consecutive days with activity.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Encouraging to-do labels", isOn: $encouragingTriageLabels)
+                Text(encouragingTriageLabels
+                     ? "Triage badges read as opportunities: Max Impact, High Impact, Worthwhile, Someday."
+                     : "Triage badges use the classic severity words: Critical, High, Medium, Low.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
