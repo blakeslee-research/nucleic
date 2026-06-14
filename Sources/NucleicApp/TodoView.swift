@@ -506,31 +506,45 @@ private struct TriageBadge: View {
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouraging = true
 
     private var label: String { item.level.label(encouraging: encouraging) }
+    private var tint: Color { item.level.tint(encouraging: encouraging) }
 
     var body: some View {
         HStack(spacing: 4) {
-            Circle().fill(item.level.tint).frame(width: 7, height: 7)
+            Circle().fill(tint).frame(width: 7, height: 7)
             Text(label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(item.level.tint.opacity(0.14), in: .capsule)
-        .overlay(Capsule().strokeBorder(item.level.tint.opacity(0.35), lineWidth: 0.5))
+        .background(tint.opacity(0.14), in: .capsule)
+        .overlay(Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.5))
         .fixedSize()
         .help(item.reason.map { "\(label): \($0)" } ?? "Impact: \(label)")
     }
 }
 
 extension TriageLevel {
-    /// The badge hue per level: red (critical) → orange (high) → yellow (medium) →
-    /// gray (low).
-    var tint: Color {
+    /// The badge hue per level, matched to the labeling mode:
+    ///
+    /// - Classic (`encouraging == false`): a red → orange → yellow → gray urgency
+    ///   scale, matching the Critical/High/Medium/Low severity words.
+    /// - Encouraging (`encouraging == true`): a jewel-tone reward scale — calm slate →
+    ///   emerald → blue → vivid violet — so the top tier (Max Impact) reads as a prize
+    ///   to chase rather than an emergency, while still being an ordered scale.
+    func tint(encouraging: Bool) -> Color {
+        if !encouraging {
+            switch self {
+            case .critical: return .red
+            case .high: return .orange
+            case .medium: return .yellow
+            case .low: return .gray
+            }
+        }
         switch self {
-        case .critical: .red
-        case .high: .orange
-        case .medium: .yellow
-        case .low: .gray
+        case .critical: return Color(red: 0.62, green: 0.35, blue: 0.98)  // vivid violet — the standout
+        case .high: return Color(red: 0.27, green: 0.56, blue: 0.99)       // bright blue
+        case .medium: return Color(red: 0.13, green: 0.74, blue: 0.55)     // emerald
+        case .low: return Color(red: 0.53, green: 0.58, blue: 0.66)        // calm slate
         }
     }
 }
