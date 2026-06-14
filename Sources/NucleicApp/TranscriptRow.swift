@@ -1,118 +1,11 @@
 import SwiftUI
 import NucleicCore
 
-/// A coalesced, display-ready transcript row. Streaming deltas (assistant text,
-/// thinking, and tool calls) are merged by message / tool id into a single
-/// live-updating item, so they render as the model produces them rather than only
-/// once the whole message is finalized.
-enum TranscriptItem: Identifiable {
-    /// A pass-through event rendered as-is (everything that isn't streamed prose).
-    case event(AgentEvent)
-    case assistant(id: String, text: String, partial: Bool)
-    case thinking(id: String, text: String, partial: Bool)
-    case tool(id: String, call: ToolCall, result: ToolResult?, finished: Bool)
-
-    var id: String {
-        switch self {
-        case .event(let e): return "seq-\(e.seq)"
-        case .assistant(let id, _, _): return "assist-\(id)"
-        case .thinking(let id, _, _): return "think-\(id)"
-        case .tool(let id, _, _, _): return "tool-\(id)"
-        }
-    }
-
-    /// Diagnostic, debug-level rows: rate-limit notices, token-usage tallies, turn
-    /// markers, and unrecognized raw passthrough events. Hidden by default to keep
-    /// the transcript clean; shown when "advanced detail" is enabled. Prose,
-    /// thinking, tool calls, results, file changes, approvals, and errors are never
-    /// treated as debug.
-    var isDebug: Bool {
-        guard case .event(let event) = self else { return false }
-        switch event.kind {
-        case .usage, .rateLimit, .turnCompleted, .raw: return true
-        default: return false
-        }
-    }
-}
-
 /// Transcript display preferences.
 enum TranscriptDisplay {
     /// When `false` (default), debug-level rows are hidden for a clean transcript;
     /// when `true`, advanced diagnostic detail is shown inline.
     static let showDebugKey = "nucleic.showDebugLines"
-}
-
-/// Collapses the raw canonical event stream into live, display-ready items: partial
-/// assistant/thinking deltas accumulate into one growing row (replaced by the
-/// finalized text when it arrives), and a tool call shows the moment it starts
-/// (`toolCallStarted`), with its full input filled in on completion.
-enum TranscriptProjection {
-    static func items(_ events: [AgentEvent]) -> [TranscriptItem] {
-        var items: [TranscriptItem] = []
-        var indexByKey: [String: Int] = [:]
-
-        func upsert(_ key: String, make: () -> TranscriptItem, update: (inout TranscriptItem) -> Void) {
-            if let i = indexByKey[key] {
-                update(&items[i])
-            } else {
-                indexByKey[key] = items.count
-                items.append(make())
-            }
-        }
-
-        for event in events {
-            switch event.kind {
-            case .assistantText(let chunk):
-                upsert("assist-\(chunk.messageID)") {
-                    .assistant(id: chunk.messageID, text: chunk.text, partial: chunk.isPartial)
-                } update: { item in
-                    guard case .assistant(let id, let existing, _) = item else { return }
-                    // A delta appends to the running text; the finalized block is
-                    // authoritative and replaces whatever streamed before it.
-                    item = chunk.isPartial
-                        ? .assistant(id: id, text: existing + chunk.text, partial: true)
-                        : .assistant(id: id, text: chunk.text, partial: false)
-                }
-            case .thinking(let chunk):
-                upsert("think-\(chunk.messageID)") {
-                    .thinking(id: chunk.messageID, text: chunk.text, partial: chunk.isPartial)
-                } update: { item in
-                    guard case .thinking(let id, let existing, _) = item else { return }
-                    item = chunk.isPartial
-                        ? .thinking(id: id, text: existing + chunk.text, partial: true)
-                        : .thinking(id: id, text: chunk.text, partial: false)
-                }
-            case .toolCallStarted(let call):
-                upsert("tool-\(call.toolCallID)") {
-                    .tool(id: call.toolCallID, call: call, result: nil, finished: false)
-                } update: { _ in }
-            case .toolCallCompleted(let call):
-                // Completion carries the authoritative (fully-streamed) input;
-                // preserve any result that already landed.
-                upsert("tool-\(call.toolCallID)") {
-                    .tool(id: call.toolCallID, call: call, result: nil, finished: true)
-                } update: { item in
-                    let existing: ToolResult? = { if case .tool(_, _, let r, _) = item { return r }; return nil }()
-                    item = .tool(id: call.toolCallID, call: call, result: existing, finished: true)
-                }
-            case .toolResult(let result):
-                // Fold the result into its tool call so it renders inside that
-                // call's collapsible row. If the call isn't in view (e.g. a
-                // replayed transcript), fall back to a standalone row.
-                if let i = indexByKey["tool-\(result.toolCallID)"],
-                   case .tool(let id, let call, _, let finished) = items[i] {
-                    items[i] = .tool(id: id, call: call, result: result, finished: finished)
-                } else {
-                    items.append(.event(event))
-                }
-            case .toolCallInputDelta:
-                break  // tool name shows on start; full input fills in on completion
-            default:
-                items.append(.event(event))
-            }
-        }
-        return items
-    }
 }
 
 /// One transcript item rendered. Collapses tool calls/results to a compact line;
@@ -131,6 +24,10 @@ struct TranscriptRow: View {
             thinkingRow(text).modifier(NonResponsePadding())
         case .tool(_, let call, let result, let finished):
             ToolCallRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
+        case .toolGroup(_, let signature, let calls):
+            // The block supplies the single rounded container + padding; its inner
+            // rows render chrome-less so they read as one contiguous card.
+            ToolGroupRow(signature: signature, calls: calls).modifier(NonResponsePadding())
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
         }
@@ -296,6 +193,9 @@ private struct ToolCallRow: View {
     let call: ToolCall
     let result: ToolResult?
     let finished: Bool
+    /// When true, the row renders flush (no card background/border) because an
+    /// enclosing `ToolGroupRow` supplies the single contiguous container.
+    var inGroup: Bool = false
     @State private var expanded = false
 
     /// The output text to reveal, or `nil` when there's nothing worth showing
@@ -310,7 +210,7 @@ private struct ToolCallRow: View {
 
     var body: some View {
         let output = outputText
-        VStack(alignment: .leading, spacing: 0) {
+        let content = VStack(alignment: .leading, spacing: 0) {
             header(hasOutput: output != nil)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -322,9 +222,14 @@ private struct ToolCallRow: View {
                 resultBody(output)
             }
         }
-        .background(palette.accent.opacity(0.06))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        if inGroup {
+            content  // the block draws the card; rows stay flush so they read as one
+        } else {
+            content
+                .background(palette.accent.opacity(0.06))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
     }
 
     private func header(hasOutput: Bool) -> some View {
@@ -366,6 +271,79 @@ private struct ToolCallRow: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
+    }
+}
+
+/// A run of consecutive tool calls rendered as ONE contiguous rounded card. The
+/// always-visible headline is the AFM-merged summary of what the whole run did
+/// (redundant actions folded into one line); tapping the block reveals the
+/// individual calls — each still expandable to its own output. Until the summary
+/// lands, the headline shows the deterministic heuristic lines, so the block reads
+/// coherently the instant it appears and then refines in place.
+private struct ToolGroupRow: View {
+    @Environment(\.appPalette) private var palette
+    @Environment(AppStore.self) private var store
+    let signature: Int
+    let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
+    @State private var blockExpanded = false
+
+    private var allFinished: Bool { calls.allSatisfy(\.finished) }
+
+    /// The AFM-merged lines once cached; otherwise the heuristic lines (also the live
+    /// placeholder a still-streaming group shows until it settles and is summarized).
+    private var summaryLines: [String] {
+        if let cached = store.toolGroupSummary(signature), !cached.isEmpty { return cached }
+        return HeuristicSummary.toolGroupLines(calls.map(\.call))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.15)) { blockExpanded.toggle() }
+                }
+            if blockExpanded {
+                ForEach(Array(calls.enumerated()), id: \.element.call.toolCallID) { _, entry in
+                    Divider().overlay(palette.accent.opacity(0.14))
+                    ToolCallRow(call: entry.call, result: entry.result,
+                                finished: entry.finished, inGroup: true)
+                }
+            }
+        }
+        .background(palette.accent.opacity(0.06))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "square.stack.3d.up")
+                .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(summaryLines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.callout)
+                        .foregroundStyle(AppTheme.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            // The call count makes the block's collapsed scope obvious at a glance.
+            Text("\(calls.count)")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.secondary)
+            if !allFinished {
+                ProgressView().controlSize(.small).scaleEffect(0.7)
+            }
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .rotationEffect(.degrees(blockExpanded ? 90 : 0))
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        // Cross-fade the headline when the heuristic lines are replaced by the AFM summary.
+        .animation(.easeInOut(duration: 0.2), value: summaryLines)
     }
 }
 

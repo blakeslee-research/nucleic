@@ -90,6 +90,47 @@ struct AppStoreTests {
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
     }
 
+    @Test func consecutiveToolCallsCoalesceAndGetMergedSummary() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // Default intelligence is HeuristicIntelligence — deterministic merged lines.
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Read"])))
+                for (id, path) in [("t1", "A.swift"), ("t2", "B.swift"), ("t3", "C.swift")] {
+                    let call = ToolCall(toolCallID: id, name: "Read", input: ["file_path": .string(path)])
+                    e.emit(.toolCallStarted(call))
+                    e.emit(.toolCallCompleted(call))
+                    e.emit(.toolResult(ToolResult(toolCallID: id, content: "contents", isError: false)))
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "reads", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        // The three reads coalesce into one group, summarized into a single merged line.
+        let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
+        #expect(group.calls.count == 3)
+        let lines = try #require(store.toolGroupSummary(group.signature))
+        #expect(lines == ["Read A.swift, B.swift, C.swift"])
+    }
+
     @Test func todoDispatchSpawnsAndOpensSession() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
