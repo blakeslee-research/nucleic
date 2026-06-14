@@ -97,7 +97,7 @@ struct SessionDetailView: View {
                 } label: {
                     Label("Git", systemImage: "arrow.triangle.branch")
                 }
-                .labelStyle(.titleAndIcon)
+                .tint(.white)
                 .disabled(integrating)
                 .help("Merge, or open this chat's worktree for any git command")
                 Button { Task { await exportSession() } } label: {

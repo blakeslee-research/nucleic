@@ -31,7 +31,12 @@ let package = Package(
             ]),
         .executableTarget(
             name: "NucleicApp",
-            dependencies: ["NucleicCore", .product(name: "SwiftTerm", package: "SwiftTerm")]),
+            dependencies: ["NucleicCore", .product(name: "SwiftTerm", package: "SwiftTerm")],
+            plugins: ["EmbedGitCommit"]),
+        // Prebuild plugin: stamps the built-from commit into a generated `GitCommit.swift`
+        // at build time, so the hash is baked into the binary (correct even on a
+        // TestFlight / App Store archive, where git isn't present at runtime).
+        .plugin(name: "EmbedGitCommit", capability: .buildTool()),
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),
         .testTarget(

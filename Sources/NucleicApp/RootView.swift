@@ -166,16 +166,22 @@ struct RootView: View {
                 }
             }
         } detail: {
-            Group {
-                if store.openSessionID != nil {
-                    PaneledChatView()
-                } else if let projectID = store.openProjectID, let project = store.project(projectID) {
-                    ProjectView(project: project)
-                } else {
-                    HomeView()
+            VStack(spacing: 0) {
+                // Pre-prod / TestFlight warning header (red / blue). Scoped to the detail
+                // pane so the area above the sidebar keeps the plain window chrome; renders
+                // nothing on a shipping release.
+                BuildBanner()
+                Group {
+                    if store.openSessionID != nil {
+                        PaneledChatView()
+                    } else if let projectID = store.openProjectID, let project = store.project(projectID) {
+                        ProjectView(project: project)
+                    } else {
+                        HomeView()
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(AppTheme.background)
             .navigationTitle(windowTitle)
         }
