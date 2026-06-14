@@ -230,6 +230,63 @@ struct SessionControllerTests {
         #expect(turnCount.get() == 2)  // two separate runs (start + resume)
     }
 
+    @Test func conversationalFollowUpSentDuringRunCloseIsNotDropped() async throws {
+        // Regression: the real backend emits a turn's terminal `runFinished` (→ the UI
+        // flips to awaitingInput and re-enables the composer) BEFORE its event stream
+        // actually closes and `runTask` clears. A follow-up sent in that window used to
+        // hit `guard runTask == nil` and be silently dropped — the message landed in the
+        // transcript with no turn ever started, leaving the chat stuck with no reply.
+        let backend = GatedTurnBackend()
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        let stream = await controller.subscribe()
+        let collected = Task { () -> [AgentEvent] in
+            var events: [AgentEvent] = []
+            for await event in stream { events.append(event) }
+            return events
+        }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        // Turn 1's runFinished has been ingested → awaitingInput, but the stream is held
+        // open, so `runTask` is still set: precisely the drop window.
+        await waitForStatus(controller, .awaitingInput)
+
+        try await controller.sendInput(AgentInput(text: "q2"))
+        // The follow-up must be queued and keep the session live, not dropped.
+        #expect(await controller.snapshot.session.status == .running)
+
+        // Release turn 1; the queued q2 must now run as a real (resumed) turn.
+        backend.release(turn: 1)
+        await waitFor { await self.assistantTexts(controller).contains("answer 2") }
+        backend.release(turn: 2)
+
+        await controller.shutdown()
+        let events = await collected.value
+        let userTexts = events.compactMap { e -> String? in
+            if case .userText(let c) = e.kind { return c.text } else { return nil }
+        }
+        let answers = events.compactMap { e -> String? in
+            if case .assistantText(let c) = e.kind { return c.text } else { return nil }
+        }
+        #expect(userTexts == ["q1", "q2"])
+        #expect(answers == ["answer 1", "answer 2"])
+    }
+
+    private func assistantTexts(_ controller: SessionController) async -> [String] {
+        await controller.transcriptSoFar().compactMap { e -> String? in
+            if case .assistantText(let c) = e.kind { return c.text } else { return nil }
+        }
+    }
+
+    private func waitFor(timeoutMs: Int = 3000, _ predicate: @Sendable () async -> Bool) async {
+        var elapsed = 0
+        while await predicate() == false && elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+    }
+
     @Test func streamErrorSynthesizesTerminalStatus() async throws {
         struct Boom: Error {}
         let backend = ScriptedBackend { e, _ in
@@ -323,6 +380,64 @@ struct SessionStatusTests {
         let s = SessionStatus.transition(.running, on: .turnCompleted(
             TurnCompleted(stopReason: "end_turn", usage: nil)))
         #expect(s == .awaitingInput)
+    }
+}
+
+/// A backend that emits a turn's terminal `runFinished` and then HOLDS its event stream
+/// open until `release(turn:)` — reproducing the real `ClaudeCodeBackend` window where the
+/// turn already looks finished (status → awaitingInput) but the stream hasn't closed and
+/// `runTask` hasn't cleared. Each `start`/`resume` is the next turn, answering "answer N".
+private final class GatedTurnBackend: AgentBackend, @unchecked Sendable {
+    static let id = BackendID.claudeCode
+
+    let capabilities = BackendCapabilities(
+        interactiveApprovals: true, allowAlwaysScopes: [.session], canModifyToolInput: false,
+        partialMessageStreaming: false, emitsThinking: false, emitsFileChangeEvents: false,
+        nativeResume: true, sandboxModes: [], followUpWhileRunning: false)
+
+    private let turnCount = LockedBox(0)
+    private let gates = LockedBox<[Int: AsyncThrowingStream<AgentEvent, Error>.Continuation]>([:])
+
+    /// Finish the held stream of turn `n`, letting the controller's run loop complete.
+    func release(turn n: Int) {
+        var g = gates.get()
+        let cont = g.removeValue(forKey: n)
+        gates.set(g)
+        cont?.finish()
+    }
+
+    private func run(_ sessionID: SessionID) -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let n = turnCount.get() + 1
+            turnCount.set(n)
+            var seq: UInt64 = 0
+            func emit(_ kind: AgentEvent.Kind) {
+                seq += 1
+                continuation.yield(AgentEvent(
+                    sessionID: sessionID, seq: seq, at: Date(timeIntervalSince1970: 1_700_000_000),
+                    backend: Self.id, nativeType: nil, kind: kind))
+            }
+            emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            emit(.assistantText(TextChunk(messageID: "a\(n)", text: "answer \(n)", isPartial: false)))
+            emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            emit(.runFinished(RunFinished(outcome: .completed)))
+            // Hold the stream open until the test releases this turn.
+            var g = gates.get()
+            g[n] = continuation
+            gates.set(g)
+        }
+    }
+
+    func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> { self.run(run.sessionID) }
+    func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> { run(resume.sessionID) }
+    func send(_ input: AgentInput) async throws {}
+    func respond(to approvalID: ApprovalID, _ decision: Decision) async throws {}
+    func interrupt() async {}
+    func shutdown() async {
+        let g = gates.get()
+        gates.set([:])
+        for cont in g.values { cont.finish() }
     }
 }
 
