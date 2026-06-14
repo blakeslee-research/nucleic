@@ -283,10 +283,20 @@ enum SyntaxScanner {
 
 // MARK: - Colors
 
-/// Token colors, resolved per appearance. The hues echo a calm Xcode-style theme,
-/// tuned for the app's deep dark background and clean light surface.
-enum SyntaxTheme {
-    static func color(_ token: SyntaxToken) -> NSColor {
+/// A resolved set of token colors. Each `ColorVisionMode` gets its own set so the
+/// editor's palette stays distinguishable under the common color-vision deficiencies
+/// — the same approach `AppPalette` takes for the app's categorical colors. Colors
+/// still resolve per light/dark appearance.
+struct SyntaxPalette {
+    let keyword: NSColor
+    let string: NSColor
+    let comment: NSColor
+    let number: NSColor
+    let type: NSColor
+    /// Default (un-tokenized) text color — matches `AppTheme.primaryText`.
+    let plain: NSColor
+
+    func color(_ token: SyntaxToken) -> NSColor {
         switch token {
         case .keyword: return keyword
         case .string: return string
@@ -295,26 +305,70 @@ enum SyntaxTheme {
         case .type: return type
         }
     }
+}
 
-    /// Default (un-tokenized) text color — matches `AppTheme.primaryText`.
-    static let plain = dynamic(
+/// Token colors per color-vision mode. The standard hues echo a calm Xcode-style
+/// theme; the deficiency variants pull from the same color families `AppPalette`
+/// uses (Okabe–Ito for red–green modes, a red/green/violet spread for tritanopia)
+/// so the editor reads consistently with the rest of the UI. Comments stay a calm
+/// gray and the plain text color is shared across modes.
+enum SyntaxTheme {
+    static func palette(for mode: ColorVisionMode) -> SyntaxPalette {
+        switch mode {
+        case .standard: return standard
+        case .deuteranopia, .protanopia: return redGreenSafe
+        case .tritanopia: return blueYellowSafe
+        }
+    }
+
+    /// Shared across every mode — neutral, already-safe roles.
+    private static let plain = dynamic(
         light: NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 1),
         dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1))
-    static let keyword = dynamic(
-        light: NSColor(srgbRed: 0.68, green: 0.13, blue: 0.49, alpha: 1),
-        dark: NSColor(srgbRed: 1.00, green: 0.48, blue: 0.71, alpha: 1))
-    static let string = dynamic(
-        light: NSColor(srgbRed: 0.77, green: 0.16, blue: 0.11, alpha: 1),
-        dark: NSColor(srgbRed: 0.99, green: 0.51, blue: 0.44, alpha: 1))
-    static let comment = dynamic(
+    private static let comment = dynamic(
         light: NSColor(srgbRed: 0.42, green: 0.48, blue: 0.52, alpha: 1),
-        dark: NSColor(srgbRed: 0.42, green: 0.47, blue: 0.53, alpha: 1))
-    static let number = dynamic(
-        light: NSColor(srgbRed: 0.11, green: 0.16, blue: 0.82, alpha: 1),
-        dark: NSColor(srgbRed: 0.85, green: 0.79, blue: 0.49, alpha: 1))
-    static let type = dynamic(
-        light: NSColor(srgbRed: 0.06, green: 0.41, blue: 0.63, alpha: 1),
-        dark: NSColor(srgbRed: 0.40, green: 0.72, blue: 0.64, alpha: 1))
+        dark: NSColor(srgbRed: 0.45, green: 0.50, blue: 0.55, alpha: 1))
+
+    /// Vivid Xcode-like default.
+    private static let standard = SyntaxPalette(
+        keyword: dynamic(light: NSColor(srgbRed: 0.68, green: 0.13, blue: 0.49, alpha: 1),
+                         dark: NSColor(srgbRed: 1.00, green: 0.48, blue: 0.71, alpha: 1)),
+        string: dynamic(light: NSColor(srgbRed: 0.77, green: 0.16, blue: 0.11, alpha: 1),
+                        dark: NSColor(srgbRed: 0.99, green: 0.51, blue: 0.44, alpha: 1)),
+        comment: comment,
+        number: dynamic(light: NSColor(srgbRed: 0.11, green: 0.16, blue: 0.82, alpha: 1),
+                        dark: NSColor(srgbRed: 0.85, green: 0.79, blue: 0.49, alpha: 1)),
+        type: dynamic(light: NSColor(srgbRed: 0.06, green: 0.41, blue: 0.63, alpha: 1),
+                      dark: NSColor(srgbRed: 0.40, green: 0.72, blue: 0.64, alpha: 1)),
+        plain: plain)
+
+    /// Deuteranopia/protanopia (red↔green weak). Okabe–Ito-derived: separation rides
+    /// the blue–yellow axis and lightness — reddish-purple, vermillion, blue, green.
+    private static let redGreenSafe = SyntaxPalette(
+        keyword: dynamic(light: NSColor(srgbRed: 0.61, green: 0.24, blue: 0.51, alpha: 1),
+                         dark: NSColor(srgbRed: 0.85, green: 0.55, blue: 0.72, alpha: 1)),
+        string: dynamic(light: NSColor(srgbRed: 0.74, green: 0.32, blue: 0.00, alpha: 1),
+                        dark: NSColor(srgbRed: 0.93, green: 0.55, blue: 0.24, alpha: 1)),
+        comment: comment,
+        number: dynamic(light: NSColor(srgbRed: 0.00, green: 0.40, blue: 0.66, alpha: 1),
+                        dark: NSColor(srgbRed: 0.36, green: 0.71, blue: 0.92, alpha: 1)),
+        type: dynamic(light: NSColor(srgbRed: 0.00, green: 0.52, blue: 0.42, alpha: 1),
+                      dark: NSColor(srgbRed: 0.22, green: 0.76, blue: 0.60, alpha: 1)),
+        plain: plain)
+
+    /// Tritanopia (blue↔yellow weak; red↔green intact). Lean on red/green and
+    /// lightness — magenta, red, green-teal, violet.
+    private static let blueYellowSafe = SyntaxPalette(
+        keyword: dynamic(light: NSColor(srgbRed: 0.80, green: 0.12, blue: 0.42, alpha: 1),
+                         dark: NSColor(srgbRed: 0.95, green: 0.40, blue: 0.62, alpha: 1)),
+        string: dynamic(light: NSColor(srgbRed: 0.74, green: 0.10, blue: 0.12, alpha: 1),
+                        dark: NSColor(srgbRed: 0.92, green: 0.36, blue: 0.34, alpha: 1)),
+        comment: comment,
+        number: dynamic(light: NSColor(srgbRed: 0.00, green: 0.50, blue: 0.36, alpha: 1),
+                        dark: NSColor(srgbRed: 0.22, green: 0.76, blue: 0.55, alpha: 1)),
+        type: dynamic(light: NSColor(srgbRed: 0.34, green: 0.28, blue: 0.72, alpha: 1),
+                      dark: NSColor(srgbRed: 0.62, green: 0.55, blue: 0.95, alpha: 1)),
+        plain: plain)
 
     private static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
         NSColor(name: nil) { appearance in
