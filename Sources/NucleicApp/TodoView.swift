@@ -458,19 +458,18 @@ private struct TriageButton: View {
         } label: {
             HStack(spacing: 5) {
                 if store.triaging { ProgressView().controlSize(.small) }
-                // Split out of Label so the icon and text each animate their own way:
-                // the symbol morphs (replace) and the text crossfades as the state flips.
+                // Only the icon animates the state flip — it morphs (replace) while the
+                // text and tint switch instantly. Scoping the animation to the Image
+                // keeps the text from crossfading.
                 Image(systemName: store.triageSortEnabled ? "checkmark.circle.fill" : "wand.and.stars")
                     .contentTransition(.symbolEffect(.replace))
+                    .animation(.smooth(duration: 0.28), value: store.triageSortEnabled)
                 Text(store.triageSortEnabled ? "Triaged" : "Triage")
-                    .contentTransition(.opacity)
             }
         }
         .buttonStyle(.borderless)
         .font(.callout)
         .tint(store.triageSortEnabled ? palette.accent : nil)
-        // Animate the whole state flip: tint gray↔accent, icon morph, text crossfade.
-        .animation(.smooth(duration: 0.28), value: store.triageSortEnabled)
         .help(store.triageSortEnabled
               ? "Ideas are in impact order — click to go back to oldest-first"
               : "Sort ideas by impact (AI-ranked as you add them)")
