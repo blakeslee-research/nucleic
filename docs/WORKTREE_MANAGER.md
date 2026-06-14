@@ -30,14 +30,15 @@ the adapter detail, the Swift surface (§7) is the stable contract.
 <repoRoot>/                       ← user's primary checkout (untouched)
 <repoRoot>/.git/worktrees/<wt>/   ← git's per-worktree metadata (automatic)
 
-<worktreeBase>/<repoSlug>/<sessionSlug>/   ← the agent's isolated checkout
+<repoRoot>/.nucleic/worktrees/<sessionSlug>/   ← the agent's isolated checkout
 ```
 
-- **`worktreeBase`** default: a sibling of the repo on the **same volume** (fast checkout, no
-  cross-device copies), *outside* the primary working tree so the agent never sees other
-  sessions' worktrees and git never nests them. Default
-  `<repoParent>/.nucleic-worktrees/`; user-configurable per project. (⚠︎ decision: sibling
-  dir vs. app-support — app-support risks crossing volumes; sibling is the safer default.)
+- **`worktreeBase`** default: inside the project under `.nucleic/worktrees/`, on the **same
+  volume** (fast checkout, no cross-device copies). `.nucleic/` is added to the repo's local
+  `.git/info/exclude` on first worktree creation so the user's primary checkout never reports
+  it as untracked and the tracked `.gitignore` is never modified. Default
+  `<repoRoot>/.nucleic/worktrees/`; user-configurable per project via the `worktreeBase`
+  override (which keeps the `<override>/<repoSlug>/` layout for a shared external dir).
 - **Branch:** `nucleic/<sessionSlug>` where `sessionSlug` derives from the session title,
   lowercased/kebabbed, deduped with a short suffix on collision.
 - **Worktree dir name** = `sessionSlug`. Both branch and dir collisions are checked under the
@@ -197,8 +198,9 @@ before `create`, and a warning when worktree count or total size crosses a thres
 
 ## 9. Considerations / open questions
 
-1. **`worktreeBase` location** — sibling dir (default, same-volume) vs. app-support
-   (centralized but volume-crossing risk). Confirm and expose as a per-project setting.
+1. **`worktreeBase` location** — in-project `.nucleic/worktrees/` (default, same-volume,
+   git-excluded) vs. app-support (centralized but volume-crossing risk). Exposed as a
+   per-project `worktreeBase` override.
 2. **Auto-commit cadence** — only at finalize, or periodic snapshot commits during a run so
    the live diff has a stable base and work is recoverable? (Leaning: finalize-only, with
    working-tree diff covering interim state.)

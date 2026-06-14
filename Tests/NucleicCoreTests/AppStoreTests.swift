@@ -86,8 +86,8 @@ struct AppStoreTests {
         })
         // The agent's file is in the worktree.
         #expect(FileManager.default.fileExists(
-            atPath: (repo.container as NSString)
-                .appendingPathComponent(".nucleic-worktrees/repo/make-a-file/made.txt")))
+            atPath: (repo.root as NSString)
+                .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
     }
 
     @Test func todoDispatchSpawnsAndOpensSession() async throws {
@@ -695,7 +695,7 @@ struct AppStoreTests {
         let sessionID = try await store.createSession(in: project, title: "doomed", prompt: "go")
         store.openSessionID = sessionID
         await waitFor { store.summaries.first?.status == .awaitingInput }
-        let wtPath = (repo.container as NSString).appendingPathComponent(".nucleic-worktrees/repo/doomed")
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/doomed")
         #expect(FileManager.default.fileExists(atPath: wtPath))
 
         await store.deleteProject(project.id)
@@ -718,7 +718,7 @@ struct AppStoreTests {
         let sessionID = try await store.createSession(in: project, title: "scrap", prompt: "go")
         store.openSessionID = sessionID
         await waitFor { store.summaries.first?.status == .awaitingInput }
-        let wtPath = (repo.container as NSString).appendingPathComponent(".nucleic-worktrees/repo/scrap")
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/scrap")
         #expect(FileManager.default.fileExists(atPath: wtPath))
 
         await store.discardOpenSession()

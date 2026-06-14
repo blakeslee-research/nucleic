@@ -383,7 +383,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Delete a project and everything under it: stop any live sessions, remove
     /// their worktrees + branches, and drop the records. The user's actual
-    /// repository is never touched — only the `.nucleic-worktrees` checkouts.
+    /// repository is never touched — only the `.nucleic/worktrees` checkouts.
     public func deleteProject(_ id: ProjectID) async {
         guard let project = projectsByID[id] else { return }
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
