@@ -59,6 +59,7 @@ struct ProjectSettingsSheet: View {
 
     let project: Project
 
+    @State private var defaultBranch: String
     @State private var sandboxEnabled: Bool
     @State private var image: String
     @State private var idleMinutes: Int
@@ -66,6 +67,7 @@ struct ProjectSettingsSheet: View {
 
     init(project: Project) {
         self.project = project
+        _defaultBranch = State(initialValue: project.defaultBranch.value)
         let sandbox = project.sandbox ?? ProjectSandbox()
         _sandboxEnabled = State(initialValue: sandbox.enabled)
         _image = State(initialValue: sandbox.image ?? "")
@@ -76,6 +78,20 @@ struct ProjectSettingsSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("\(project.name) Settings").font(.title2).bold()
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Default branch")
+                    TextField("main", text: $defaultBranch)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Text("New sessions branch their worktree from this ref unless overridden "
+                    + "when starting the session.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
 
             VStack(alignment: .leading, spacing: 10) {
                 Toggle(isOn: $sandboxEnabled) {
@@ -132,6 +148,10 @@ struct ProjectSettingsSheet: View {
 
     private func save() async {
         var updated = project
+        let branch = defaultBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !branch.isEmpty {
+            updated.defaultBranch = GitRef(branch)
+        }
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
             enabled: sandboxEnabled,
