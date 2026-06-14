@@ -120,16 +120,15 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     }
 
     /// Resolved base directory for this project's session worktrees:
-    /// `<override>/<repoSlug>` or the default `<repoParent>/.nucleic-worktrees/<repoSlug>`
-    /// — a sibling of the repo on the same volume, outside the primary working tree
-    /// (WORKTREE_MANAGER §2).
+    /// `<override>/<repoSlug>` or the default `<repoRoot>/.nucleic/worktrees` — kept
+    /// inside the project under `.nucleic/` (git-excluded so the primary checkout never
+    /// sees it) on the same volume (WORKTREE_MANAGER §2).
     public var resolvedWorktreeBase: String {
         if let worktreeBase {
             return (worktreeBase as NSString).appendingPathComponent(repoSlug)
         }
-        let parent = (rootPath as NSString).deletingLastPathComponent
-        let nucleicDir = (parent as NSString).appendingPathComponent(".nucleic-worktrees")
-        return (nucleicDir as NSString).appendingPathComponent(repoSlug)
+        let nucleicDir = (rootPath as NSString).appendingPathComponent(".nucleic")
+        return (nucleicDir as NSString).appendingPathComponent("worktrees")
     }
 }
 

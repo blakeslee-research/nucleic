@@ -182,6 +182,9 @@ public actor GitWorktreeManager: WorktreeManaging {
 
         let worktreeBase = project.resolvedWorktreeBase
         try FileManager.default.createDirectory(atPath: worktreeBase, withIntermediateDirectories: true)
+        // The default base lives inside the repo under `.nucleic/`; exclude it locally so
+        // the user's primary checkout never reports the worktrees as untracked.
+        try? await excludeNucleicDir(inRepoRoot: root, worktreeBase: worktreeBase)
 
         let (path, branch) = try await allocate(slug: Slug.sanitize(rawSlug), base: worktreeBase, root: root)
 
@@ -223,6 +226,37 @@ public actor GitWorktreeManager: WorktreeManaging {
                 command: "git commit --allow-empty -m 'Initial commit'",
                 status: commitResult.status, stderr: commitResult.stderr)
         }
+    }
+
+    /// Ensures `.nucleic/` is in the repo's local exclude file when the worktree base
+    /// lives inside the working tree (the default `<repoRoot>/.nucleic/worktrees`). Uses
+    /// `.git/info/exclude` rather than the tracked `.gitignore` so the user's committed
+    /// files are never touched. A no-op when the base is outside the repo (custom override).
+    private func excludeNucleicDir(inRepoRoot root: String, worktreeBase: String) async throws {
+        let nucleicDir = (root as NSString).appendingPathComponent(".nucleic")
+        guard worktreeBase == nucleicDir || worktreeBase.hasPrefix(nucleicDir + "/") else { return }
+
+        let gitDir = try await git.run(["rev-parse", "--git-common-dir"], in: root)
+        guard gitDir.ok else { return }
+        var common = gitDir.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !common.hasPrefix("/") {
+            common = (root as NSString).appendingPathComponent(common)
+        }
+        let infoDir = (common as NSString).appendingPathComponent("info")
+        let excludePath = (infoDir as NSString).appendingPathComponent("exclude")
+
+        let entry = ".nucleic/"
+        let existing = (try? String(contentsOfFile: excludePath, encoding: .utf8)) ?? ""
+        let alreadyExcluded = existing
+            .split(whereSeparator: \.isNewline)
+            .contains { $0.trimmingCharacters(in: .whitespaces) == entry }
+        if alreadyExcluded { return }
+
+        try FileManager.default.createDirectory(atPath: infoDir, withIntermediateDirectories: true)
+        var updated = existing
+        if !updated.isEmpty && !updated.hasSuffix("\n") { updated += "\n" }
+        updated += entry + "\n"
+        try updated.write(toFile: excludePath, atomically: true, encoding: .utf8)
     }
 
     /// Finds a free `(dir, branch)` pair, deduping with a numeric suffix on collision.
