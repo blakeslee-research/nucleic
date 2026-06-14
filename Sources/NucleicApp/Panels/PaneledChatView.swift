@@ -233,8 +233,8 @@ struct PaneledChatView: View {
             }
         } label: {
             Label("Panels", systemImage: "rectangle.split.3x1")
-                .foregroundStyle(.white)
         }
+        .tint(.white)
         .help("Add panels around the chat, or apply a saved layout")
     }
 

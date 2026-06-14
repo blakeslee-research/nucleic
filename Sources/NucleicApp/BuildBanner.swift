@@ -1,5 +1,4 @@
 import SwiftUI
-import Foundation
 
 /// How this copy of Nucleic was built. Drives the warning header that keeps a
 /// locally-built or TestFlight build from being mistaken for a shipping release.
@@ -13,23 +12,26 @@ enum BuildChannel {
 }
 
 /// Build identity for the running app: which channel it came from and the commit it
-/// was built from, resolved once at launch from git + the App Store receipt.
+/// was built from. The commit is embedded at build time by the `EmbedGitCommit`
+/// prebuild plugin (`GitCommit.hash`), so it's baked into the binary and stays
+/// correct even on a TestFlight / App Store archive where git isn't present.
 struct BuildInfo {
     let channel: BuildChannel
-    /// The short git commit the app was built from when resolvable (the case for
-    /// local builds), else `CFBundleVersion`, else "local".
+    /// The short git commit the binary was built from (e.g. "a1b2c3d", "+" suffix when
+    /// the tree was dirty). Falls back to `CFBundleVersion` / "local" if the plugin
+    /// couldn't resolve a hash.
     let buildLabel: String
     /// `CFBundleShortVersionString` when present, else `nil`.
     let version: String?
 
-    /// Resolved once — none of this changes while the app is running. The git lookup
-    /// is a sub-10ms `rev-parse`, run lazily on first access.
+    /// Resolved once — none of this changes while the app is running.
     static let current = BuildInfo()
 
     init() {
         let info = Bundle.main.infoDictionary
         version = info?["CFBundleShortVersionString"] as? String
-        buildLabel = Self.gitShortHash()
+        let commit = GitCommit.hash
+        buildLabel = (commit == "unknown" ? nil : commit)
             ?? (info?["CFBundleVersion"] as? String)
             ?? "local"
         channel = Self.detectChannel()
@@ -48,40 +50,6 @@ struct BuildInfo {
         else { return .local }
         return receiptURL.lastPathComponent == "sandboxReceipt" ? .testFlight : .release
         #endif
-    }
-
-    /// The short hash of the commit this binary was built from. We anchor git to this
-    /// source file's location (`#filePath`), so it resolves the repo the app was built
-    /// in — exactly what we want for a local build. On a TestFlight / device build that
-    /// path doesn't exist and git fails, so we fall back to the bundle version. A "+"
-    /// is appended when the worktree had uncommitted changes at build/run time.
-    private static func gitShortHash() -> String? {
-        let sourceDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
-        guard let hash = runGit(["-C", sourceDir, "rev-parse", "--short", "HEAD"]),
-              !hash.isEmpty
-        else { return nil }
-        let dirty = runGit(["-C", sourceDir, "status", "--porcelain"]).map { !$0.isEmpty } ?? false
-        return dirty ? hash + "+" : hash
-    }
-
-    /// Runs `git` and returns trimmed stdout, or `nil` if it can't run or exits non-zero.
-    private static func runGit(_ arguments: [String]) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["git"] + arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            return String(decoding: data, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch {
-            return nil
-        }
     }
 }
 
