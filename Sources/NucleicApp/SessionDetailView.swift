@@ -389,12 +389,21 @@ struct SessionDetailView: View {
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     .onSubmit(send)
                     .disabled(session?.status.isTerminal ?? true)
-                Button(action: send) {
-                    Image(systemName: "paperplane.fill").font(.title2)
+                if isBusy {
+                    Button { Task { await store.interruptOpenSession() } } label: {
+                        Image(systemName: "stop.circle.fill").font(.title2)
+                    }
+                    .buttonStyle(.plain)
+                    .frame(width: sendButtonWidth)
+                    .help("Interrupt the running turn")
+                } else {
+                    Button(action: send) {
+                        Image(systemName: "paperplane.fill").font(.title2)
+                    }
+                    .buttonStyle(.plain)
+                    .frame(width: sendButtonWidth)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .buttonStyle(.plain)
-                .frame(width: sendButtonWidth)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
             }
             HStack(spacing: 8) {
                 autoToggle
