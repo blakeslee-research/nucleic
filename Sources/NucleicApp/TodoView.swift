@@ -463,7 +463,7 @@ private struct TriageButton: View {
                 // keeps the text from crossfading.
                 Image(systemName: store.triageSortEnabled ? "checkmark.circle.fill" : "wand.and.stars")
                     .contentTransition(.symbolEffect(.replace))
-                    .animation(.smooth(duration: 0.16), value: store.triageSortEnabled)
+                    .animation(.smooth(duration: 0.09), value: store.triageSortEnabled)
                 Text(store.triageSortEnabled ? "Triaged" : "Triage")
             }
         }
