@@ -430,7 +430,12 @@ struct SessionDetailView: View {
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     .onSubmit(send)
-                    .disabled(session?.status.isTerminal ?? true)
+                    // Conversational sessions can always be resumed by sending — even
+                    // after an interrupt or an errored turn — so the composer stays
+                    // usable whenever a session is open. (Sending is still gated on
+                    // `!isBusy` in `send()`, and the send button is swapped for Stop
+                    // while a turn runs.)
+                    .disabled(session == nil)
                 if isBusy {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
