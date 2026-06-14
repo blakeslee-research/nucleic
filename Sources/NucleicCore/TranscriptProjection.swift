@@ -51,8 +51,12 @@ public enum TranscriptProjection {
     /// Display items with runs of ≥2 consecutive tool calls coalesced into a single
     /// `.toolGroup` block. A lone tool call stays a `.tool` so its single-card look is
     /// untouched; any non-tool item between two calls breaks the run.
-    public static func items(_ events: [AgentEvent]) -> [TranscriptItem] {
-        coalesceToolRuns(flatItems(events))
+    ///
+    /// Pass `summarizeToolGroups: false` to skip coalescing entirely, so every tool
+    /// call renders as its own `.tool` card (the "summarize tool calls" setting off).
+    public static func items(_ events: [AgentEvent], summarizeToolGroups: Bool = true) -> [TranscriptItem] {
+        let flat = flatItems(events)
+        return summarizeToolGroups ? coalesceToolRuns(flat) : flat
     }
 
     /// Coalesces maximal runs of adjacent `.tool` items (length ≥2) into `.toolGroup`.

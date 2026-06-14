@@ -6,6 +6,15 @@ enum TranscriptDisplay {
     /// When `false` (default), debug-level rows are hidden for a clean transcript;
     /// when `true`, advanced diagnostic detail is shown inline.
     static let showDebugKey = "nucleic.showDebugLines"
+    /// When `true` (default), runs of consecutive tool calls coalesce into one
+    /// summarized block; when `false`, every tool call shows as its own card.
+    static let summarizeToolCallsKey = "nucleic.summarizeToolCalls"
+
+    /// The persisted "summarize tool calls" preference, defaulting to `true` when
+    /// unset (so the store mirrors `@AppStorage`'s default before Settings is opened).
+    static var storedSummarizeToolCalls: Bool {
+        UserDefaults.standard.object(forKey: summarizeToolCallsKey) as? Bool ?? true
+    }
 }
 
 /// One transcript item rendered. Collapses tool calls/results to a compact line;
