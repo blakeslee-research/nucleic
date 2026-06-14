@@ -135,6 +135,7 @@ public protocol WorktreeManaging: Sendable {
     func create(for session: SessionID, in project: Project, base: GitRef, slug: String) async throws -> Worktree
     func status(of worktree: Worktree) async throws -> WorktreeStatus
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
+    func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
     func finalize(_ worktree: Worktree, commit: CommitOption) async throws
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?) async throws -> IntegrationResult
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
@@ -324,6 +325,36 @@ public actor GitWorktreeManager: WorktreeManaging {
             added: files.reduce(0) { $0 + $1.added },
             removed: files.reduce(0) { $0 + $1.removed })
         return Diff(stat: stat, files: files.sorted { $0.path < $1.path }, patch: patch)
+    }
+
+    /// Repo-relative files this session has changed that are **not yet present in
+    /// `target`** — its `check_conflict` footprint (the files it has "borrowed").
+    ///
+    /// `diff(of:)` reports everything since `worktree.baseSHA`, a fixed fork point, so
+    /// it keeps listing files forever — committing or merging never clears it. The
+    /// footprint instead intersects "what the session touched since it forked" with
+    /// "what still differs from `target`'s tip": once the work lands (content-identical
+    /// in `target`), those files drop out and the lock is released. Comparing against
+    /// the worktree's *working tree* means uncommitted edits still count as held, and
+    /// intersecting with the since-base set keeps files `target` changed elsewhere
+    /// (other sessions' merges) from being misattributed to this one. Robust across
+    /// merge/squash/rebase since it compares content, not commit ancestry.
+    public func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String] {
+        let sinceBase = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", worktree.baseSHA, "--"],
+            in: worktree.path)
+        let untracked = Set(try await untrackedPaths(in: worktree.path))
+        var changed = Set(sinceBase.split(separator: "\n").map(String.init))
+        changed.formUnion(untracked)
+        guard !changed.isEmpty else { return [] }
+
+        let vsTarget = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", target.value, "--"],
+            in: worktree.path)
+        var differing = Set(vsTarget.split(separator: "\n").map(String.init))
+        differing.formUnion(untracked)  // untracked files have no counterpart in target
+
+        return changed.intersection(differing).sorted()
     }
 
     private func diffStat(of worktree: Worktree) async throws -> DiffStat {

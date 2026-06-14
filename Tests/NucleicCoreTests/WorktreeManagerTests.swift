@@ -261,6 +261,57 @@ struct WorktreeManagerTests {
         #expect(mainStatus.isEmpty)
     }
 
+    // MARK: unmergedFiles (conflict footprint / "borrowed" files)
+
+    @Test func unmergedFilesReleasesAfterMerge() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "borrow")
+
+        // Uncommitted edit + untracked file: both held.
+        try repo.write("README.md", "# test repo\nedit\n", in: wt.path)
+        try repo.write("brand-new.txt", "x\n", in: wt.path)
+        #expect(try await manager.unmergedFiles(of: wt, into: "main") == ["README.md", "brand-new.txt"].sorted())
+
+        // Committing doesn't release the lock — the work still isn't in main.
+        try await manager.finalize(wt, commit: .auto(message: "work"))
+        #expect(try await manager.unmergedFiles(of: wt, into: "main") == ["README.md", "brand-new.txt"].sorted())
+
+        // Merging into main releases everything: the files are now reflected in target.
+        guard case .clean = try await manager.integrate(wt, in: project, into: "main", strategy: .merge) else {
+            Issue.record("expected clean merge")
+            return
+        }
+        #expect(try await manager.unmergedFiles(of: wt, into: "main").isEmpty)
+    }
+
+    @Test func unmergedFilesReleasesAfterSquashAndIgnoresOtherSessions() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "squash-borrow")
+
+        try repo.write("mine.txt", "mine\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "mine"))
+
+        // Another session lands an unrelated file into main directly. It must NOT show up
+        // as this session's footprint (it never touched it).
+        try repo.write("theirs.txt", "theirs\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "other session"])
+        #expect(try await manager.unmergedFiles(of: wt, into: "main") == ["mine.txt"])
+
+        // Squash-merge releases the lock even though branch commits aren't in main's history.
+        guard case .clean = try await manager.integrate(wt, in: project, into: "main", strategy: .squash) else {
+            Issue.record("expected clean squash")
+            return
+        }
+        #expect(try await manager.unmergedFiles(of: wt, into: "main").isEmpty)
+    }
+
     @Test func integrateRejectsDirtyMain() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

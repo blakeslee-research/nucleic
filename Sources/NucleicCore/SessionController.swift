@@ -420,6 +420,14 @@ public actor SessionController {
         return try await manager.diff(of: worktree, options)
     }
 
+    /// Repo-relative files this session has changed that aren't yet merged into the
+    /// project's default branch — its `check_conflict` footprint. Empties once the work
+    /// lands (the "lock" is released). Returns `[]` for a worktree-less session.
+    public func unmergedFiles() async throws -> [String] {
+        guard let worktreeManager, let worktree, let project else { return [] }
+        return try await worktreeManager.unmergedFiles(of: worktree, into: project.defaultBranch)
+    }
+
     /// Finalize (commit) then land the session's branch into the project default
     /// branch. The hub the macOS "Integrate" flow calls (UX_MACOS).
     public func integrate(
