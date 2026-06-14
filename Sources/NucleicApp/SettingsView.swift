@@ -58,8 +58,8 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Toggle("Summarize tool calls", isOn: $summarizeToolCalls)
                 Text(summarizeToolCalls
-                     ? "Collapses runs of consecutive tool calls into one block summarizing what they did. Tap to expand the individual calls."
-                     : "Shows every tool call as its own card, with no summarized block.")
+                     ? "Runs of consecutive tool calls collapse into one block headlined by a summary of what they did. Tap to expand the individual calls."
+                     : "Runs of consecutive tool calls still collapse into one block, but it lists each call plainly instead of a summary.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

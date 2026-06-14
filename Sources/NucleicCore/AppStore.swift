@@ -176,10 +176,10 @@ public final class AppStore: ConflictArbiter {
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
-    /// Whether to coalesce + summarize runs of tool calls (set by the app from
-    /// Settings). When false, the transcript shows each call individually, so the
-    /// AFM summary work for tool-call groups is skipped entirely. Toggling it
-    /// re-summarizes (or clears) the open transcript's groups right away.
+    /// Whether to summarize runs of tool calls (set by the app from Settings). The
+    /// calls are coalesced into one block either way; when false the block lists them
+    /// plainly, so the AFM summary work for tool-call groups is skipped entirely.
+    /// Toggling it re-summarizes (or clears) the open transcript's groups right away.
     public var summarizeToolCalls: Bool = true {
         didSet { if summarizeToolCalls != oldValue { regenerateToolGroupSummaries() } }
     }

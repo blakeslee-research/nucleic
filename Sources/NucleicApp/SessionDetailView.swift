@@ -13,7 +13,6 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
-    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -298,7 +297,7 @@ struct SessionDetailView: View {
     /// The live, coalesced transcript: streaming deltas merged into single rows so
     /// thoughts, tool calls, and assistant text show as they're produced.
     private var displayItems: [TranscriptItem] {
-        let items = TranscriptProjection.items(store.openTranscript, summarizeToolGroups: summarizeToolCalls)
+        let items = TranscriptProjection.items(store.openTranscript)
         return showDebugLines ? items : items.filter { !$0.isDebug }
     }
 
