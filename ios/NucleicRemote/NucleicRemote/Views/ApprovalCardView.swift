@@ -35,7 +35,8 @@ struct ApprovalCardView: View {
             }
             Text(approval.input.compactSummary)
                 .font(.caption.monospaced())
-                .lineLimit(3)
+                .lineLimit(8)
+                .textSelection(.enabled)
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))

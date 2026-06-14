@@ -482,27 +482,40 @@ struct ApprovalBar: View {
     let request: ApprovalRequest
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title2)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(request.title).font(.subheadline).bold()
-                Text("\(request.toolName) · \(request.risk.rawValue)")
-                    .font(.caption).foregroundStyle(.secondary)
+        // Title and actions are stacked vertically so the title (often a long file
+        // path) can wrap to as many lines as it needs instead of being truncated to
+        // share one row with the buttons.
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title2)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(request.title)
+                        .font(.subheadline).bold()
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Text("\(request.toolName) · \(request.risk.rawValue)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer()
-            Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
-            if request.risk == .hostExec {
-                // Host execution escapes the sandbox: the only "remember" option is a
-                // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
-                Button("Allow for Session") { respond(.allowAlways(.session)) }
-            } else {
-                Button("Allow Always") { respond(.allowAlways(.toolName)) }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
+                if request.risk == .hostExec {
+                    // Host execution escapes the sandbox: the only "remember" option is a
+                    // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
+                    Button("Allow for Session") { respond(.allowAlways(.session)) }
+                } else {
+                    Button("Allow Always") { respond(.allowAlways(.toolName)) }
+                }
+                Button("Allow") { respond(.allow()) }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
             }
-            Button("Allow") { respond(.allow()) }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
         }
         .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.08))
     }
 
