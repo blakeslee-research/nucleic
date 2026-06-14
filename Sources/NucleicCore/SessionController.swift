@@ -33,6 +33,11 @@ public actor SessionController {
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
     private var userTurnCount = 0
+    /// A conversational follow-up that arrived while the previous turn's run was still
+    /// closing (its terminal event already flipped us to `awaitingInput`, but the backend
+    /// stream hadn't finished, so `runTask` was still set). Held here and started the
+    /// instant the current run finishes — never dropped.
+    private var pendingInput: AgentInput?
 
     public init(
         session: Session,
@@ -259,26 +264,19 @@ public actor SessionController {
         }
 
         if conversational {
-            guard runTask == nil else { return }  // a turn is already running
-            session.status = .running
-            session.updatedAt = now()
-            let container = containerSpec()
-            if let backendSessionID = session.backendSessionID {
-                let spec = ResumeSpec(
-                    sessionID: session.id, backendSessionID: backendSessionID,
-                    worktree: worktreePath, prompt: input,
-                    model: session.model, effort: session.effort, autoApprove: session.auto,
-                    container: container, allowHostExec: allowsHostExec)
-                consume(backend.resume(spec), injectingUserText: nil)
-            } else {
-                // No turn has run yet → this message starts the session.
-                let run = RunSpec(
-                    sessionID: session.id, worktree: worktreePath, prompt: input,
-                    model: session.model, effort: session.effort,
-                    autoApprove: session.auto, approvalPolicy: .interactive,
-                    container: container, allowHostExec: allowsHostExec)
-                consume(backend.start(run), injectingUserText: nil)
+            // A turn is still in flight (or wrapping up). The backend emits the turn's
+            // terminal `runFinished` — which flips us to `awaitingInput` and re-enables the
+            // composer — *before* its event stream actually closes and `runTask` clears.
+            // A follow-up sent in that window must NOT be dropped: queue it (coalescing if
+            // several arrive) and keep the session `running` so it's started the moment the
+            // current run finishes (see `finishRun`).
+            if runTask != nil {
+                pendingInput = pendingInput.map { AgentInput(parts: $0.parts + input.parts) } ?? input
+                session.status = .running
+                session.updatedAt = now()
+                return
             }
+            startConversationalTurn(input)
             return
         }
 
@@ -286,6 +284,32 @@ public actor SessionController {
         if !session.status.isTerminal {
             session.status = .running
             session.updatedAt = now()
+        }
+    }
+
+    /// Start one conversational turn carrying `input`: resume the backend's native session
+    /// if one exists (so context is retained), else start a fresh run. The user's text is
+    /// already in the transcript (injected by the caller), so the stream is consumed with
+    /// no re-injection.
+    private func startConversationalTurn(_ input: AgentInput) {
+        session.status = .running
+        session.updatedAt = now()
+        let container = containerSpec()
+        if let backendSessionID = session.backendSessionID {
+            let spec = ResumeSpec(
+                sessionID: session.id, backendSessionID: backendSessionID,
+                worktree: worktreePath, prompt: input,
+                model: session.model, effort: session.effort, autoApprove: session.auto,
+                container: container, allowHostExec: allowsHostExec)
+            consume(backend.resume(spec), injectingUserText: nil)
+        } else {
+            // No turn has run yet → this message starts the session.
+            let run = RunSpec(
+                sessionID: session.id, worktree: worktreePath, prompt: input,
+                model: session.model, effort: session.effort,
+                autoApprove: session.auto, approvalPolicy: .interactive,
+                container: container, allowHostExec: allowsHostExec)
+            consume(backend.start(run), injectingUserText: nil)
         }
     }
 
@@ -526,6 +550,15 @@ public actor SessionController {
     private func finishRun() async {
         runTask = nil
         if conversational {
+            // A follow-up that arrived mid-close runs now — never dropped. (Guarded on
+            // non-terminal so a message queued just as the session is shutting down or
+            // erroring out is discarded rather than resurrecting a dead session.)
+            if let pending = pendingInput, !session.status.isTerminal {
+                pendingInput = nil
+                startConversationalTurn(pending)
+                return
+            }
+            pendingInput = nil
             // A turn ended; the session stays alive for the next message. Keep
             // subscribers attached. Status was set to awaitingInput/error by the
             // turn's runFinished; if the stream died without one, settle to awaiting.
