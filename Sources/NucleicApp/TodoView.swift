@@ -456,8 +456,15 @@ private struct TriageButton: View {
         Button {
             store.toggleTriageSort()
         } label: {
-            HStack(spacing: 5) {
-                if store.triaging { ProgressView().controlSize(.small) }
+            // Baseline-align (like Label does) so the icon sits level with the text
+            // instead of riding low on the row's vertical center.
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                if store.triaging {
+                    ProgressView().controlSize(.small)
+                        // The spinner has no text baseline; pin its center to the baseline
+                        // so it stays visually centered next to the label.
+                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+                }
                 // Only the icon animates the state flip — it morphs (replace) while the
                 // text and tint switch instantly. Scoping the animation to the Image
                 // keeps the text from crossfading.
