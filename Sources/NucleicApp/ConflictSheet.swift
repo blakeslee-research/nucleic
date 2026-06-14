@@ -44,12 +44,18 @@ struct ConflictSheet: View {
                 }
             }
 
+            Text("“Wait for Access” keeps this agent queued until the conflicting work "
+                + "merges, then lets it continue automatically.")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
             Divider()
 
             HStack(spacing: 10) {
                 Button("Cancel Task", role: .destructive) { resolve(.cancel) }
                 Spacer()
                 Button("Proceed Anyway") { resolve(.proceed) }
+                Button("Wait for Access") { resolve(.waitForAccess) }
                 Button("Add to To-Do") { resolve(.defer) }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)

@@ -219,9 +219,27 @@ public final class AppStore: ConflictArbiter {
     public private(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
     public private(set) var pairedDevices: [PairedDevice] = []
-    /// FIFO of unresolved conflict prompts, each paired with the suspended `arbitrate`
-    /// continuation it must resume. The head is mirrored to `pendingConflict` for the UI.
-    private var conflictQueue: [(prompt: ConflictPrompt, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+    /// FIFO of unresolved conflict prompts, each paired with the candidate it asked about
+    /// and the suspended `arbitrate` continuation it must resume. The head is mirrored to
+    /// `pendingConflict` for the UI.
+    private var conflictQueue: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+
+    /// Agents that chose "Wait for Access": each stays blocked on its `arbitrate`
+    /// continuation while `pollWaiters` re-checks its candidate against live work, and is
+    /// resumed with `.proceed` once nothing overlaps anymore (the held files merged). FIFO,
+    /// so two waiters on the same file are granted in order. Drained by `waiterPollTask`.
+    private var conflictWaiters: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+    /// The running re-check loop for `conflictWaiters`; nil when there are no waiters.
+    private var waiterPollTask: Task<Void, Never>?
+    /// Sessions currently queued for access (mirrors `conflictWaiters`), so the UI can show
+    /// a "waiting" indicator on the blocked chat.
+    public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
+    /// Footprints of just-granted waiters, kept for a few poll cycles to bridge the gap
+    /// between granting access and the agent's edits actually showing up in `unmergedFiles`
+    /// — without this a later waiter on the same file could be granted prematurely. Each
+    /// entry counts down `ttl` cycles and is also superseded once the session's real
+    /// footprint appears in `gatherActiveWork`.
+    private var grantedFootprints: [(sessionID: SessionID, work: ActiveWork, ttl: Int)] = []
 
     public init(
         database: any SessionMetadataStore,
@@ -905,28 +923,112 @@ public final class AppStore: ConflictArbiter {
             sessionTitle: callerSession?.title ?? "an agent",
             task: promptTask, matches: matches)
         return await withCheckedContinuation { continuation in
-            conflictQueue.append((prompt, continuation))
+            conflictQueue.append((prompt, candidate, continuation))
             if pendingConflict == nil { pendingConflict = prompt }
         }
     }
 
     /// Resolve the conflict currently shown to the user, resuming the blocked agent and
-    /// advancing to the next queued prompt (if any).
+    /// advancing to the next queued prompt (if any). "Wait for Access" is special: instead
+    /// of resuming, it moves the entry to `conflictWaiters` to be granted later by the poll.
     public func resolveConflict(_ choice: ConflictChoice) async {
         guard !conflictQueue.isEmpty else { return }
-        let (prompt, continuation) = conflictQueue.removeFirst()
-        let resolution: ConflictResolution
+        let entry = conflictQueue.removeFirst()
+        let (prompt, candidate, continuation) = entry
+        pendingConflict = conflictQueue.first?.prompt
         switch choice {
         case .defer:
             await addTodo(prompt.task, projectID: prompt.projectID)
-            resolution = .deferred
+            continuation.resume(returning: .deferred)
         case .cancel:
-            resolution = .cancelled
+            continuation.resume(returning: .cancelled)
         case .proceed:
-            resolution = .proceed
+            continuation.resume(returning: .proceed)
+        case .waitForAccess:
+            // Keep the agent blocked; the poll grants it once the overlapping work merges.
+            conflictWaiters.append(entry)
+            sessionsWaitingForAccess.insert(prompt.sessionID)
+            startWaiterPollIfNeeded()
         }
-        pendingConflict = conflictQueue.first?.prompt
-        continuation.resume(returning: resolution)
+    }
+
+    /// Re-check interval for queued "Wait for Access" agents. Two seconds is responsive
+    /// without hammering git, and the implicit lock only changes on merge anyway. Internal
+    /// (not private) so tests can shorten it for deterministic grants.
+    var waiterPollInterval: Duration = .seconds(2)
+
+    /// Start the background loop that grants queued waiters as their conflicts clear, if it
+    /// isn't already running. Inherits the @MainActor context, so it touches state safely.
+    private func startWaiterPollIfNeeded() {
+        guard waiterPollTask == nil else { return }
+        let interval = waiterPollInterval
+        waiterPollTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: interval)
+                guard let self else { return }
+                let finished = await self.pollWaiters()
+                if finished { return }
+            }
+        }
+    }
+
+    /// One re-check pass over `conflictWaiters`. For each waiter (in FIFO order) it rebuilds
+    /// the live footprint of all other work — real active sessions, just-granted footprints,
+    /// and earlier waiters still ahead in line — and re-runs detection. A waiter whose
+    /// candidate no longer overlaps anything is granted (resumed with `.proceed`); a waiter
+    /// whose session has gone away is released with `.cancelled`. Returns true when no
+    /// waiters remain, so the loop can stop.
+    private func pollWaiters() async -> Bool {
+        // Age out granted footprints; they only bridge the grant→edit gap.
+        grantedFootprints = grantedFootprints.compactMap {
+            $0.ttl > 1 ? ($0.sessionID, $0.work, $0.ttl - 1) : nil
+        }
+        guard !conflictWaiters.isEmpty else {
+            waiterPollTask = nil
+            return true
+        }
+
+        var stillWaiting: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+        // Footprints of waiters ahead in the FIFO that haven't been granted this pass, so a
+        // later waiter on the same file can't jump the queue.
+        var aheadFootprints: [ActiveWork] = []
+        for waiter in conflictWaiters {
+            let session = await controllers[waiter.prompt.sessionID]?.snapshot.session
+            // The asking session is gone or finished — unblock its call so it doesn't hang.
+            guard let session, !session.status.isTerminal else {
+                sessionsWaitingForAccess.remove(waiter.prompt.sessionID)
+                waiter.continuation.resume(returning: .cancelled)
+                continue
+            }
+
+            var active = await gatherActiveWork(excluding: waiter.prompt.sessionID)
+            active += grantedFootprints.map(\.work)
+            active += aheadFootprints
+            let matches = ConflictDetector.detect(waiter.candidate, against: active)
+
+            let footprint = ActiveWork(
+                sessionID: waiter.prompt.sessionID, title: session.title,
+                task: waiter.candidate.task, changedFiles: waiter.candidate.files)
+            if matches.isEmpty {
+                // Access granted: hand the agent its lock and remember the footprint briefly
+                // so the next waiter on the same file keeps waiting until edits land.
+                grantedFootprints.append((waiter.prompt.sessionID, footprint, 5))
+                sessionsWaitingForAccess.remove(waiter.prompt.sessionID)
+                waiter.continuation.resume(returning: .proceed)
+            } else {
+                aheadFootprints.append(footprint)
+                stillWaiting.append(waiter)
+            }
+        }
+        conflictWaiters = stillWaiting
+
+        // Granted footprints only matter as long as someone is still waiting behind them.
+        if conflictWaiters.isEmpty {
+            grantedFootprints = []
+            waiterPollTask = nil
+            return true
+        }
+        return false
     }
 
     /// Snapshot every other non-terminal session's task + changed-file footprint, the

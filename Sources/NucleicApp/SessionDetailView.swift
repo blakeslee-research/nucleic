@@ -202,6 +202,17 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Shown when this session chose "Wait for Access" and is queued behind another
+    /// agent's lock; it clears automatically once the agent is granted and resumes.
+    @ViewBuilder private var waitingForAccessPill: some View {
+        if let id = session?.id, store.sessionsWaitingForAccess.contains(id) {
+            Label("Waiting for access", systemImage: "hourglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help("Queued until the conflicting work merges, then resumes automatically.")
+        }
+    }
+
     private func shipStatusLabel(_ status: ShipStatus) -> (String, String)? {
         switch status {
         case .queued: return ("Queued to ship", "clock")
@@ -233,6 +244,7 @@ struct SessionDetailView: View {
                                 .font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
                         shipStatusPill
+                        waitingForAccessPill
                     }
                 }
             }

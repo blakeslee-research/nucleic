@@ -70,6 +70,10 @@ public enum ConflictChoice: Sendable, Equatable {
     case `defer`
     case cancel
     case proceed
+    /// Queue behind the conflicting work: the agent stays blocked until every session
+    /// holding an overlapping file merges/releases it, then resumes as if it had chosen
+    /// `proceed`. Multiple waiters on the same file are granted in FIFO order.
+    case waitForAccess
 }
 
 /// A surfaced conflict awaiting the user's choice — drives the `ConflictSheet`.
