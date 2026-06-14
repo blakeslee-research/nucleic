@@ -96,7 +96,7 @@ struct RootView: View {
             }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
             .navigationTitle("Nucleic")
-            .frame(minWidth: 300)
+            .frame(minWidth: 320)
             // Replace NavigationSplitView's built-in toggle with our own as the first
             // leading item, so the sidebar button sits immediately right of the traffic
             // lights. We toggle the AppKit split-view item directly (see
@@ -238,7 +238,7 @@ struct RootView: View {
     }
 
     /// Below this sidebar width, the trailing swipe shows Archive only (no Delete),
-    /// so neither button clips. Above the 300 `minWidth` to leave a comfortable margin.
+    /// so neither button clips. Above the 320 `minWidth` to leave a comfortable margin.
     private let narrowSidebarThreshold: CGFloat = 360
 
     @ViewBuilder
