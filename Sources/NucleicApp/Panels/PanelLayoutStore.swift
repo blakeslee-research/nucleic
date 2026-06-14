@@ -51,6 +51,11 @@ final class PanelLayoutStore {
         return saved.first { $0.id == id }
     }
 
+    /// Which slot a placed panel currently lives in, if any.
+    func slot(of instanceID: UUID) -> PanelSlot? {
+        PanelSlot.allCases.first { working.instances(in: $0).contains { $0.id == instanceID } }
+    }
+
     /// True when the working arrangement matches a saved layout's panel placement
     /// (sizes ignored) — used to show a checkmark in the layouts menu.
     func matchesWorking(_ layout: PanelLayout) -> Bool {
@@ -64,6 +69,29 @@ final class PanelLayoutStore {
 
     func add(_ kind: PanelKind, to slot: PanelSlot) {
         modify(slot) { $0.append(PanelInstance(kind: kind)) }
+    }
+
+    /// Surface an Editor panel in a side column in response to opening a file from the
+    /// file explorer at `explorerID`. An editor already in a side column is left where
+    /// it is (it already shows the file via `FileSelectionStore`); an editor docked in
+    /// the bottom row is moved up to the right column; otherwise a fresh editor is
+    /// added in the column opposite the file explorer.
+    func revealEditor(forExplorer explorerID: UUID?) {
+        if working.left.contains(where: { $0.kind == .editor })
+            || working.right.contains(where: { $0.kind == .editor }) { return }
+
+        if let bottomEditor = working.bottom.first(where: { $0.kind == .editor }) {
+            drop(PanelDrag(instanceID: bottomEditor.id, kind: .editor), into: .right)
+            return
+        }
+
+        let target: PanelSlot
+        switch explorerID.flatMap(slot(of:)) {
+        case .left: target = .right
+        case .right: target = .left
+        case .bottom, .none: target = .right
+        }
+        add(.editor, to: target)
     }
 
     func remove(_ instanceID: UUID) {

@@ -19,7 +19,7 @@ struct PanelHost: View {
     private var content: some View {
         switch instance.kind {
         case .fileExplorer:
-            FileExplorerPanel(root: session?.worktreePath)
+            FileExplorerPanel(root: session?.worktreePath, instanceID: instance.id)
         case .editor:
             EditorPanel()
         case .terminal:

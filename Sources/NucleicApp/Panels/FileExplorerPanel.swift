@@ -2,12 +2,17 @@ import SwiftUI
 import AppKit
 
 /// A lazy file tree of the session's worktree. Clicking a file selects it and opens
-/// it in any Editor panel (via `FileSelectionStore`); the tree itself is browse-only.
-/// Directories load their children on first expand, so even a large repo is cheap to
-/// show.
+/// it in any Editor panel (via `FileSelectionStore`); double-clicking also surfaces an
+/// Editor in a side column (see `PanelLayoutStore.revealEditor`). Directories load
+/// their children on first expand, so even a large repo is cheap to show.
 struct FileExplorerPanel: View {
     let root: String?
+    /// This file-explorer panel's own instance id, so a double-click can place the
+    /// editor in the column opposite this one.
+    let instanceID: UUID
     @State private var selection: FileNode?
+    @Environment(FileSelectionStore.self) private var fileStore
+    @Environment(PanelLayoutStore.self) private var panels
 
     var body: some View {
         if let root {
@@ -15,7 +20,7 @@ struct FileExplorerPanel: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     FileTree(
                         node: FileNode(url: URL(fileURLWithPath: root), isDirectory: true),
-                        depth: 0, selection: $selection)
+                        depth: 0, selection: $selection, onOpenInPane: openInPane)
                 }
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -27,6 +32,13 @@ struct FileExplorerPanel: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    /// Open a file in a dedicated Editor column: load it into the shared selection and
+    /// make sure an Editor panel is showing in a side column to display it.
+    private func openInPane(_ url: URL) {
+        fileStore.open(url)
+        panels.revealEditor(forExplorer: instanceID)
     }
 }
 
@@ -45,6 +57,8 @@ private struct FileTree: View {
     let node: FileNode
     let depth: Int
     @Binding var selection: FileNode?
+    /// Called when a file is double-clicked, to open it in an Editor column.
+    let onOpenInPane: (URL) -> Void
 
     @State private var expanded = false
     @State private var children: [FileNode]?
@@ -57,7 +71,8 @@ private struct FileTree: View {
             row
             if expanded, let children {
                 ForEach(children) { child in
-                    FileTree(node: child, depth: depth + 1, selection: $selection)
+                    FileTree(node: child, depth: depth + 1,
+                             selection: $selection, onOpenInPane: onOpenInPane)
                 }
             }
         }
@@ -103,6 +118,13 @@ private struct FileTree: View {
             }
         }
         .buttonStyle(.plain)
+        // Double-clicking a file opens it in a dedicated Editor column; the button's
+        // single-click selection still fires first, so a single click keeps just
+        // selecting/previewing. Directories ignore the double-click (the single click
+        // already toggles them).
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            if !node.isDirectory { onOpenInPane(node.url) }
+        })
     }
 
     private func activate() {
