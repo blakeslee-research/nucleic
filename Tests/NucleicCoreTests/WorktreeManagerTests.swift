@@ -328,6 +328,39 @@ struct WorktreeManagerTests {
         }
     }
 
+    @Test func integrateLandsIntoTargetCheckedOutInAnotherWorktree() async throws {
+        // Gated flow: the main checkout sits on `main` while `dev` lives in a *separate*
+        // worktree. Merging into `dev` must land in dev's worktree, not `git checkout dev`
+        // in main (which git rejects: "'dev' is already checked out at ...").
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+
+        // Put `dev` in its own worktree, leaving the main checkout on `main`.
+        let devPath = (repo.container as NSString).appendingPathComponent("dev-wt")
+        try await repo.run(["worktree", "add", "-b", "dev", devPath, "main"])
+
+        // A session branched off dev does some work.
+        let wt = try await manager.create(for: .generate(), in: project, base: "dev", slug: "into-dev")
+        try repo.write("from-session.txt", "shipped\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "work"))
+
+        let result = try await manager.integrate(wt, in: project, into: "dev", strategy: .merge, message: "land into dev")
+        guard case .clean(let into, let commit) = result else {
+            Issue.record("expected clean merge into dev, got \(result)")
+            return
+        }
+        #expect(into == GitRef("dev"))
+        // dev's worktree is on the new commit, file present and tree clean.
+        #expect(try await repo.revParse("HEAD", in: devPath) == commit)
+        #expect(repo.read("from-session.txt", in: devPath) == "shipped\n")
+        #expect(try await repo.run(["status", "--porcelain"], in: devPath).stdout.isEmpty)
+        // The main checkout (still on `main`) is untouched and never moved to dev.
+        let mainBranch = try await repo.git.checked(["symbolic-ref", "--short", "HEAD"], in: repo.root)
+        #expect(mainBranch == "main")
+    }
+
     // MARK: discard
 
     @Test func discardRemovesWorktreeAndBranch() async throws {
@@ -402,6 +435,26 @@ struct WorktreeParsingTests {
             """
         let paths = GitWorktreeManager.parseWorktreeList(out, excluding: GitWorktreeManager.canonical("/repo/main"))
         #expect(paths == [GitWorktreeManager.canonical("/repo/.nucleic/wt-a")])
+    }
+
+    @Test func parseWorktreeBranchesMapsBranchesAndSkipsDetached() {
+        let out = """
+            worktree /repo/main
+            HEAD abc
+            branch refs/heads/staging
+
+            worktree /repo/dev-wt
+            HEAD def
+            branch refs/heads/dev
+
+            worktree /repo/detached
+            HEAD 123
+            detached
+            """
+        let branches = GitWorktreeManager.parseWorktreeBranches(out)
+        #expect(branches["staging"] == "/repo/main")
+        #expect(branches["dev"] == "/repo/dev-wt")
+        #expect(branches["dev"] != nil && branches.count == 2)  // detached worktree contributes nothing
     }
 
     @Test func slugSanitizesAndFallsBack() {
