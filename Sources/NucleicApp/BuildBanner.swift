@@ -70,8 +70,7 @@ struct BuildBanner: View {
         if let style = Style(channel: info.channel) {
             HStack(spacing: 8) {
                 Image(systemName: style.icon)
-                    .font(.footnote.weight(.heavy))
-                    .imageScale(.medium)
+                    .font(.system(size: 15, weight: .heavy))
                 Text(style.label)
                     .font(.caption.weight(.semibold))
                 Spacer(minLength: 12)
