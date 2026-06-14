@@ -367,7 +367,22 @@ public actor ClaudeCodeBackend: AgentBackend {
             await approvals.cancelOutstanding(reason: "Run ended")
             continuation.finish()
         } catch {
-            continuation.finish(throwing: error)
+            // A SIGINT interrupt (Stop) or a shutdown can abort an in-flight stdout
+            // read mid-turn — that's a deliberate stop, not a run failure. Finish the
+            // stream cleanly with the right terminal outcome so a conversational
+            // session settles to `awaitingInput` (resumable) instead of being thrown
+            // as an error, which `SessionController.consume` would turn into a terminal
+            // `.error` and lock the composer.
+            if interruptRequested || terminating {
+                if !sawRunFinished {
+                    let outcome: RunFinished.Outcome = interruptRequested ? .interrupted : .completed
+                    emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
+                }
+                await approvals.cancelOutstanding(reason: "Run interrupted")
+                continuation.finish()
+            } else {
+                continuation.finish(throwing: error)
+            }
         }
         if let serverToken {
             await approvalServer.unregister(token: serverToken)
