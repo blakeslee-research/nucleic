@@ -62,7 +62,11 @@ struct SessionDetailView: View {
             composer
         }
         .onChange(of: session?.status) { _, newStatus in
-            if newStatus == .awaitingInput { withAnimation { summaryExpanded = true } }
+            // Expand both when a turn finishes (to show the recap) and when one starts
+            // (to show the live "Working…" progress the card now carries).
+            if newStatus == .awaitingInput || newStatus == .running {
+                withAnimation { summaryExpanded = true }
+            }
         }
         .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
         .toolbar {
@@ -250,11 +254,32 @@ struct SessionDetailView: View {
 
     private func summaryCardView() -> some View {
         ConversationSummaryCard(
-            text: store.openSummary,
+            text: isBusy ? workingRecap : store.openSummary,
             summarizing: store.summarizing,
             completed: store.openSession?.lastTurnDisposition == .completed,
+            working: isBusy,
             isExpanded: $summaryExpanded,
             onRefresh: { store.regenerateOpenSummary() })
+    }
+
+    /// While a turn is in flight the summary card turns into a live progress panel:
+    /// the actions already completed this turn ("Done:") and what the agent is doing
+    /// right now ("Right now:"). Grounded in the same transcript that drives
+    /// `progressText`, so the two never disagree.
+    private var workingRecap: String {
+        let actions = HeuristicSummary.lastTurn(store.openTranscript).actions
+        var lines = ["**Done:**"]
+        if actions.isEmpty {
+            lines.append("- Just getting started")
+        } else {
+            // Most-recent-last, and only the tail — the card is glanceable, not a log.
+            for action in actions.suffix(6) {
+                lines.append("- \(action.prefix(1).uppercased() + action.dropFirst())")
+            }
+        }
+        lines.append("**Right now:**")
+        lines.append("- \(progressText)")
+        return lines.joined(separator: "\n")
     }
 
     /// The live, coalesced transcript: streaming deltas merged into single rows so
@@ -276,6 +301,11 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Whether the floating summary card is shown: once there's a turn to recap, or
+    /// while the agent is working (the card then shows live "Working…" progress, which
+    /// is worth seeing even during the very first turn).
+    private var showSummaryCard: Bool { hasResponse || isBusy }
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -284,7 +314,7 @@ struct SessionDetailView: View {
                     // card's exact height at the top so the first message is pushed
                     // down below the (pinned, right-aligned) visible card rather than
                     // being covered by it. Same binding ⇒ identical height.
-                    if hasResponse {
+                    if showSummaryCard {
                         summaryCardView()
                             .hidden()
                             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -317,7 +347,7 @@ struct SessionDetailView: View {
         // The visible summary floats in the top-right corner over the transcript;
         // the hidden twin above reserves the space it needs.
         .overlay(alignment: .top) {
-            if hasResponse {
+            if showSummaryCard {
                 summaryCardView()
                     .frame(maxWidth: contentMaxWidth, alignment: .trailing)
                     .padding(.horizontal, transcriptInset)
