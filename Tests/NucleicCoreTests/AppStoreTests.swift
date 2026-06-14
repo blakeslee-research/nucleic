@@ -414,6 +414,43 @@ struct AppStoreTests {
         #expect(repo.read("made.txt") == "by agent\n")
     }
 
+    @Test func waitForAccessGrantsOnceConflictingWorkMerges() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.waiterPollInterval = .milliseconds(20)  // grant promptly in the test
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == doer }?.status == .awaitingInput
+                && store.summaries.first { $0.id == asker }?.status == .awaitingInput
+        }
+
+        // The asker's check_conflict blocks: made.txt overlaps the doer's footprint.
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.pendingConflict != nil }
+        #expect(store.pendingConflict?.sessionID == asker)
+
+        // User queues behind the conflict instead of proceeding/cancelling.
+        await store.resolveConflict(.waitForAccess)
+        #expect(store.pendingConflict == nil)
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+
+        // The doer merges, releasing its lock on made.txt; the waiter is then granted.
+        store.openSessionID = doer
+        guard case .clean = await store.integrateOpenSession(strategy: .squash) else {
+            Issue.record("expected the doer to integrate cleanly")
+            return
+        }
+
+        #expect(await arbitration.value == .proceed)
+        await waitFor { store.sessionsWaitingForAccess.isEmpty }
+        #expect(store.sessionsWaitingForAccess.isEmpty)
+    }
+
     @Test func rejectsDuplicateProject() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
