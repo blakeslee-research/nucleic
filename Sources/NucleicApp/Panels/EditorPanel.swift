@@ -93,6 +93,11 @@ final class EditorModel {
 struct EditorPanel: View {
     @Environment(EditorModel.self) private var editor
     @Environment(FileSelectionStore.self) private var selection
+    @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
+
+    private var colorVision: ColorVisionMode {
+        ColorVisionMode(rawValue: colorVisionRaw) ?? .standard
+    }
 
     var body: some View {
         content
@@ -118,7 +123,8 @@ struct EditorPanel: View {
                     }
                     .background(AppTheme.background)
                 } else {
-                    CodeEditorView(text: $editor.text, language: editor.language)
+                    CodeEditorView(text: $editor.text, language: editor.language,
+                                   colorVision: colorVision)
                         .background(AppTheme.background)
                 }
                 if let errorMessage = editor.errorMessage {

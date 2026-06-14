@@ -13,6 +13,7 @@ private let liveHighlightCap = 200_000
 struct CodeEditorView: NSViewRepresentable {
     @Binding var text: String
     var language: LanguageSyntax
+    var colorVision: ColorVisionMode = .standard
     var fontSize: CGFloat = 12
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -33,7 +34,7 @@ struct CodeEditorView: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 6, height: 8)
         textView.font = context.coordinator.font
         textView.string = text
-        textView.insertionPointColor = SyntaxTheme.plain
+        textView.insertionPointColor = SyntaxTheme.palette(for: colorVision).plain
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -90,19 +91,21 @@ struct CodeEditorView: NSViewRepresentable {
             guard let textView, let storage = textView.textStorage else { return }
             let text = textView.string
             let fullRange = NSRange(location: 0, length: (text as NSString).length)
+            let palette = SyntaxTheme.palette(for: parent.colorVision)
 
             storage.beginEditing()
             storage.setAttributes(
-                [.font: font, .foregroundColor: SyntaxTheme.plain], range: fullRange)
+                [.font: font, .foregroundColor: palette.plain], range: fullRange)
 
             if text.utf16.count <= liveHighlightCap {
                 for (range, token) in SyntaxScanner.tokens(in: text, language: parent.language) {
                     storage.addAttribute(
-                        .foregroundColor, value: SyntaxTheme.color(token),
+                        .foregroundColor, value: palette.color(token),
                         range: NSRange(range, in: text))
                 }
             }
             storage.endEditing()
+            textView.insertionPointColor = palette.plain
         }
     }
 }
