@@ -112,13 +112,15 @@ struct TranscriptRow: View {
     var body: some View {
         switch item {
         case .assistant(_, let text, _):
+            // Actual agent prose renders tight, with no extra padding — it's the
+            // baseline the non-response rows are set apart from.
             MarkdownText(markdown: text).textSelection(.enabled)
         case .thinking(_, let text, _):
-            thinkingRow(text)
+            thinkingRow(text).modifier(NonResponsePadding())
         case .tool(_, let call, let finished):
-            toolRow(call, finished: finished)
+            toolRow(call, finished: finished).modifier(NonResponsePadding())
         case .event(let event):
-            rawEventBody(event)
+            rawEventBody(event).modifier(NonResponsePadding())
         }
     }
 
@@ -241,8 +243,9 @@ struct TranscriptRow: View {
                     .frame(alignment: .trailing)
             }
             // Set the user's message apart from the surrounding turn with extra
-            // breathing room above and below the bubble.
-            .padding(.vertical, 12)
+            // breathing room above and below the bubble. (NonResponsePadding adds
+            // the rest, since the user turn is also non-response text.)
+            .padding(.vertical, 4)
         case .assistantText(let chunk) where !chunk.isPartial:
             // Only reached for replayed transcripts not run through the projection.
             MarkdownText(markdown: chunk.text).textSelection(.enabled)
@@ -290,5 +293,14 @@ struct TranscriptRow: View {
         if let o = usage.outputTokens { parts.append("out \(o)") }
         if let cost = usage.costUSD { parts.append(String(format: "$%.4f", cost)) }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Extra vertical breathing room around non-response rows (tool calls, thinking,
+/// and pass-through events). It sets these apart from the agent's actual prose,
+/// which renders tight, so real responses are visually obvious in the transcript.
+private struct NonResponsePadding: ViewModifier {
+    func body(content: Content) -> some View {
+        content.padding(.vertical, 8)
     }
 }
