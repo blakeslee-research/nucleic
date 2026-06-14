@@ -103,6 +103,13 @@ public actor SessionController {
     /// The session's worktree path (live worktree, else the persisted path).
     private var worktreePath: String { session.worktreePath ?? worktree?.path ?? "" }
 
+    /// Host build/run opt-in (HOST_EXEC): only when the project's sandbox is enabled AND host
+    /// execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
+    private var allowsHostExec: Bool {
+        guard let sandbox = project?.sandbox, sandbox.enabled else { return false }
+        return sandbox.allowHostExec
+    }
+
     /// Build the sandbox `ContainerSpec` for this session when its project opts in;
     /// `nil` → run `claude` on the host (default). Mounts the repo root and the worktree
     /// base at identical paths (so git-worktree links + the cwd-hash resolve), the host
@@ -200,7 +207,8 @@ public actor SessionController {
             effort: session.effort,
             autoApprove: session.auto,
             approvalPolicy: .interactive,
-            container: containerSpec())
+            container: containerSpec(),
+            allowHostExec: allowsHostExec)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
 
@@ -214,7 +222,8 @@ public actor SessionController {
             sessionID: session.id,
             backendSessionID: backendSessionID,
             worktree: worktreePath,
-            container: containerSpec())
+            container: containerSpec(),
+            allowHostExec: allowsHostExec)
         consume(backend.resume(spec), injectingUserText: nil)
     }
 
@@ -259,7 +268,7 @@ public actor SessionController {
                     sessionID: session.id, backendSessionID: backendSessionID,
                     worktree: worktreePath, prompt: input,
                     model: session.model, effort: session.effort, autoApprove: session.auto,
-                    container: container)
+                    container: container, allowHostExec: allowsHostExec)
                 consume(backend.resume(spec), injectingUserText: nil)
             } else {
                 // No turn has run yet → this message starts the session.
@@ -267,7 +276,7 @@ public actor SessionController {
                     sessionID: session.id, worktree: worktreePath, prompt: input,
                     model: session.model, effort: session.effort,
                     autoApprove: session.auto, approvalPolicy: .interactive,
-                    container: container)
+                    container: container, allowHostExec: allowsHostExec)
                 consume(backend.start(run), injectingUserText: nil)
             }
             return

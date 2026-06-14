@@ -84,6 +84,20 @@ struct ContainerSandboxTests {
         #expect(loaded.first?.sandbox?.idleTimeoutSeconds == 600)
     }
 
+    @Test func hostExecRoundTripsAndLegacyJSONDefaultsToFalse() async throws {
+        // New field survives a round-trip.
+        let sandbox = ProjectSandbox(enabled: true, idleTimeoutSeconds: 600, allowHostExec: true)
+        let data = try JSONEncoder().encode(sandbox)
+        #expect(try JSONDecoder().decode(ProjectSandbox.self, from: data).allowHostExec == true)
+
+        // Rows persisted before `allowHostExec` existed decode with the default (false) rather
+        // than failing the whole blob (the store decodes sandbox config with `try?`).
+        let legacy = Data(#"{"enabled":true,"idleTimeoutSeconds":900}"#.utf8)
+        let decoded = try JSONDecoder().decode(ProjectSandbox.self, from: legacy)
+        #expect(decoded.enabled == true)
+        #expect(decoded.allowHostExec == false)
+    }
+
     @Test func projectWithoutSandboxLoadsAsNil() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = Project(name: "plain", rootPath: "/repos/plain", defaultBranch: "main")

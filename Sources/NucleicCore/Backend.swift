@@ -138,6 +138,9 @@ public struct RunSpec: Sendable {
     public let sandbox: SandboxMode?
     /// When set, run `claude` inside this Apple `container` instead of on the host.
     public let container: ContainerSpec?
+    /// Expose the `host_exec` tool so the (sandboxed) agent can request to build/run on the
+    /// host, each call approval-gated and never auto-approved (HOST_EXEC).
+    public let allowHostExec: Bool
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -153,6 +156,7 @@ public struct RunSpec: Sendable {
         approvalPolicy: ApprovalPolicy = .interactive,
         sandbox: SandboxMode? = nil,
         container: ContainerSpec? = nil,
+        allowHostExec: Bool = false,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -167,6 +171,7 @@ public struct RunSpec: Sendable {
         self.approvalPolicy = approvalPolicy
         self.sandbox = sandbox
         self.container = container
+        self.allowHostExec = allowHostExec
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
@@ -186,11 +191,14 @@ public struct ResumeSpec: Sendable {
     public let fork: Bool
     /// When set, resume `claude` inside this Apple `container` instead of on the host.
     public let container: ContainerSpec?
+    /// Expose the `host_exec` tool on this resumed turn (HOST_EXEC). See `RunSpec`.
+    public let allowHostExec: Bool
 
     public init(
         sessionID: SessionID, backendSessionID: String, worktree: WorktreePath,
         prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil,
-        autoApprove: Bool = false, fork: Bool = false, container: ContainerSpec? = nil
+        autoApprove: Bool = false, fork: Bool = false, container: ContainerSpec? = nil,
+        allowHostExec: Bool = false
     ) {
         self.sessionID = sessionID
         self.backendSessionID = backendSessionID
@@ -201,6 +209,7 @@ public struct ResumeSpec: Sendable {
         self.autoApprove = autoApprove
         self.fork = fork
         self.container = container
+        self.allowHostExec = allowHostExec
     }
 }
 

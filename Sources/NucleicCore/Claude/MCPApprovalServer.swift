@@ -81,8 +81,39 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `host_exec` tool call: the agent asks to run a shell command on the *host* machine,
+    /// outside the sandbox container (e.g. to build/run a macOS binary the Linux container
+    /// can't). The handler suspends (like `approve`) until the user approves and the host
+    /// command finishes, then returns its output. Always gated; never auto-approved.
+    public struct HostExecCall: Sendable {
+        public let command: String
+        public init(command: String) { self.command = command }
+    }
+
+    public enum HostExecReply: Sendable {
+        case denied(message: String)
+        case ran(exitCode: Int32, stdout: String, stderr: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .ran(let exitCode, let stdout, let stderr):
+                return JSONValue.object([
+                    "exit_code": .number(Double(exitCode)),
+                    "stdout": .string(stdout),
+                    "stderr": .string(stderr),
+                ]).canonicalString()
+            }
+        }
+    }
+
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
+    public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
 
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
@@ -90,10 +121,16 @@ public actor MCPApprovalServer {
     public static let conflictToolName = "check_conflict"
     /// Fully-qualified name — pre-allowed so the agent calls it without an approval round-trip.
     public static let qualifiedConflictToolName = "mcp__nucleic__check_conflict"
+    public static let hostExecToolName = "host_exec"
+    /// Fully-qualified name — pre-allowed via `--allowedTools` so the call reaches our handler
+    /// directly (the handler is the sole gate); never routed through Claude's permission path,
+    /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
+    public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
 
     private var listener: NWListener?
     private var handlers: [String: Handler] = [:]
     private var conflictHandlers: [String: ConflictHandler] = [:]
+    private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
     public private(set) var port: UInt16 = 0
@@ -145,6 +182,7 @@ public actor MCPApprovalServer {
         connectionTasks.removeAll()
         handlers.removeAll()
         conflictHandlers.removeAll()
+        hostExecHandlers.removeAll()
     }
 
     public func register(token: String, handler: @escaping Handler) {
@@ -156,9 +194,16 @@ public actor MCPApprovalServer {
         conflictHandlers[token] = handler
     }
 
+    /// Register the per-session `host_exec` handler. Registering it both advertises the tool
+    /// in `tools/list` for this token and routes calls to the host runner (HOST_EXEC).
+    public func registerHostExec(token: String, handler: @escaping HostExecHandler) {
+        hostExecHandlers[token] = handler
+    }
+
     public func unregister(token: String) {
         handlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
+        hostExecHandlers.removeValue(forKey: token)
     }
 
     /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
@@ -346,47 +391,68 @@ public actor MCPApprovalServer {
             return rpcResult(id: id, result: .object([:]))
 
         case "tools/list":
-            return rpcResult(
-                id: id,
-                result: .object([
-                    "tools": .array([
-                        .object([
-                            "name": .string(Self.toolName),
-                            "description": .string(
-                                "Ask the Nucleic user to approve or deny a gated tool call."),
-                            "inputSchema": .object([
-                                "type": .string("object"),
-                                "properties": .object([
-                                    "tool_name": .object(["type": .string("string")]),
-                                    "input": .object(["type": .string("object")]),
-                                    "tool_use_id": .object(["type": .string("string")]),
-                                ]),
-                                "required": .array([.string("tool_name"), .string("input")]),
+            var tools: [JSONValue] = [
+                .object([
+                    "name": .string(Self.toolName),
+                    "description": .string(
+                        "Ask the Nucleic user to approve or deny a gated tool call."),
+                    "inputSchema": .object([
+                        "type": .string("object"),
+                        "properties": .object([
+                            "tool_name": .object(["type": .string("string")]),
+                            "input": .object(["type": .string("object")]),
+                            "tool_use_id": .object(["type": .string("string")]),
+                        ]),
+                        "required": .array([.string("tool_name"), .string("input")]),
+                    ]),
+                ]),
+                .object([
+                    "name": .string(Self.conflictToolName),
+                    "description": .string(
+                        "Before starting a distinct task that edits files, check whether it "
+                            + "conflicts with another currently-active Nucleic agent. Pass a "
+                            + "one-line task description and the repo-relative files/areas you "
+                            + "expect to change. If the result says the task was deferred or "
+                            + "cancelled, STOP and do not edit; if it says proceed (or there is "
+                            + "no conflict), continue."),
+                    "inputSchema": .object([
+                        "type": .string("object"),
+                        "properties": .object([
+                            "task": .object(["type": .string("string")]),
+                            "files": .object([
+                                "type": .string("array"),
+                                "items": .object(["type": .string("string")]),
                             ]),
                         ]),
-                        .object([
-                            "name": .string(Self.conflictToolName),
-                            "description": .string(
-                                "Before starting a distinct task that edits files, check whether it "
-                                    + "conflicts with another currently-active Nucleic agent. Pass a "
-                                    + "one-line task description and the repo-relative files/areas you "
-                                    + "expect to change. If the result says the task was deferred or "
-                                    + "cancelled, STOP and do not edit; if it says proceed (or there is "
-                                    + "no conflict), continue."),
-                            "inputSchema": .object([
-                                "type": .string("object"),
-                                "properties": .object([
-                                    "task": .object(["type": .string("string")]),
-                                    "files": .object([
-                                        "type": .string("array"),
-                                        "items": .object(["type": .string("string")]),
-                                    ]),
-                                ]),
-                                "required": .array([.string("task")]),
+                        "required": .array([.string("task")]),
+                    ]),
+                ]),
+            ]
+            // Only advertise host_exec when this session opted into host build/run.
+            if hostExecHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.hostExecToolName),
+                        "description": .string(
+                            "Build and/or run a command on the HOST machine (macOS), OUTSIDE this "
+                                + "Linux sandbox container. Use ONLY when you must compile or run an "
+                                + "executable the sandbox cannot — e.g. building and running a macOS "
+                                + "app or binary. Pass a single shell `command`; it runs in this "
+                                + "session's worktree on the host (combine build + run into one "
+                                + "command, e.g. \"swift build && swift run MyTool\"). Returns "
+                                + "{exit_code, stdout, stderr}. Every call needs explicit user "
+                                + "approval and is NEVER auto-approved, so only call it when host "
+                                + "execution is genuinely required."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "command": .object(["type": .string("string")])
                             ]),
+                            "required": .array([.string("command")]),
                         ]),
-                    ])
-                ]))
+                    ]))
+            }
+            return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
             let params = message["params"]
@@ -412,6 +478,19 @@ public actor MCPApprovalServer {
                     return toolResult(id: id, text: ConflictReply(resolution: .noConflict).wireJSON())
                 }
                 let reply = await conflictHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.hostExecToolName:
+                let call = HostExecCall(command: arguments?["command"]?.stringValue ?? "")
+                // No handler (tool shouldn't be visible) → refuse rather than run anything.
+                guard let hostExecHandler = hostExecHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: HostExecReply.denied(message: "Host execution is not enabled.")
+                            .wireJSON())
+                }
+                // Suspends until the user approves and the host command finishes (HOST_EXEC).
+                let reply = await hostExecHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             default:

@@ -4,6 +4,9 @@ import Foundation
 
 public enum Risk: String, Sendable, Codable {
     case readOnly, write, execute, network, destructive, unknown
+    /// Run a command on the host machine, outside the sandbox container (HOST_EXEC).
+    /// The highest-trust gate: always surfaced, never auto-approved.
+    case hostExec
 }
 
 public enum AlwaysScope: String, Sendable, Codable {

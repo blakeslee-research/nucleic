@@ -31,6 +31,11 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// Stop the per-session container after this many seconds of inactivity; the next
     /// turn transparently restarts it.
     public var idleTimeoutSeconds: Int
+    /// Allow the sandboxed agent to build and run executables on the *host* machine via the
+    /// `host_exec` MCP tool, escaping the Linux container (e.g. to compile/run a macOS binary
+    /// the container can't). Off by default; every host command is approval-gated and is
+    /// never auto-approved (HOST_EXEC). Only meaningful when `enabled` is true.
+    public var allowHostExec: Bool
 
     /// The bundled default image tag, used when `image` is nil.
     public static let defaultImage = "nucleic-sandbox:latest"
@@ -39,11 +44,26 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     public init(
         enabled: Bool = false,
         image: String? = nil,
-        idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds
+        idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds,
+        allowHostExec: Bool = false
     ) {
         self.enabled = enabled
         self.image = image
         self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.allowHostExec = allowHostExec
+    }
+
+    // Tolerant decode: rows persisted before `allowHostExec` existed decode with the
+    // default rather than failing the whole blob — the store decodes sandbox config with
+    // `try?`, so a strict miss would silently drop the entire sandbox config.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        image = try c.decodeIfPresent(String.self, forKey: .image)
+        idleTimeoutSeconds =
+            try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
+            ?? ProjectSandbox.defaultIdleTimeoutSeconds
+        allowHostExec = try c.decodeIfPresent(Bool.self, forKey: .allowHostExec) ?? false
     }
 
     /// The image actually used to run containers (resolved override or bundled default).

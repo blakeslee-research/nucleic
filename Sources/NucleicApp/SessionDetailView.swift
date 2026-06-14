@@ -491,7 +491,13 @@ struct ApprovalBar: View {
             }
             Spacer()
             Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
-            Button("Allow Always") { respond(.allowAlways(.toolName)) }
+            if request.risk == .hostExec {
+                // Host execution escapes the sandbox: the only "remember" option is a
+                // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
+                Button("Allow for Session") { respond(.allowAlways(.session)) }
+            } else {
+                Button("Allow Always") { respond(.allowAlways(.toolName)) }
+            }
             Button("Allow") { respond(.allow()) }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)

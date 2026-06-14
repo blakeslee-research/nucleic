@@ -84,11 +84,11 @@ extension SessionStatus {
 }
 
 extension Risk {
-    var isHigh: Bool { self == .destructive || self == .network }
-    var label: String { rawValue }
+    var isHigh: Bool { self == .destructive || self == .network || self == .hostExec }
+    var label: String { self == .hostExec ? "host machine" : rawValue }
     var color: Color {
         switch self {
-        case .destructive, .network: return Palette.danger
+        case .destructive, .network, .hostExec: return Palette.danger
         case .execute: return Palette.attention
         case .write: return Color(red: 0.85, green: 0.75, blue: 0.2)
         case .readOnly, .unknown: return .secondary

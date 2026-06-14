@@ -62,6 +62,7 @@ struct ProjectSettingsSheet: View {
     @State private var sandboxEnabled: Bool
     @State private var image: String
     @State private var idleMinutes: Int
+    @State private var allowHostExec: Bool
 
     init(project: Project) {
         self.project = project
@@ -69,6 +70,7 @@ struct ProjectSettingsSheet: View {
         _sandboxEnabled = State(initialValue: sandbox.enabled)
         _image = State(initialValue: sandbox.image ?? "")
         _idleMinutes = State(initialValue: max(1, sandbox.idleTimeoutSeconds / 60))
+        _allowHostExec = State(initialValue: sandbox.allowHostExec)
     }
 
     var body: some View {
@@ -98,6 +100,18 @@ struct ProjectSettingsSheet: View {
                     Stepper(
                         "Stop container after \(idleMinutes) min idle",
                         value: $idleMinutes, in: 1...240)
+
+                    Divider()
+                    Toggle(isOn: $allowHostExec) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Allow host build/run")
+                            Text("Lets the sandboxed agent request to build and run executables "
+                                + "on the host machine (outside the container) — e.g. compiling "
+                                + "and running a macOS binary. Every host command needs your "
+                                + "explicit approval and is never auto-approved.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             .padding(14)
@@ -122,7 +136,8 @@ struct ProjectSettingsSheet: View {
         updated.sandbox = ProjectSandbox(
             enabled: sandboxEnabled,
             image: trimmed.isEmpty ? nil : trimmed,
-            idleTimeoutSeconds: idleMinutes * 60)
+            idleTimeoutSeconds: idleMinutes * 60,
+            allowHostExec: allowHostExec)
         await store.updateProject(updated)
         dismiss()
     }
