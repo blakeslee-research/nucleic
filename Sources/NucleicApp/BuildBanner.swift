@@ -1,13 +1,15 @@
 import SwiftUI
 
-/// How this copy of Nucleic was built. Drives the warning header that keeps a
-/// locally-built or TestFlight build from being mistaken for a shipping release.
+/// How this copy of Nucleic was built. Selected at build time by the
+/// `NUCLEIC_CHANNEL` make/env setting (see Package.swift), which also sets the
+/// executable's process name. Drives the warning header that keeps a dev or beta
+/// build from being mistaken for a shipping release.
 enum BuildChannel {
-    /// Built locally — a debug `swift run`, or any unsigned / receipt-less build.
+    /// The `dev` channel — process `nucleic-local`, red "Local Build" banner.
     case local
-    /// Distributed through TestFlight (the bundle carries a `sandboxReceipt`).
+    /// The `beta` channel — process `nucleic-tf`, blue "TestFlight" banner.
     case testFlight
-    /// A shipping App Store release. No banner.
+    /// The `stable` channel — process `nucleic`, no banner.
     case release
 }
 
@@ -37,18 +39,16 @@ struct BuildInfo {
         channel = Self.detectChannel()
     }
 
-    /// Debug builds (local `swift run`) are always local. For release-configuration
-    /// builds we read the App Store receipt: a `sandboxReceipt` means TestFlight, a
-    /// real receipt means a shipping release, and no readable receipt at all means an
-    /// unsigned / locally-archived build — still "pre-prod", so treat it as local.
+    /// The channel is fixed at build time by the `NUCLEIC_CHANNEL` setting, which
+    /// Package.swift turns into one of these defines. Defaults to `.local` (the `dev`
+    /// channel) when nothing is set.
     private static func detectChannel() -> BuildChannel {
-        #if DEBUG
-        return .local
+        #if NUCLEIC_STABLE
+        return .release
+        #elseif NUCLEIC_BETA
+        return .testFlight
         #else
-        guard let receiptURL = Bundle.main.appStoreReceiptURL,
-              FileManager.default.fileExists(atPath: receiptURL.path)
-        else { return .local }
-        return receiptURL.lastPathComponent == "sandboxReceipt" ? .testFlight : .release
+        return .local
         #endif
     }
 }

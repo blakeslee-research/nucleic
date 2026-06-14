@@ -1,6 +1,25 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
+// Build channel, selected at manifest-evaluation time via the NUCLEIC_CHANNEL
+// environment variable (dev | beta | stable); defaults to `dev`. It drives two
+// things in lockstep:
+//   • the app executable's PRODUCT name — which becomes the on-disk binary and
+//     therefore the OS process name (Activity Monitor / `ps`):
+//        dev    -> nucleic-local      beta -> nucleic-tf      stable -> nucleic
+//   • a compile-time define the app reads (`BuildChannel`) to pick its build
+//     identity and the warning banner (red local / blue TestFlight / none stable).
+// Branch mapping (see BUILD.md): dev builds from `dev`, beta from `staging`,
+// stable from `main`.
+let nucleicChannel = (Context.environment["NUCLEIC_CHANNEL"] ?? "dev").lowercased()
+let (appProductName, channelDefine): (String, String) = {
+    switch nucleicChannel {
+    case "stable", "prod", "release": return ("nucleic", "NUCLEIC_STABLE")
+    case "beta", "testflight", "tf": return ("nucleic-tf", "NUCLEIC_BETA")
+    default: return ("nucleic-local", "NUCLEIC_DEV")
+    }
+}()
+
 let package = Package(
     name: "Nucleic",
     // NucleicProtocol (the shared sync wire layer) must build for iOS too — that's what the
@@ -10,7 +29,8 @@ let package = Package(
     products: [
         .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
-        .executable(name: "NucleicApp", targets: ["NucleicApp"]),
+        // Product (binary / process) name varies by channel — see `appProductName`.
+        .executable(name: appProductName, targets: ["NucleicApp"]),
         .executable(name: "nucleic-spike", targets: ["nucleic-spike"]),
         .executable(name: "fake-claude", targets: ["fake-claude"]),
     ],
@@ -32,6 +52,7 @@ let package = Package(
         .executableTarget(
             name: "NucleicApp",
             dependencies: ["NucleicCore", .product(name: "SwiftTerm", package: "SwiftTerm")],
+            swiftSettings: [.define(channelDefine)],
             plugins: ["EmbedGitCommit"]),
         // Prebuild plugin: stamps the built-from commit into a generated `GitCommit.swift`
         // at build time, so the hash is baked into the binary (correct even on a
