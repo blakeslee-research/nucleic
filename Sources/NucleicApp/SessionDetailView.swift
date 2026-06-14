@@ -92,10 +92,10 @@ struct SessionDetailView: View {
                     }
                     Section {
                         Button("Copy Branch Name", systemImage: "arrow.triangle.branch") {
-                            copyToClipboard(session?.branch)
+                            copyToClipboard(session?.branch, note: "Copied branch name: \(session?.branch ?? "")")
                         }
                         Button("Copy Worktree Path", systemImage: "doc.on.doc") {
-                            copyToClipboard(session?.worktreePath)
+                            copyToClipboard(session?.worktreePath, note: "Copied worktree path")
                         }
                     }
                 } label: {
@@ -471,10 +471,30 @@ struct SessionDetailView: View {
         Task { await store.sendToOpenSession(text) }
     }
 
+    /// Menu label for an integration strategy, reused in the chat log line.
+    private func integrationLabel(_ strategy: IntegrationStrategy) -> String {
+        switch strategy {
+        case .squash: return "Squash & merge"
+        case .merge: return "Merge commit"
+        case .rebase: return "Rebase & fast-forward"
+        }
+    }
+
     private func integrate(_ strategy: IntegrationStrategy) async {
         integrating = true
         defer { integrating = false }
-        _ = await store.integrateOpenSession(strategy: strategy)
+        let label = integrationLabel(strategy)
+        switch await store.integrateOpenSession(strategy: strategy) {
+        case .clean(let into, let commit):
+            await store.noteToOpenSession(
+                "\(label) → \(into.value) · \(commit.prefix(7))", icon: "checkmark.seal")
+        case .conflicted(let paths):
+            await store.noteToOpenSession(
+                "\(label) → \(targetBranch): conflicts in \(paths.count) file\(paths.count == 1 ? "" : "s")",
+                icon: "exclamationmark.triangle")
+        case .none:
+            await store.noteToOpenSession("\(label) → \(targetBranch): failed", icon: "exclamationmark.triangle")
+        }
     }
 
     private func openInTerminal() {
@@ -483,17 +503,20 @@ struct SessionDetailView: View {
         NSWorkspace.shared.open(
             [URL(fileURLWithPath: path)], withApplicationAt: terminal,
             configuration: NSWorkspace.OpenConfiguration())
+        Task { await store.noteToOpenSession("Opened worktree in Terminal", icon: "terminal") }
     }
 
     private func revealInFinder() {
         guard let path = session?.worktreePath else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        Task { await store.noteToOpenSession("Revealed worktree in Finder", icon: "folder") }
     }
 
-    private func copyToClipboard(_ string: String?) {
+    private func copyToClipboard(_ string: String?, note: String) {
         guard let string, !string.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
+        Task { await store.noteToOpenSession(note, icon: "doc.on.doc") }
     }
 
     private func exportSession() async {

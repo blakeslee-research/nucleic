@@ -157,6 +157,8 @@ struct TranscriptRow: View {
             label("flag.checkered", "Run \(finished.outcome.rawValue)", palette.success)
         case .error(let error):
             label("exclamationmark.triangle", error.message, palette.danger)
+        case .note(let note):
+            label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
             label("questionmark.circle", "[\(event.nativeType ?? "?")] \(Self.compact(raw.native))", .secondary)
         }

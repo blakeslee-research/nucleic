@@ -441,6 +441,13 @@ public actor SessionController {
             worktree, in: project, into: project.defaultBranch, strategy: strategy, message: nil)
     }
 
+    /// Inject a system-generated log line into the transcript (e.g. a user-triggered
+    /// git action from the header). Appears in the chat as a muted note and is
+    /// persisted/broadcast like any other event; never changes lifecycle state.
+    public func note(_ text: String, icon: String? = nil) async {
+        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon))))
+    }
+
     public func discard(force: Bool) async throws {
         await shutdown()
         // A worktree-less session (ran in the main checkout) has nothing to remove.

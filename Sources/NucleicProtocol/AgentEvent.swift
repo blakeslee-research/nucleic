@@ -57,6 +57,10 @@ extension AgentEvent {
         case turnCompleted(TurnCompleted)
         case runFinished(RunFinished)
         case error(AgentError)
+        /// A system-generated log line injected into the transcript — e.g. a
+        /// user-triggered git action from the header. Not produced by any backend;
+        /// rendered as a muted note so it reads as app chatter, not the agent's words.
+        case note(NoteEvent)
         /// Unrecognized native event, passthrough (drift signal — OBSERVABILITY A.5).
         case raw(Raw)
 
@@ -79,6 +83,7 @@ extension AgentEvent {
             case .turnCompleted: "turnCompleted"
             case .runFinished: "runFinished"
             case .error: "error"
+            case .note: "note"
             case .raw: "raw"
             }
         }
@@ -245,6 +250,18 @@ public struct RunFinished: Sendable, Codable, Equatable {
     }
 }
 
+public struct NoteEvent: Sendable, Codable, Equatable {
+    /// The log line to show in the transcript.
+    public let text: String
+    /// Optional SF Symbol for the row's leading glyph (defaults to a git-branch icon).
+    public let icon: String?
+
+    public init(text: String, icon: String? = nil) {
+        self.text = text
+        self.icon = icon
+    }
+}
+
 public struct AgentError: Sendable, Codable, Equatable {
     /// e.g. api_retry (true) vs fatal (false).
     public let recoverable: Bool
@@ -292,6 +309,7 @@ extension AgentEvent.Kind: Codable {
         case "turnCompleted": self = .turnCompleted(try TurnCompleted(from: decoder))
         case "runFinished": self = .runFinished(try RunFinished(from: decoder))
         case "error": self = .error(try AgentError(from: decoder))
+        case "note": self = .note(try NoteEvent(from: decoder))
         case "raw": self = .raw(try Raw(from: decoder))
         default:
             throw DecodingError.dataCorruptedError(
@@ -319,6 +337,7 @@ extension AgentEvent.Kind: Codable {
         case .turnCompleted(let p): try p.encode(to: encoder)
         case .runFinished(let p): try p.encode(to: encoder)
         case .error(let p): try p.encode(to: encoder)
+        case .note(let p): try p.encode(to: encoder)
         case .raw(let p): try p.encode(to: encoder)
         }
     }
