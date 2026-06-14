@@ -61,6 +61,14 @@ private struct FileTree: View {
                 }
             }
         }
+        .onAppear {
+            // The root folder opens expanded so the tree shows content immediately
+            // instead of a single collapsed row.
+            if depth == 0, node.isDirectory, children == nil {
+                children = Self.loadChildren(of: node.url)
+                expanded = true
+            }
+        }
     }
 
     private var row: some View {
