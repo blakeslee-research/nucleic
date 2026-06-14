@@ -114,11 +114,6 @@ struct RootView: View {
                     }
                 }
             }
-            // Plain (not the default `.sidebar`) style: the sidebar style reserves a
-            // wide leading indent on every section row for a disclosure affordance,
-            // which pushes session titles right and clips them. Plain keeps rows flush
-            // to the column edge so titles get the full width.
-            .listStyle(.plain)
             // Inset the row content from the column edges so text/icons aren't flush
             // against the sides. Applied before `.background` so the sidebar fill stays
             // full-bleed — only the scrollable content is padded.
