@@ -177,6 +177,42 @@ struct SessionDetailView: View {
             : "Manual approvals: every gated tool asks first.")
     }
 
+    private var shipToggle: some View {
+        let on = session?.autoShip ?? false
+        return Button {
+            Task { await store.setOpenSessionAutoShip(!on) }
+        } label: {
+            Label("Ship", systemImage: on ? "shippingbox.fill" : "shippingbox")
+                .foregroundStyle(on ? palette.accent : Color.secondary)
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        .help(on
+            ? "Autoship on: when the agent finishes, squash-merge this branch into \(targetBranch) via the merge queue (keeps Auto on)."
+            : "Autoship off: finished work waits for a manual merge.")
+    }
+
+    /// Live autoship status for the open session (from the merge queue), as a header pill.
+    @ViewBuilder private var shipStatusPill: some View {
+        if let id = session?.id, let status = store.shipStatuses[id], let (text, icon) = shipStatusLabel(status) {
+            Label(text, systemImage: icon)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help("Autoship status")
+        }
+    }
+
+    private func shipStatusLabel(_ status: ShipStatus) -> (String, String)? {
+        switch status {
+        case .queued: return ("Queued to ship", "clock")
+        case .merging: return ("Shipping…", "shippingbox")
+        case .merged: return ("Shipped", "checkmark.seal")
+        case .conflicted: return ("Ship conflict", "exclamationmark.triangle")
+        case .failed: return ("Ship failed", "exclamationmark.triangle")
+        case .skipped: return nil
+        }
+    }
+
     private var targetBranch: String {
         guard let projectID = session?.projectID, let project = store.project(projectID) else { return "main" }
         return project.defaultBranch.value
@@ -196,6 +232,7 @@ struct SessionDetailView: View {
                             Text("· \(diff.filesChanged) files +\(diff.added) −\(diff.removed)")
                                 .font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
+                        shipStatusPill
                     }
                 }
             }
@@ -361,6 +398,7 @@ struct SessionDetailView: View {
             }
             HStack(spacing: 8) {
                 autoToggle
+                shipToggle
                 Spacer()
                 modelMenu
                 effortMenu

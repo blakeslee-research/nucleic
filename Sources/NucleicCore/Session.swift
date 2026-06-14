@@ -66,6 +66,11 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Auto-approval mode: run with Claude's `--permission-mode auto` (its classifier
     /// auto-approves safe actions; destructive ones still route to our approval UI).
     public var auto: Bool
+    /// Autoship mode: when the agent finishes its work (turn classified `.completed`),
+    /// the session's branch is squash-merged into the project's default branch via the
+    /// merge queue. Implies `auto` (an agent can't ship if every tool call blocks on a
+    /// human). On a merge conflict the queue aborts and clears this flag.
+    public var autoShip: Bool
     public var favorite: Bool
     public var archived: Bool
     /// Cached model-generated summary so it isn't regenerated on every open.
@@ -96,6 +101,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         ahead: Int? = nil,
         behind: Int? = nil,
         auto: Bool = false,
+        autoShip: Bool = false,
         favorite: Bool = false,
         archived: Bool = false,
         summary: String? = nil,
@@ -121,6 +127,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.ahead = ahead
         self.behind = behind
         self.auto = auto
+        self.autoShip = autoShip
         self.favorite = favorite
         self.archived = archived
         self.summary = summary

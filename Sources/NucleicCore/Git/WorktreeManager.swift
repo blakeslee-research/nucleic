@@ -372,7 +372,10 @@ public actor GitWorktreeManager: WorktreeManaging {
 
         case .squash:
             let merge = try await git.run(["merge", "--squash", worktree.branch], in: root)
-            if !merge.ok { return try await conflicted(in: root, abort: ["merge", "--abort"]) }
+            // `--squash` sets no MERGE_HEAD, so `git merge --abort` can't undo a conflicted
+            // squash — it leaves conflict markers in the main checkout. Reset hard to HEAD
+            // instead (the true inverse), so a conflict never dirties the target tree.
+            if !merge.ok { return try await conflicted(in: root, abort: ["reset", "--hard", "HEAD"]) }
             // --squash stages without committing; commit unless the branch was a no-op.
             let staged = try await git.run(["diff", "--cached", "--quiet"], in: root)
             if staged.status != 0 {
