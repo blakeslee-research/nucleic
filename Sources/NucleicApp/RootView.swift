@@ -33,6 +33,17 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var store = store
+        VStack(spacing: 0) {
+            // Pre-prod / TestFlight warning header (red / blue). Renders nothing on a
+            // shipping release, so it's a no-op strip for App Store builds.
+            BuildBanner()
+            navigationSplit(store: store)
+        }
+    }
+
+    @ViewBuilder
+    private func navigationSplit(store: AppStore) -> some View {
+        @Bindable var store = store
         NavigationSplitView {
             // We drive selection manually (tap sets `openSessionID`) and draw our own
             // gray highlight via `.listRowBackground` below, rather than binding
