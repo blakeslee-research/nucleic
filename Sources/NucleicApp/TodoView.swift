@@ -245,6 +245,9 @@ struct ProjectTodoSection: View {
                         if todo.id != todos.last?.id { Divider() }
                     }
                 }
+                // Slide rows into place when the order changes (triage toggle or a
+                // background re-rank), so it's visible they actually reorganized.
+                .animation(.spring(response: 0.38, dampingFraction: 0.82), value: todos.map(\.id))
                 .background(AppTheme.surface, in: .rect(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
             }
@@ -282,6 +285,9 @@ private struct TodoGroupView: View {
                     if todo.id != group.todos.last?.id { Divider() }
                 }
             }
+            // Slide rows into place when the order changes (triage toggle or a
+            // background re-rank), so it's visible they actually reorganized.
+            .animation(.spring(response: 0.38, dampingFraction: 0.82), value: group.todos.map(\.id))
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(dropTargeted ? palette.accent : AppTheme.hairline,
