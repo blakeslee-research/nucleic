@@ -6,16 +6,17 @@ import PackageDescription
 // things in lockstep:
 //   • the app executable's PRODUCT name — which becomes the on-disk binary and
 //     therefore the OS process name (Activity Monitor / `ps`):
-//        dev    -> nucleic-local      beta -> nucleic-tf      stable -> nucleic
-//   • a compile-time define the app reads (`BuildChannel`) to pick its build
-//     identity and the warning banner (red local / blue TestFlight / none stable).
+//        dev -> nucleic-local   beta -> nucleic-beta   rc -> nucleic-rc   stable -> nucleic
+//   • a compile-time define the app reads (`BuildChannel`) to pick its build identity
+//     and the warning banner (red local / blue beta / gold release-candidate / none stable).
 // Branch mapping (see BUILD.md): dev builds from `dev`, beta from `staging`,
-// stable from `main`.
+// rc from `rc`, stable from `main`.
 let nucleicChannel = (Context.environment["NUCLEIC_CHANNEL"] ?? "dev").lowercased()
 let (appProductName, channelDefine): (String, String) = {
     switch nucleicChannel {
     case "stable", "prod", "release": return ("nucleic", "NUCLEIC_STABLE")
-    case "beta", "testflight", "tf": return ("nucleic-tf", "NUCLEIC_BETA")
+    case "rc", "candidate": return ("nucleic-rc", "NUCLEIC_RC")
+    case "beta": return ("nucleic-beta", "NUCLEIC_BETA")
     default: return ("nucleic-local", "NUCLEIC_DEV")
     }
 }()
@@ -56,7 +57,7 @@ let package = Package(
             plugins: ["EmbedGitCommit"]),
         // Prebuild plugin: stamps the built-from commit into a generated `GitCommit.swift`
         // at build time, so the hash is baked into the binary (correct even on a
-        // TestFlight / App Store archive, where git isn't present at runtime).
+        // packaged beta / rc / stable archive, where git isn't present at runtime).
         .plugin(name: "EmbedGitCommit", capability: .buildTool()),
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),

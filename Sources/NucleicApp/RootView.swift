@@ -167,9 +167,9 @@ struct RootView: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                // Pre-prod / TestFlight warning header (red / blue). Scoped to the detail
-                // pane so the area above the sidebar keeps the plain window chrome; renders
-                // nothing on a shipping release.
+                // Pre-prod warning header (red dev / blue beta / gold rc). Scoped to the
+                // detail pane so the area above the sidebar keeps the plain window chrome;
+                // renders nothing on a shipping release.
                 BuildBanner()
                 Group {
                     if store.openSessionID != nil {
