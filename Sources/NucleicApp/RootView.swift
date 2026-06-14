@@ -24,6 +24,9 @@ struct RootView: View {
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
     @State private var sidebarColumn = SidebarColumnController()
+    /// Projects whose "Archived" group is expanded. Tracked here (rather than a
+    /// `DisclosureGroup`) so the chevron aligns with the session rows' leading edge.
+    @State private var expandedArchive: Set<Project.ID> = []
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -46,78 +49,42 @@ struct RootView: View {
                 if store.projects.isEmpty {
                     Text("Add a project to begin").foregroundStyle(.secondary)
                 }
+                // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
+                // list style indents everything nested inside a Section (to reserve room
+                // for a section collapse triangle), which pushes session titles right
+                // until they clip. Rendering the header as a top-level row and the
+                // sessions as its siblings keeps them flush to the column edge.
                 ForEach(store.projects) { project in
-                    Section {
-                        let sessions = store.summaries(for: project.id)
-                        if sessions.isEmpty {
-                            Text("No chats yet").font(.caption).foregroundStyle(.secondary)
-                        }
-                        ForEach(sessions) { summary in
-                            sessionRow(summary)
-                        }
-                        let archived = store.archivedSummaries(for: project.id)
-                        if !archived.isEmpty {
-                            DisclosureGroup("Archived (\(archived.count))") {
-                                ForEach(archived) { summary in
-                                    sessionRow(summary).opacity(0.7)
-                                }
+                    projectHeader(project)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    let sessions = store.summaries(for: project.id)
+                    if sessions.isEmpty {
+                        Text("No chats yet").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(sessions) { summary in
+                        sessionRow(summary)
+                    }
+                    let archived = store.archivedSummaries(for: project.id)
+                    if !archived.isEmpty {
+                        archivedHeader(for: project, count: archived.count)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        if expandedArchive.contains(project.id) {
+                            ForEach(archived) { summary in
+                                sessionRow(summary).opacity(0.7)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
                             }
-                            .font(.caption)
                         }
-                    } header: {
-                        HStack {
-                            Button {
-                                store.openProject(project.id)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(project.name)
-                                        .font(.title3.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .textCase(nil)
-                                    if project.sandbox?.enabled == true {
-                                        Image(systemName: "shield.lefthalf.filled")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(palette.accent)
-                                            .help("\(project.name) runs sessions in a sandbox container")
-                                    }
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
-                                    Spacer(minLength: 0)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Open \(project.name)'s overview")
-                            .contextMenu {
-                                Button("Rename…") {
-                                    renameProjectDraft = project.name
-                                    renamingProject = project
-                                }
-                                Divider()
-                                Button("Delete Project…", role: .destructive) {
-                                    deletingProject = project
-                                }
-                            }
-                            Button {
-                                Task { await store.newSession(in: project) }
-                            } label: {
-                                Image(systemName: "plus.circle")
-                                    .font(.title2)
-                                    .foregroundStyle(.primary.opacity(0.85))
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 6)
-                            .help("New chat in \(project.name)")
-                        }
-                        .padding(.bottom, 6)
                     }
                 }
             }
             // Inset the row content from the column edges so text/icons aren't flush
             // against the sides. Applied before `.background` so the sidebar fill stays
             // full-bleed — only the scrollable content is padded.
-            .safeAreaPadding(.horizontal, 8)
+            .safeAreaPadding(.horizontal, 5)
             .scrollContentBackground(.hidden)
             .background(AppTheme.sidebar)
             .background {
@@ -129,7 +96,7 @@ struct RootView: View {
             }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
             .navigationTitle("Nucleic")
-            .frame(minWidth: 240)
+            .frame(minWidth: 300)
             // Replace NavigationSplitView's built-in toggle with our own as the first
             // leading item, so the sidebar button sits immediately right of the traffic
             // lights. We toggle the AppKit split-view item directly (see
@@ -271,8 +238,87 @@ struct RootView: View {
     }
 
     /// Below this sidebar width, the trailing swipe shows Archive only (no Delete),
-    /// so neither button clips. Above the 240 `minWidth` to leave a comfortable margin.
-    private let narrowSidebarThreshold: CGFloat = 300
+    /// so neither button clips. Above the 300 `minWidth` to leave a comfortable margin.
+    private let narrowSidebarThreshold: CGFloat = 360
+
+    @ViewBuilder
+    private func projectHeader(_ project: Project) -> some View {
+        HStack {
+            Button {
+                store.openProject(project.id)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(project.name)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .textCase(nil)
+                    if project.sandbox?.enabled == true {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .help("\(project.name) runs sessions in a sandbox container")
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open \(project.name)'s overview")
+            .contextMenu {
+                Button("Rename…") {
+                    renameProjectDraft = project.name
+                    renamingProject = project
+                }
+                Divider()
+                Button("Delete Project…", role: .destructive) {
+                    deletingProject = project
+                }
+            }
+            Button {
+                Task { await store.newSession(in: project) }
+            } label: {
+                Image(systemName: "plus.circle")
+                    .font(.title2)
+                    .foregroundStyle(.primary.opacity(0.85))
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 6)
+            .help("New chat in \(project.name)")
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private func archivedHeader(for project: Project, count: Int) -> some View {
+        let isExpanded = expandedArchive.contains(project.id)
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if isExpanded { expandedArchive.remove(project.id) }
+                else { expandedArchive.insert(project.id) }
+            }
+        } label: {
+            // Chevron sized to sit at the same leading gutter as the session rows'
+            // status dot, so the archived group lines up with everything above it.
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .frame(width: 8, alignment: .leading)
+                Text("Archived (\(count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+    }
 
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary) -> some View {
@@ -336,7 +382,7 @@ struct SessionRow: View {
     var isSelected: Bool = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Circle().fill(palette.status(summary.status, disposition: summary.disposition))
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 1) {
@@ -364,7 +410,10 @@ struct SessionRow: View {
             }
         }
         .padding(.vertical, 5)
-        .padding(.horizontal, 8)
+        // Leading content sits flush at the column gutter so the status dot lines up
+        // under the project name with no indent; only a trailing inset keeps the
+        // diff stats off the edge. The selection highlight below spans the full width.
+        .padding(.trailing, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             if isSelected {
@@ -372,7 +421,6 @@ struct SessionRow: View {
                     .fill(AppTheme.selection)
             }
         }
-        .padding(.horizontal, 6)
         .padding(.vertical, 1)
         .contentShape(Rectangle())
     }
