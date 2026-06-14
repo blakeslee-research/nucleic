@@ -93,6 +93,8 @@ public enum ConversationExport {
             return "\(seq) _— run \(finished.outcome.rawValue) —_\n\n"
         case .error(let error):
             return "\(seq) ⚠️ **\(error.recoverable ? "recoverable" : "fatal")**: \(error.message)\n\n"
+        case .note(let note):
+            return "\(seq) _\(note.text)_\n\n"
         case .raw(let raw):
             return "\(seq) `raw[\(event.nativeType ?? "?")]` \(raw.native.canonicalString().prefix(500))\n\n"
         }

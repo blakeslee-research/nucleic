@@ -9,6 +9,10 @@ struct ConversationSummaryCard: View {
     let summarizing: Bool
     /// The session's agent finished its task — the card becomes a "Done" recap.
     var completed: Bool = false
+    /// The agent is mid-turn — the card becomes a live "Working…" panel. In this mode
+    /// `text` carries the progress recap (the "Done:"/"Right now:" markdown) instead
+    /// of the generated summary, and the regenerate control is hidden.
+    var working: Bool = false
     @Binding var isExpanded: Bool
     let onRefresh: () -> Void
     @Environment(\.appPalette) private var palette
@@ -19,12 +23,12 @@ struct ConversationSummaryCard: View {
                 withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: completed ? "checkmark.circle.fill" : "sparkles")
-                        .foregroundStyle(completed ? palette.success : palette.accent)
-                    Text(completed ? "Done" : "Summary").font(.title3.bold())
-                    if summarizing { ProgressView().controlSize(.small) }
+                    Image(systemName: working ? "gearshape" : (completed ? "checkmark.circle.fill" : "sparkles"))
+                        .foregroundStyle(working ? palette.accent : (completed ? palette.success : palette.accent))
+                    Text(working ? "Working…" : (completed ? "Done" : "Summary")).font(.title3.bold())
+                    if working || summarizing { ProgressView().controlSize(.small) }
                     Spacer()
-                    if isExpanded {
+                    if isExpanded && !working {
                         Button(action: onRefresh) {
                             Image(systemName: "arrow.clockwise").font(.caption2)
                         }
@@ -39,7 +43,15 @@ struct ConversationSummaryCard: View {
 
             if isExpanded {
                 Group {
-                    if summarizing && text.isEmpty {
+                    if working {
+                        // Live progress: the "Done:" / "Right now:" recap, kept verbatim
+                        // (its headings are the whole point, so it doesn't go through the
+                        // heading-stripping `completedRecap`).
+                        MarkdownText(markdown: text)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if summarizing && text.isEmpty {
                         Text("Summarizing…").font(.callout).foregroundStyle(.secondary)
                     } else if text.isEmpty {
                         Text("No summary yet.").font(.callout).foregroundStyle(.secondary)

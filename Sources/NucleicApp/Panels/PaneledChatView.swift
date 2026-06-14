@@ -256,7 +256,8 @@ struct PaneledChatView: View {
 
 /// The slim strip shown along an empty region: it looks like an ordinary split
 /// divider (a hairline against the chat) until you hover or drag a panel over it,
-/// when it reveals a `+` and tints — so the chat reads as flush to the window edge
+/// when it reveals a short line (vertical on the side columns, horizontal on the
+/// bottom row) and tints — so the chat reads as flush to the window edge
 /// rather than boxed in by gutters. Clicking offers the same add menu as the
 /// toolbar; it's also a drop target.
 private struct EdgeRail: View {
@@ -289,9 +290,10 @@ private struct EdgeRail: View {
         } label: {
             ZStack {
                 (targeted ? palette.accent.opacity(0.25) : Color.clear)
-                Image(systemName: "plus")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(active ? palette.accent : Color.secondary)
+                Capsule()
+                    .fill(active ? palette.accent : Color.secondary)
+                    .frame(width: isVerticalStrip ? 2 : 18,
+                           height: isVerticalStrip ? 18 : 2)
                     .opacity(active ? 1 : 0.35)
             }
             .overlay(alignment: hairlineAlignment) {

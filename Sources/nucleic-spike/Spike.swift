@@ -199,6 +199,8 @@ struct Spike {
             print("\(prefix) ■ run finished: \(finished.outcome.rawValue) (\(finished.durationMs ?? 0)ms)")
         case .error(let error):
             print("\(prefix) ⚠️ \(error.recoverable ? "recoverable" : "fatal"): \(error.message)")
+        case .note(let note):
+            print("\(prefix) 📝 \(note.text)")
         case .raw(let raw):
             print("\(prefix) ❓ raw[\(event.nativeType ?? "?")] \(raw.native.canonicalString().prefix(120))")
         }

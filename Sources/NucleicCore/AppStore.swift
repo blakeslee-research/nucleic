@@ -100,6 +100,10 @@ public final class AppStore: ConflictArbiter {
     /// Content fingerprint per group so a group is only re-summarized when its ideas
     /// actually change (avoids a model call on every unrelated mutation).
     private var todoSummarySignatures: [String: Int] = [:]
+    /// AFM-merged summary lines per coalesced tool-call group in the open transcript,
+    /// keyed by the group's content signature (see `TranscriptProjection.toolGroupSignature`).
+    /// Filled asynchronously; the transcript's tool-group blocks read it as it lands.
+    private var toolGroupSummaries: [Int: [String]] = [:]
     /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
     public private(set) var dashboard: DashboardStats = .empty
     /// User-message counts per calendar day, for the activity grid.
@@ -113,6 +117,7 @@ public final class AppStore: ConflictArbiter {
             openApprovals = []
             openSession = nil
             openSummary = ""
+            toolGroupSummaries = [:]  // the previous session's tool-group summaries don't apply
             summaryToken += 1  // invalidate any in-flight summary for the previous session
             intelligenceWorkSeq += 1
             reloadTask = Task { await reloadOpen() }
@@ -154,6 +159,9 @@ public final class AppStore: ConflictArbiter {
     private var reloadTask: Task<Void, Never>?
     private var classifyTask: Task<Void, Never>?
     private var summaryTask: Task<Void, Never>?
+    /// Most recently issued tool-group summary task (one of possibly several per
+    /// transcript update); drained by the settle helper alongside the others.
+    private var toolGroupTask: Task<Void, Never>?
     /// Bumped whenever any of the tasks above is (re)issued; lets the settle helper
     /// detect work spawned while it was awaiting and loop until none remains.
     private var intelligenceWorkSeq = 0
@@ -211,9 +219,27 @@ public final class AppStore: ConflictArbiter {
     public private(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
     public private(set) var pairedDevices: [PairedDevice] = []
-    /// FIFO of unresolved conflict prompts, each paired with the suspended `arbitrate`
-    /// continuation it must resume. The head is mirrored to `pendingConflict` for the UI.
-    private var conflictQueue: [(prompt: ConflictPrompt, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+    /// FIFO of unresolved conflict prompts, each paired with the candidate it asked about
+    /// and the suspended `arbitrate` continuation it must resume. The head is mirrored to
+    /// `pendingConflict` for the UI.
+    private var conflictQueue: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+
+    /// Agents that chose "Wait for Access": each stays blocked on its `arbitrate`
+    /// continuation while `pollWaiters` re-checks its candidate against live work, and is
+    /// resumed with `.proceed` once nothing overlaps anymore (the held files merged). FIFO,
+    /// so two waiters on the same file are granted in order. Drained by `waiterPollTask`.
+    private var conflictWaiters: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+    /// The running re-check loop for `conflictWaiters`; nil when there are no waiters.
+    private var waiterPollTask: Task<Void, Never>?
+    /// Sessions currently queued for access (mirrors `conflictWaiters`), so the UI can show
+    /// a "waiting" indicator on the blocked chat.
+    public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
+    /// Footprints of just-granted waiters, kept for a few poll cycles to bridge the gap
+    /// between granting access and the agent's edits actually showing up in `unmergedFiles`
+    /// — without this a later waiter on the same file could be granted prematurely. Each
+    /// entry counts down `ttl` cycles and is also superseded once the session's real
+    /// footprint appears in `gatherActiveWork`.
+    private var grantedFootprints: [(sessionID: SessionID, work: ActiveWork, ttl: Int)] = []
 
     public init(
         database: any SessionMetadataStore,
@@ -897,28 +923,112 @@ public final class AppStore: ConflictArbiter {
             sessionTitle: callerSession?.title ?? "an agent",
             task: promptTask, matches: matches)
         return await withCheckedContinuation { continuation in
-            conflictQueue.append((prompt, continuation))
+            conflictQueue.append((prompt, candidate, continuation))
             if pendingConflict == nil { pendingConflict = prompt }
         }
     }
 
     /// Resolve the conflict currently shown to the user, resuming the blocked agent and
-    /// advancing to the next queued prompt (if any).
+    /// advancing to the next queued prompt (if any). "Wait for Access" is special: instead
+    /// of resuming, it moves the entry to `conflictWaiters` to be granted later by the poll.
     public func resolveConflict(_ choice: ConflictChoice) async {
         guard !conflictQueue.isEmpty else { return }
-        let (prompt, continuation) = conflictQueue.removeFirst()
-        let resolution: ConflictResolution
+        let entry = conflictQueue.removeFirst()
+        let (prompt, candidate, continuation) = entry
+        pendingConflict = conflictQueue.first?.prompt
         switch choice {
         case .defer:
             await addTodo(prompt.task, projectID: prompt.projectID)
-            resolution = .deferred
+            continuation.resume(returning: .deferred)
         case .cancel:
-            resolution = .cancelled
+            continuation.resume(returning: .cancelled)
         case .proceed:
-            resolution = .proceed
+            continuation.resume(returning: .proceed)
+        case .waitForAccess:
+            // Keep the agent blocked; the poll grants it once the overlapping work merges.
+            conflictWaiters.append(entry)
+            sessionsWaitingForAccess.insert(prompt.sessionID)
+            startWaiterPollIfNeeded()
         }
-        pendingConflict = conflictQueue.first?.prompt
-        continuation.resume(returning: resolution)
+    }
+
+    /// Re-check interval for queued "Wait for Access" agents. Two seconds is responsive
+    /// without hammering git, and the implicit lock only changes on merge anyway. Internal
+    /// (not private) so tests can shorten it for deterministic grants.
+    var waiterPollInterval: Duration = .seconds(2)
+
+    /// Start the background loop that grants queued waiters as their conflicts clear, if it
+    /// isn't already running. Inherits the @MainActor context, so it touches state safely.
+    private func startWaiterPollIfNeeded() {
+        guard waiterPollTask == nil else { return }
+        let interval = waiterPollInterval
+        waiterPollTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: interval)
+                guard let self else { return }
+                let finished = await self.pollWaiters()
+                if finished { return }
+            }
+        }
+    }
+
+    /// One re-check pass over `conflictWaiters`. For each waiter (in FIFO order) it rebuilds
+    /// the live footprint of all other work — real active sessions, just-granted footprints,
+    /// and earlier waiters still ahead in line — and re-runs detection. A waiter whose
+    /// candidate no longer overlaps anything is granted (resumed with `.proceed`); a waiter
+    /// whose session has gone away is released with `.cancelled`. Returns true when no
+    /// waiters remain, so the loop can stop.
+    private func pollWaiters() async -> Bool {
+        // Age out granted footprints; they only bridge the grant→edit gap.
+        grantedFootprints = grantedFootprints.compactMap {
+            $0.ttl > 1 ? ($0.sessionID, $0.work, $0.ttl - 1) : nil
+        }
+        guard !conflictWaiters.isEmpty else {
+            waiterPollTask = nil
+            return true
+        }
+
+        var stillWaiting: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
+        // Footprints of waiters ahead in the FIFO that haven't been granted this pass, so a
+        // later waiter on the same file can't jump the queue.
+        var aheadFootprints: [ActiveWork] = []
+        for waiter in conflictWaiters {
+            let session = await controllers[waiter.prompt.sessionID]?.snapshot.session
+            // The asking session is gone or finished — unblock its call so it doesn't hang.
+            guard let session, !session.status.isTerminal else {
+                sessionsWaitingForAccess.remove(waiter.prompt.sessionID)
+                waiter.continuation.resume(returning: .cancelled)
+                continue
+            }
+
+            var active = await gatherActiveWork(excluding: waiter.prompt.sessionID)
+            active += grantedFootprints.map(\.work)
+            active += aheadFootprints
+            let matches = ConflictDetector.detect(waiter.candidate, against: active)
+
+            let footprint = ActiveWork(
+                sessionID: waiter.prompt.sessionID, title: session.title,
+                task: waiter.candidate.task, changedFiles: waiter.candidate.files)
+            if matches.isEmpty {
+                // Access granted: hand the agent its lock and remember the footprint briefly
+                // so the next waiter on the same file keeps waiting until edits land.
+                grantedFootprints.append((waiter.prompt.sessionID, footprint, 5))
+                sessionsWaitingForAccess.remove(waiter.prompt.sessionID)
+                waiter.continuation.resume(returning: .proceed)
+            } else {
+                aheadFootprints.append(footprint)
+                stillWaiting.append(waiter)
+            }
+        }
+        conflictWaiters = stillWaiting
+
+        // Granted footprints only matter as long as someone is still waiting behind them.
+        if conflictWaiters.isEmpty {
+            grantedFootprints = []
+            waiterPollTask = nil
+            return true
+        }
+        return false
     }
 
     /// Snapshot every other non-terminal session's task + changed-file footprint, the
@@ -1180,6 +1290,13 @@ public final class AppStore: ConflictArbiter {
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
     }
 
+    /// Append a system log line to the open session's chat (e.g. header git actions).
+    /// No-op if there's no open session.
+    public func noteToOpenSession(_ text: String, icon: String? = nil) async {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        await controller.note(text, icon: icon)
+    }
+
     @discardableResult
     public func integrateOpenSession(strategy: IntegrationStrategy) async -> IntegrationResult? {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
@@ -1258,6 +1375,7 @@ public final class AppStore: ConflictArbiter {
             // interleaving with reloadOpen (both only ever grow the list).
             applyOpenTranscript(await controller.transcriptSoFar(), for: sessionID)
             openApprovals = snapshot.pendingApprovals
+            regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
             if case .runFinished = event.kind { regenerateSummary() }  // turn ended
         }
         // Record how far the observer has drained this session's event stream — any
@@ -1274,6 +1392,7 @@ public final class AppStore: ConflictArbiter {
         if sessionID == openSessionID {
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
+            regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
             // Show the cached summary immediately; only regenerate if we've never
             // produced one for this chat (otherwise it refreshes on each turn end).
             if let cached = snapshot.session.summary, !cached.isEmpty {
@@ -1316,7 +1435,45 @@ public final class AppStore: ConflictArbiter {
             await reloadTask?.value
             await classifyTask?.value
             await summaryTask?.value
+            await toolGroupTask?.value
         }
+    }
+
+    /// AFM-merged summary lines for a coalesced tool-call group, or nil while one is
+    /// pending (the transcript block shows its heuristic placeholder until then). Keyed
+    /// by the group's content signature (`TranscriptProjection.toolGroupSignature`).
+    public func toolGroupSummary(_ signature: Int) -> [String]? { toolGroupSummaries[signature] }
+
+    /// Summarize each *finished* tool-call group of the open transcript that hasn't been
+    /// summarized yet, dropping summaries for groups no longer present. Mirrors
+    /// `regenerateTodoSummaries`: content-addressed by signature, so a settled group is
+    /// summarized exactly once and a still-streaming group is left to its heuristic
+    /// placeholder until it stabilizes. Each summary lands off the main run loop.
+    private func regenerateToolGroupSummaries() {
+        let groups = TranscriptProjection.toolGroups(openTranscript)
+        let live = Set(groups.map(\.signature))
+        toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
+
+        let intelligence = self.intelligence
+        for group in groups where group.allFinished {
+            let signature = group.signature
+            if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
+            let calls = group.calls
+            intelligenceWorkSeq += 1
+            toolGroupTask = Task {
+                let lines = await intelligence.summarizeToolGroup(calls)
+                // Only apply if a live group still wants this exact signature.
+                guard self.currentToolGroupSignatures().contains(signature) else { return }
+                self.toolGroupSummaries[signature] = lines
+            }
+        }
+    }
+
+    /// Signatures of the open transcript's tool-call groups right now — the staleness
+    /// guard for an in-flight summary (the open session, and thus its groups, may have
+    /// changed while the model was running).
+    private func currentToolGroupSignatures() -> Set<Int> {
+        Set(TranscriptProjection.toolGroups(openTranscript).map(\.signature))
     }
 
     private func regenerateSummary() {

@@ -26,8 +26,8 @@ extension SessionStatus {
             }
         case .error(let err):
             return err.recoverable ? current : .error
-        case .usage, .rateLimit:
-            // Pure telemetry — never changes the lifecycle state.
+        case .usage, .rateLimit, .note:
+            // Pure telemetry / injected log lines — never change the lifecycle state.
             return current
         case .userText:
             // The user submitted a turn; the agent is about to work.

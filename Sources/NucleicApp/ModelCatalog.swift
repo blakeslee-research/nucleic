@@ -45,6 +45,7 @@ enum ModelCatalog {
     static let defaultModelKey = "nucleic.defaultModel"
     static let defaultEffortKey = "nucleic.defaultEffort"
     static let defaultAutoKey = "nucleic.defaultAuto"
+    static let defaultAutoShipKey = "nucleic.defaultAutoShip"
 
     static var storedDefaultModel: String {
         UserDefaults.standard.string(forKey: defaultModelKey) ?? fallbackModel
@@ -54,5 +55,8 @@ enum ModelCatalog {
     }
     static var storedDefaultAuto: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoKey)
+    }
+    static var storedDefaultAutoShip: Bool {
+        UserDefaults.standard.bool(forKey: defaultAutoShipKey)
     }
 }

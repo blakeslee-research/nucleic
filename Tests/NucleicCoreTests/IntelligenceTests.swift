@@ -21,6 +21,19 @@ struct IntelligenceTests {
         #expect(!HeuristicTitle.looksLikeTitle("line one\nline two"))
     }
 
+    @Test func toolGroupLinesMergeRedundantCallsByFamily() {
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/x/A.swift"]),
+            ToolCall(toolCallID: "2", name: "Read", input: ["file_path": "/x/B.swift"]),
+            ToolCall(toolCallID: "3", name: "Bash", input: ["command": "swift build"]),
+        ]
+        let lines = HeuristicSummary.toolGroupLines(calls)
+        // The two reads fold into one line; the bash call is its own line, in run order.
+        #expect(lines.count == 2)
+        #expect(lines[0] == "Read A.swift, B.swift")
+        #expect(lines[1].hasPrefix("Ran "))
+    }
+
     @Test func summaryIsGroundedInAgentActionsNotProse() {
         let sid = SessionID(rawValue: "S")
         func ev(_ kind: AgentEvent.Kind) -> AgentEvent {

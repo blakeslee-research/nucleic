@@ -90,6 +90,47 @@ struct AppStoreTests {
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
     }
 
+    @Test func consecutiveToolCallsCoalesceAndGetMergedSummary() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // Default intelligence is HeuristicIntelligence — deterministic merged lines.
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Read"])))
+                for (id, path) in [("t1", "A.swift"), ("t2", "B.swift"), ("t3", "C.swift")] {
+                    let call = ToolCall(toolCallID: id, name: "Read", input: ["file_path": .string(path)])
+                    e.emit(.toolCallStarted(call))
+                    e.emit(.toolCallCompleted(call))
+                    e.emit(.toolResult(ToolResult(toolCallID: id, content: "contents", isError: false)))
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "reads", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        // The three reads coalesce into one group, summarized into a single merged line.
+        let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
+        #expect(group.calls.count == 3)
+        let lines = try #require(store.toolGroupSummary(group.signature))
+        #expect(lines == ["Read A.swift, B.swift, C.swift"])
+    }
+
     @Test func todoDispatchSpawnsAndOpensSession() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -371,6 +412,43 @@ struct AppStoreTests {
             return
         }
         #expect(repo.read("made.txt") == "by agent\n")
+    }
+
+    @Test func waitForAccessGrantsOnceConflictingWorkMerges() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.waiterPollInterval = .milliseconds(20)  // grant promptly in the test
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == doer }?.status == .awaitingInput
+                && store.summaries.first { $0.id == asker }?.status == .awaitingInput
+        }
+
+        // The asker's check_conflict blocks: made.txt overlaps the doer's footprint.
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.pendingConflict != nil }
+        #expect(store.pendingConflict?.sessionID == asker)
+
+        // User queues behind the conflict instead of proceeding/cancelling.
+        await store.resolveConflict(.waitForAccess)
+        #expect(store.pendingConflict == nil)
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+
+        // The doer merges, releasing its lock on made.txt; the waiter is then granted.
+        store.openSessionID = doer
+        guard case .clean = await store.integrateOpenSession(strategy: .squash) else {
+            Issue.record("expected the doer to integrate cleanly")
+            return
+        }
+
+        #expect(await arbitration.value == .proceed)
+        await waitFor { store.sessionsWaitingForAccess.isEmpty }
+        #expect(store.sessionsWaitingForAccess.isEmpty)
     }
 
     @Test func rejectsDuplicateProject() async throws {

@@ -26,6 +26,11 @@ public protocol IntelligenceProviding: Sendable {
     /// floats to the top) and assign each a level for the inbox's colored badges. Has
     /// a heuristic default; the model-backed provider overrides it.
     func triageTodos(_ items: [TriageInput]) async -> [TriageItem]
+    /// A few glanceable lines summarizing a run of consecutive tool calls, with
+    /// redundant actions merged (three reads → one "Read a, b, c"; the purpose stated
+    /// when a bare list would be ambiguous). Drives the collapsed tool-call block. Has
+    /// a heuristic default; the model-backed provider overrides it.
+    func summarizeToolGroup(_ calls: [ToolCall]) async -> [String]
 }
 
 extension IntelligenceProviding {
@@ -52,6 +57,12 @@ extension IntelligenceProviding {
     /// both a requirement and an extension default).
     public func triageTodos(_ items: [TriageInput]) async -> [TriageItem] {
         HeuristicTriage.triage(items)
+    }
+
+    /// Default: dependency-free merged action lines (see `summarizeTodos` for why this
+    /// is both a requirement and an extension default).
+    public func summarizeToolGroup(_ calls: [ToolCall]) async -> [String] {
+        HeuristicSummary.toolGroupLines(calls)
     }
 }
 
@@ -216,6 +227,51 @@ public enum HeuristicSummary {
         if reads > 0 || searches > 0 { phrases.append("explored the codebase") }
         if web > 0 { phrases.append("looked things up online") }
         return phrases
+    }
+
+    /// Merges a run of consecutive tool calls into a few glanceable action lines,
+    /// collapsing redundant calls of the same kind into one ("Read x, y, z"). This is
+    /// both the model-free fallback and the live placeholder a tool-call block shows
+    /// before its AFM summary lands.
+    public static func toolGroupLines(_ calls: [ToolCall]) -> [String] {
+        // Accumulate item labels per family, keeping families in the order they first
+        // appear so the lines read in run order.
+        var order: [String] = []
+        var verbs: [String: String] = [:]
+        var items: [String: [String]] = [:]
+        func add(_ key: String, _ verb: String, _ label: String?) {
+            if items[key] == nil { order.append(key); verbs[key] = verb; items[key] = [] }
+            if let label, !label.isEmpty { items[key, default: []].append(label) }
+        }
+        func clip(_ s: String) -> String { String(s.prefix(40)) }
+
+        for call in calls {
+            func arg(_ k: String) -> String? { call.input[k]?.stringValue }
+            switch call.name {
+            case "Read":              add("read", "Read", arg("file_path").map(fileName))
+            case "Write":             add("write", "Wrote", arg("file_path").map(fileName))
+            case "Edit", "MultiEdit": add("edit", "Edited", arg("file_path").map(fileName))
+            case "NotebookEdit":      add("edit", "Edited", arg("notebook_path").map(fileName))
+            case "Bash":              add("bash", "Ran", arg("command").map(clip))
+            case "Grep":              add("grep", "Searched for", arg("pattern").map(clip))
+            case "Glob":              add("glob", "Listed", arg("pattern").map(clip))
+            case "WebFetch":          add("webfetch", "Fetched", arg("url").map(clip))
+            case "WebSearch":         add("websearch", "Searched the web for", arg("query").map(clip))
+            case "Task":              add("task", "Ran a subagent", nil)
+            default:                  add(call.name, call.name, nil)
+            }
+        }
+
+        return order.map { key in
+            let verb = verbs[key] ?? key
+            // De-dupe while preserving order, then clip the list so the line stays glanceable.
+            var seen = Set<String>(); var unique: [String] = []
+            for label in items[key] ?? [] where seen.insert(label).inserted { unique.append(label) }
+            guard !unique.isEmpty else { return verb }
+            let shown = unique.prefix(4).joined(separator: ", ")
+            let more = unique.count > 4 ? " +\(unique.count - 4) more" : ""
+            return "\(verb) \(shown)\(more)"
+        }
     }
 
     /// The index of the last user message (start of the most recent turn).

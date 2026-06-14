@@ -35,6 +35,9 @@ struct TranscriptRow: View {
         case .error(let err):
             Label(err.message, systemImage: "xmark.octagon.fill")
                 .font(.caption).foregroundStyle(.red)
+        case .note(let note):
+            Label(note.text, systemImage: note.icon ?? "arrow.triangle.branch")
+                .font(.caption).foregroundStyle(.secondary)
         default:
             EmptyView()
         }
