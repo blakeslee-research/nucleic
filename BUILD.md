@@ -56,6 +56,33 @@ NUCLEIC_CHANNEL=beta swift build -c release --build-system native --product nucl
 `--build-system native` is required in this repo (iCloud + SwiftBuild codesign
 workaround).
 
+## Packaging `.app` bundles
+
+The channels build as bare SwiftPM executables; `scripts/package-app.sh` wraps one in
+a proper macOS `.app` (Info.plist, the SwiftPM resource bundles inside
+`Contents/Resources`, ad-hoc code-signed so it launches locally). Output lands in
+`dist/` (gitignored). The three channels produce distinct, coexisting apps:
+
+| Channel | Make target      | App bundle          | Bundle ID                |
+| ------- | ---------------- | ------------------- | ------------------------ |
+| dev     | `make app-dev`   | `Nucleic Dev.app`   | `com.abkslm.nucleic.dev` |
+| beta    | `make app-beta`  | `Nucleic Beta.app`  | `com.abkslm.nucleic.beta`|
+| stable  | `make app-stable`| `Nucleic.app`       | `com.abkslm.nucleic`     |
+
+`make apps` builds all three. The executable inside `Contents/MacOS` keeps the
+channel's product name, so the process name (`nucleic` / `nucleic-tf` /
+`nucleic-local`) is preserved when launched from the bundle.
+
+Env overrides: `NUCLEIC_VERSION` sets `CFBundleShortVersionString` (default `0.1.0`);
+`CFBundleVersion` is the commit count (`git rev-list --count HEAD`); `NUCLEIC_SIGN_ID`
+sets the codesign identity (default `-`, ad-hoc). Drop an icon at
+`Resources/AppIcon.icns` (or `Resources/AppIcon-<channel>.icns`) to have it bundled.
+
+**Distribution beyond local** (Developer ID + notarization, or App Store / TestFlight
+upload) is **not yet wired** — it needs an Apple Developer signing identity and, for
+TestFlight, an App Store Connect app record + provisioning. Set `NUCLEIC_SIGN_ID` to a
+real identity as the first step when that's set up.
+
 ## Releasing
 
 1. Land feature branches into `dev` and verify on the dev channel.

@@ -15,7 +15,7 @@
 
 BUILDSYS := --build-system native
 
-.PHONY: dev run beta stable test clean
+.PHONY: dev run beta stable test clean app-dev app-beta app-stable apps
 
 ## dev: build the dev channel (process: nucleic-local)
 dev:
@@ -32,6 +32,21 @@ beta:
 ## stable: build the stable/prod channel, release-optimized (process: nucleic)
 stable:
 	NUCLEIC_CHANNEL=stable swift build -c release $(BUILDSYS) --product nucleic
+
+## app-dev: package the dev channel as dist/Nucleic Dev.app
+app-dev:
+	./scripts/package-app.sh dev
+
+## app-beta: package the beta channel as dist/Nucleic Beta.app
+app-beta:
+	./scripts/package-app.sh beta
+
+## app-stable: package the stable channel as dist/Nucleic.app
+app-stable:
+	./scripts/package-app.sh stable
+
+## apps: package all three channels
+apps: app-dev app-beta app-stable
 
 ## test: run the test suite
 test:
