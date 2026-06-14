@@ -10,14 +10,14 @@ enum TranscriptItem: Identifiable {
     case event(AgentEvent)
     case assistant(id: String, text: String, partial: Bool)
     case thinking(id: String, text: String, partial: Bool)
-    case tool(id: String, call: ToolCall, finished: Bool)
+    case tool(id: String, call: ToolCall, result: ToolResult?, finished: Bool)
 
     var id: String {
         switch self {
         case .event(let e): return "seq-\(e.seq)"
         case .assistant(let id, _, _): return "assist-\(id)"
         case .thinking(let id, _, _): return "think-\(id)"
-        case .tool(let id, _, _): return "tool-\(id)"
+        case .tool(let id, _, _, _): return "tool-\(id)"
         }
     }
 
@@ -84,14 +84,26 @@ enum TranscriptProjection {
                 }
             case .toolCallStarted(let call):
                 upsert("tool-\(call.toolCallID)") {
-                    .tool(id: call.toolCallID, call: call, finished: false)
+                    .tool(id: call.toolCallID, call: call, result: nil, finished: false)
                 } update: { _ in }
             case .toolCallCompleted(let call):
-                // Completion carries the authoritative (fully-streamed) input.
+                // Completion carries the authoritative (fully-streamed) input;
+                // preserve any result that already landed.
                 upsert("tool-\(call.toolCallID)") {
-                    .tool(id: call.toolCallID, call: call, finished: true)
+                    .tool(id: call.toolCallID, call: call, result: nil, finished: true)
                 } update: { item in
-                    item = .tool(id: call.toolCallID, call: call, finished: true)
+                    let existing: ToolResult? = { if case .tool(_, _, let r, _) = item { return r }; return nil }()
+                    item = .tool(id: call.toolCallID, call: call, result: existing, finished: true)
+                }
+            case .toolResult(let result):
+                // Fold the result into its tool call so it renders inside that
+                // call's collapsible row. If the call isn't in view (e.g. a
+                // replayed transcript), fall back to a standalone row.
+                if let i = indexByKey["tool-\(result.toolCallID)"],
+                   case .tool(let id, let call, _, let finished) = items[i] {
+                    items[i] = .tool(id: id, call: call, result: result, finished: finished)
+                } else {
+                    items.append(.event(event))
                 }
             case .toolCallInputDelta:
                 break  // tool name shows on start; full input fills in on completion
@@ -117,8 +129,8 @@ struct TranscriptRow: View {
             MarkdownText(markdown: text).textSelection(.enabled)
         case .thinking(_, let text, _):
             thinkingRow(text).modifier(NonResponsePadding())
-        case .tool(_, let call, let finished):
-            toolRow(call, finished: finished).modifier(NonResponsePadding())
+        case .tool(_, let call, let result, let finished):
+            ToolCallRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
         }
@@ -145,27 +157,6 @@ struct TranscriptRow: View {
     }
 
     // MARK: - Tool call / result
-
-    private func toolRow(_ call: ToolCall, finished: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: Self.toolIcon(call.name))
-                .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
-            Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-            if let detail = toolDetail(call) {
-                Text(detail)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-            if !finished {
-                ProgressView().controlSize(.small).scaleEffect(0.7)
-            }
-        }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(palette.accent.opacity(0.06), in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
-    }
 
     private func toolResultRow(_ result: ToolResult) -> some View {
         HStack(alignment: .top, spacing: 8) {
@@ -197,7 +188,7 @@ struct TranscriptRow: View {
     }
 
     /// The single most informative argument of a tool call, for the compact row.
-    private func toolDetail(_ call: ToolCall) -> String? {
+    static func toolDetail(_ call: ToolCall) -> String? {
         func arg(_ key: String) -> String? { call.input[key]?.stringValue }
         let detail: String? = switch call.name {
         case "Bash": arg("command")
@@ -270,7 +261,7 @@ struct TranscriptRow: View {
         case .error(let error):
             label("exclamationmark.triangle", error.message, palette.danger)
         case .raw(let raw):
-            label("questionmark.circle", "[\(event.nativeType ?? "?")] \(compact(raw.native))", .secondary)
+            label("questionmark.circle", "[\(event.nativeType ?? "?")] \(Self.compact(raw.native))", .secondary)
         }
     }
 
@@ -281,7 +272,7 @@ struct TranscriptRow: View {
         }
     }
 
-    private func compact(_ value: JSONValue) -> String {
+    static func compact(_ value: JSONValue) -> String {
         let string = value.canonicalString()
         if string == "{}" || string == "null" { return "" }
         return String(string.prefix(160))
@@ -293,6 +284,88 @@ struct TranscriptRow: View {
         if let o = usage.outputTokens { parts.append("out \(o)") }
         if let cost = usage.costUSD { parts.append(String(format: "$%.4f", cost)) }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// A tool call rendered as a self-contained rounded "card". The header (icon,
+/// tool name, and the most informative argument) is always visible; the tool's
+/// output is tucked inside and revealed on tap. Collapsed by default to keep the
+/// transcript uncluttered — the output is opt-in detail, not baseline reading.
+private struct ToolCallRow: View {
+    @Environment(\.appPalette) private var palette
+    let call: ToolCall
+    let result: ToolResult?
+    let finished: Bool
+    @State private var expanded = false
+
+    /// The output text to reveal, or `nil` when there's nothing worth showing
+    /// (no result yet, or an empty non-error result) — in which case the row
+    /// isn't expandable and shows no disclosure chevron.
+    private var outputText: String? {
+        guard let result else { return nil }
+        let text = TranscriptRow.resultText(result.content)
+        if text.isEmpty && !result.isError { return nil }
+        return text
+    }
+
+    var body: some View {
+        let output = outputText
+        VStack(alignment: .leading, spacing: 0) {
+            header(hasOutput: output != nil)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard output != nil else { return }
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                }
+            if expanded, let output {
+                Divider().overlay(palette.accent.opacity(0.14))
+                resultBody(output)
+            }
+        }
+        .background(palette.accent.opacity(0.06))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func header(hasOutput: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: TranscriptRow.toolIcon(call.name))
+                .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
+            Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+            if let detail = TranscriptRow.toolDetail(call) {
+                Text(detail)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            if !finished {
+                ProgressView().controlSize(.small).scaleEffect(0.7)
+            }
+            if hasOutput {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+    }
+
+    private func resultBody(_ output: String) -> some View {
+        let isError = result?.isError == true
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
+                .font(.caption2)
+                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
+                .frame(width: 15)
+            Text(output)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
     }
 }
 
