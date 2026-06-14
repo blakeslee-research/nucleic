@@ -320,9 +320,11 @@ private struct TodoRow: View {
             // group (home screen) to reassign it. The trailing buttons stay tappable.
             HStack(spacing: 10) {
                 // The triage badge replaces the lightbulb once the inbox is triaged, so
-                // the impact level reads at a glance down the left edge.
+                // the impact level reads at a glance down the left edge. When triaged the
+                // badge sits in a fixed-width column (see TriageLabelCell) so every row's
+                // title and subtext line up like a table, regardless of label length.
                 if store.triageSortEnabled, let item = store.triageItem(for: todo.id) {
-                    TriageBadge(item: item)
+                    TriageLabelCell(item: item)
                 } else {
                     Image(systemName: "lightbulb")
                         .foregroundStyle(.secondary)
@@ -461,6 +463,25 @@ private struct TriageButton: View {
         .help(store.triageSortEnabled
               ? "Showing impact order — click for oldest-first"
               : "Sort ideas by impact (AI-ranked as you add them)")
+    }
+}
+
+/// The triage badge sized into a fixed-width column so every triaged row's title and
+/// subtext start at the same x — the inbox reads like a table. The column width tracks
+/// the widest level label automatically (hidden sizer badges, one per level), so it
+/// stays correct if the labels change. The visible badge is leading-aligned and snug,
+/// keeping the colored dots aligned down the left edge.
+private struct TriageLabelCell: View {
+    let item: TriageItem
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            ForEach(TriageLevel.allCases, id: \.self) { level in
+                TriageBadge(item: TriageItem(id: item.id, level: level, rank: item.rank))
+                    .hidden()
+            }
+            TriageBadge(item: item)
+        }
     }
 }
 
