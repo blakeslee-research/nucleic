@@ -409,19 +409,33 @@ public actor GitWorktreeManager: WorktreeManaging {
         let root = project.rootPath
         let commitMessage = message ?? "Merge \(worktree.branch) into \(target.value)"
 
-        // Integration lands in the *target's checkout context* — the main working
-        // copy (WORKTREE_MANAGER §6.2). Doing it here (rather than via a detached
-        // worktree + ref bump) keeps the main checkout's HEAD, index, and working
-        // tree in sync; a ref bump on a checked-out branch would desync it and make
-        // it look dirty. Precondition: the main tree is clean (don't clobber the
-        // user's work) and on `target` (checkout is safe because the tree is clean).
-        let rootStatus = try await git.checked(["status", "--porcelain"], in: root)
-        guard rootStatus.isEmpty else { throw GitError.dirtyTree(path: root) }
-        let currentBranch = try await git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], in: root)
-        let onTarget = currentBranch.ok
-            && currentBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
-        if !onTarget {
-            try await git.checked(["checkout", target.value], in: root)
+        // Integration lands in the *target's checkout context* (WORKTREE_MANAGER §6.2).
+        // Doing it in a real checkout (rather than via a detached worktree + ref bump)
+        // keeps that checkout's HEAD, index, and working tree in sync; a ref bump on a
+        // checked-out branch would desync it and make it look dirty.
+        //
+        // `target` is usually the main working copy's branch, but it may live in a
+        // *separate* worktree — e.g. a gated dev→staging→rc→main flow where the main
+        // checkout sits on `staging` while `dev` is checked out elsewhere. `git checkout
+        // target` in a tree where target is already checked out by another worktree fails
+        // ("'dev' is already checked out at ..."), so resolve target's actual checkout and
+        // merge there; only fall back to checking out target in root when no worktree holds it.
+        let listing = try await git.checked(["worktree", "list", "--porcelain"], in: root)
+        let targetCheckout = Self.parseWorktreeBranches(listing)[target.value]
+        let mergeDir = targetCheckout ?? root
+
+        // Precondition: the merge tree is clean (don't clobber the user's work).
+        let mergeStatus = try await git.checked(["status", "--porcelain"], in: mergeDir)
+        guard mergeStatus.isEmpty else { throw GitError.dirtyTree(path: mergeDir) }
+        // When a worktree already holds `target`, mergeDir is on target by construction;
+        // only when falling back to root do we need to switch it onto target (safe — clean).
+        if targetCheckout == nil {
+            let currentBranch = try await git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], in: mergeDir)
+            let onTarget = currentBranch.ok
+                && currentBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
+            if !onTarget {
+                try await git.checked(["checkout", target.value], in: mergeDir)
+            }
         }
 
         func conflicted(in cwd: String, abort: [String]) async throws -> IntegrationResult {
@@ -432,19 +446,19 @@ public actor GitWorktreeManager: WorktreeManaging {
 
         switch strategy {
         case .merge:
-            let merge = try await git.run(["merge", "--no-ff", "-m", commitMessage, worktree.branch], in: root)
-            if !merge.ok { return try await conflicted(in: root, abort: ["merge", "--abort"]) }
+            let merge = try await git.run(["merge", "--no-ff", "-m", commitMessage, worktree.branch], in: mergeDir)
+            if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
 
         case .squash:
-            let merge = try await git.run(["merge", "--squash", worktree.branch], in: root)
+            let merge = try await git.run(["merge", "--squash", worktree.branch], in: mergeDir)
             // `--squash` sets no MERGE_HEAD, so `git merge --abort` can't undo a conflicted
-            // squash — it leaves conflict markers in the main checkout. Reset hard to HEAD
+            // squash — it leaves conflict markers in the target checkout. Reset hard to HEAD
             // instead (the true inverse), so a conflict never dirties the target tree.
-            if !merge.ok { return try await conflicted(in: root, abort: ["reset", "--hard", "HEAD"]) }
+            if !merge.ok { return try await conflicted(in: mergeDir, abort: ["reset", "--hard", "HEAD"]) }
             // --squash stages without committing; commit unless the branch was a no-op.
-            let staged = try await git.run(["diff", "--cached", "--quiet"], in: root)
+            let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
             if staged.status != 0 {
-                try await git.checked(["commit", "-m", commitMessage], in: root)
+                try await git.checked(["commit", "-m", commitMessage], in: mergeDir)
             }
 
         case .rebase:
@@ -452,14 +466,14 @@ public actor GitWorktreeManager: WorktreeManaging {
             // fast-forward the (clean, checked-out) target to it.
             let rebase = try await git.run(["rebase", target.value], in: worktree.path)
             if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
-            let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: root)
+            let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: mergeDir)
             guard ff.ok else {
                 throw GitError.commandFailed(
                     command: "git merge --ff-only \(worktree.branch)", status: ff.status, stderr: ff.stderr)
             }
         }
 
-        let head = try await git.checked(["rev-parse", "HEAD"], in: root)
+        let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
         return .clean(mergedInto: target, commit: head)
     }
 
@@ -588,6 +602,25 @@ public actor GitWorktreeManager: WorktreeManaging {
             if path != mainRoot { paths.insert(path) }
         }
         return paths
+    }
+
+    /// Maps each checked-out local branch to the worktree path holding it, from
+    /// `git worktree list --porcelain`. Detached worktrees (no `branch` line) are skipped.
+    static func parseWorktreeBranches(_ text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var currentPath: String?
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("worktree ") {
+                currentPath = String(line.dropFirst("worktree ".count))
+            } else if line.hasPrefix("branch "), let path = currentPath {
+                let ref = String(line.dropFirst("branch ".count))
+                let branch = ref.hasPrefix("refs/heads/") ? String(ref.dropFirst("refs/heads/".count)) : ref
+                result[branch] = path
+            } else if line.isEmpty {
+                currentPath = nil
+            }
+        }
+        return result
     }
 
     static func canonical(_ path: String) -> String {

@@ -122,6 +122,19 @@ import Testing
         #expect(calls.count == 3)
     }
 
+    @Test func summarizeToolGroupsOffKeepsEveryCallSeparate() {
+        let events = [
+            toolEvent(0, "t1", "Read", "A.swift"),
+            toolEvent(1, "t2", "Read", "B.swift"),
+            toolEvent(2, "t3", "Edit", "C.swift"),
+        ]
+        let items = TranscriptProjection.items(events, summarizeToolGroups: false)
+        // With summarization off, the run is not coalesced — three standalone cards.
+        #expect(items.count == 3)
+        #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
+        #expect(items.allSatisfy { if case .tool = $0 { return true } else { return false } })
+    }
+
     @Test func singleToolCallStaysUngrouped() {
         let items = TranscriptProjection.items([toolEvent(0, "t1", "Read", "A.swift")])
         #expect(items.count == 1)
@@ -144,5 +157,48 @@ import Testing
         let b = ToolCall(toolCallID: "z", name: "Read", input: ["file_path": "B.swift"])
         #expect(TranscriptProjection.toolGroupSignature([a]) == TranscriptProjection.toolGroupSignature([a2]))
         #expect(TranscriptProjection.toolGroupSignature([a]) != TranscriptProjection.toolGroupSignature([b]))
+    }
+
+    @Test func editFileChangeFoldsIntoItsToolCall() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "t1", name: "Edit", input: ["file_path": "A.swift"]))),
+            makeEvent(seq: 1, kind: .fileChange(
+                FileChange(path: "A.swift", kind: .update, toolCallID: "t1"))),
+        ])
+        // The edit row already shows the path; the separate "Update <path>" line is folded away.
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _) = items[0] else {
+            Issue.record("expected the edit tool row to remain"); return
+        }
+        #expect(call.name == "Edit")
+    }
+
+    @Test func unmatchedFileChangeStaysStandalone() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .fileChange(
+                FileChange(path: "A.swift", kind: .update, toolCallID: nil))),
+        ])
+        #expect(items.count == 1)
+        if case .event = items[0] {} else {
+            Issue.record("a file change with no matching call should stay a standalone row")
+        }
+    }
+
+    @Test func editFileChangesDoNotBreakAToolGroup() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "t1", name: "Edit", input: ["file_path": "A.swift"]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "t2", name: "Edit", input: ["file_path": "B.swift"]))),
+            makeEvent(seq: 2, kind: .fileChange(FileChange(path: "A.swift", kind: .update, toolCallID: "t1"))),
+            makeEvent(seq: 3, kind: .fileChange(FileChange(path: "B.swift", kind: .update, toolCallID: "t2"))),
+        ])
+        // Folding the changes away leaves the two edits adjacent, so they still coalesce.
+        #expect(items.count == 1)
+        guard case .toolGroup(_, _, let calls) = items[0] else {
+            Issue.record("expected the two edits to coalesce"); return
+        }
+        #expect(calls.count == 2)
     }
 }

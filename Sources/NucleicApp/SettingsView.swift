@@ -15,6 +15,7 @@ struct SettingsView: View {
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
 
@@ -53,6 +54,12 @@ struct SettingsView: View {
             Section("Transcript") {
                 Toggle("Show advanced detail", isOn: $showDebugLines)
                 Text("Adds debug-level lines like rate limits, token usage, and turn markers to the chat. Thinking and tool calls always show.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Summarize tool calls", isOn: $summarizeToolCalls)
+                Text(summarizeToolCalls
+                     ? "Collapses runs of consecutive tool calls into one block summarizing what they did. Tap to expand the individual calls."
+                     : "Shows every tool call as its own card, with no summarized block.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -98,6 +105,7 @@ struct SettingsView: View {
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .onAppear { pushDefaults() }
+        .onChange(of: summarizeToolCalls) { _, _ in pushDefaults() }
         .onChange(of: defaultModel) { _, _ in pushDefaults() }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
@@ -112,5 +120,6 @@ struct SettingsView: View {
         store.defaultEffort = defaultEffort
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
+        store.summarizeToolCalls = summarizeToolCalls
     }
 }

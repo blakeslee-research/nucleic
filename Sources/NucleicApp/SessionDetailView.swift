@@ -13,6 +13,7 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -266,7 +267,7 @@ struct SessionDetailView: View {
 
     private func summaryCardView() -> some View {
         ConversationSummaryCard(
-            text: isBusy ? workingRecap : store.openSummary,
+            text: store.openSummary,
             summarizing: store.summarizing,
             completed: store.openSession?.lastTurnDisposition == .completed,
             working: isBusy,
@@ -274,30 +275,10 @@ struct SessionDetailView: View {
             onRefresh: { store.regenerateOpenSummary() })
     }
 
-    /// While a turn is in flight the summary card turns into a live progress panel:
-    /// the actions already completed this turn ("Done:") and what the agent is doing
-    /// right now ("Right now:"). Grounded in the same transcript that drives
-    /// `progressText`, so the two never disagree.
-    private var workingRecap: String {
-        let actions = HeuristicSummary.lastTurn(store.openTranscript).actions
-        var lines = ["**Done:**"]
-        if actions.isEmpty {
-            lines.append("- Just getting started")
-        } else {
-            // Most-recent-last, and only the tail — the card is glanceable, not a log.
-            for action in actions.suffix(6) {
-                lines.append("- \(action.prefix(1).uppercased() + action.dropFirst())")
-            }
-        }
-        lines.append("**Right now:**")
-        lines.append("- \(progressText)")
-        return lines.joined(separator: "\n")
-    }
-
     /// The live, coalesced transcript: streaming deltas merged into single rows so
     /// thoughts, tool calls, and assistant text show as they're produced.
     private var displayItems: [TranscriptItem] {
-        let items = TranscriptProjection.items(store.openTranscript)
+        let items = TranscriptProjection.items(store.openTranscript, summarizeToolGroups: summarizeToolCalls)
         return showDebugLines ? items : items.filter { !$0.isDebug }
     }
 
@@ -430,7 +411,12 @@ struct SessionDetailView: View {
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     .onSubmit(send)
-                    .disabled(session?.status.isTerminal ?? true)
+                    // Conversational sessions can always be resumed by sending — even
+                    // after an interrupt or an errored turn — so the composer stays
+                    // usable whenever a session is open. (Sending is still gated on
+                    // `!isBusy` in `send()`, and the send button is swapped for Stop
+                    // while a turn runs.)
+                    .disabled(session == nil)
                 if isBusy {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)

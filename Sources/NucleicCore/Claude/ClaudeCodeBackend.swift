@@ -365,14 +365,42 @@ public actor ClaudeCodeBackend: AgentBackend {
                 emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
             }
             await approvals.cancelOutstanding(reason: "Run ended")
+            // Tear down this run's per-instance state BEFORE finishing the stream: the
+            // consumer (SessionController) starts the next turn the moment the stream
+            // closes, and start/resume reuse this same actor. Cleaning up first means a
+            // follow-up turn can never overlap and clobber the previous run's handle,
+            // bearer token, or container reference.
+            await teardownRun()
             continuation.finish()
         } catch {
-            continuation.finish(throwing: error)
+            // A SIGINT interrupt (Stop) or a shutdown can abort an in-flight stdout
+            // read mid-turn — that's a deliberate stop, not a run failure. Finish the
+            // stream cleanly with the right terminal outcome so a conversational
+            // session settles to `awaitingInput` (resumable) instead of being thrown
+            // as an error, which `SessionController.consume` would turn into a terminal
+            // `.error` and lock the composer.
+            if interruptRequested || terminating {
+                if !sawRunFinished {
+                    let outcome: RunFinished.Outcome = interruptRequested ? .interrupted : .completed
+                    emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
+                }
+                await approvals.cancelOutstanding(reason: "Run interrupted")
+                await teardownRun()
+                continuation.finish()
+            } else {
+                await teardownRun()
+                continuation.finish(throwing: error)
+            }
         }
+    }
+
+    /// Release everything the just-finished run held: the approval-server bearer token,
+    /// the sandbox container (so its idle timer can arm), and the process handle.
+    private func teardownRun() async {
         if let serverToken {
             await approvalServer.unregister(token: serverToken)
+            self.serverToken = nil
         }
-        // Release the sandbox: the turn is done, so the container's idle timer can arm.
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil

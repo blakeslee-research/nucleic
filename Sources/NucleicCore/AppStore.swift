@@ -176,6 +176,14 @@ public final class AppStore: ConflictArbiter {
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
+    /// Whether to coalesce + summarize runs of tool calls (set by the app from
+    /// Settings). When false, the transcript shows each call individually, so the
+    /// AFM summary work for tool-call groups is skipped entirely. Toggling it
+    /// re-summarizes (or clears) the open transcript's groups right away.
+    public var summarizeToolCalls: Bool = true {
+        didSet { if summarizeToolCalls != oldValue { regenerateToolGroupSummaries() } }
+    }
+
     /// The home chat bar's in-progress message. Held here (not in the transient
     /// HomeView) so it survives bouncing between the dashboard and open sessions.
     public var homeDraft: String = ""
@@ -1450,6 +1458,12 @@ public final class AppStore: ConflictArbiter {
     /// summarized exactly once and a still-streaming group is left to its heuristic
     /// placeholder until it stabilizes. Each summary lands off the main run loop.
     private func regenerateToolGroupSummaries() {
+        // Off → the transcript renders calls individually, so there are no group
+        // summaries to show; skip the AFM work and clear any stale cache.
+        guard summarizeToolCalls else {
+            if !toolGroupSummaries.isEmpty { toolGroupSummaries = [:] }
+            return
+        }
         let groups = TranscriptProjection.toolGroups(openTranscript)
         let live = Set(groups.map(\.signature))
         toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
