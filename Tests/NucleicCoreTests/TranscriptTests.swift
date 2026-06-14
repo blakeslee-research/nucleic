@@ -122,6 +122,19 @@ import Testing
         #expect(calls.count == 3)
     }
 
+    @Test func summarizeToolGroupsOffKeepsEveryCallSeparate() {
+        let events = [
+            toolEvent(0, "t1", "Read", "A.swift"),
+            toolEvent(1, "t2", "Read", "B.swift"),
+            toolEvent(2, "t3", "Edit", "C.swift"),
+        ]
+        let items = TranscriptProjection.items(events, summarizeToolGroups: false)
+        // With summarization off, the run is not coalesced — three standalone cards.
+        #expect(items.count == 3)
+        #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
+        #expect(items.allSatisfy { if case .tool = $0 { return true } else { return false } })
+    }
+
     @Test func singleToolCallStaysUngrouped() {
         let items = TranscriptProjection.items([toolEvent(0, "t1", "Read", "A.swift")])
         #expect(items.count == 1)
