@@ -922,14 +922,16 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Snapshot every other non-terminal session's task + changed-file footprint, the
-    /// input the detector reasons over. A transient git failure yields an empty footprint
-    /// (intent matching can still fire).
+    /// input the detector reasons over. The footprint is the session's *unmerged* files
+    /// (those it has "borrowed"), so it clears once the work lands in the default branch
+    /// — a session no longer holds files it has already merged. A transient git failure
+    /// yields an empty footprint (intent matching can still fire).
     private func gatherActiveWork(excluding caller: SessionID) async -> [ActiveWork] {
         var result: [ActiveWork] = []
         for (sid, controller) in controllers where sid != caller {
             let session = await controller.snapshot.session
             guard !session.status.isTerminal else { continue }
-            let files = (try? await controller.diff().files.map(\.path)) ?? []
+            let files = (try? await controller.unmergedFiles()) ?? []
             let task = [session.title, session.summary]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
