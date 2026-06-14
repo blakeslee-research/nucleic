@@ -14,7 +14,7 @@ public enum TriageLevel: String, Sendable, Codable, CaseIterable {
     /// what the user *sees*; the case names / model tokens stay the technical vocabulary.
     public var label: String {
         switch self {
-        case .critical: "Big Win"
+        case .critical: "Max Impact"
         case .high: "High Impact"
         case .medium: "Worthwhile"
         case .low: "Someday"
