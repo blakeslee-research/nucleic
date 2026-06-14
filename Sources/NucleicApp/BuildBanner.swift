@@ -5,7 +5,7 @@ import SwiftUI
 /// executable's process name. Drives the warning header that keeps a non-release
 /// build from being mistaken for a shipping release.
 enum BuildChannel {
-    /// The `dev` channel — process `nucleic-local`, red "Local Build" banner.
+    /// The `dev` channel — process `nucleic-local`, red "Local Development Build" banner.
     case local
     /// The `beta` channel — process `nucleic-beta`, blue "Beta" banner.
     case beta
@@ -103,7 +103,7 @@ struct BuildBanner: View {
             switch channel {
             case .local:
                 tint = Color(red: 0.78, green: 0.18, blue: 0.18)   // red
-                label = "Local Build"
+                label = "Local Development Build"
                 icon = "hammer.fill"
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
