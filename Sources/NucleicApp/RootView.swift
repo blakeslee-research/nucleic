@@ -33,17 +33,6 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var store = store
-        VStack(spacing: 0) {
-            // Pre-prod / TestFlight warning header (red / blue). Renders nothing on a
-            // shipping release, so it's a no-op strip for App Store builds.
-            BuildBanner()
-            navigationSplit(store: store)
-        }
-    }
-
-    @ViewBuilder
-    private func navigationSplit(store: AppStore) -> some View {
-        @Bindable var store = store
         NavigationSplitView {
             // We drive selection manually (tap sets `openSessionID`) and draw our own
             // gray highlight via `.listRowBackground` below, rather than binding
@@ -171,16 +160,22 @@ struct RootView: View {
                 }
             }
         } detail: {
-            Group {
-                if store.openSessionID != nil {
-                    PaneledChatView()
-                } else if let projectID = store.openProjectID, let project = store.project(projectID) {
-                    ProjectView(project: project)
-                } else {
-                    HomeView()
+            VStack(spacing: 0) {
+                // Pre-prod / TestFlight warning header (red / blue). Scoped to the detail
+                // pane so the area above the sidebar keeps the plain window chrome; renders
+                // nothing on a shipping release.
+                BuildBanner()
+                Group {
+                    if store.openSessionID != nil {
+                        PaneledChatView()
+                    } else if let projectID = store.openProjectID, let project = store.project(projectID) {
+                        ProjectView(project: project)
+                    } else {
+                        HomeView()
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(AppTheme.background)
             .navigationTitle(windowTitle)
         }

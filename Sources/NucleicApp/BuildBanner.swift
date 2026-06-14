@@ -46,36 +46,33 @@ struct BuildInfo {
     }
 }
 
-/// Full-width header strip warning that the window is a non-release build: a red
-/// tint for locally-built / pre-prod copies, blue for TestFlight. The build number
-/// and an all-caps "EXPERIMENTAL" badge sit on the trailing edge. Renders nothing
-/// for a shipping App Store release.
+/// Header strip warning that the window is a non-release build: a red tint for
+/// locally-built / pre-prod copies, blue for TestFlight. The build number and an
+/// all-caps "EXPERIMENTAL" badge sit on the trailing edge. The tint is kept
+/// translucent so it reads as a quiet marker rather than fighting the window
+/// background. Renders nothing for a shipping App Store release.
 struct BuildBanner: View {
     var info: BuildInfo = .current
 
     var body: some View {
         if let style = Style(channel: info.channel) {
             HStack(spacing: 8) {
-                Image(systemName: style.icon)
-                    .font(.caption2.weight(.bold))
-                Text(style.label)
-                    .font(.caption.weight(.semibold))
-                Spacer(minLength: 12)
+                Spacer(minLength: 0)
                 Text("Build \(info.buildNumber)")
                     .font(.caption.monospaced())
-                    .opacity(0.9)
+                    .opacity(0.85)
                 Text("EXPERIMENTAL")
                     .font(.caption2.weight(.heavy))
                     .tracking(0.9)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.white.opacity(0.18), in: .capsule)
+                    .background(.white.opacity(0.16), in: .capsule)
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(.white.opacity(0.92))
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity)
-            .background(style.tint)
+            .background(style.tint.opacity(0.5))
             .help(style.tooltip(version: info.version, build: info.buildNumber))
         }
     }
@@ -84,18 +81,15 @@ struct BuildBanner: View {
     private struct Style {
         var tint: Color
         var label: String
-        var icon: String
 
         init?(channel: BuildChannel) {
             switch channel {
             case .local:
                 tint = Color(red: 0.78, green: 0.18, blue: 0.18)   // red
                 label = "Local Build"
-                icon = "hammer.fill"
             case .testFlight:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "TestFlight"
-                icon = "paperplane.fill"
             case .release:
                 return nil
             }

@@ -96,6 +96,7 @@ struct SessionDetailView: View {
                     }
                 } label: {
                     Label("Git", systemImage: "arrow.triangle.branch")
+                        .foregroundStyle(.white)
                 }
                 .labelStyle(.titleAndIcon)
                 .disabled(integrating)
