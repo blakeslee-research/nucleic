@@ -18,6 +18,14 @@ public struct Todo: Identifiable, Sendable, Codable, Equatable {
     /// `""` = summarized but no distinct summary (text was already short). `text`
     /// itself stays canonical — it's what gets used as the dispatch prompt.
     public var summary: String?
+    /// Stored AI-triage verdict, computed when the idea is added/edited (and whenever
+    /// the open set changes) rather than on demand. `nil` = not yet triaged. `level`
+    /// drives the row badge; `rank` (0 = most pressing) orders the impact view; `reason`
+    /// is the short why, shown on hover. All three are relative to the open set at the
+    /// time of the last pass, so they're refreshed together.
+    public var triageLevel: TriageLevel?
+    public var triageRank: Int?
+    public var triageReason: String?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -28,6 +36,9 @@ public struct Todo: Identifiable, Sendable, Codable, Equatable {
         status: TodoStatus = .open,
         dispatchedSessionID: SessionID? = nil,
         summary: String? = nil,
+        triageLevel: TriageLevel? = nil,
+        triageRank: Int? = nil,
+        triageReason: String? = nil,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -37,6 +48,9 @@ public struct Todo: Identifiable, Sendable, Codable, Equatable {
         self.status = status
         self.dispatchedSessionID = dispatchedSessionID
         self.summary = summary
+        self.triageLevel = triageLevel
+        self.triageRank = triageRank
+        self.triageReason = triageReason
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

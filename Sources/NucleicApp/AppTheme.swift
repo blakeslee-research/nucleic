@@ -69,6 +69,14 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
+/// Whether triage badges show the encouraging, opportunity-framed labels
+/// (Max Impact / High Impact / Worthwhile / Someday) or the classic severity words
+/// (Critical / High / Medium / Low). Toggled in Settings → Appearance; defaults to
+/// encouraging. Just a labeling preference — the ranking and colors are unchanged.
+enum TriageLabelStyle {
+    static let encouragingKey = "nucleic.triageEncouragingLabels"
+}
+
 /// User-selectable global text size (Settings → Appearance), applied app-wide via
 /// `.dynamicTypeSize` so the semantic fonts the UI uses scale together.
 enum AppTextSize: String, CaseIterable, Identifiable {

@@ -211,12 +211,17 @@ struct AppStoreTests {
         let urgent = try #require(await store.addTodo("production outage: users hit a crash, data loss"))
         let impactful = try #require(await store.addTodo("refactor the billing architecture for scale"))
 
-        // FIFO until triaged.
+        // FIFO and unsorted until the user flips on impact order.
         #expect(store.openTodos.map(\.id) == [calm.id, urgent.id, impactful.id])
         #expect(store.triageSortEnabled == false)
 
-        // Uses the default HeuristicIntelligence provider.
-        await store.triageOpenTodos()
+        // Triage runs in the background on add (default HeuristicIntelligence) and is
+        // stored on each idea — no pass on the button click. Wait for the final pass
+        // (over all three) to settle before asserting the steady-state ranking.
+        await waitFor { !store.triaging && store.triageLevel(for: calm.id) == .low }
+
+        // Flipping on impact order just re-sorts using the stored verdicts.
+        store.enableTriageSort()
         #expect(store.triageSortEnabled)
         // Critical/urgent floats to the top; the calm rename sinks to the bottom.
         #expect(store.openTodos.first?.id == urgent.id)
@@ -228,6 +233,11 @@ struct AppStoreTests {
         store.clearTriageSort()
         #expect(store.openTodos.map(\.id) == [calm.id, urgent.id, impactful.id])
         #expect(store.triageLevel(for: urgent.id) == .critical)
+
+        // The stored verdicts survive a reload.
+        await store.loadTodos()
+        #expect(store.triageLevel(for: urgent.id) == .critical)
+        #expect(store.triageLevel(for: calm.id) == .low)
     }
 
     @Test func editingTodoTextRegeneratesSummary() async throws {

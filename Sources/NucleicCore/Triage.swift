@@ -10,14 +10,31 @@ public enum TriageLevel: String, Sendable, Codable, CaseIterable {
     case medium
     case low
 
-    /// Short, capitalized label for the badge.
-    public var label: String {
+    /// Upbeat label framed as opportunity, not alarm. The default badge text; the user
+    /// can switch to `plainLabel` in Settings. Case names / model tokens stay technical.
+    public var encouragingLabel: String {
+        switch self {
+        case .critical: "Max Impact"
+        case .high: "High Impact"
+        case .medium: "Worthwhile"
+        case .low: "Someday"
+        }
+    }
+
+    /// Classic severity words, for users who prefer the plain ranking over the
+    /// encouraging framing (toggled in Settings).
+    public var plainLabel: String {
         switch self {
         case .critical: "Critical"
         case .high: "High"
         case .medium: "Medium"
         case .low: "Low"
         }
+    }
+
+    /// The badge text for the user's chosen labeling style.
+    public func label(encouraging: Bool) -> String {
+        encouraging ? encouragingLabel : plainLabel
     }
 
     /// Higher = more pressing. For thresholding and ordering.

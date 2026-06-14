@@ -245,6 +245,9 @@ struct ProjectTodoSection: View {
                         if todo.id != todos.last?.id { Divider() }
                     }
                 }
+                // Slide rows into place when the order changes (triage toggle or a
+                // background re-rank), so it's visible they actually reorganized.
+                .animation(.spring(response: 0.38, dampingFraction: 0.82), value: todos.map(\.id))
                 .background(AppTheme.surface, in: .rect(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
             }
@@ -282,6 +285,9 @@ private struct TodoGroupView: View {
                     if todo.id != group.todos.last?.id { Divider() }
                 }
             }
+            // Slide rows into place when the order changes (triage toggle or a
+            // background re-rank), so it's visible they actually reorganized.
+            .animation(.spring(response: 0.38, dampingFraction: 0.82), value: group.todos.map(\.id))
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(dropTargeted ? palette.accent : AppTheme.hairline,
@@ -320,9 +326,11 @@ private struct TodoRow: View {
             // group (home screen) to reassign it. The trailing buttons stay tappable.
             HStack(spacing: 10) {
                 // The triage badge replaces the lightbulb once the inbox is triaged, so
-                // the impact level reads at a glance down the left edge.
+                // the impact level reads at a glance down the left edge. When triaged the
+                // badge sits in a fixed-width column (see TriageLabelCell) so every row's
+                // title and subtext line up like a table, regardless of label length.
                 if store.triageSortEnabled, let item = store.triageItem(for: todo.id) {
-                    TriageBadge(item: item)
+                    TriageLabelCell(item: item)
                 } else {
                     Image(systemName: "lightbulb")
                         .foregroundStyle(.secondary)
@@ -436,38 +444,61 @@ private struct TodoRow: View {
     }
 }
 
-/// Toggles the inbox between FIFO and the AI impact ranking. Inactive it reads
-/// "Triage" and runs a pass; active it shows "Impact order" (accent-tinted) and a
-/// click returns to oldest-first. Shows a spinner while a pass is in flight.
+/// Toggles the inbox between FIFO and the AI impact ranking. Reads as a state, not an
+/// action, so the label names the *current* state: "Triage" (off) vs "Triaged"
+/// (on, accent-tinted with a check). A spinner rides alongside while a background pass
+/// refreshes the stored verdicts.
 private struct TriageButton: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
 
     var body: some View {
         Button {
-            if store.triageSortEnabled {
-                store.clearTriageSort()
-            } else {
-                Task { await store.triageOpenTodos() }
-            }
+            store.toggleTriageSort()
         } label: {
-            if store.triaging {
-                HStack(spacing: 5) {
+            // Baseline-align (like Label does) so the icon sits level with the text
+            // instead of riding low on the row's vertical center.
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                if store.triaging {
                     ProgressView().controlSize(.small)
-                    Text("Triaging…")
+                        // The spinner has no text baseline; pin its center to the baseline
+                        // so it stays visually centered next to the label.
+                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
                 }
-            } else {
-                Label(store.triageSortEnabled ? "Impact order" : "Triage",
-                      systemImage: "wand.and.stars")
+                // Only the icon animates the state flip — it morphs (replace) while the
+                // text and tint switch instantly. Scoping the animation to the Image
+                // keeps the text from crossfading.
+                Image(systemName: store.triageSortEnabled ? "checkmark.circle.fill" : "wand.and.stars")
+                    .contentTransition(.symbolEffect(.replace))
+                    .animation(.smooth(duration: 0.09), value: store.triageSortEnabled)
+                Text(store.triageSortEnabled ? "Triaged" : "Triage")
             }
         }
         .buttonStyle(.borderless)
         .font(.callout)
         .tint(store.triageSortEnabled ? palette.accent : nil)
-        .disabled(store.triaging)
         .help(store.triageSortEnabled
-              ? "Showing impact order — click for oldest-first"
-              : "Rank ideas by impact using on-device AI")
+              ? "Ideas are in impact order — click to go back to oldest-first"
+              : "Sort ideas by impact (AI-ranked as you add them)")
+    }
+}
+
+/// The triage badge sized into a fixed-width column so every triaged row's title and
+/// subtext start at the same x — the inbox reads like a table. The column width tracks
+/// the widest level label automatically (hidden sizer badges, one per level), so it
+/// stays correct if the labels change. The visible badge is leading-aligned and snug,
+/// keeping the colored dots aligned down the left edge.
+private struct TriageLabelCell: View {
+    let item: TriageItem
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            ForEach(TriageLevel.allCases, id: \.self) { level in
+                TriageBadge(item: TriageItem(id: item.id, level: level, rank: item.rank))
+                    .hidden()
+            }
+            TriageBadge(item: item)
+        }
     }
 }
 
@@ -475,31 +506,52 @@ private struct TriageButton: View {
 /// any level reads clearly, even on light backgrounds); the reason shows on hover.
 private struct TriageBadge: View {
     let item: TriageItem
+    // Encouraging vs classic severity wording (Settings → Appearance). The hidden
+    // sizers in TriageLabelCell read the same key, so the column width tracks whichever
+    // labels are active.
+    @AppStorage(TriageLabelStyle.encouragingKey) private var encouraging = true
+
+    private var label: String { item.level.label(encouraging: encouraging) }
+    private var tint: Color { item.level.tint(encouraging: encouraging) }
 
     var body: some View {
         HStack(spacing: 4) {
-            Circle().fill(item.level.tint).frame(width: 7, height: 7)
-            Text(item.level.label)
+            Circle().fill(tint).frame(width: 7, height: 7)
+            Text(label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(item.level.tint.opacity(0.14), in: .capsule)
-        .overlay(Capsule().strokeBorder(item.level.tint.opacity(0.35), lineWidth: 0.5))
+        .background(tint.opacity(0.14), in: .capsule)
+        .overlay(Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.5))
         .fixedSize()
-        .help(item.reason.map { "\(item.level.label): \($0)" } ?? "Impact: \(item.level.label)")
+        .help(item.reason.map { "\(label): \($0)" } ?? "Impact: \(label)")
     }
 }
 
 extension TriageLevel {
-    /// The badge hue per level: red (critical) → orange (high) → yellow (medium) →
-    /// gray (low).
-    var tint: Color {
+    /// The badge hue per level, matched to the labeling mode:
+    ///
+    /// - Classic (`encouraging == false`): a red → orange → yellow → gray urgency
+    ///   scale, matching the Critical/High/Medium/Low severity words.
+    /// - Encouraging (`encouraging == true`): a reward scale across four distinct hue
+    ///   families — slate → green → blue → magenta — with saturation climbing toward
+    ///   the top, so the tiers stay easy to tell apart (even at the 7pt dot) and the
+    ///   top tier (Max Impact) pops as a prize rather than an emergency.
+    func tint(encouraging: Bool) -> Color {
+        if !encouraging {
+            switch self {
+            case .critical: return .red
+            case .high: return .orange
+            case .medium: return .yellow
+            case .low: return .gray
+            }
+        }
         switch self {
-        case .critical: .red
-        case .high: .orange
-        case .medium: .yellow
-        case .low: .gray
+        case .critical: return Color(red: 0.95, green: 0.33, blue: 0.78)  // vivid magenta — the standout
+        case .high: return Color(red: 0.26, green: 0.54, blue: 1.00)       // bright blue
+        case .medium: return Color(red: 0.18, green: 0.78, blue: 0.45)     // green
+        case .low: return Color(red: 0.56, green: 0.60, blue: 0.67)        // calm slate
         }
     }
 }
