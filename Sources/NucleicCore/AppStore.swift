@@ -167,6 +167,7 @@ public final class AppStore: ConflictArbiter {
     public var defaultModel: String?
     public var defaultEffort: String?
     public var defaultAuto: Bool = false
+    public var defaultAutoShip: Bool = false
 
     /// The home chat bar's in-progress message. Held here (not in the transient
     /// HomeView) so it survives bouncing between the dashboard and open sessions.
@@ -187,6 +188,13 @@ public final class AppStore: ConflictArbiter {
     private var controllers: [SessionID: SessionController] = [:]
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
+
+    /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
+    /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
+    private let mergeQueue = MergeQueue()
+    private var mergeQueueObserver: Task<Void, Never>?
+    /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
+    public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
 
     /// Sync server fan-out (SYNC_PROTOCOL): the host projects every controller event to any
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
@@ -440,13 +448,13 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
-        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil
+        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
-                model: model, effort: effort, useWorktree: useWorktree, auto: auto)
+                model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip)
             openSessionID = id
             return id
         } catch {
@@ -735,10 +743,82 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Conflict coordination (internal project management)
 
-    /// Register self as the conflict arbiter on the shared coordinator. Called once at
-    /// app startup (the coordinator holds it weakly).
+    /// Register self as the conflict arbiter on the shared coordinator, and wire the
+    /// autoship merge queue (integrator + status observer). Called once at app startup
+    /// (the coordinator holds the arbiter weakly).
     public func activateConflictArbitration() async {
         await conflictCoordinator?.setArbiter(self)
+        await activateMergeQueue()
+    }
+
+    /// Attach the merge-queue integrator (runs the actual squash-merge for a request) and
+    /// subscribe to its status stream so finished/failed merges reflect into the UI and
+    /// clear the per-session ship flag. Idempotent.
+    private func activateMergeQueue() async {
+        await mergeQueue.setIntegrator { [weak self] request in
+            await self?.performShip(request) ?? .failed("app store gone")
+        }
+        guard mergeQueueObserver == nil else { return }
+        let stream = await mergeQueue.updates()
+        mergeQueueObserver = Task { [weak self] in
+            for await update in stream {
+                guard let self else { return }
+                await self.handleShipUpdate(update)
+            }
+        }
+    }
+
+    /// The merge-queue integrator: perform one session's squash-merge, off the main loop.
+    /// Re-validates eligibility against the *live* session (the agent may have started a
+    /// new turn while queued) and merges against the live target tip via the controller.
+    private func performShip(_ request: ShipRequest) async -> ShipStatus {
+        guard let controller = controllers[request.sessionID] else {
+            return .skipped("session no longer exists")
+        }
+        let session = await controller.snapshot.session
+        // Bail unless the session is still autoship, idle, and the agent classified its
+        // last turn as done — never ship mid-question or after the user turned ship off.
+        guard session.autoShip, !session.archived,
+              session.status == .awaitingInput, session.lastTurnDisposition == .completed
+        else { return .skipped("session no longer eligible to ship") }
+        guard (session.diffStat?.filesChanged ?? 0) > 0 else { return .skipped("nothing to ship") }
+
+        do {
+            // Reuses the manual-merge path: finalize (commit the worktree) then merge into
+            // the live default-branch tip under the worktree manager's per-repo lock.
+            let result = try await controller.integrate(strategy: request.strategy)
+            switch result {
+            case .clean(_, let commit):
+                return .merged(commit: commit)
+            case .conflicted(let paths):
+                return .conflicted(paths.map(\.path))
+            }
+        } catch {
+            return .failed("\(error)")
+        }
+    }
+
+    /// React to a merge-queue status change: mirror it for the UI, and on a terminal
+    /// outcome update the session (disable ship + surface error on conflict/failure).
+    private func handleShipUpdate(_ update: ShipUpdate) async {
+        shipStatuses[update.sessionID] = update.status
+        switch update.status {
+        case .queued, .merging, .skipped:
+            break
+        case .merged:
+            // Landed — the worktree branch is merged; nothing else to do here. The diff
+            // recompute on the next status refresh will show it as integrated.
+            break
+        case .conflicted(let paths):
+            // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
+            await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
+            let list = paths.prefix(3).joined(separator: ", ")
+            lastError = "Autoship hit a merge conflict (\(list)\(paths.count > 3 ? "…" : "")). "
+                + "Branch left intact; autoship turned off for this chat."
+        case .failed(let reason):
+            await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
+            lastError = "Autoship failed: \(reason). Autoship turned off for this chat."
+        }
     }
 
     /// `ConflictArbiter`: an agent (in `sessionID`) is about to start `task` touching
@@ -892,7 +972,8 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
-        model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil
+        model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
+        autoShip: Bool? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let backendID = project.defaultBackend ?? .claudeCode
@@ -914,13 +995,17 @@ public final class AppStore: ConflictArbiter {
         let writer = try TranscriptWriter(url: transcriptURL, header: header)
 
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Ship implies auto: a session that ships must run autonomously.
+        let resolvedAutoShip = autoShip ?? defaultAutoShip
+        let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
             worktreePath: worktreePath, branch: worktree?.branch ?? resolvedBase.value,
             baseSHA: worktree?.baseSHA,
             model: model ?? defaultModel, effort: effort ?? defaultEffort,
-            transcriptPath: transcriptURL.path, auto: auto ?? defaultAuto,
+            transcriptPath: transcriptURL.path, auto: resolvedAuto,
+            autoShip: resolvedAutoShip,
             createdAt: now(), updatedAt: now())
 
         let controller = SessionController(
@@ -986,6 +1071,12 @@ public final class AppStore: ConflictArbiter {
     /// Toggle Claude's auto-approval mode for the open session's next turn.
     public func setOpenSessionAuto(_ auto: Bool) async {
         await mutateOpenSession { await $0.setAuto(auto) }
+    }
+
+    /// Toggle autoship for the open session. Enabling it also enables auto-approval
+    /// (shipping requires an autonomous run); the controller couples the two.
+    public func setOpenSessionAutoShip(_ autoShip: Bool) async {
+        await mutateOpenSession { await $0.setAutoShip(autoShip) }
     }
 
     public func setSessionFavorite(_ id: SessionID, _ favorite: Bool) async {
@@ -1212,8 +1303,26 @@ public final class AppStore: ConflictArbiter {
             self.upsertSummary(SessionSummary(
                 snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
-            if disposition == .completed { await self.releaseSandboxIfCompleted(sessionID) }
+            if disposition == .completed {
+                await self.releaseSandboxIfCompleted(sessionID)
+                await self.shipIfCompleted(sessionID)
+            }
         }
+    }
+
+    /// Autoship entry point: the agent's last turn was classified `.completed`, so if this
+    /// session has autoship on, enqueue its branch to merge into the project's default
+    /// branch. The merge queue dedupes (a re-fired `.completed` won't double-enqueue) and
+    /// serializes per target; eligibility is re-checked at merge time in `performShip`.
+    private func shipIfCompleted(_ sessionID: SessionID) async {
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard session.autoShip, !session.archived,
+              let project = projectsByID[session.projectID]
+        else { return }
+        await mergeQueue.enqueue(ShipRequest(
+            sessionID: sessionID, projectID: project.id,
+            target: project.defaultBranch, strategy: .squash))
     }
 
     /// A session classified `.completed` has finished its work, so free its sandbox

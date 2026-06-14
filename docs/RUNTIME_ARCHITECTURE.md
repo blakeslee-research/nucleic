@@ -79,6 +79,7 @@ writer. The transcript and UI always get the full firehose.
 | `TranscriptReader` | value/service | Reads JSONL for resume + history paging (by `seq` offset). |
 | `ApprovalCoordinator` | `actor` (one per session) | Holds outstanding `ApprovalRequest`s; bridges the backend's blocked approval waiter (Claude MCP call / Codex JSON-RPC request) to UI+sync; enforces first-responder-wins. |
 | `WorktreeManager` | `actor` | Git/worktree ops; per-repo structural lock (WORKTREE_MANAGER §1). |
+| `MergeQueue` | `actor` | Autoship: serializes finished sessions' merges per target branch; FIFO + per-session dedupe; reports status (§3.1). |
 | `ProcessHost` | `actor` | Spawns/monitors child processes, line-buffered stdio, signal delivery, lifecycle. |
 | `SyncServer` | `actor` | `SecureChannel`s to clients, subscription registry, per-subscriber broadcast/throttle. |
 | `NotificationService` | `@MainActor` facade | Local notifications now; APNs later (SYNC_PROTOCOL §6). |
@@ -86,6 +87,32 @@ writer. The transcript and UI always get the full firehose.
 
 UI never touches an `AgentBackend` or `git` directly — it sends intents to the
 `SessionController` (`sendInput`, `respondToApproval`, `requestIntegrate`) and observes state.
+
+### 3.1 Autoship & the merge queue
+
+Autoship (the **Ship** toggle, beside **Auto**) lets a session merge its own branch into
+the project's default branch the moment its work is done — no human babysitting the merge.
+
+- **Trigger (model-gated).** When a turn's disposition is classified `.completed`
+  (`AppStore.classifyDisposition`, the same signal that frees a finished session's sandbox),
+  an autoship session enqueues a `ShipRequest` onto the `MergeQueue`. It never fires mid-turn
+  or while the agent is asking a question — only when the model says the work is finished.
+- **Implies Auto.** Shipping requires an autonomous run, so enabling Ship enables Auto;
+  disabling Auto disables Ship (`SessionController.setAutoShip` / `setAuto`).
+- **Per-target serialization.** `MergeQueue` processes requests FIFO, strictly one-at-a-time
+  per `(projectID, target)` key (different repos/branches still run in parallel). Combined with
+  `WorktreeManager`'s per-repo lock this means two sessions never merge into the same branch
+  concurrently. A re-fired `.completed` can't double-ship: the queue dedupes per session.
+- **Merge against the live tip, never force.** Each request runs `SessionController.integrate`
+  (squash), which checks out the *current* target tip and merges — so a session branched from
+  an older tip is merged into the post-other-merges branch, never overwriting newer work. A
+  conflict is **aborted** (squash resets hard to `HEAD`, since `--squash` sets no `MERGE_HEAD`)
+  and returned as `.conflicted([paths])` with the branch intact and the target tree clean.
+- **Conflict → stop, don't loop.** On `.conflicted`/`.failed` the queue's status observer turns
+  the session's Ship flag off and surfaces an error banner; a human (or a fresh agent turn)
+  resolves it. No blind retries.
+- **Visibility.** Status (`queued`/`merging`/`merged`/`conflicted`/`failed`) is fanned out on
+  `MergeQueue.updates()`, mirrored into `AppStore.shipStatuses` and shown as a header pill.
 
 ---
 

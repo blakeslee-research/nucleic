@@ -352,6 +352,18 @@ public actor SessionController {
 
     public func setAuto(_ auto: Bool) async {
         session.auto = auto
+        // Autoship can't run without auto-approval (an agent that blocks on every tool
+        // call never reaches a clean "done" to ship from); turning auto off turns it off.
+        if !auto { session.autoShip = false }
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Toggle autoship. Enabling it also enables `auto` (shipping implies autonomous
+    /// approval). Disabling leaves `auto` as-is.
+    public func setAutoShip(_ autoShip: Bool) async {
+        session.autoShip = autoShip
+        if autoShip { session.auto = true }
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

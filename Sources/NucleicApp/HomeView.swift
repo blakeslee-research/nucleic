@@ -18,6 +18,7 @@ struct HomeView: View {
     @State private var useWorktree = true
     /// nil until the user explicitly toggles, so the button reflects the app default.
     @State private var autoOverride: Bool?
+    @State private var shipOverride: Bool?
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -178,6 +179,7 @@ struct HomeView: View {
             }
             HStack(spacing: 8) {
                 autoToggle
+                shipToggle
                 Spacer()
                 modelMenu
                 effortMenu
@@ -256,6 +258,23 @@ struct HomeView: View {
             : "Manual approvals: every gated tool in the new chat asks first.")
     }
 
+    /// Autoship for the chat about to be started; defaults to the app-wide setting.
+    private var effectiveShip: Bool { shipOverride ?? store.defaultAutoShip }
+
+    private var shipToggle: some View {
+        Button {
+            shipOverride = !effectiveShip
+        } label: {
+            Label("Ship", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
+                .foregroundStyle(effectiveShip ? palette.accent : Color.secondary)
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        .help(effectiveShip
+            ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the base branch via the merge queue (keeps Auto on)."
+            : "Autoship off: finished work waits for a manual merge.")
+    }
+
     private var branchMenu: some View {
         Menu {
             ForEach(branches, id: \.self) { name in
@@ -280,10 +299,11 @@ struct HomeView: View {
         let base = GitRef(effectiveBranch)
         let worktree = useWorktree
         let auto = effectiveAuto
+        let ship = effectiveShip
         Task {
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,
-                base: base, useWorktree: worktree, auto: auto)
+                base: base, useWorktree: worktree, auto: auto, autoShip: ship)
         }
     }
 
