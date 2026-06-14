@@ -266,32 +266,12 @@ struct SessionDetailView: View {
 
     private func summaryCardView() -> some View {
         ConversationSummaryCard(
-            text: isBusy ? workingRecap : store.openSummary,
+            text: store.openSummary,
             summarizing: store.summarizing,
             completed: store.openSession?.lastTurnDisposition == .completed,
             working: isBusy,
             isExpanded: $summaryExpanded,
             onRefresh: { store.regenerateOpenSummary() })
-    }
-
-    /// While a turn is in flight the summary card turns into a live progress panel:
-    /// the actions already completed this turn ("Done:") and what the agent is doing
-    /// right now ("Right now:"). Grounded in the same transcript that drives
-    /// `progressText`, so the two never disagree.
-    private var workingRecap: String {
-        let actions = HeuristicSummary.lastTurn(store.openTranscript).actions
-        var lines = ["**Done:**"]
-        if actions.isEmpty {
-            lines.append("- Just getting started")
-        } else {
-            // Most-recent-last, and only the tail — the card is glanceable, not a log.
-            for action in actions.suffix(6) {
-                lines.append("- \(action.prefix(1).uppercased() + action.dropFirst())")
-            }
-        }
-        lines.append("**Right now:**")
-        lines.append("- \(progressText)")
-        return lines.joined(separator: "\n")
     }
 
     /// The live, coalesced transcript: streaming deltas merged into single rows so
