@@ -98,6 +98,18 @@ struct SessionDetailView: View {
                             copyToClipboard(session?.worktreePath, note: "Copied worktree path")
                         }
                     }
+                    Section {
+                        Button("Release File Locks", systemImage: "lock.open") {
+                            Task {
+                                await store.releaseOpenSessionLocks()
+                                await store.noteToOpenSession(
+                                    "Released file locks — agents waiting on these files can proceed.",
+                                    icon: "lock.open")
+                            }
+                        }
+                        .help("Clear this chat's hold on its changed files so other agents waiting on them can proceed. "
+                            + "Use if a lock persists after the work stalls; the lock re-arms once this chat merges or edits again.")
+                    }
                 } label: {
                     Label("Git", systemImage: "arrow.triangle.branch")
                 }
