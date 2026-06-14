@@ -166,6 +166,16 @@ public enum TranscriptProjection {
                 } else {
                     items.append(.event(event))
                 }
+            case .fileChange(let change):
+                // An edit tool's inferred file change just repeats the path already on
+                // that tool's row — fold it in (drop the separate purple "Update <path>"
+                // line) when it belongs to a call in view. A change with no matching call
+                // (other backends, or a replayed transcript) stays a standalone row.
+                if let id = change.toolCallID, indexByKey["tool-\(id)"] != nil {
+                    break
+                } else {
+                    items.append(.event(event))
+                }
             case .toolCallInputDelta:
                 break  // tool name shows on start; full input fills in on completion
             default:
