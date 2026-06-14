@@ -101,4 +101,48 @@ import Testing
         let (_, replayed) = try TranscriptReader(url: url).read()
         #expect(replayed == live)
     }
+
+    // MARK: - Tool-call coalescing
+
+    private func toolEvent(_ seq: UInt64, _ id: String, _ name: String, _ path: String) -> AgentEvent {
+        makeEvent(seq: seq, kind: .toolCallCompleted(
+            ToolCall(toolCallID: id, name: name, input: ["file_path": .string(path)])))
+    }
+
+    @Test func coalescesConsecutiveToolCallsIntoOneGroup() {
+        let items = TranscriptProjection.items([
+            toolEvent(0, "t1", "Read", "A.swift"),
+            toolEvent(1, "t2", "Read", "B.swift"),
+            toolEvent(2, "t3", "Edit", "C.swift"),
+        ])
+        #expect(items.count == 1)
+        guard case .toolGroup(_, _, let calls) = items[0] else {
+            Issue.record("expected a .toolGroup"); return
+        }
+        #expect(calls.count == 3)
+    }
+
+    @Test func singleToolCallStaysUngrouped() {
+        let items = TranscriptProjection.items([toolEvent(0, "t1", "Read", "A.swift")])
+        #expect(items.count == 1)
+        if case .toolGroup = items[0] { Issue.record("a lone tool call must not become a group") }
+    }
+
+    @Test func nonToolEventBreaksTheRun() {
+        let items = TranscriptProjection.items([
+            toolEvent(0, "t1", "Read", "A.swift"),
+            makeEvent(seq: 1, kind: .assistantText(TextChunk(messageID: "m", text: "hi", isPartial: false))),
+            toolEvent(2, "t2", "Read", "B.swift"),
+        ])
+        // Prose between the two reads splits them — neither run reaches length 2.
+        #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
+    }
+
+    @Test func toolGroupSignatureIsStableAndContentAddressed() {
+        let a = ToolCall(toolCallID: "x", name: "Read", input: ["file_path": "A.swift"])
+        let a2 = ToolCall(toolCallID: "y", name: "Read", input: ["file_path": "A.swift"])  // same content, diff id
+        let b = ToolCall(toolCallID: "z", name: "Read", input: ["file_path": "B.swift"])
+        #expect(TranscriptProjection.toolGroupSignature([a]) == TranscriptProjection.toolGroupSignature([a2]))
+        #expect(TranscriptProjection.toolGroupSignature([a]) != TranscriptProjection.toolGroupSignature([b]))
+    }
 }

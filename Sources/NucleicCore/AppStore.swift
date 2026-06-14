@@ -100,6 +100,10 @@ public final class AppStore: ConflictArbiter {
     /// Content fingerprint per group so a group is only re-summarized when its ideas
     /// actually change (avoids a model call on every unrelated mutation).
     private var todoSummarySignatures: [String: Int] = [:]
+    /// AFM-merged summary lines per coalesced tool-call group in the open transcript,
+    /// keyed by the group's content signature (see `TranscriptProjection.toolGroupSignature`).
+    /// Filled asynchronously; the transcript's tool-group blocks read it as it lands.
+    private var toolGroupSummaries: [Int: [String]] = [:]
     /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
     public private(set) var dashboard: DashboardStats = .empty
     /// User-message counts per calendar day, for the activity grid.
@@ -113,6 +117,7 @@ public final class AppStore: ConflictArbiter {
             openApprovals = []
             openSession = nil
             openSummary = ""
+            toolGroupSummaries = [:]  // the previous session's tool-group summaries don't apply
             summaryToken += 1  // invalidate any in-flight summary for the previous session
             intelligenceWorkSeq += 1
             reloadTask = Task { await reloadOpen() }
@@ -154,6 +159,9 @@ public final class AppStore: ConflictArbiter {
     private var reloadTask: Task<Void, Never>?
     private var classifyTask: Task<Void, Never>?
     private var summaryTask: Task<Void, Never>?
+    /// Most recently issued tool-group summary task (one of possibly several per
+    /// transcript update); drained by the settle helper alongside the others.
+    private var toolGroupTask: Task<Void, Never>?
     /// Bumped whenever any of the tasks above is (re)issued; lets the settle helper
     /// detect work spawned while it was awaiting and loop until none remains.
     private var intelligenceWorkSeq = 0
@@ -1258,6 +1266,7 @@ public final class AppStore: ConflictArbiter {
             // interleaving with reloadOpen (both only ever grow the list).
             applyOpenTranscript(await controller.transcriptSoFar(), for: sessionID)
             openApprovals = snapshot.pendingApprovals
+            regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
             if case .runFinished = event.kind { regenerateSummary() }  // turn ended
         }
         // Record how far the observer has drained this session's event stream — any
@@ -1274,6 +1283,7 @@ public final class AppStore: ConflictArbiter {
         if sessionID == openSessionID {
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
+            regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
             // Show the cached summary immediately; only regenerate if we've never
             // produced one for this chat (otherwise it refreshes on each turn end).
             if let cached = snapshot.session.summary, !cached.isEmpty {
@@ -1316,7 +1326,45 @@ public final class AppStore: ConflictArbiter {
             await reloadTask?.value
             await classifyTask?.value
             await summaryTask?.value
+            await toolGroupTask?.value
         }
+    }
+
+    /// AFM-merged summary lines for a coalesced tool-call group, or nil while one is
+    /// pending (the transcript block shows its heuristic placeholder until then). Keyed
+    /// by the group's content signature (`TranscriptProjection.toolGroupSignature`).
+    public func toolGroupSummary(_ signature: Int) -> [String]? { toolGroupSummaries[signature] }
+
+    /// Summarize each *finished* tool-call group of the open transcript that hasn't been
+    /// summarized yet, dropping summaries for groups no longer present. Mirrors
+    /// `regenerateTodoSummaries`: content-addressed by signature, so a settled group is
+    /// summarized exactly once and a still-streaming group is left to its heuristic
+    /// placeholder until it stabilizes. Each summary lands off the main run loop.
+    private func regenerateToolGroupSummaries() {
+        let groups = TranscriptProjection.toolGroups(openTranscript)
+        let live = Set(groups.map(\.signature))
+        toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
+
+        let intelligence = self.intelligence
+        for group in groups where group.allFinished {
+            let signature = group.signature
+            if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
+            let calls = group.calls
+            intelligenceWorkSeq += 1
+            toolGroupTask = Task {
+                let lines = await intelligence.summarizeToolGroup(calls)
+                // Only apply if a live group still wants this exact signature.
+                guard self.currentToolGroupSignatures().contains(signature) else { return }
+                self.toolGroupSummaries[signature] = lines
+            }
+        }
+    }
+
+    /// Signatures of the open transcript's tool-call groups right now — the staleness
+    /// guard for an in-flight summary (the open session, and thus its groups, may have
+    /// changed while the model was running).
+    private func currentToolGroupSignatures() -> Set<Int> {
+        Set(TranscriptProjection.toolGroups(openTranscript).map(\.signature))
     }
 
     private func regenerateSummary() {

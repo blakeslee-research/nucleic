@@ -1,0 +1,177 @@
+import Foundation
+
+/// A coalesced, display-ready transcript row. Streaming deltas (assistant text,
+/// thinking, and tool calls) are merged by message / tool id into a single
+/// live-updating item, so they render as the model produces them rather than only
+/// once the whole message is finalized.
+///
+/// Pure data (no SwiftUI), so it lives in Core: the view renders it, and the store
+/// reuses the same coalescing to enumerate tool-call groups for AFM summarization —
+/// one source of truth, so the group boundaries and signatures always agree.
+public enum TranscriptItem: Identifiable {
+    /// A pass-through event rendered as-is (everything that isn't streamed prose).
+    case event(AgentEvent)
+    case assistant(id: String, text: String, partial: Bool)
+    case thinking(id: String, text: String, partial: Bool)
+    case tool(id: String, call: ToolCall, result: ToolResult?, finished: Bool)
+    /// A run of ≥2 consecutive tool calls coalesced into one contiguous block. The
+    /// `signature` content-addresses the calls (the AppStore's AFM-summary cache key);
+    /// `id` is stable across streaming since runs only ever append.
+    case toolGroup(id: String, signature: Int, calls: [(call: ToolCall, result: ToolResult?, finished: Bool)])
+
+    public var id: String {
+        switch self {
+        case .event(let e): return "seq-\(e.seq)"
+        case .assistant(let id, _, _): return "assist-\(id)"
+        case .thinking(let id, _, _): return "think-\(id)"
+        case .tool(let id, _, _, _): return "tool-\(id)"
+        case .toolGroup(let id, _, _): return id
+        }
+    }
+
+    /// Diagnostic, debug-level rows: rate-limit notices, token-usage tallies, turn
+    /// markers, and unrecognized raw passthrough events. Hidden by default to keep
+    /// the transcript clean; shown when "advanced detail" is enabled. Prose,
+    /// thinking, tool calls, results, file changes, approvals, and errors are never
+    /// treated as debug.
+    public var isDebug: Bool {
+        guard case .event(let event) = self else { return false }
+        switch event.kind {
+        case .usage, .rateLimit, .turnCompleted, .raw: return true
+        default: return false
+        }
+    }
+}
+
+/// Collapses the raw canonical event stream into live, display-ready items: partial
+/// assistant/thinking deltas accumulate into one growing row (replaced by the
+/// finalized text when it arrives), and a tool call shows the moment it starts
+/// (`toolCallStarted`), with its full input filled in on completion.
+public enum TranscriptProjection {
+    /// Display items with runs of ≥2 consecutive tool calls coalesced into a single
+    /// `.toolGroup` block. A lone tool call stays a `.tool` so its single-card look is
+    /// untouched; any non-tool item between two calls breaks the run.
+    public static func items(_ events: [AgentEvent]) -> [TranscriptItem] {
+        coalesceToolRuns(flatItems(events))
+    }
+
+    /// Coalesces maximal runs of adjacent `.tool` items (length ≥2) into `.toolGroup`.
+    public static func coalesceToolRuns(_ flat: [TranscriptItem]) -> [TranscriptItem] {
+        var out: [TranscriptItem] = []
+        var run: [(call: ToolCall, result: ToolResult?, finished: Bool)] = []
+        func flush() {
+            guard !run.isEmpty else { return }
+            if run.count == 1 {
+                let only = run[0]
+                out.append(.tool(id: only.call.toolCallID, call: only.call,
+                                 result: only.result, finished: only.finished))
+            } else {
+                let calls = run.map(\.call)
+                let firstID = run[0].call.toolCallID
+                out.append(.toolGroup(id: "toolgroup-\(firstID)",
+                                      signature: toolGroupSignature(calls), calls: run))
+            }
+            run.removeAll(keepingCapacity: true)
+        }
+        for item in flat {
+            if case .tool(_, let call, let result, let finished) = item {
+                run.append((call, result, finished))
+            } else {
+                flush()
+                out.append(item)
+            }
+        }
+        flush()
+        return out
+    }
+
+    /// A stable content hash of a run's tool calls (name + canonical input per call),
+    /// used as the AFM-summary cache key. Stable once the calls' inputs are final, so a
+    /// finished group is summarized exactly once; the store and the view derive it
+    /// identically from the same calls.
+    public static func toolGroupSignature(_ calls: [ToolCall]) -> Int {
+        var hasher = Hasher()
+        for call in calls {
+            hasher.combine(call.name)
+            hasher.combine(call.input.canonicalString())
+        }
+        return hasher.finalize()
+    }
+
+    /// The coalesced tool-call groups of a transcript, for the store's summary cache:
+    /// each group's signature, its calls, and whether every call has finished (only
+    /// then is it stable enough to summarize).
+    public static func toolGroups(_ events: [AgentEvent]) -> [(signature: Int, calls: [ToolCall], allFinished: Bool)] {
+        coalesceToolRuns(flatItems(events)).compactMap { item in
+            guard case .toolGroup(_, let signature, let calls) = item else { return nil }
+            return (signature, calls.map(\.call), calls.allSatisfy(\.finished))
+        }
+    }
+
+    private static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
+        var items: [TranscriptItem] = []
+        var indexByKey: [String: Int] = [:]
+
+        func upsert(_ key: String, make: () -> TranscriptItem, update: (inout TranscriptItem) -> Void) {
+            if let i = indexByKey[key] {
+                update(&items[i])
+            } else {
+                indexByKey[key] = items.count
+                items.append(make())
+            }
+        }
+
+        for event in events {
+            switch event.kind {
+            case .assistantText(let chunk):
+                upsert("assist-\(chunk.messageID)") {
+                    .assistant(id: chunk.messageID, text: chunk.text, partial: chunk.isPartial)
+                } update: { item in
+                    guard case .assistant(let id, let existing, _) = item else { return }
+                    // A delta appends to the running text; the finalized block is
+                    // authoritative and replaces whatever streamed before it.
+                    item = chunk.isPartial
+                        ? .assistant(id: id, text: existing + chunk.text, partial: true)
+                        : .assistant(id: id, text: chunk.text, partial: false)
+                }
+            case .thinking(let chunk):
+                upsert("think-\(chunk.messageID)") {
+                    .thinking(id: chunk.messageID, text: chunk.text, partial: chunk.isPartial)
+                } update: { item in
+                    guard case .thinking(let id, let existing, _) = item else { return }
+                    item = chunk.isPartial
+                        ? .thinking(id: id, text: existing + chunk.text, partial: true)
+                        : .thinking(id: id, text: chunk.text, partial: false)
+                }
+            case .toolCallStarted(let call):
+                upsert("tool-\(call.toolCallID)") {
+                    .tool(id: call.toolCallID, call: call, result: nil, finished: false)
+                } update: { _ in }
+            case .toolCallCompleted(let call):
+                // Completion carries the authoritative (fully-streamed) input;
+                // preserve any result that already landed.
+                upsert("tool-\(call.toolCallID)") {
+                    .tool(id: call.toolCallID, call: call, result: nil, finished: true)
+                } update: { item in
+                    let existing: ToolResult? = { if case .tool(_, _, let r, _) = item { return r }; return nil }()
+                    item = .tool(id: call.toolCallID, call: call, result: existing, finished: true)
+                }
+            case .toolResult(let result):
+                // Fold the result into its tool call so it renders inside that
+                // call's collapsible row. If the call isn't in view (e.g. a
+                // replayed transcript), fall back to a standalone row.
+                if let i = indexByKey["tool-\(result.toolCallID)"],
+                   case .tool(let id, let call, _, let finished) = items[i] {
+                    items[i] = .tool(id: id, call: call, result: result, finished: finished)
+                } else {
+                    items.append(.event(event))
+                }
+            case .toolCallInputDelta:
+                break  // tool name shows on start; full input fills in on completion
+            default:
+                items.append(.event(event))
+            }
+        }
+        return items
+    }
+}

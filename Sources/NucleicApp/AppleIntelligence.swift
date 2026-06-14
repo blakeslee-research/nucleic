@@ -227,6 +227,29 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTriage.triage(items)
     }
 
+    func summarizeToolGroup(_ calls: [ToolCall]) async -> [String] {
+        // One call has nothing to merge — the heuristic line is already as good as it gets.
+        guard calls.count > 1 else { return HeuristicSummary.toolGroupLines(calls) }
+        let instructions = """
+            You summarize a run of tool calls a coding agent just made, for a glanceable \
+            collapsed view. Merge redundant actions into ONE line — three file reads become \
+            "Read auth.swift, store.swift, view.swift", not three lines. State the PURPOSE only \
+            when a bare list would be ambiguous. Output one short line per distinct activity, \
+            each under ~12 words, lead with the verb (Read / Edited / Ran / Searched). No \
+            preamble, no bullets, no code fences, no numbering — just the lines.
+            """
+        // Ground the model in the agent's own actions rather than letting it invent work.
+        let prompt = calls.compactMap { HeuristicSummary.actionDescription($0) }.joined(separator: "\n")
+        if let raw = await generate(instructions: instructions, prompt: prompt) {
+            let lines = raw.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
+                .filter { !$0.isEmpty }
+            if !lines.isEmpty { return lines }
+        }
+        // Off / unavailable / errored / empty — deterministic heuristic.
+        return HeuristicSummary.toolGroupLines(calls)
+    }
+
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
     /// off, unavailable, or on any error (callers fall back to the heuristic).
     private func generate(instructions: String, prompt: String) async -> String? {
