@@ -9,9 +9,9 @@ struct ConversationSummaryCard: View {
     let summarizing: Bool
     /// The session's agent finished its task — the card becomes a "Done" recap.
     var completed: Bool = false
-    /// The agent is mid-turn — the card becomes a live "Working…" panel. In this mode
-    /// `text` carries the progress recap (the "Done:"/"Right now:" markdown) instead
-    /// of the generated summary, and the regenerate control is hidden.
+    /// The agent is mid-turn — the card collapses to a fixed "Working…" pill with a
+    /// spinner and no body. The expand/collapse and regenerate controls are hidden;
+    /// `text` is ignored in this mode.
     var working: Bool = false
     @Binding var isExpanded: Bool
     let onRefresh: () -> Void
@@ -28,30 +28,27 @@ struct ConversationSummaryCard: View {
                     Text(working ? "Working…" : (completed ? "Done" : "Summary")).font(.title3.bold())
                     if working || summarizing { ProgressView().controlSize(.small) }
                     Spacer()
-                    if isExpanded && !working {
-                        Button(action: onRefresh) {
-                            Image(systemName: "arrow.clockwise").font(.caption2)
+                    // While working the card is a fixed "Working…" pill — no recap body to
+                    // reveal — so the regenerate and expand/collapse affordances are hidden.
+                    if !working {
+                        if isExpanded {
+                            Button(action: onRefresh) {
+                                Image(systemName: "arrow.clockwise").font(.caption2)
+                            }
+                            .buttonStyle(.plain).help("Regenerate summary")
                         }
-                        .buttonStyle(.plain).help("Regenerate summary")
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2).foregroundStyle(.secondary)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(working)
 
-            if isExpanded {
+            if isExpanded && !working {
                 Group {
-                    if working {
-                        // Live progress: the "Done:" / "Right now:" recap, kept verbatim
-                        // (its headings are the whole point, so it doesn't go through the
-                        // heading-stripping `completedRecap`).
-                        MarkdownText(markdown: text)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else if summarizing && text.isEmpty {
+                    if summarizing && text.isEmpty {
                         Text("Summarizing…").font(.callout).foregroundStyle(.secondary)
                     } else if text.isEmpty {
                         Text("No summary yet.").font(.callout).foregroundStyle(.secondary)
@@ -76,7 +73,7 @@ struct ConversationSummaryCard: View {
             }
         }
         .padding(10)
-        .frame(width: isExpanded ? 240 : 150, alignment: .leading)
+        .frame(width: (isExpanded && !working) ? 240 : 150, alignment: .leading)
         .background(.regularMaterial, in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary, lineWidth: 1))
         // Use the card itself as a mask: clip the body to the rounded rect so the text
