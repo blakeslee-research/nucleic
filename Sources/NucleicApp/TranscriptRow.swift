@@ -294,17 +294,28 @@ private struct ToolCallRow: View {
 private struct ToolGroupRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
+    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     let signature: Int
     let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
     @State private var blockExpanded = false
 
     private var allFinished: Bool { calls.allSatisfy(\.finished) }
 
-    /// The AFM-merged lines once cached; otherwise the heuristic lines (also the live
-    /// placeholder a still-streaming group shows until it settles and is summarized).
+    /// The block's headline. With summaries on, the AFM-merged lines once cached, else
+    /// the heuristic lines (also the live placeholder until a streaming group settles).
+    /// With summaries off, the plain per-call text — one line per call, naming the tool
+    /// and its primary argument, just as a standalone card would.
     private var summaryLines: [String] {
+        guard summarizeToolCalls else { return calls.map { Self.plainLine($0.call) } }
         if let cached = store.toolGroupSummary(signature), !cached.isEmpty { return cached }
         return HeuristicSummary.toolGroupLines(calls.map(\.call))
+    }
+
+    /// One call's "normal" one-line text: its name and most informative argument — the
+    /// same content a lone `ToolCallRow` header shows, flattened to a single string.
+    private static func plainLine(_ call: ToolCall) -> String {
+        guard let detail = TranscriptRow.toolDetail(call) else { return call.name }
+        return "\(call.name)  \(detail)"
     }
 
     var body: some View {
@@ -336,7 +347,11 @@ private struct ToolGroupRow: View {
                     Text(line)
                         .font(.callout)
                         .foregroundStyle(AppTheme.primaryText)
-                        .fixedSize(horizontal: false, vertical: true)
+                        // Summary lines wrap (they're prose); plain per-call lines stay
+                        // single-line and middle-truncate, like a standalone tool card.
+                        .lineLimit(summarizeToolCalls ? nil : 1)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: summarizeToolCalls)
                 }
             }
             Spacer(minLength: 0)

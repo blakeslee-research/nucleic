@@ -330,21 +330,33 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// Repo-relative files this session has changed that are **not yet present in
     /// `target`** — its `check_conflict` footprint (the files it has "borrowed").
     ///
-    /// `diff(of:)` reports everything since `worktree.baseSHA`, a fixed fork point, so
-    /// it keeps listing files forever — committing or merging never clears it. The
-    /// footprint instead intersects "what the session touched since it forked" with
-    /// "what still differs from `target`'s tip": once the work lands (content-identical
-    /// in `target`), those files drop out and the lock is released. Comparing against
-    /// the worktree's *working tree* means uncommitted edits still count as held, and
-    /// intersecting with the since-base set keeps files `target` changed elsewhere
-    /// (other sessions' merges) from being misattributed to this one. Robust across
-    /// merge/squash/rebase since it compares content, not commit ancestry.
+    /// The footprint intersects "what the session itself contributed, not yet in `target`"
+    /// with "what still differs from `target`'s tip": a file is held only while the session
+    /// has its own unmerged content for it. Once the work lands, those files drop out and
+    /// the lock is released.
+    ///
+    /// "What the session contributed" is anchored at the *current* merge base of `target`
+    /// and `HEAD` (the three-dot `target...HEAD` diff), **not** the fixed fork point
+    /// `worktree.baseSHA`. This is what releases the lock after a merge: once the session's
+    /// commits land in `target`, the merge base advances to the session tip and the
+    /// three-dot diff empties — even if `target` later moves *past* those same files (other
+    /// sessions, or the user, editing them after this session merged). A fixed-`baseSHA`
+    /// anchor would keep re-locking such files forever, since they'd still differ from a
+    /// since-advanced `target`. Uncommitted working-tree edits (`git diff HEAD`) and
+    /// untracked files are unioned in so in-flight work still counts as held. Robust across
+    /// merge/squash/rebase: the content gate (`differing`) releases squashes/rebases at the
+    /// moment they land, and the moving merge base releases ancestry-preserving merges even
+    /// after `target` advances.
     public func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String] {
-        let sinceBase = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", worktree.baseSHA, "--"],
+        let sinceMergeBase = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames",
+             "\(target.value)...HEAD", "--"], in: worktree.path)
+        let uncommitted = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", "HEAD", "--"],
             in: worktree.path)
         let untracked = Set(try await untrackedPaths(in: worktree.path))
-        var changed = Set(sinceBase.split(separator: "\n").map(String.init))
+        var changed = Set(sinceMergeBase.split(separator: "\n").map(String.init))
+        changed.formUnion(uncommitted.split(separator: "\n").map(String.init))
         changed.formUnion(untracked)
         guard !changed.isEmpty else { return [] }
 

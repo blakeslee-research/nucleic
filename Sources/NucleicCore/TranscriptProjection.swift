@@ -50,13 +50,12 @@ public enum TranscriptItem: Identifiable {
 public enum TranscriptProjection {
     /// Display items with runs of ≥2 consecutive tool calls coalesced into a single
     /// `.toolGroup` block. A lone tool call stays a `.tool` so its single-card look is
-    /// untouched; any non-tool item between two calls breaks the run.
-    ///
-    /// Pass `summarizeToolGroups: false` to skip coalescing entirely, so every tool
-    /// call renders as its own `.tool` card (the "summarize tool calls" setting off).
-    public static func items(_ events: [AgentEvent], summarizeToolGroups: Bool = true) -> [TranscriptItem] {
-        let flat = flatItems(events)
-        return summarizeToolGroups ? coalesceToolRuns(flat) : flat
+    /// untouched; any non-tool item between two calls breaks the run. Whether the
+    /// block's headline is an AFM summary or the plain per-call text is a display
+    /// choice the view makes (the "summarize tool calls" setting) — the grouping is
+    /// the same either way.
+    public static func items(_ events: [AgentEvent]) -> [TranscriptItem] {
+        coalesceToolRuns(flatItems(events))
     }
 
     /// Coalesces maximal runs of adjacent `.tool` items (length ≥2) into `.toolGroup`.

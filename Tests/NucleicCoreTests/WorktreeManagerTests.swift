@@ -312,6 +312,39 @@ struct WorktreeManagerTests {
         #expect(try await manager.unmergedFiles(of: wt, into: "main").isEmpty)
     }
 
+    // Regression: a session that merged its work stays alive (e.g. `awaitingInput`) while
+    // `target` keeps advancing. Once `main` moves *past* a file the session already merged,
+    // a fixed-fork-point footprint would re-lock it forever (it differs from main's new tip
+    // yet was "changed since base"). The lock must stay released — the session contributed
+    // nothing that isn't already in main.
+    @Test func unmergedFilesStayReleasedAfterTargetMovesPastMergedFile() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "shared")
+
+        // Session edits a shared file and merges it into main.
+        try repo.write("shared.txt", "v1\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "v1"))
+        guard case .clean = try await manager.integrate(wt, in: project, into: "main", strategy: .merge) else {
+            Issue.record("expected clean merge")
+            return
+        }
+        #expect(try await manager.unmergedFiles(of: wt, into: "main").isEmpty)
+
+        // main moves on past the same file (another session lands v2). The first session
+        // merged its work long ago, so it must NOT be reported as still holding shared.txt.
+        try repo.write("shared.txt", "v2\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "v2 from another session"])
+        #expect(try await manager.unmergedFiles(of: wt, into: "main").isEmpty)
+
+        // A fresh uncommitted edit in the worktree re-acquires the lock, as expected.
+        try repo.write("shared.txt", "v3\n", in: wt.path)
+        #expect(try await manager.unmergedFiles(of: wt, into: "main") == ["shared.txt"])
+    }
+
     @Test func integrateRejectsDirtyMain() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

@@ -13,7 +13,6 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
-    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -98,6 +97,18 @@ struct SessionDetailView: View {
                         Button("Copy Worktree Path", systemImage: "doc.on.doc") {
                             copyToClipboard(session?.worktreePath, note: "Copied worktree path")
                         }
+                    }
+                    Section {
+                        Button("Release File Locks", systemImage: "lock.open") {
+                            Task {
+                                await store.releaseOpenSessionLocks()
+                                await store.noteToOpenSession(
+                                    "Released file locks — agents waiting on these files can proceed.",
+                                    icon: "lock.open")
+                            }
+                        }
+                        .help("Clear this chat's hold on its changed files so other agents waiting on them can proceed. "
+                            + "Use if a lock persists after the work stalls; the lock re-arms once this chat merges or edits again.")
                     }
                 } label: {
                     Label("Git", systemImage: "arrow.triangle.branch")
@@ -278,7 +289,7 @@ struct SessionDetailView: View {
     /// The live, coalesced transcript: streaming deltas merged into single rows so
     /// thoughts, tool calls, and assistant text show as they're produced.
     private var displayItems: [TranscriptItem] {
-        let items = TranscriptProjection.items(store.openTranscript, summarizeToolGroups: summarizeToolCalls)
+        let items = TranscriptProjection.items(store.openTranscript)
         return showDebugLines ? items : items.filter { !$0.isDebug }
     }
 
