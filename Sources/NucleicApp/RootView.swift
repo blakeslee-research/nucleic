@@ -21,6 +21,9 @@ struct RootView: View {
     /// Current sidebar width, used to drop the second trailing swipe action (Delete)
     /// when the column is too narrow to fit both buttons without clipping.
     @State private var sidebarWidth: CGFloat = 0
+    /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
+    /// never on its own when the window resizes (see `SidebarColumnController`).
+    @State private var sidebarColumn = SidebarColumnController()
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -124,15 +127,18 @@ struct RootView: View {
                         .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
                 }
             }
+            .background { SidebarColumnConfigurator(controller: sidebarColumn) }
             .navigationTitle("Nucleic")
             .frame(minWidth: 240)
             // Replace NavigationSplitView's built-in toggle with our own as the first
             // leading item, so the sidebar button sits immediately right of the traffic
-            // lights. We toggle via AppKit's `toggleSidebar:` rather than a
-            // `columnVisibility` binding on purpose: a SwiftUI visibility binding makes
-            // these leading toolbar items reflow (the cluster reorders) when the column
-            // collapses, whereas the AppKit action leaves the toolbar untouched — the
-            // button stays pinned beside the traffic lights through open / close / resize.
+            // lights. We toggle the AppKit split-view item directly (see
+            // `SidebarColumnController`) rather than a `columnVisibility` binding on
+            // purpose: a SwiftUI visibility binding makes these leading toolbar items
+            // reflow (the cluster reorders) when the column collapses, whereas driving
+            // the item leaves the toolbar untouched — the button stays pinned beside the
+            // traffic lights through open / close / resize. Owning the item also lets us
+            // pin the column open against AppKit's automatic collapse-on-resize.
             .toolbar(removing: .sidebarToggle)
             .toolbar {
                 ToolbarItem {
@@ -229,12 +235,18 @@ struct RootView: View {
         }
     }
 
-    /// Toggle the sidebar through AppKit's split-view action rather than a SwiftUI
-    /// `columnVisibility` binding — see the toolbar comment for why (keeps the leading
-    /// toolbar buttons from reflowing when the column collapses).
+    /// Toggle the sidebar through the AppKit split-view item we own (see
+    /// `SidebarColumnController`) rather than a SwiftUI `columnVisibility` binding —
+    /// see the toolbar comment for why (keeps the leading toolbar buttons from
+    /// reflowing when the column collapses). Falls back to the system action until
+    /// the configurator has located the split view.
     private func toggleSidebar() {
-        NSApp.keyWindow?.firstResponder?.tryToPerform(
-            #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
+        if sidebarColumn.hasItem {
+            sidebarColumn.toggle()
+        } else {
+            NSApp.keyWindow?.firstResponder?.tryToPerform(
+                #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
+        }
     }
 
     /// Window title: the app name on the dashboard, the project name once a chat is
