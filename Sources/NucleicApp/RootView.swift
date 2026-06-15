@@ -185,6 +185,9 @@ struct RootView: View {
         // fill (showing the BuildBanner color flat beneath it) until a resize or sidebar
         // toggle forced it to re-materialize; pinning `.visible` keeps the glass on.
         .toolbarBackground(.visible, for: .windowToolbar)
+        // …and re-render the glass when it goes dormant on occlusion / app idle, which
+        // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
+        .background { ToolbarGlassKeeper() }
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
