@@ -221,6 +221,16 @@ private struct UserMessageBubble: View {
     let text: String
     let onRevert: (() -> Void)?
     @State private var hovering = false
+    @State private var expanded = false
+
+    /// Collapsed bubbles show at most this many lines before a "Show more". A message
+    /// only counts as "long" (and gets the toggle) once it would overflow this.
+    private static let collapsedLineLimit = 12
+    /// A cheap pre-check so most messages never pay for the toggle: only text past this
+    /// many characters or newlines can plausibly exceed `collapsedLineLimit` lines.
+    private var isLong: Bool {
+        text.count > 700 || text.filter(\.isNewline).count >= Self.collapsedLineLimit
+    }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -230,9 +240,21 @@ private struct UserMessageBubble: View {
                     .lineSpacing(4)
                     .foregroundStyle(AppTheme.primaryText)
                     .textSelection(.enabled)
+                    .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
                     .frame(alignment: .trailing)
+            }
+            if isLong {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                } label: {
+                    Text(expanded ? "Show less" : "Show more")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.accent)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 2)
             }
             if let onRevert {
                 Button(action: onRevert) {
