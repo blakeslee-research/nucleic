@@ -34,6 +34,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var auto: Bool
     public var favorite: Bool
     public var archived: Bool
+    public var createdAt: Date
     public var updatedAt: Date
 
     public init(_ session: Session, pendingApprovalCount: Int) {
@@ -47,6 +48,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.auto = session.auto
         self.favorite = session.favorite
         self.archived = session.archived
+        self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
     }
 
@@ -1222,11 +1224,12 @@ public final class AppStore: ConflictArbiter {
         activityByDay = activity
     }
 
-    /// Non-archived chats for a project, favorites first, then most-recent.
+    /// Non-archived chats for a project, favorites first, then in creation order
+    /// (oldest first) so the list stays stable as sessions see activity.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
             .filter { $0.projectID == projectID && !$0.archived }
-            .sorted { ($0.favorite ? 0 : 1, $1.updatedAt) < ($1.favorite ? 0 : 1, $0.updatedAt) }
+            .sorted { ($0.favorite ? 0 : 1, $0.createdAt) < ($1.favorite ? 0 : 1, $1.createdAt) }
     }
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
