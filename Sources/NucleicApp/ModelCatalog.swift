@@ -67,3 +67,56 @@ enum ModelCatalog {
         UserDefaults.standard.bool(forKey: defaultAutoShipKey)
     }
 }
+
+
+/// How long a *completed* chat may sit untouched before Nucleic auto-archives it.
+/// Persisted as the raw seconds value; `.never` (0) turns auto-archiving off. The
+/// `AppStore` only ever sees the resolved `interval`, keeping the core unaware of the
+/// UI's specific choices.
+enum AutoArchivePolicy: Int, CaseIterable, Identifiable {
+    case never = 0
+    case after30Minutes = 1800
+    case afterHour = 3600
+    case after3Hours = 10800
+    case afterDay = 86_400
+    case afterWeek = 604_800
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: "Never"
+        case .after30Minutes: "After 30 minutes"
+        case .afterHour: "After 1 hour"
+        case .after3Hours: "After 3 hours"
+        case .afterDay: "After 1 day"
+        case .afterWeek: "After 1 week"
+        }
+    }
+
+    /// The bare duration phrase used in explanatory copy ("30 minutes", "a week").
+    var durationPhrase: String {
+        switch self {
+        case .never: ""
+        case .after30Minutes: "30 minutes"
+        case .afterHour: "an hour"
+        case .after3Hours: "3 hours"
+        case .afterDay: "a day"
+        case .afterWeek: "a week"
+        }
+    }
+
+    /// Idle threshold in seconds the `AppStore` sweeps against, or nil to disable.
+    var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
+
+    static let storageKey = "nucleic.autoArchivePolicy"
+    /// Out of the box, completed chats archive after 30 minutes (matching the original
+    /// request); the user can lengthen it or pick "Never" in Settings.
+    static let fallback = AutoArchivePolicy.after30Minutes
+
+    static var stored: AutoArchivePolicy {
+        // No stored key yet → the default behavior; `.never` is a real stored 0.
+        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
+        return AutoArchivePolicy(rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+}

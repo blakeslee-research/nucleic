@@ -951,4 +951,97 @@ struct AppStoreTests {
         #expect(store.openSessionID == nil)
         #expect(!FileManager.default.fileExists(atPath: wtPath))
     }
+
+    // MARK: - Auto-archive
+
+    /// A store whose clock can be advanced, and whose scripted agent ends each turn
+    /// with a reply that the heuristic classifier reads as "done" — unless the chat's
+    /// title starts with "asking", in which case the reply ends on a question (so its
+    /// disposition lands on `.awaitingInput`).
+    private func makeArchiveStore(repo: GitTestRepo, clock: LockedBox<Date>) -> AppStore {
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        return AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { clock.get() }
+        ) { session in
+            let asking = session.title.hasPrefix("asking")
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m",
+                    cwd: session.worktreePath ?? "", toolNames: [])))
+                e.emit(.assistantText(TextChunk(
+                    messageID: "a",
+                    text: asking ? "Want me to proceed?" : "All done.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+    }
+
+    @Test func isCompletedDistinguishesDoneFromAwaiting() {
+        func summary(_ status: SessionStatus, _ disposition: TurnDisposition? = nil) -> SessionSummary {
+            let session = Session(
+                id: .generate(), projectID: .generate(), backend: .claudeCode,
+                title: "t", status: status, transcriptPath: "/tmp/t",
+                lastTurnDisposition: disposition,
+                createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0))
+            return SessionSummary(session, pendingApprovalCount: 0)
+        }
+        #expect(summary(.finished).isCompleted)
+        #expect(summary(.awaitingInput, .completed).isCompleted)
+        // Awaiting the user (asking, or not yet classified) is NOT "done".
+        #expect(!summary(.awaitingInput, .awaitingInput).isCompleted)
+        #expect(!summary(.awaitingInput, nil).isCompleted)
+        #expect(!summary(.running).isCompleted)
+        #expect(!summary(.awaitingApproval).isCompleted)
+        #expect(!summary(.interrupted).isCompleted)
+        #expect(!summary(.error).isCompleted)
+        #expect(!summary(.idle).isCompleted)
+        #expect(!summary(.provisioning).isCompleted)
+    }
+
+    @Test func autoArchiveSweepArchivesCompletedIdleChats() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let clock = LockedBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let store = makeArchiveStore(repo: repo, clock: clock)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let pid = project.id
+
+        let done = try await store.createSession(in: project, title: "done", prompt: "go")
+        let open = try await store.createSession(in: project, title: "done-open", prompt: "go")
+        let fav = try await store.createSession(in: project, title: "done-fav", prompt: "go")
+        let asking = try await store.createSession(in: project, title: "asking", prompt: "go")
+
+        func disposition(_ id: SessionID) -> TurnDisposition? {
+            store.summaries.first { $0.id == id }?.disposition
+        }
+        // Let every turn finish and be classified before we judge idleness.
+        await waitFor {
+            disposition(done) == .completed && disposition(open) == .completed
+                && disposition(fav) == .completed && disposition(asking) == .awaitingInput
+        }
+        #expect(disposition(asking) == .awaitingInput)
+
+        await store.setSessionFavorite(fav, true)
+        store.openSessionID = open
+
+        // "Never" (nil interval) archives nothing, even after a long idle.
+        store.autoArchiveIdleInterval = nil
+        clock.set(clock.get().addingTimeInterval(60 * 60))
+        await store.sweepAutoArchive()
+        #expect(store.summaries(for: pid).count == 4)
+        #expect(store.archivedSummaries(for: pid).isEmpty)
+
+        // 30-minute policy: only the plain completed-and-idle chat is archived; the
+        // favorite, the open chat, and the one still asking a question are spared.
+        store.autoArchiveIdleInterval = 30 * 60
+        await store.sweepAutoArchive()
+
+        #expect(store.archivedSummaries(for: pid).map(\.id) == [done])
+        #expect(Set(store.summaries(for: pid).map(\.id)) == Set([open, fav, asking]))
+    }
 }

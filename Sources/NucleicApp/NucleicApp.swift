@@ -49,6 +49,7 @@ struct NucleicApp: App {
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
+            store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")
@@ -66,6 +67,7 @@ struct NucleicApp: App {
                     await store.loadSessions()
                     await store.loadTodos()
                     store.startQuotaPolling()
+                    store.startAutoArchivePolling()
                 }
         }
         .windowToolbarStyle(.unified)
