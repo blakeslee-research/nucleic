@@ -19,6 +19,9 @@ struct HomeView: View {
     /// nil until the user explicitly toggles, so the button reflects the app default.
     @State private var autoOverride: Bool?
     @State private var shipOverride: Bool?
+    /// Measured height of the activity column, mirrored onto the usage card so the two
+    /// sit at the same height (the card's content is shorter, so it stretches to match).
+    @State private var activityHeight: CGFloat = 0
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -80,8 +83,14 @@ struct HomeView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(GeometryReader { proxy in
+                            Color.clear
+                                .onAppear { activityHeight = proxy.size.height }
+                                .onChange(of: proxy.size.height) { _, height in activityHeight = height }
+                        })
 
-                        QuotaCard().frame(maxWidth: .infinity, alignment: .top)
+                        QuotaCard(matchHeight: activityHeight)
+                            .frame(maxWidth: .infinity, alignment: .top)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -388,7 +397,7 @@ private struct StatCard: View {
 struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
-    private let cell: CGFloat = 13
+    private let cell: CGFloat = 16
     private let gap: CGFloat = 3
     private let minWeeks = 16
 
