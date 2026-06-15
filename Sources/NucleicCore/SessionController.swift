@@ -539,6 +539,16 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Mark (or clear) the "completed but not yet opened" flag that drives the sidebar's
+    /// unread dot. Set by the store when a turn completes off-screen; cleared on open.
+    public func setUnseenCompletion(_ unseen: Bool) async {
+        guard session.unseenCompletion != unseen else { return }
+        session.unseenCompletion = unseen
+        // Deliberately does not bump `updatedAt`: an unread marker is a view-state
+        // change, and opening a chat to clear it must not reorder the sidebar.
+        try? await metadataStore?.saveSession(session)
+    }
+
     public func setFavorite(_ favorite: Bool) async {
         session.favorite = favorite
         session.updatedAt = now()

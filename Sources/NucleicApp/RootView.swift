@@ -442,6 +442,9 @@ struct SessionRow: View {
                         Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
                     }
                     Text(summary.title).lineLimit(1)
+                        // A completed chat the user hasn't opened reads as "unread" —
+                        // emphasize its title alongside the trailing dot below.
+                        .fontWeight(summary.unseenCompletion ? .semibold : .regular)
                 }
                 HStack(spacing: 4) {
                     Text(summary.status.label(disposition: summary.disposition))
@@ -462,6 +465,15 @@ struct SessionRow: View {
             if let diff = summary.diffStat, diff.filesChanged > 0 {
                 Text("+\(diff.added) −\(diff.removed)")
                     .font(.caption2.monospaced()).foregroundStyle(.secondary)
+            }
+            if summary.unseenCompletion {
+                // Unread dot: the chat finished its work and the user hasn't opened it
+                // yet. Cleared the moment they do. White on the selection highlight so
+                // it stays legible (the row can't be both selected and unread for long,
+                // but selection can land before the open-driven clear).
+                Circle().fill(isSelected ? Color.white : palette.accent)
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel("Unread — completed")
             }
         }
         .padding(.vertical, 5)

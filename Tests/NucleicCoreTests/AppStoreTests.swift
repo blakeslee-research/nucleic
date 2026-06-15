@@ -813,6 +813,56 @@ struct AppStoreTests {
         #expect(store2.summaries.first { $0.id == sessionID }?.disposition == .completed)
     }
 
+    @Test func unseenCompletionFlagsCompletedChatsUntilOpened() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // Every chat ends by reporting it finished the work, so the heuristic classifier
+        // lands the turn on `.completed` (an "unread, done" chat for the sidebar).
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: session.worktreePath ?? "", toolNames: [])))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // A chat that completes while the user is looking elsewhere becomes "unread".
+        let background = try await store.createSession(in: project, title: "bg", prompt: "go")
+        await waitFor({
+            store.summaries.first { $0.id == background }?.unseenCompletion == true
+        }, timeoutMs: 8000)
+        #expect(store.summaries.first { $0.id == background }?.disposition == .completed)
+        #expect(store.summaries.first { $0.id == background }?.unseenCompletion == true)
+
+        // Opening it marks it seen — the dot clears.
+        store.openSessionID = background
+        await store.awaitOpenSessionSettled()
+        await waitFor({
+            store.summaries.first { $0.id == background }?.unseenCompletion == false
+        }, timeoutMs: 8000)
+        #expect(store.summaries.first { $0.id == background }?.unseenCompletion == false)
+
+        // A chat that completes while it's the open one was never unread.
+        let foreground = try await store.createSession(in: project, title: "fg", prompt: "go")
+        store.openSessionID = foreground
+        await store.awaitOpenSessionSettled()
+        await waitFor({
+            store.summaries.first { $0.id == foreground }?.disposition == .completed
+        }, timeoutMs: 8000)
+        #expect(store.summaries.first { $0.id == foreground }?.unseenCompletion == false)
+    }
+
     @Test func classifiesTurnDispositionForSidebar() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

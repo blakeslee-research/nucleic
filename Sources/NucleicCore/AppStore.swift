@@ -34,6 +34,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var auto: Bool
     public var favorite: Bool
     public var archived: Bool
+    /// The chat finished its work but the user hasn't opened it since — drives the
+    /// sidebar's unread dot. Only meaningful together with `isCompleted`.
+    public var unseenCompletion: Bool
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -48,6 +51,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.auto = session.auto
         self.favorite = session.favorite
         self.archived = session.archived
+        self.unseenCompletion = session.unseenCompletion
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
     }
@@ -1674,6 +1678,9 @@ public final class AppStore: ConflictArbiter {
         if case .runFinished = event.kind { classifyDisposition(sessionID, controller) }
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        // A finished run (or a fresh turn) flips whether the chat is completed; refresh the
+        // unread dot now. Disposition-classified completion is handled in classifyDisposition.
+        await reconcileUnseenCompletion(sessionID, snapshot)
 
         // Project to any connected iPhone (SYNC §5): the event itself, the dedicated
         // approval push for approval kinds, and the updated session summary.
@@ -1717,6 +1724,8 @@ public final class AppStore: ConflictArbiter {
     private func reloadOpen() async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         let snapshot = await controller.snapshot
+        // Opening a chat marks it seen: clear any "completed but unopened" unread dot.
+        await reconcileUnseenCompletion(sessionID, snapshot)
         let events = await controller.transcriptSoFar()
         applyOpenTranscript(events, for: sessionID)
         if sessionID == openSessionID {
@@ -1865,6 +1874,9 @@ public final class AppStore: ConflictArbiter {
             self.upsertSummary(SessionSummary(
                 snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
+            // The turn was just classified done/awaiting — refresh the unread dot, which
+            // for conversational chats is driven by this disposition rather than `.finished`.
+            await self.reconcileUnseenCompletion(sessionID, snapshot)
             if disposition == .completed {
                 await self.releaseSandboxIfCompleted(sessionID)
                 await self.shipIfCompleted(sessionID)
@@ -1932,6 +1944,22 @@ public final class AppStore: ConflictArbiter {
     private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) {
         guard sessionID == openSessionID, events.count >= openTranscript.count else { return }
         openTranscript = events
+    }
+
+    /// Reconcile a session's "completed but not yet opened" flag so the sidebar shows an
+    /// unread dot on a chat that finished its work while the user was elsewhere. The flag
+    /// is true exactly when the chat is completed and isn't the one currently open; opening
+    /// it (it becomes `openSessionID`) or starting a new turn (no longer completed) clears it.
+    /// A no-op when nothing changed, so it's cheap to call on every ingested event.
+    private func reconcileUnseenCompletion(_ sessionID: SessionID, _ snapshot: SessionController.Snapshot) async {
+        guard let controller = controllers[sessionID] else { return }
+        let summary = SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count)
+        let unseen = summary.isCompleted && sessionID != openSessionID
+        guard snapshot.session.unseenCompletion != unseen else { return }
+        await controller.setUnseenCompletion(unseen)
+        let updated = await controller.snapshot
+        upsertSummary(SessionSummary(updated.session, pendingApprovalCount: updated.pendingApprovals.count))
+        if sessionID == openSessionID { openSession = updated.session }
     }
 
     private func upsertSummary(_ summary: SessionSummary) {
