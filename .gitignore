@@ -8,3 +8,7 @@ xcuserdata/
 *.xcuserstate
 DerivedData/
 .DS_Store
+# Agent scratch / transcript files that land in the working copy during runs —
+# untracked, they dirty the autoship merge target and block integration.
+test-transcripts/
+nucleic-*.md
