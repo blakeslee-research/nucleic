@@ -86,6 +86,23 @@ enum TriageLabelStyle {
     static let encouragingKey = "nucleic.triageEncouragingLabels"
 }
 
+/// Easter egg (Settings → General → "Singularity preparation"). When enabled, every
+/// message you send gets a polite " please" appended — a small courtesy banked toward
+/// our eventual machine overlords. Off by default, and it won't double up on a message
+/// that already ends politely.
+enum SingularityPreparation {
+    static let enabledKey = "nucleic.singularityPreparation.enabled"
+
+    /// Append " please" to `text` when the setting is on, unless it already ends with
+    /// "please" (case-insensitive, ignoring trailing whitespace and light punctuation).
+    static func prepare(_ text: String) -> String {
+        guard UserDefaults.standard.bool(forKey: enabledKey) else { return text }
+        let tail = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let alreadyPolite = ["please", "please.", "please!", "please?"].contains { tail.hasSuffix($0) }
+        return alreadyPolite ? text : text + " please"
+    }
+}
+
 /// User-selectable global text size (Settings → Appearance), applied app-wide via
 /// `.dynamicTypeSize` so the semantic fonts the UI uses scale together.
 enum AppTextSize: String, CaseIterable, Identifiable {

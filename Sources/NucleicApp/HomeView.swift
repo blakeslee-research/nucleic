@@ -319,9 +319,10 @@ struct HomeView: View {
     }
 
     private func start() {
-        let text = store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let project = selectedProject, !text.isEmpty else { return }
+        let trimmed = store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let project = selectedProject, !trimmed.isEmpty else { return }
         store.homeDraft = ""
+        let text = SingularityPreparation.prepare(trimmed)
         let base = GitRef(effectiveBranch)
         let worktree = useWorktree
         let auto = effectiveAuto
