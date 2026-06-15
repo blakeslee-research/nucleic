@@ -566,7 +566,7 @@ struct WorkingIndicator: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
+            ProgressView().controlSize(.small).tint(.secondary)
             Text(text).font(.callout).foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
