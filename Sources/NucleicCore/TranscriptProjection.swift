@@ -59,26 +59,37 @@ public enum TranscriptProjection {
     }
 
     /// Coalesces maximal runs of adjacent `.tool` items (length ≥2) into `.toolGroup`.
+    ///
+    /// Debug-level items (token-usage tallies, rate-limit notices, turn markers, raw
+    /// passthrough) never break a run: they're diagnostic noise that's hidden by
+    /// default, so a `usage` event landing between two tool calls must not split them
+    /// into two cards (which would leave a gap where the invisible row used to be).
+    /// Such items are held aside and re-emitted right after the group, so they still
+    /// render in place when "advanced detail" is on, while the calls stay one block.
     public static func coalesceToolRuns(_ flat: [TranscriptItem]) -> [TranscriptItem] {
         var out: [TranscriptItem] = []
         var run: [(call: ToolCall, result: ToolResult?, finished: Bool)] = []
+        var pendingDebug: [TranscriptItem] = []  // debug rows seen mid-run, held so they don't split it
         func flush() {
-            guard !run.isEmpty else { return }
             if run.count == 1 {
                 let only = run[0]
                 out.append(.tool(id: only.call.toolCallID, call: only.call,
                                  result: only.result, finished: only.finished))
-            } else {
+            } else if run.count >= 2 {
                 let calls = run.map(\.call)
                 let firstID = run[0].call.toolCallID
                 out.append(.toolGroup(id: "toolgroup-\(firstID)",
                                       signature: toolGroupSignature(calls), calls: run))
             }
             run.removeAll(keepingCapacity: true)
+            out.append(contentsOf: pendingDebug)
+            pendingDebug.removeAll(keepingCapacity: true)
         }
         for item in flat {
             if case .tool(_, let call, let result, let finished) = item {
                 run.append((call, result, finished))
+            } else if item.isDebug, !run.isEmpty {
+                pendingDebug.append(item)  // inside a run: hold so it doesn't break the group
             } else {
                 flush()
                 out.append(item)

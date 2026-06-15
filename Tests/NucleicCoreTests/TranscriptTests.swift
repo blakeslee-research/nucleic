@@ -138,6 +138,23 @@ import Testing
         #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
     }
 
+    @Test func debugEventDoesNotBreakAToolGroup() {
+        let items = TranscriptProjection.items([
+            toolEvent(0, "t1", "Read", "A.swift"),
+            // A hidden token-usage tally lands mid-run: it must not split the two reads
+            // into separate cards (which would leave a gap where the invisible row was).
+            makeEvent(seq: 1, kind: .usage(Usage(outputTokens: 42))),
+            toolEvent(2, "t2", "Read", "B.swift"),
+        ])
+        // The two reads still coalesce; the debug row is held aside (and would render
+        // after the group only when "advanced detail" is on).
+        guard let group = items.first(where: { if case .toolGroup = $0 { return true } else { return false } }),
+              case .toolGroup(_, _, let calls) = group else {
+            Issue.record("a debug event between two tool calls must not break the group"); return
+        }
+        #expect(calls.count == 2)
+    }
+
     @Test func toolGroupSignatureIsStableAndContentAddressed() {
         let a = ToolCall(toolCallID: "x", name: "Read", input: ["file_path": "A.swift"])
         let a2 = ToolCall(toolCallID: "y", name: "Read", input: ["file_path": "A.swift"])  // same content, diff id
