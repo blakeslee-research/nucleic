@@ -211,6 +211,12 @@ public final class AppStore: ConflictArbiter {
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
 
+    /// The most recent rate-limit telemetry seen from any session (`rate_limit_event`).
+    /// The Claude usage quota is per-account, not per-session, so the latest event from
+    /// *any* running agent reflects the current window state — the UI's global quota
+    /// indicator mirrors this. Nil until the first agent turn reports one.
+    public private(set) var latestRateLimit: RateLimit?
+
     /// Sync server fan-out (SYNC_PROTOCOL): the host projects every controller event to any
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
     /// `hostBroadcasts()` call; `broadcast(_:)` is a no-op until then.
@@ -1384,6 +1390,9 @@ public final class AppStore: ConflictArbiter {
 
     private func ingestUI(_ sessionID: SessionID, _ event: AgentEvent) async {
         guard let controller = controllers[sessionID] else { return }
+        // The account-wide rate-limit window the CLI reports out of band: mirror the
+        // latest one for the global quota indicator (see `latestRateLimit`).
+        if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
         // Recompute the live diff at turn boundaries so the summary's diffstat is fresh.
         switch event.kind {
         case .turnCompleted, .runFinished:
