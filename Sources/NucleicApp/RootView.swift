@@ -115,15 +115,16 @@ struct RootView: View {
                             // Color the symbol explicitly: the split view's `.tint`
                             // doesn't reliably reach items hoisted into the window
                             // toolbar, so in light mode these rendered as a near-
-                            // invisible white. The accent reads clearly in both modes.
-                            .foregroundStyle(palette.accent)
+                            // invisible white. `.primary` adapts to the standard
+                            // label color — black in light mode, white in dark.
+                            .foregroundStyle(.primary)
                     }
                     .help("Show or hide the sidebar")
                 }
                 ToolbarItem {
                     Button { store.goHome() } label: {
                         Label("Home", systemImage: "house")
-                            .foregroundStyle(palette.accent)
+                            .foregroundStyle(.primary)
                     }
                     .help("Back to the dashboard")
                     // Intentionally always enabled. A conditional `.disabled` here makes
@@ -135,7 +136,7 @@ struct RootView: View {
                 ToolbarItem {
                     Button { showingAddProject = true } label: {
                         Label("Add Project", systemImage: "folder.badge.plus")
-                            .foregroundStyle(palette.accent)
+                            .foregroundStyle(.primary)
                     }
                     .help("Add a project")
                 }
@@ -146,7 +147,7 @@ struct RootView: View {
                         Label("File Locks", systemImage: store.sessionsWaitingForAccess.isEmpty
                             ? "lock.doc" : "lock.doc.fill")
                             .foregroundStyle(store.sessionsWaitingForAccess.isEmpty
-                                ? palette.accent : palette.attention)
+                                ? Color.primary : palette.attention)
                     }
                     .help("See which sessions hold file locks and which are waiting for one")
                 }
