@@ -308,6 +308,7 @@ public final class ClaudeStreamDecoder {
             usage = Usage(
                 inputTokens: usageObject["input_tokens"]?.intValue,
                 cachedInputTokens: usageObject["cache_read_input_tokens"]?.intValue,
+                cacheCreationInputTokens: usageObject["cache_creation_input_tokens"]?.intValue,
                 outputTokens: usageObject["output_tokens"]?.intValue,
                 reasoningTokens: nil,
                 costUSD: root["total_cost_usd"]?.numberValue)

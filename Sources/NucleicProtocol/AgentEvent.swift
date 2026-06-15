@@ -182,16 +182,23 @@ public struct FileChange: Sendable, Codable, Equatable {
 public struct Usage: Sendable, Codable, Equatable {
     public let inputTokens: Int?
     public let cachedInputTokens: Int?
+    /// Tokens written to the prompt cache this turn (`cache_creation_input_tokens`).
+    /// Billed at a premium; a healthy multi-turn session writes the stable prefix
+    /// once and then reads it. A large value on *every* turn is the signature of a
+    /// prefix that keeps changing (cache thrash) — see token-cost diagnostics.
+    public let cacheCreationInputTokens: Int?
     public let outputTokens: Int?
     public let reasoningTokens: Int?
     public let costUSD: Double?
 
     public init(
-        inputTokens: Int? = nil, cachedInputTokens: Int? = nil, outputTokens: Int? = nil,
+        inputTokens: Int? = nil, cachedInputTokens: Int? = nil,
+        cacheCreationInputTokens: Int? = nil, outputTokens: Int? = nil,
         reasoningTokens: Int? = nil, costUSD: Double? = nil
     ) {
         self.inputTokens = inputTokens
         self.cachedInputTokens = cachedInputTokens
+        self.cacheCreationInputTokens = cacheCreationInputTokens
         self.outputTokens = outputTokens
         self.reasoningTokens = reasoningTokens
         self.costUSD = costUSD
