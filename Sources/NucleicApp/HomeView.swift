@@ -215,7 +215,7 @@ struct HomeView: View {
     @ViewBuilder
     private func choiceLabel(_ display: String, badge: String? = nil, isSelected: Bool, isDefault: Bool) -> some View {
         let title = Text(display + (isDefault ? "  (default)" : ""))
-            + (badge.map { Text("  \($0)").foregroundColor(.secondary) } ?? Text(""))
+            + (badge.map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
         if isSelected {
             Label { title } icon: { Image(systemName: "checkmark") }
         } else if isDefault {
@@ -236,7 +236,7 @@ struct HomeView: View {
             }
         } label: {
             Text("Model: \(ModelCatalog.displayName(effectiveModel))")
-                + (ModelCatalog.contextBadge(for: effectiveModel).map { Text("  \($0)").foregroundColor(.secondary) } ?? Text(""))
+                + (ModelCatalog.contextBadge(for: effectiveModel).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
         }
         .menuStyle(.button)
         .fixedSize()
