@@ -353,7 +353,45 @@ struct SessionDetailView: View {
     /// is worth seeing even during the very first turn).
     private var showSummaryCard: Bool { hasResponse || isBusy }
 
+    /// True once the open session's transcript has been loaded (it's cleared
+    /// synchronously on open, then filled asynchronously by `reloadOpen`).
+    private var transcriptLoaded: Bool { !store.openTranscript.isEmpty }
+
     private var transcript: some View {
+        // Gate the ScrollView's creation on loaded content, keyed by session id.
+        //
+        // `.defaultScrollAnchor(.bottom)` only takes effect at the scroll view's *first
+        // appearance*. The transcript loads asynchronously — it's empty when a session
+        // first opens — so a scroll view created up front first appears empty, anchors
+        // to nothing, and then content arrives scrolled to the TOP (which the live-follow
+        // handler then visibly scrolls down, landing partway as the layout settles).
+        //
+        // Keying by `openSessionID` and only building the scroll view once content exists
+        // means it first appears with the full, eagerly-laid-out transcript present, so the
+        // bottom anchor initializes at the true end in one layout pass — no scrolling at all.
+        Group {
+            if transcriptLoaded {
+                scrollableTranscript
+                    .id(store.openSessionID)
+            } else {
+                // Brief placeholder while the (fast, local) reload fills the transcript.
+                Color.clear
+            }
+        }
+        // The visible summary floats in the top-right corner over the transcript;
+        // the hidden twin inside reserves the space it needs.
+        .overlay(alignment: .top) {
+            if showSummaryCard {
+                summaryCardView()
+                    .frame(maxWidth: contentMaxWidth, alignment: .trailing)
+                    .padding(.horizontal, transcriptInset)
+                    .padding(.top, 14)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private var scrollableTranscript: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 // Eager VStack (not Lazy): the whole transcript is already in memory,
@@ -396,27 +434,17 @@ struct SessionDetailView: View {
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity)
             }
-            // Initial layout is anchored at the bottom, so an opened chat renders
-            // already scrolled down with no scroll action at all. Combined with the
-            // eager VStack above, the anchor lands on the true content bottom.
+            // Initial layout is anchored at the bottom. Because this view is only
+            // created once content is loaded (see `transcript`), the anchor's first
+            // appearance has the full, eagerly-laid-out transcript and lands on the
+            // true bottom — an opened chat renders already at the end, no scrolling.
             .defaultScrollAnchor(.bottom)
             .scrollContentBackground(.hidden)
-            // These only follow *live* output during an active session — new content
-            // appended while watching. On open they're no-ops: the anchor already put
-            // us at the bottom, so scrolling to the same spot does nothing visible.
+            // These only follow *live* output appended during an active session. They
+            // never fire on open: this view is created with the transcript already in
+            // place, so there's no 0→N change for the open to animate.
             .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
             .onChange(of: isBusy) { _, busy in if busy { scrollToEnd(proxy) } }
-        }
-        // The visible summary floats in the top-right corner over the transcript;
-        // the hidden twin above reserves the space it needs.
-        .overlay(alignment: .top) {
-            if showSummaryCard {
-                summaryCardView()
-                    .frame(maxWidth: contentMaxWidth, alignment: .trailing)
-                    .padding(.horizontal, transcriptInset)
-                    .padding(.top, 14)
-                    .frame(maxWidth: .infinity)
-            }
         }
     }
 
