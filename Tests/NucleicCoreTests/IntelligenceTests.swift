@@ -56,6 +56,38 @@ struct IntelligenceTests {
         #expect(lines == ["Read file.txt, file2.txt, file3.txt from dir1/dir2/"])
     }
 
+    @Test func toolGroupLinesFoldAdjacentReadThenEditOfSameFile() {
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/src/a.swift"]),
+            ToolCall(toolCallID: "2", name: "Edit", input: ["file_path": "/repo/src/a.swift"]),
+        ]
+        let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
+        // A read immediately followed by an edit of the same file is one combined line.
+        #expect(lines == ["Read, Edited src/a.swift"])
+    }
+
+    @Test func toolGroupLinesDoNotFoldReadAndEditOfDifferentFiles() {
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/a.swift"]),
+            ToolCall(toolCallID: "2", name: "Edit", input: ["file_path": "/repo/b.swift"]),
+        ]
+        let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
+        // Different paths: stays a separate Read line and Edited line (bucketed by family).
+        #expect(lines == ["Read a.swift", "Edited b.swift"])
+    }
+
+    @Test func toolGroupLinesFoldReadEditPairAroundOtherCalls() {
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/a.swift"]),
+            ToolCall(toolCallID: "2", name: "Edit", input: ["file_path": "/repo/a.swift"]),
+            ToolCall(toolCallID: "3", name: "Bash", input: ["command": "swift build"]),
+        ]
+        let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
+        #expect(lines.count == 2)
+        #expect(lines[0] == "Read, Edited a.swift")
+        #expect(lines[1].hasPrefix("Ran "))
+    }
+
     @Test func toolGroupLinesDirectoryMergeAppliesToEditsToo() {
         let calls = [
             ToolCall(toolCallID: "1", name: "Edit", input: ["file_path": "/repo/src/a.swift"]),

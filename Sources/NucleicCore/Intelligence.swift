@@ -368,8 +368,49 @@ public enum HeuristicSummary {
     /// both the model-free fallback and the live placeholder a tool-call block shows
     /// before its AFM summary lands. `root`, when given, renders file paths relative to
     /// the project's working directory.
+    ///
+    /// A `Read` immediately followed by an edit of the *same* file is the one cross-tool
+    /// fold: the read-then-edit pair reads as a single "Read, Edited <path>" line rather
+    /// than a separate Read line and Edited line. Any other call — or a different path —
+    /// between them breaks the pair; everything left over still buckets by family.
     public static func toolGroupLines(_ calls: [ToolCall], relativeTo root: String? = nil) -> [String] {
-        families(calls).map { line(for: $0, relativeTo: root) }
+        var lines: [String] = []
+        var pending: [ToolCall] = []  // unpaired calls awaiting family bucketing
+        func flushPending() {
+            guard !pending.isEmpty else { return }
+            lines.append(contentsOf: families(pending).map { line(for: $0, relativeTo: root) })
+            pending.removeAll(keepingCapacity: true)
+        }
+        var i = 0
+        while i < calls.count {
+            if i + 1 < calls.count, let merged = readEditPair(calls[i], calls[i + 1], relativeTo: root) {
+                flushPending()
+                lines.append(merged)
+                i += 2
+            } else {
+                pending.append(calls[i])
+                i += 1
+            }
+        }
+        flushPending()
+        return lines
+    }
+
+    /// One combined line for a `Read` of a file immediately followed by an edit of the
+    /// *same* file (`Edit`/`MultiEdit`/`Write`/`NotebookEdit`) — "Read, Edited <path>"
+    /// (or "Read, Wrote <path>" for `Write`). Returns nil unless `read` is a `Read` and
+    /// `edit` modifies the identical path.
+    private static func readEditPair(_ read: ToolCall, _ edit: ToolCall, relativeTo root: String?) -> String? {
+        guard read.name == "Read", let readPath = read.input["file_path"]?.stringValue else { return nil }
+        let verb: String
+        switch edit.name {
+        case "Edit", "MultiEdit", "NotebookEdit": verb = "Edited"
+        case "Write": verb = "Wrote"
+        default: return nil
+        }
+        let editPath = edit.input["file_path"]?.stringValue ?? edit.input["notebook_path"]?.stringValue
+        guard let editPath, editPath == readPath else { return nil }
+        return "Read, \(verb) \(displayPath(editPath, relativeTo: root))"
     }
 
     /// A file path trimmed to where it sits inside the project: the working-directory
