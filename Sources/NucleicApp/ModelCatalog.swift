@@ -39,7 +39,7 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-opus-4-8"
+    static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
 
     /// Approximate input context-window size (tokens) for a model SKU, used by the
