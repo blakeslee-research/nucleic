@@ -971,7 +971,7 @@ public final class AppStore: ConflictArbiter {
     public func resolveConflict(_ choice: ConflictChoice) async {
         guard !conflictQueue.isEmpty else { return }
         let entry = conflictQueue.removeFirst()
-        let (prompt, candidate, continuation) = entry
+        let (prompt, _, continuation) = entry
         pendingConflict = conflictQueue.first?.prompt
         switch choice {
         case .defer:
