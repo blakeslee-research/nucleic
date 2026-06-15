@@ -514,6 +514,35 @@ struct AppStoreTests {
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
 
+    @Test func archivingReleasesLocksAndGrantsWaiter() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.waiterPollInterval = .milliseconds(20)  // grant promptly in the test
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == doer }?.status == .awaitingInput
+                && store.summaries.first { $0.id == asker }?.status == .awaitingInput
+        }
+
+        // The asker's check_conflict blocks on the doer's footprint; user queues behind it.
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.pendingConflict != nil }
+        await store.resolveConflict(.waitForAccess)
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+
+        // Archiving the doer must release its lock (no merge needed), granting the waiter.
+        await store.setSessionArchived(doer, true)
+
+        #expect(await arbitration.value == .proceed)
+        await waitFor { store.sessionsWaitingForAccess.isEmpty }
+        #expect(store.sessionsWaitingForAccess.isEmpty)
+    }
+
     @Test func rejectsDuplicateProject() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
