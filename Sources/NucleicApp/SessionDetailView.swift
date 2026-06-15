@@ -396,6 +396,10 @@ struct SessionDetailView: View {
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity)
             }
+            // Anchor initial layout at the bottom so an opened chat renders already
+            // scrolled down — without this the ScrollView lays out at the top first,
+            // producing a visible top-then-scroll flash on open.
+            .defaultScrollAnchor(.bottom)
             .scrollContentBackground(.hidden)
             .onChange(of: store.openTranscript.count) { _, _ in
                 // The first load after opening jumps instantly; later appends (new
