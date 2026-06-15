@@ -45,6 +45,37 @@ struct IntelligenceTests {
         #expect(lines == ["Read Sources/A.swift, Sources/sub/B.swift, C.swift"])
     }
 
+    @Test func toolGroupLinesFactorOutSharedDirectory() {
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/dir1/dir2/file.txt"]),
+            ToolCall(toolCallID: "2", name: "Read", input: ["file_path": "/repo/dir1/dir2/file2.txt"]),
+            ToolCall(toolCallID: "3", name: "Read", input: ["file_path": "/repo/dir1/dir2/file3.txt"]),
+        ]
+        let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
+        // Files sharing a directory list the path once, at the end.
+        #expect(lines == ["Read file.txt, file2.txt, file3.txt in dir1/dir2/"])
+    }
+
+    @Test func toolGroupLinesDirectoryMergeAppliesToEditsToo() {
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Edit", input: ["file_path": "/repo/src/a.swift"]),
+            ToolCall(toolCallID: "2", name: "Edit", input: ["file_path": "/repo/src/b.swift"]),
+        ]
+        let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
+        #expect(lines == ["Edited a.swift, b.swift in src/"])
+    }
+
+    @Test func relativizePathsStripsWorktreePrefixInFreeText() {
+        let root = "/repo"
+        // Paths embedded in a command (not just the file_path arg) are trimmed.
+        #expect(HeuristicSummary.relativizePaths("swift build /repo/Sources/x.swift", relativeTo: root)
+                == "swift build Sources/x.swift")
+        #expect(HeuristicSummary.relativizePaths("x /repo/a /repo/b", relativeTo: root) == "x a b")
+        #expect(HeuristicSummary.relativizePaths("cat a.txt", relativeTo: root) == "cat a.txt")
+        #expect(HeuristicSummary.relativizePaths("/other/x.swift", relativeTo: root) == "/other/x.swift")
+        #expect(HeuristicSummary.relativizePaths("anything", relativeTo: nil) == "anything")
+    }
+
     @Test func displayPathStripsWorktreePrefix() {
         #expect(HeuristicSummary.displayPath("/repo/dir/file.swift", relativeTo: "/repo") == "dir/file.swift")
         #expect(HeuristicSummary.displayPath("/repo/file.swift", relativeTo: "/repo/") == "file.swift")

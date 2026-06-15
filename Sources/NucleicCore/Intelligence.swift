@@ -254,6 +254,9 @@ public enum HeuristicSummary {
         public let calls: [ToolCall]
         public var isRead: Bool { key == "read" }
         public var isBash: Bool { key == "bash" }
+        /// Families whose item is a file path (Read/Write/Edit/MultiEdit/NotebookEdit),
+        /// so their line factors out a shared directory rather than listing it per file.
+        public var isFileFamily: Bool { key == "read" || key == "write" || key == "edit" }
 
         /// Whether the model should rewrite this family's line. Read families never are
         /// (they read best as a plain merged list); a lone call has nothing to merge, so
@@ -299,7 +302,9 @@ public enum HeuristicSummary {
     /// path for file tools, an ~40-char clip of the command/pattern/query for the rest.
     private static func itemLabel(_ call: ToolCall, relativeTo root: String?) -> String? {
         func arg(_ k: String) -> String? { call.input[k]?.stringValue }
-        func clip(_ s: String) -> String { String(s.prefix(40)) }
+        // Trim any worktree path mentioned in the command/pattern before clipping, so the
+        // visible ~40 chars carry signal rather than a long absolute prefix.
+        func clip(_ s: String) -> String { String(relativizePaths(s, relativeTo: root).prefix(40)) }
         switch call.name {
         case "Read", "Write", "Edit", "MultiEdit": return arg("file_path").map { displayPath($0, relativeTo: root) }
         case "NotebookEdit":                       return arg("notebook_path").map { displayPath($0, relativeTo: root) }
@@ -313,7 +318,8 @@ public enum HeuristicSummary {
     }
 
     /// One family's deterministic line: its verb plus the deduped, order-preserving list
-    /// of its calls' labels, clipped to the first four so it stays glanceable.
+    /// of its calls' labels (clipped to the first four so it stays glanceable). File
+    /// families additionally factor out a shared directory; the rest are a plain list.
     public static func line(for family: ToolFamily, relativeTo root: String? = nil) -> String {
         var seen = Set<String>(); var unique: [String] = []
         for call in family.calls {
@@ -322,9 +328,39 @@ public enum HeuristicSummary {
             unique.append(label)
         }
         guard !unique.isEmpty else { return family.verb }
-        let shown = unique.prefix(4).joined(separator: ", ")
-        let more = unique.count > 4 ? " +\(unique.count - 4) more" : ""
-        return "\(family.verb) \(shown)\(more)"
+        let body = family.isFileFamily ? mergeFilePaths(unique) : clipList(unique)
+        return "\(family.verb) \(body)"
+    }
+
+    /// A plain "a, b, c +N more" list, capped at four items.
+    private static func clipList(_ items: [String]) -> String {
+        let more = items.count > 4 ? " +\(items.count - 4) more" : ""
+        return items.prefix(4).joined(separator: ", ") + more
+    }
+
+    /// Renders a run of relative file paths, factoring out a shared directory: a run of
+    /// consecutive paths in the same directory collapses to "a, b, c in dir/" (directory
+    /// shown once); a lone path in its own directory stays inline ("dir/a"); files at the
+    /// worktree root list bare. Capped at four files, with "+N more" for the rest.
+    private static func mergeFilePaths(_ paths: [String]) -> String {
+        let shown = Array(paths.prefix(4))
+        let more = paths.count > 4 ? " +\(paths.count - 4) more" : ""
+        var groups: [(dir: String, files: [String])] = []
+        for path in shown {
+            let dir = (path as NSString).deletingLastPathComponent
+            let file = (path as NSString).lastPathComponent
+            if let last = groups.indices.last, groups[last].dir == dir {
+                groups[last].files.append(file)
+            } else {
+                groups.append((dir, [file]))
+            }
+        }
+        let parts = groups.map { group -> String in
+            if group.dir.isEmpty { return group.files.joined(separator: ", ") }
+            if group.files.count == 1 { return "\(group.dir)/\(group.files[0])" }
+            return "\(group.files.joined(separator: ", ")) in \(group.dir)/"
+        }
+        return parts.joined(separator: ", ") + more
     }
 
     /// Merges a run of consecutive tool calls into a few glanceable action lines,
@@ -348,6 +384,18 @@ public enum HeuristicSummary {
             }
         }
         return fileName(path)
+    }
+
+    /// Trims the project working-directory prefix from every path embedded in a free-text
+    /// string — a shell command, a search pattern — so "swift build /Users/me/proj/x.swift"
+    /// reads "swift build x.swift". A no-op when no root is known or no path matches.
+    public static func relativizePaths(_ text: String, relativeTo root: String?) -> String {
+        guard let root, !root.isEmpty else { return text }
+        var out = text
+        for prefix in Set([root, GitWorktreeManager.canonical(root)]) {
+            out = out.replacingOccurrences(of: prefix + "/", with: "")
+        }
+        return out
     }
 
     /// The index of the last user message (start of the most recent turn).

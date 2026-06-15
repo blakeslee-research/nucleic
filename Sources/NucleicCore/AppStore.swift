@@ -104,6 +104,16 @@ public final class AppStore: ConflictArbiter {
     /// keyed by the group's content signature (see `TranscriptProjection.toolGroupSignature`).
     /// Filled asynchronously; the transcript's tool-group blocks read it as it lands.
     private var toolGroupSummaries: [Int: [String]] = [:]
+    /// Tool-group signatures already present when the open chat was loaded from a PRIOR
+    /// app run — its pre-existing history. These are never AI-summarized: opening an old
+    /// chat must not fire a burst of on-device model calls over its whole transcript.
+    /// Only groups produced by live turns after a chat is opened get summarized. Empty
+    /// for chats created this run (all their activity is live). Recomputed on each open.
+    private var historicalToolGroupSignatures: Set<Int> = []
+    /// Sessions created during this app run. Their transcripts have no "history" to skip —
+    /// every tool group is live activity, so opening one summarizes everything (whereas a
+    /// chat carried over from a previous run baselines its loaded groups as historical).
+    private var sessionsCreatedThisRun: Set<SessionID> = []
     /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
     public private(set) var dashboard: DashboardStats = .empty
     /// User-message counts per calendar day, for the activity grid.
@@ -118,6 +128,7 @@ public final class AppStore: ConflictArbiter {
             openSession = nil
             openSummary = ""
             toolGroupSummaries = [:]  // the previous session's tool-group summaries don't apply
+            historicalToolGroupSignatures = []  // recomputed for the newly-opened chat in reloadOpen
             summaryToken += 1  // invalidate any in-flight summary for the previous session
             intelligenceWorkSeq += 1
             reloadTask = Task { await reloadOpen() }
@@ -1264,6 +1275,7 @@ public final class AppStore: ConflictArbiter {
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true, now: now)
         controllers[sessionID] = controller
+        sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
 
@@ -1529,6 +1541,13 @@ public final class AppStore: ConflictArbiter {
         let events = await controller.transcriptSoFar()
         applyOpenTranscript(events, for: sessionID)
         if sessionID == openSessionID {
+            // Baseline the tool groups present at open as "history" for a chat carried
+            // over from a previous run, so opening it doesn't retroactively AI-summarize
+            // its whole transcript. A chat created this run has no history — leave it empty
+            // so its (live) groups summarize normally.
+            historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
+                ? []
+                : Set(TranscriptProjection.toolGroups(events).map(\.signature))
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
             regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
@@ -1604,6 +1623,7 @@ public final class AppStore: ConflictArbiter {
         let root = openSession?.worktreePath
         for group in groups where group.allFinished {
             let signature = group.signature
+            if historicalToolGroupSignatures.contains(signature) { continue }  // pre-open history → heuristic only
             if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
             // Nothing for the model to rewrite (e.g. an all-Read run, or no Bash under
             // Bash-only scope) → leave it to the identical heuristic placeholder.
