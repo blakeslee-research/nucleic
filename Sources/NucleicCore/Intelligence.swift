@@ -332,6 +332,28 @@ public enum HeuristicSummary {
         return "\(family.verb) \(body)"
     }
 
+    /// Whether a model-written summary line for a run of shell commands is really just
+    /// those commands parroted back ("Ran swift build, swift test" for `swift build` +
+    /// `swift test`) rather than a summary of what the run accomplished. Compared on the
+    /// alphanumeric core — with an optional leading verb ("Ran") dropped — so backticks,
+    /// commas, and the verb prefix can't hide a verbatim echo. Lets the AFM provider
+    /// reject a regurgitation and fall back to the deterministic line instead of showing
+    /// the raw command dressed up as an AI summary.
+    public static func echoesCommands(_ line: String, commands: [String]) -> Bool {
+        func core(_ string: String) -> String {
+            var scalars = String.UnicodeScalarView()
+            for scalar in string.lowercased().unicodeScalars
+            where CharacterSet.alphanumerics.contains(scalar) { scalars.append(scalar) }
+            return String(scalars)
+        }
+        let joined = core(commands.joined(separator: " "))
+        guard !joined.isEmpty else { return false }
+        if core(line) == joined { return true }
+        // Drop a single leading word (the verb, e.g. "Ran") and compare the remainder.
+        let afterVerb = line.drop { $0 != " " }.dropFirst()
+        return core(String(afterVerb)) == joined
+    }
+
     /// A plain "a, b, c +N more" list, capped at four items.
     private static func clipList(_ items: [String]) -> String {
         let more = items.count > 4 ? " +\(items.count - 4) more" : ""

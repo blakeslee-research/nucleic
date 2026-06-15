@@ -147,6 +147,25 @@ struct IntelligenceTests {
         #expect(!loneBash.aiEligible(scope: .all))
     }
 
+    @Test func echoesCommandsCatchesParrotedBashLines() {
+        // A line that just relists the commands — with or without the "Ran" verb, and
+        // through backticks/commas — is an echo, not a summary.
+        #expect(HeuristicSummary.echoesCommands("Ran swift build, swift test",
+                                                commands: ["swift build", "swift test"]))
+        #expect(HeuristicSummary.echoesCommands("Ran `git status`, `git diff`",
+                                                commands: ["git status", "git diff"]))
+        #expect(HeuristicSummary.echoesCommands("swift test", commands: ["swift test"]))
+        // A purpose summary that doesn't just relist the command text is NOT an echo,
+        // even when it names the tool.
+        #expect(!HeuristicSummary.echoesCommands("Ran the test suite", commands: ["swift test"]))
+        #expect(!HeuristicSummary.echoesCommands("Built the package and ran the tests",
+                                                 commands: ["swift build", "swift test"]))
+        #expect(!HeuristicSummary.echoesCommands("Staged and committed the changes",
+                                                 commands: ["git add -A", "git commit -m wip"]))
+        // Degenerate input never reports an echo.
+        #expect(!HeuristicSummary.echoesCommands("Ran the tests", commands: []))
+    }
+
     @Test func summaryIsGroundedInAgentActionsNotProse() {
         let sid = SessionID(rawValue: "S")
         func ev(_ kind: AgentEvent.Kind) -> AgentEvent {
