@@ -189,6 +189,8 @@ struct TranscriptRow: View {
     private func usageText(_ usage: Usage) -> String {
         var parts: [String] = []
         if let i = usage.inputTokens { parts.append("in \(i)") }
+        if let r = usage.cachedInputTokens, r > 0 { parts.append("cache-read \(r)") }
+        if let w = usage.cacheCreationInputTokens, w > 0 { parts.append("cache-write \(w)") }
         if let o = usage.outputTokens { parts.append("out \(o)") }
         if let cost = usage.costUSD { parts.append(String(format: "$%.4f", cost)) }
         return parts.joined(separator: " · ")
