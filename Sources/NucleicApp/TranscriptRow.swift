@@ -434,15 +434,16 @@ private struct ToolGroupRow: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 7) {
-            // A block led by a sub-agent reads as its purpose, emphasized, even collapsed.
+            // A block led by a sub-agent reads as "Agent: <purpose>", emphasized and a
+            // touch larger than the activity lines, even collapsed.
             if let agentPurpose {
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Image(systemName: TranscriptRow.toolIcon(calls[0].call.name))
-                        .font(.caption)
+                        .font(.body)
                         .foregroundStyle(palette.accent)
-                        .frame(width: 16)
-                    Text(agentPurpose)
-                        .font(.callout.weight(.semibold))
+                        .frame(width: 18)
+                    Text("Agent: \(agentPurpose)")
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(AppTheme.primaryText)
                         .lineLimit(2)
                         .truncationMode(.tail)
