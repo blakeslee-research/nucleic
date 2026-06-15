@@ -214,8 +214,9 @@ struct HomeView: View {
     /// Menu item: checkmark on the selected value, a "house" on the app default.
     @ViewBuilder
     private func choiceLabel(_ display: String, badge: String? = nil, isSelected: Bool, isDefault: Bool) -> some View {
-        let title = Text(display + (isDefault ? "  (default)" : ""))
+        let title = Text(display)
             + (badge.map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
+            + (isDefault ? Text("  (default)") : Text(""))
         if isSelected {
             Label { title } icon: { Image(systemName: "checkmark") }
         } else if isDefault {
