@@ -41,6 +41,19 @@ public enum TranscriptItem: Identifiable {
         default: return false
         }
     }
+
+    /// Items that draw no visible row: hidden debug events, and a `.thinking` block
+    /// whose text is empty/whitespace (Claude streams a finalized empty thinking item
+    /// whenever the reasoning itself is redacted — the view renders nothing for it).
+    /// These must not break a run of tool calls when coalescing: an invisible row
+    /// sitting between two calls would otherwise split them into two cards with a gap.
+    var rendersNothing: Bool {
+        if isDebug { return true }
+        if case .thinking(_, let text, _) = self {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return false
+    }
 }
 
 /// Collapses the raw canonical event stream into live, display-ready items: partial
@@ -59,26 +72,36 @@ public enum TranscriptProjection {
     }
 
     /// Coalesces maximal runs of adjacent `.tool` items (length ≥2) into `.toolGroup`.
+    ///
+    /// Items that draw nothing (hidden debug events, empty `.thinking` blocks — see
+    /// `rendersNothing`) never break a run: an invisible row landing between two tool
+    /// calls must not split them into two cards with a gap where it used to be. Such
+    /// items are held aside and re-emitted right after the group, so they still render
+    /// in place when shown (e.g. "advanced detail" on) while the calls stay one block.
     public static func coalesceToolRuns(_ flat: [TranscriptItem]) -> [TranscriptItem] {
         var out: [TranscriptItem] = []
         var run: [(call: ToolCall, result: ToolResult?, finished: Bool)] = []
+        var held: [TranscriptItem] = []  // non-rendering rows seen mid-run, held so they don't split it
         func flush() {
-            guard !run.isEmpty else { return }
             if run.count == 1 {
                 let only = run[0]
                 out.append(.tool(id: only.call.toolCallID, call: only.call,
                                  result: only.result, finished: only.finished))
-            } else {
+            } else if run.count >= 2 {
                 let calls = run.map(\.call)
                 let firstID = run[0].call.toolCallID
                 out.append(.toolGroup(id: "toolgroup-\(firstID)",
                                       signature: toolGroupSignature(calls), calls: run))
             }
             run.removeAll(keepingCapacity: true)
+            out.append(contentsOf: held)
+            held.removeAll(keepingCapacity: true)
         }
         for item in flat {
             if case .tool(_, let call, let result, let finished) = item {
                 run.append((call, result, finished))
+            } else if item.rendersNothing, !run.isEmpty {
+                held.append(item)  // inside a run: hold so it doesn't break the group
             } else {
                 flush()
                 out.append(item)

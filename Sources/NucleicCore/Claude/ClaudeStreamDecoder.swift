@@ -305,12 +305,21 @@ public final class ClaudeStreamDecoder {
         var out: [Decoded] = []
         var usage: Usage?
         if let usageObject = root["usage"] {
+            // Context-window occupancy is the *final* model call's input, not the turn's
+            // cumulative tokens. The result's `iterations` array is one entry per call;
+            // its last entry is the final context. Fall back to the top-level usage for
+            // single-call turns (or backends that omit `iterations`).
+            let lastIteration = usageObject["iterations"]?.arrayValue?.last
+            let contextTokens = Self.singleCallContext(lastIteration)
+                ?? Self.singleCallContext(usageObject)
             usage = Usage(
                 inputTokens: usageObject["input_tokens"]?.intValue,
                 cachedInputTokens: usageObject["cache_read_input_tokens"]?.intValue,
+                cacheCreationInputTokens: usageObject["cache_creation_input_tokens"]?.intValue,
                 outputTokens: usageObject["output_tokens"]?.intValue,
                 reasoningTokens: nil,
-                costUSD: root["total_cost_usd"]?.numberValue)
+                costUSD: root["total_cost_usd"]?.numberValue,
+                contextInputTokens: contextTokens)
             out.append(Decoded(nativeType: "result", kind: .usage(usage!)))
         }
 
@@ -340,5 +349,15 @@ public final class ClaudeStreamDecoder {
                             durationMs: root["duration_ms"]?.intValue))))
         }
         return out
+    }
+
+    /// Total input of a single model call (regular + cache-read + cache-creation) —
+    /// the context size for that call. Nil if the object is missing or sums to zero.
+    private static func singleCallContext(_ usage: JSONValue?) -> Int? {
+        guard let usage else { return nil }
+        let total = (usage["input_tokens"]?.intValue ?? 0)
+            + (usage["cache_read_input_tokens"]?.intValue ?? 0)
+            + (usage["cache_creation_input_tokens"]?.intValue ?? 0)
+        return total > 0 ? total : nil
     }
 }

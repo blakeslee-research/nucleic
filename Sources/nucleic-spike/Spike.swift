@@ -189,7 +189,7 @@ struct Spike {
             print("\(prefix) ▶ approval resolved by \(resolved.decidedBy)")
         case .usage(let usage):
             let cost = usage.costUSD.map { String(format: "$%.4f", $0) } ?? "n/a"
-            print("\(prefix) 📊 in=\(usage.inputTokens ?? 0) cached=\(usage.cachedInputTokens ?? 0) out=\(usage.outputTokens ?? 0) cost=\(cost)")
+            print("\(prefix) 📊 in=\(usage.inputTokens ?? 0) cacheRead=\(usage.cachedInputTokens ?? 0) cacheWrite=\(usage.cacheCreationInputTokens ?? 0) out=\(usage.outputTokens ?? 0) cost=\(cost)")
         case .rateLimit(let rl):
             let resets = rl.resetsAt.map { " resets=\($0)" } ?? ""
             print("\(prefix) ⏳ rate-limit \(rl.rateLimitType ?? "?") status=\(rl.status ?? "?")\(resets)")

@@ -172,6 +172,13 @@ struct RootView: View {
             }
             .animation(.default, value: store.lastError)
             .navigationTitle(windowTitle)
+            // Attach content sheets to the detail pane, not the split-view root. A sheet
+            // hosted at the root scopes its presentation scrim to the whole window —
+            // including the sidebar's title-bar region — which paints an odd overlay over
+            // the traffic lights. Hosting from the detail pane confines it there.
+            .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
+            .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
+            .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         }
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
@@ -180,9 +187,6 @@ struct RootView: View {
         .environment(fileSelection)
         .environment(editor)
         .environment(\.appPalette, palette)
-        .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
-        .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
-        .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         // App-level: the conflicting agent may not be the foreground session, so the
         // prompt isn't scoped to the open chat. `pendingConflict` is private(set), hence
         // a read-only isPresented binding; the content reads the live head of the queue.

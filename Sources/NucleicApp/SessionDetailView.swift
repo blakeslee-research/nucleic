@@ -9,14 +9,18 @@ struct SessionDetailView: View {
     @Environment(\.appPalette) private var palette
     @State private var integrating = false
     @State private var draft = ""
+    @State private var composerHeight = ChatInputField.restingHeight
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
-    private let sendButtonWidth: CGFloat = 24
+    private let sendButtonWidth: CGFloat = 28
 
     /// Horizontal breathing room between transcript text and the column edges, and
     /// the base prose size — chat is for reading, so it gets generous margins and a
@@ -39,6 +43,23 @@ struct SessionDetailView: View {
     // the app default. Selecting a value sets a concrete override.
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
     private var effectiveEffort: String { session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
+
+    /// Session context-window occupancy: the most recent turn's *final-call* input
+    /// (`contextInputTokens`) against the model's window. Not the summed token fields —
+    /// those accumulate across an agentic turn's many calls and overflow the window.
+    /// Nil until a turn reports per-call usage.
+    private var contextUsage: ContextWindowUsage? {
+        let used = store.openTranscript.reversed().lazy.compactMap { event -> Int? in
+            switch event.kind {
+            case .turnCompleted(let turn): return turn.usage?.contextInputTokens
+            case .usage(let usage): return usage.contextInputTokens
+            default: return nil
+            }
+        }.first
+        guard let used, used > 0 else { return nil }
+        return ContextWindowUsage(
+            usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -414,20 +435,25 @@ struct SessionDetailView: View {
             HStack(spacing: 8) {
                 branchLabel
                 Spacer()
+                // Context window + subscription quota, sitting just above the chat box's
+                // upper-right corner. Trailing-inset to line the text up with the text
+                // field's trailing edge (matching the controls row below the field).
+                QuotaIndicator(palette: palette, contextUsage: contextUsage)
             }
+            .padding(.trailing, sendButtonWidth + 8)
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message the agent…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...6)
+                // Conversational sessions can always be resumed by sending — even
+                // after an interrupt or an errored turn — so the composer stays
+                // usable whenever a session is open. (Sending is still gated on
+                // `!isBusy` in `send()`, and the send button is swapped for Stop
+                // while a turn runs.)
+                ChatInputField(
+                    text: $draft, placeholder: "Message the agent…",
+                    submitMode: submitMode, isEnabled: session != nil,
+                    height: $composerHeight, onSend: send)
+                    .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                    .onSubmit(send)
-                    // Conversational sessions can always be resumed by sending — even
-                    // after an interrupt or an errored turn — so the composer stays
-                    // usable whenever a session is open. (Sending is still gated on
-                    // `!isBusy` in `send()`, and the send button is swapped for Stop
-                    // while a turn runs.)
-                    .disabled(session == nil)
                 if isBusy {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
@@ -437,10 +463,11 @@ struct SessionDetailView: View {
                     .help("Interrupt the running turn")
                 } else {
                     Button(action: send) {
-                        Image(systemName: "paperplane.fill").font(.title2)
+                        SubmitKeyIcon(mode: submitMode)
                     }
                     .buttonStyle(.plain)
                     .frame(width: sendButtonWidth)
+                    .help(submitMode.detail)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }

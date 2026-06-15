@@ -19,14 +19,16 @@ import Testing
                 .assistantText(
                     TextChunk(messageID: "msg_01", text: "Hello! Build is green.", isPartial: false)),
                 .usage(
-                    Usage(inputTokens: 12, cachedInputTokens: 100, outputTokens: 9, costUSD: 0.0042)),
+                    Usage(inputTokens: 12, cachedInputTokens: 100, outputTokens: 9, costUSD: 0.0042,
+                        contextInputTokens: 112)),
                 // A successful `result` is a TURN boundary in streaming mode; the
                 // run's terminal runFinished is synthesized on process exit (§adapter).
                 .turnCompleted(
                     TurnCompleted(
                         stopReason: nil,
                         usage: Usage(
-                            inputTokens: 12, cachedInputTokens: 100, outputTokens: 9, costUSD: 0.0042))),
+                            inputTokens: 12, cachedInputTokens: 100, outputTokens: 9, costUSD: 0.0042,
+                            contextInputTokens: 112))),
             ])
     }
 
@@ -157,5 +159,21 @@ import Testing
             return
         }
         #expect(finished.outcome == .maxTurns)
+    }
+
+    /// Context-window occupancy must come from the turn's *final* model call (the last
+    /// `iterations` entry), not the cumulative top-level usage that sums every call — the
+    /// latter far exceeds the window on agentic turns and would peg the indicator at 100%.
+    @Test func contextUsesFinalIterationNotCumulative() {
+        let decoder = ClaudeStreamDecoder()
+        let line = #"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":1.5,"usage":{"input_tokens":500,"cache_read_input_tokens":900000,"cache_creation_input_tokens":1000,"output_tokens":40,"iterations":[{"input_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":50000},{"input_tokens":200,"cache_read_input_tokens":150000,"cache_creation_input_tokens":0}]},"session_id":"s"}"#
+        let kinds = decoder.decode(line: Data(line.utf8)).map(\.kind)
+        let usage = kinds.compactMap { kind -> Usage? in
+            if case .usage(let u) = kind { return u } else { return nil }
+        }.first
+        // Final iteration: 200 + 150_000 + 0.
+        #expect(usage?.contextInputTokens == 150_200)
+        // Cumulative fields are still preserved (they drive cost, not context).
+        #expect(usage?.cachedInputTokens == 900_000)
     }
 }

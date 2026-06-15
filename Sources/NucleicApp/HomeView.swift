@@ -10,6 +10,8 @@ struct HomeView: View {
     /// Persisted so the home chat bar reopens on the last project you picked.
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
     @AppStorage(StreakBadge.showKey) private var showStreak = true
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    @State private var composerHeight = ChatInputField.restingHeight
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
@@ -19,10 +21,15 @@ struct HomeView: View {
     /// nil until the user explicitly toggles, so the button reflects the app default.
     @State private var autoOverride: Bool?
     @State private var shipOverride: Bool?
+    /// Measured height of the activity column, mirrored onto the usage card so the two
+    /// sit at the same height (the card's content is shorter, so it stretches to match).
+    @State private var activityHeight: CGFloat = 0
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
-    private let sendButtonWidth: CGFloat = 24
+    private let sendButtonWidth: CGFloat = 28
+
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
     /// Consecutive days (ending today, or yesterday if today is still idle) that
     /// have at least one message. Derived from the same activity data as the grid.
@@ -80,8 +87,14 @@ struct HomeView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(GeometryReader { proxy in
+                            Color.clear
+                                .onAppear { activityHeight = proxy.size.height }
+                                .onChange(of: proxy.size.height) { _, height in activityHeight = height }
+                        })
 
-                        Color.clear.frame(maxWidth: .infinity)
+                        QuotaCard(matchHeight: activityHeight)
+                            .frame(maxWidth: .infinity, alignment: .top)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -163,18 +176,19 @@ struct HomeView: View {
             }
             .font(.callout)
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Start a new chat…", text: $store.homeDraft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...6)
+                ChatInputField(
+                    text: $store.homeDraft, placeholder: "Start a new chat…",
+                    submitMode: submitMode, isEnabled: selectedProject != nil,
+                    height: $composerHeight, onSend: start)
+                    .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                    .onSubmit(start)
-                    .disabled(selectedProject == nil)
                 Button(action: start) {
-                    Image(systemName: "paperplane.fill").font(.title2)
+                    SubmitKeyIcon(mode: submitMode)
                 }
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
+                .help(submitMode.detail)
                 .disabled(selectedProject == nil || store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             HStack(spacing: 8) {
@@ -388,7 +402,7 @@ private struct StatCard: View {
 struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
-    private let cell: CGFloat = 13
+    private let cell: CGFloat = 16
     private let gap: CGFloat = 3
     private let minWeeks = 16
 

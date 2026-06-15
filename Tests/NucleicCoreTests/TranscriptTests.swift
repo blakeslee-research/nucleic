@@ -138,6 +138,49 @@ import Testing
         #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
     }
 
+    @Test func debugEventDoesNotBreakAToolGroup() {
+        let items = TranscriptProjection.items([
+            toolEvent(0, "t1", "Read", "A.swift"),
+            // A hidden token-usage tally lands mid-run: it must not split the two reads
+            // into separate cards (which would leave a gap where the invisible row was).
+            makeEvent(seq: 1, kind: .usage(Usage(outputTokens: 42))),
+            toolEvent(2, "t2", "Read", "B.swift"),
+        ])
+        // The two reads still coalesce; the debug row is held aside (and would render
+        // after the group only when "advanced detail" is on).
+        guard let group = items.first(where: { if case .toolGroup = $0 { return true } else { return false } }),
+              case .toolGroup(_, _, let calls) = group else {
+            Issue.record("a debug event between two tool calls must not break the group"); return
+        }
+        #expect(calls.count == 2)
+    }
+
+    @Test func emptyThinkingDoesNotBreakAToolGroup() {
+        // Claude streams a finalized empty thinking block whenever the reasoning is
+        // redacted; the view renders nothing for it, so it must not split a tool run.
+        let items = TranscriptProjection.items([
+            toolEvent(0, "t1", "Grep", "A.swift"),
+            makeEvent(seq: 1, kind: .thinking(TextChunk(messageID: "m1", text: "", isPartial: false))),
+            makeEvent(seq: 2, kind: .raw(Raw(native: ["subtype": "thinking_tokens"]))),
+            toolEvent(3, "t2", "Read", "B.swift"),
+        ])
+        guard let group = items.first(where: { if case .toolGroup = $0 { return true } else { return false } }),
+              case .toolGroup(_, _, let calls) = group else {
+            Issue.record("an empty thinking block between two tool calls must not break the group"); return
+        }
+        #expect(calls.count == 2)
+    }
+
+    @Test func nonEmptyThinkingStillBreaksTheRun() {
+        // A thinking block with real text is a visible row, so it should split the run.
+        let items = TranscriptProjection.items([
+            toolEvent(0, "t1", "Read", "A.swift"),
+            makeEvent(seq: 1, kind: .thinking(TextChunk(messageID: "m1", text: "pondering", isPartial: false))),
+            toolEvent(2, "t2", "Read", "B.swift"),
+        ])
+        #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
+    }
+
     @Test func toolGroupSignatureIsStableAndContentAddressed() {
         let a = ToolCall(toolCallID: "x", name: "Read", input: ["file_path": "A.swift"])
         let a2 = ToolCall(toolCallID: "y", name: "Read", input: ["file_path": "A.swift"])  // same content, diff id
