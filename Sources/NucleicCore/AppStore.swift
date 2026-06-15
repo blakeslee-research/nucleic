@@ -1501,11 +1501,18 @@ public final class AppStore: ConflictArbiter {
         }
 
         if sessionID == openSessionID {
+            // Pull the full authoritative history *before* mutating any @Observable
+            // state (rather than appending the single event): combined with the
+            // monotonic guard below, this is robust against interleaving with
+            // reloadOpen (both only ever grow the list). Reading it up front also keeps
+            // `openSession` (which drives the "Working…" card) and `openTranscript` in
+            // the same synchronous main-actor turn — with the await sandwiched between
+            // the two writes, main-actor contention (many parallel sessions) let other
+            // work interleave there, rendering a running session over an empty
+            // transcript until ingest resumed.
+            let history = await controller.transcriptSoFar()
             openSession = snapshot.session
-            // Pull the full authoritative history rather than appending the single
-            // event: combined with the monotonic guard below, this is robust against
-            // interleaving with reloadOpen (both only ever grow the list).
-            applyOpenTranscript(await controller.transcriptSoFar(), for: sessionID)
+            applyOpenTranscript(history, for: sessionID)
             openApprovals = snapshot.pendingApprovals
             regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
             if case .runFinished = event.kind { regenerateSummary() }  // turn ended
