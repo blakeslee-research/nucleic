@@ -13,6 +13,8 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
+    /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
+    @State private var revertSeq: UInt64?
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
 
@@ -150,6 +152,26 @@ struct SessionDetailView: View {
             TextField("Name", text: $renameDraft)
             Button("Cancel", role: .cancel) {}
             Button("Rename") { Task { await store.renameOpenSession(to: renameDraft) } }
+        }
+        .confirmationDialog(
+            "Revert to this message?",
+            isPresented: Binding(get: { revertSeq != nil }, set: { if !$0 { revertSeq = nil } }),
+            presenting: revertSeq
+        ) { seq in
+            Button("Revert & Edit", role: .destructive) { Task { await performRevert(seq) } }
+            Button("Cancel", role: .cancel) { revertSeq = nil }
+        } message: { _ in
+            Text("This deletes this message and everything after it and rewinds the agent's "
+                + "memory to before it. Your files are left unchanged. The message goes back "
+                + "into the composer so you can edit and resend it.")
+        }
+    }
+
+    /// Perform the revert and seed the composer with the reverted message for editing.
+    private func performRevert(_ seq: UInt64) async {
+        revertSeq = nil
+        if let text = await store.revertOpenSession(toSeq: seq) {
+            draft = text
         }
     }
 
@@ -345,7 +367,10 @@ struct SessionDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     ForEach(displayItems) { item in
-                        TranscriptRow(item: item).id(item.id)
+                        // Revert is a transcript rewrite, so it's only offered while idle —
+                        // never mid-turn (the controller also refuses then).
+                        TranscriptRow(item: item, onRevert: isBusy ? nil : { revertSeq = $0 })
+                            .id(item.id)
                     }
                     if isBusy {
                         WorkingIndicator(text: progressText).id(Self.workingID)

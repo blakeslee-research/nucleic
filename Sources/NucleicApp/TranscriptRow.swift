@@ -37,6 +37,9 @@ struct TranscriptRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     let item: TranscriptItem
+    /// Invoked with a user message's canonical `seq` when its "revert to here" arrow is
+    /// tapped. `nil` hides the arrow (e.g. while a turn is running). Only user bubbles use it.
+    var onRevert: ((UInt64) -> Void)? = nil
 
     var body: some View {
         switch item {
@@ -148,20 +151,13 @@ struct TranscriptRow: View {
         case .sessionStarted(let s):
             label("play.circle", "Session started · \(s.model)", .secondary)
         case .userText(let chunk):
-            HStack {
-                Spacer(minLength: 40)
-                Text(chunk.text)
-                    .lineSpacing(4)
-                    .foregroundStyle(AppTheme.primaryText)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
-                    .frame(alignment: .trailing)
-            }
             // Set the user's message apart from the surrounding turn with extra
             // breathing room above and below the bubble. (NonResponsePadding adds
             // the rest, since the user turn is also non-response text.)
-            .padding(.vertical, 4)
+            UserMessageBubble(
+                text: chunk.text,
+                onRevert: onRevert.map { revert in { revert(event.seq) } })
+                .padding(.vertical, 4)
         case .assistantText(let chunk) where !chunk.isPartial:
             // Only reached for replayed transcripts not run through the projection.
             MarkdownText(markdown: chunk.text).textSelection(.enabled)
@@ -213,6 +209,46 @@ struct TranscriptRow: View {
         if let o = usage.outputTokens { parts.append("out \(o)") }
         if let cost = usage.costUSD { parts.append(String(format: "$%.4f", cost)) }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// A sent (user) message bubble, right-aligned, with a "revert to here" arrow tucked
+/// beneath it that reveals on hover. Tapping the arrow asks to wipe this message and
+/// everything after it and drop the text back into the composer to edit (see
+/// `AppStore.revertOpenSession`). The arrow is absent (`onRevert == nil`) while a turn runs.
+private struct UserMessageBubble: View {
+    @Environment(\.appPalette) private var palette
+    let text: String
+    let onRevert: (() -> Void)?
+    @State private var hovering = false
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            HStack {
+                Spacer(minLength: 40)
+                Text(text)
+                    .lineSpacing(4)
+                    .foregroundStyle(AppTheme.primaryText)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
+                    .frame(alignment: .trailing)
+            }
+            if let onRevert {
+                Button(action: onRevert) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 2)
+                }
+                .buttonStyle(.plain)
+                .help("Revert to here: delete this and all later messages and put this message "
+                    + "back in the composer to edit. The agent forgets the reverted turns; your files are left as-is.")
+                .opacity(hovering ? 1 : 0)
+            }
+        }
+        .onHover { hovering = $0 }
+        .animation(.easeInOut(duration: 0.12), value: hovering)
     }
 }
 

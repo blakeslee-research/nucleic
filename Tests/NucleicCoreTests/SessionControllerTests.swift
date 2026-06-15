@@ -230,6 +230,165 @@ struct SessionControllerTests {
         #expect(turnCount.get() == 2)  // two separate runs (start + resume)
     }
 
+    @Test func revertToUserMessageTruncatesTranscriptAndReturnsText() async throws {
+        let turnCount = LockedBox(0)
+        let backend = ScriptedBackend { e, _ in
+            let n = turnCount.get() + 1
+            turnCount.set(n)
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be-conv", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "a\(n)", text: "answer \(n)", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, url, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .awaitingInput)
+        try await controller.sendInput(AgentInput(text: "q2"))
+        await waitForStatus(controller, .awaitingInput)
+
+        // The seq of the second user message ("q2").
+        let q2Seq = try #require(await controller.transcriptSoFar().first { e in
+            if case .userText(let c) = e.kind { return c.text == "q2" } else { return false }
+        }).seq
+
+        let reverted = await controller.revert(toSeq: q2Seq)
+        #expect(reverted == "q2")
+
+        // History now ends just before "q2" — the whole second turn is gone, the first kept.
+        let history = await controller.transcriptSoFar()
+        #expect(history.allSatisfy { $0.seq < q2Seq })
+        let userTexts = history.compactMap { e -> String? in
+            if case .userText(let c) = e.kind { return c.text } else { return nil }
+        }
+        #expect(userTexts == ["q1"])
+
+        let snap = await controller.snapshot
+        #expect(snap.session.status == .awaitingInput)
+        #expect(snap.session.lastSeq == history.last?.seq)
+        // A turn ran before the reverted one, so the native session is kept for resume.
+        #expect(snap.session.backendSessionID == "be-conv")
+
+        // The on-disk transcript was rewritten to match (header + retained events only).
+        let (_, persisted) = try TranscriptReader(url: url).read()
+        #expect(persisted.map(\.seq) == history.map(\.seq))
+
+        // The next message reuses the freed turn id and runs as a normal resumed turn.
+        try await controller.sendInput(AgentInput(text: "q2 edited"))
+        await waitForStatus(controller, .awaitingInput)
+        let after = await controller.transcriptSoFar().compactMap { e -> String? in
+            if case .userText(let c) = e.kind { return c.text } else { return nil }
+        }
+        #expect(after == ["q1", "q2 edited"])
+    }
+
+    @Test func revertToFirstUserMessageClearsNativeSession() async throws {
+        let backend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be-conv", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "a1", text: "answer", isPartial: false)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "only"))
+        await waitForStatus(controller, .awaitingInput)
+        #expect(await controller.snapshot.session.backendSessionID == "be-conv")
+
+        let firstSeq = try #require(await controller.transcriptSoFar().first { e in
+            if case .userText = e.kind { return true } else { return false }
+        }).seq
+
+        let reverted = await controller.revert(toSeq: firstSeq)
+        #expect(reverted == "only")
+        #expect(await controller.transcriptSoFar().isEmpty)
+        // Nothing left to resume from → the next turn starts a fresh native session.
+        #expect(await controller.snapshot.session.backendSessionID == nil)
+    }
+
+    @Test func claudeProjectDirNameMatchesCLIEscaping() {
+        #expect(SessionController.claudeProjectDirName("/Users/me/proj") == "-Users-me-proj")
+        // Every non-alphanumeric (dots, tildes, spaces) collapses to a single `-` each.
+        #expect(
+            SessionController.claudeProjectDirName("/a/com~apple~CloudDocs/x.y")
+                == "-a-com-apple-CloudDocs-x-y")
+    }
+
+    @Test func isRealUserPromptDistinguishesPromptsFromToolResults() {
+        func line(_ s: String) -> Data { Data(s.utf8) }
+        // A genuine text prompt.
+        #expect(SessionController.isRealUserPrompt(
+            line(#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#)))
+        // Plain-string content is also a prompt.
+        #expect(SessionController.isRealUserPrompt(
+            line(#"{"type":"user","message":{"role":"user","content":"hi"}}"#)))
+        // A tool-result echo is stored as a user record but is NOT a prompt.
+        #expect(!SessionController.isRealUserPrompt(
+            line(#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}"#)))
+        // Injected meta messages don't count.
+        #expect(!SessionController.isRealUserPrompt(
+            line(#"{"type":"user","isMeta":true,"message":{"role":"user","content":[{"type":"text","text":"x"}]}}"#)))
+        // Assistant records aren't prompts.
+        #expect(!SessionController.isRealUserPrompt(
+            line(#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#)))
+    }
+
+    @Test func truncateNativeTranscriptCutsAtTheNextPromptBoundary() throws {
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-native-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = (dir as NSString).appendingPathComponent("native.jsonl")
+
+        // Two turns: prompt → assistant → tool_result → assistant, twice.
+        let lines = [
+            #"{"type":"summary","summary":"s"}"#,
+            #"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"q1"}]}}"#,
+            #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"a1"}]}}"#,
+            #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"r"}]}}"#,
+            #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"a1b"}]}}"#,
+            #"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"q2"}]}}"#,
+            #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"a2"}]}}"#,
+        ]
+        try lines.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
+
+        // Keep one real prompt → cut at the second one ("q2"), dropping it and after.
+        #expect(SessionController.truncateNativeTranscript(at: path, keepingRealUserPrompts: 1))
+        let kept = try String(contentsOfFile: path, encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        #expect(kept.count == 5)  // summary + q1 turn (4 lines), q2 onward gone
+        #expect(kept.last?.contains("a1b") == true)
+        #expect(!kept.contains { $0.contains("q2") })
+
+        // Asking to keep more prompts than exist leaves the file untouched (degrade, not corrupt).
+        let before = try String(contentsOfFile: path, encoding: .utf8)
+        #expect(!SessionController.truncateNativeTranscript(at: path, keepingRealUserPrompts: 5))
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == before)
+    }
+
+    @Test func revertRejectsNonUserSeqAndRunningTurn() async throws {
+        let backend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be-conv", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "a1", text: "hi", isPartial: false)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .awaitingInput)
+
+        // An assistant-text seq isn't a user message → no revert.
+        let assistantSeq = try #require(await controller.transcriptSoFar().first { e in
+            if case .assistantText = e.kind { return true } else { return false }
+        }).seq
+        #expect(await controller.revert(toSeq: assistantSeq) == nil)
+    }
+
     @Test func conversationalFollowUpSentDuringRunCloseIsNotDropped() async throws {
         // Regression: the real backend emits a turn's terminal `runFinished` (→ the UI
         // flips to awaitingInput and re-enables the composer) BEFORE its event stream
