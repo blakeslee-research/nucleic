@@ -344,34 +344,34 @@ struct HomeView: View {
     }
 }
 
-/// A day-streak indicator aligned to the greeting: a flame and the run length.
-/// The flame burns hotter — bigger, brighter, redder, with a stronger glow — as
+/// A day-streak indicator aligned to the greeting: a lightning bolt and the run length.
+/// The bolt charges hotter — bigger, brighter, with a stronger electric glow — as
 /// the streak lengthens. Dims to grey when the streak is broken (0 days).
 struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
     let days: Int
 
-    /// 0 for a one-day streak, ramping to 1 around three weeks — how hot to burn.
+    /// 0 for a one-day streak, ramping to 1 around three weeks — how charged to glow.
     private var intensity: Double { min(1, Double(max(0, days - 1)) / 20) }
 
-    /// Fire gradient from a red-orange tip down to a hot yellow base. Short streaks
-    /// read as a muted amber ember; long ones as a vivid yellow→red blaze.
-    private var flameGradient: LinearGradient {
+    /// Electric gradient from a hot white tip down to a deep electric blue base. Short
+    /// streaks read as a muted steel-blue spark; long ones as a vivid cyan→blue arc.
+    private var boltGradient: LinearGradient {
         func lerp(_ lo: Double, _ hi: Double) -> Double { lo + (hi - lo) * intensity }
-        let tip = Color(hue: lerp(0.05, 0.00), saturation: 0.90, brightness: lerp(0.80, 1.0))
-        let mid = Color(hue: lerp(0.07, 0.05), saturation: 0.92, brightness: lerp(0.82, 1.0))
-        let base = Color(hue: lerp(0.10, 0.14), saturation: lerp(0.80, 0.95), brightness: 1.0)
+        let tip = Color(hue: lerp(0.55, 0.50), saturation: lerp(0.40, 0.70), brightness: 1.0)
+        let mid = Color(hue: lerp(0.58, 0.54), saturation: lerp(0.70, 0.95), brightness: 1.0)
+        let base = Color(hue: lerp(0.62, 0.60), saturation: lerp(0.85, 1.0), brightness: lerp(0.85, 1.0))
         return LinearGradient(colors: [tip, mid, base], startPoint: .top, endPoint: .bottom)
     }
 
     var body: some View {
         let active = days > 0
         return HStack(spacing: 8) {
-            Image(systemName: "flame.fill")
-                // Grows from ~22pt to ~32pt as the blaze intensifies.
+            Image(systemName: "bolt.fill")
+                // Grows from ~22pt to ~32pt as the charge intensifies.
                 .font(.system(size: 22 + 10 * intensity))
-                .foregroundStyle(active ? AnyShapeStyle(flameGradient) : AnyShapeStyle(Color.secondary))
-                .shadow(color: active ? Color(hue: 0.04, saturation: 0.9, brightness: 1.0).opacity(0.25 + 0.45 * intensity) : .clear,
+                .foregroundStyle(active ? AnyShapeStyle(boltGradient) : AnyShapeStyle(Color.secondary))
+                .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity(0.30 + 0.50 * intensity) : .clear,
                         radius: active ? 1 + 7 * intensity : 0)
             VStack(alignment: .leading, spacing: 0) {
                 Text("\(days)")
