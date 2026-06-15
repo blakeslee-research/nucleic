@@ -155,6 +155,11 @@ public enum HeuristicTitle {
 /// otherwise a summary of e.g. "what's in this repo" reports the repo's contents as
 /// if the agent accomplished them.
 public enum HeuristicSummary {
+    /// Display verb for a sub-agent spawn (`Task`/`Agent`) line. Exposed so the
+    /// transcript can recognize the generic line for a block that *leads* with a
+    /// sub-agent and replace it with an emphasized headline of the agent's purpose.
+    public static let subagentVerb = "Ran a subagent"
+
     /// One turn's worth of grounded signal: the user's request, the agent's concrete
     /// actions, and the gist of its reply.
     public struct Turn {
@@ -279,7 +284,7 @@ public enum HeuristicSummary {
         case "Glob":              ("glob", "Listed")
         case "WebFetch":          ("webfetch", "Fetched")
         case "WebSearch":         ("websearch", "Searched the web for")
-        case "Task":              ("task", "Ran a subagent")
+        case "Task", "Agent":     ("task", subagentVerb)
         default:                  (name, name)
         }
     }
