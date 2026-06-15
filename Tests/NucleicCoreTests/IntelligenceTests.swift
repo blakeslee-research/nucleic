@@ -53,7 +53,7 @@ struct IntelligenceTests {
         ]
         let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
         // Files sharing a directory list the path once, at the end.
-        #expect(lines == ["Read file.txt, file2.txt, file3.txt in dir1/dir2/"])
+        #expect(lines == ["Read file.txt, file2.txt, file3.txt from dir1/dir2/"])
     }
 
     @Test func toolGroupLinesDirectoryMergeAppliesToEditsToo() {
@@ -62,7 +62,7 @@ struct IntelligenceTests {
             ToolCall(toolCallID: "2", name: "Edit", input: ["file_path": "/repo/src/b.swift"]),
         ]
         let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
-        #expect(lines == ["Edited a.swift, b.swift in src/"])
+        #expect(lines == ["Edited a.swift, b.swift from src/"])
     }
 
     @Test func relativizePathsStripsWorktreePrefixInFreeText() {

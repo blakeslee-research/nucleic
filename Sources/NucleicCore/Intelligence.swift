@@ -339,7 +339,7 @@ public enum HeuristicSummary {
     }
 
     /// Renders a run of relative file paths, factoring out a shared directory: a run of
-    /// consecutive paths in the same directory collapses to "a, b, c in dir/" (directory
+    /// consecutive paths in the same directory collapses to "a, b, c from dir/" (directory
     /// shown once); a lone path in its own directory stays inline ("dir/a"); files at the
     /// worktree root list bare. Capped at four files, with "+N more" for the rest.
     private static func mergeFilePaths(_ paths: [String]) -> String {
@@ -358,7 +358,7 @@ public enum HeuristicSummary {
         let parts = groups.map { group -> String in
             if group.dir.isEmpty { return group.files.joined(separator: ", ") }
             if group.files.count == 1 { return "\(group.dir)/\(group.files[0])" }
-            return "\(group.files.joined(separator: ", ")) in \(group.dir)/"
+            return "\(group.files.joined(separator: ", ")) from \(group.dir)/"
         }
         return parts.joined(separator: ", ") + more
     }

@@ -141,10 +141,10 @@ private struct ChatSettingsTab: View {
                 Toggle("Show advanced detail", isOn: $showDebugLines)
                 Text("Adds debug-level lines like rate limits, token usage, and turn markers to the chat. Thinking and tool calls always show.")
                     .settingsCaption()
-                Toggle("Summarize tool calls", isOn: $summarizeToolCalls)
+                Toggle("Summarize tool calls with AI", isOn: $summarizeToolCalls)
                 Text(summarizeToolCalls
-                     ? "Runs of consecutive tool calls collapse into one block headlined by a summary of what they did. Tap to expand the individual calls."
-                     : "Runs of consecutive tool calls still collapse into one block, but it lists each call plainly instead of a summary.")
+                     ? "Consecutive calls always merge into one line per tool (\u{201C}Read a, b from dir/\u{201D}); with this on, eligible lines are rephrased by the on-device model. Tap a block to expand the individual calls."
+                     : "Consecutive calls still merge into one line per tool (\u{201C}Read a, b from dir/\u{201D}) — turn this on to let the on-device model rephrase them.")
                     .settingsCaption()
                 if summarizeToolCalls {
                     Picker("AI summarizes", selection: $toolSummaryScopeRaw) {

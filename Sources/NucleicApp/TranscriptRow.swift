@@ -6,8 +6,9 @@ enum TranscriptDisplay {
     /// When `false` (default), debug-level rows are hidden for a clean transcript;
     /// when `true`, advanced diagnostic detail is shown inline.
     static let showDebugKey = "nucleic.showDebugLines"
-    /// When `true` (default), runs of consecutive tool calls coalesce into one
-    /// summarized block; when `false`, every tool call shows as its own card.
+    /// When `true` (default), the merged tool-call lines are rephrased by the on-device
+    /// model where eligible; when `false`, they stay the deterministic heuristic merge.
+    /// (Consecutive calls coalesce into one block and merge by tool either way.)
     static let summarizeToolCallsKey = "nucleic.summarizeToolCalls"
 
     /// Which tool-call families the AI rewrites when summarization is on (Bash only, or
@@ -314,12 +315,12 @@ private struct ToolCallRow: View {
     }
 }
 
-/// A run of consecutive tool calls rendered as ONE contiguous rounded card. The
-/// always-visible headline is the AFM-merged summary of what the whole run did
-/// (redundant actions folded into one line); tapping the block reveals the
-/// individual calls — each still expandable to its own output. Until the summary
-/// lands, the headline shows the deterministic heuristic lines, so the block reads
-/// coherently the instant it appears and then refines in place.
+/// A run of consecutive tool calls rendered as ONE contiguous rounded card. Same-tool
+/// calls are always folded into one line ("Read a, b from dir/"), whatever the AI toggle;
+/// with "Summarize tool calls with AI" on, eligible lines are rephrased by the on-device
+/// model once they land. Each line carries a glyph for its tool and sits on its own row
+/// so the block reads cleanly. A long block shows the first five lines with a "See more";
+/// tapping the block (or "See more") reveals every individual call, each with its output.
 private struct ToolGroupRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
@@ -328,27 +329,32 @@ private struct ToolGroupRow: View {
     let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
     @State private var blockExpanded = false
 
-    private var allFinished: Bool { calls.allSatisfy(\.finished) }
+    /// A collapsed block shows at most this many summary lines before a "See more".
+    private static let collapsedLineLimit = 5
 
-    /// The block's headline. With summaries on, the AFM-merged lines once cached, else
-    /// the heuristic lines (also the live placeholder until a streaming group settles).
-    /// With summaries off, the plain per-call text — one line per call, naming the tool
-    /// and its primary argument, just as a standalone card would.
+    private var allFinished: Bool { calls.allSatisfy(\.finished) }
     private var worktreeRoot: String? { store.openSession?.worktreePath }
 
+    /// The block's merged headline: same-tool calls folded into one line each. The merge
+    /// happens regardless of the toggle — it only decides whether the on-device model gets
+    /// to rephrase the lines. With AI on, the model-rewritten lines once cached; otherwise
+    /// (and as the live placeholder) the deterministic heuristic merge.
     private var summaryLines: [String] {
-        let root = worktreeRoot
-        guard summarizeToolCalls else { return calls.map { Self.plainLine($0.call, relativeTo: root) } }
-        if let cached = store.toolGroupSummary(signature), !cached.isEmpty { return cached }
-        return HeuristicSummary.toolGroupLines(calls.map(\.call), relativeTo: root)
+        if summarizeToolCalls, let cached = store.toolGroupSummary(signature), !cached.isEmpty {
+            return cached
+        }
+        return HeuristicSummary.toolGroupLines(calls.map(\.call), relativeTo: worktreeRoot)
     }
 
-    /// One call's "normal" one-line text: its name and most informative argument — the
-    /// same content a lone `ToolCallRow` header shows, flattened to a single string.
-    private static func plainLine(_ call: ToolCall, relativeTo root: String?) -> String {
-        guard let detail = TranscriptRow.toolDetail(call, relativeTo: root) else { return call.name }
-        return "\(call.name)  \(detail)"
+    /// Lines actually shown: all of them when expanded, else capped to the collapsed
+    /// limit, with the remainder reached via "See more".
+    private var displayedLines: [String] {
+        let lines = summaryLines
+        guard !blockExpanded, lines.count > Self.collapsedLineLimit else { return lines }
+        return Array(lines.prefix(Self.collapsedLineLimit))
     }
+
+    private var hiddenLineCount: Int { max(0, summaryLines.count - Self.collapsedLineLimit) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -371,22 +377,33 @@ private struct ToolGroupRow: View {
     }
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "square.stack.3d.up")
-                .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(summaryLines.enumerated()), id: \.offset) { _, line in
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(displayedLines.enumerated()), id: \.offset) { index, line in
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Image(systemName: Self.icon(for: line))
+                        .font(.caption)
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 16)
                     Text(line)
                         .font(.callout)
                         .foregroundStyle(AppTheme.primaryText)
-                        // Summary lines wrap (they're prose); plain per-call lines stay
-                        // single-line and middle-truncate, like a standalone tool card.
-                        .lineLimit(summarizeToolCalls ? nil : 1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
-                        .fixedSize(horizontal: false, vertical: summarizeToolCalls)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    // Pin the count + chevron to the first line so they have a stable home.
+                    if index == 0 { trailingControls }
                 }
             }
-            Spacer(minLength: 0)
+            if !blockExpanded, hiddenLineCount > 0 { seeMore }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        // Cross-fade the headline when the heuristic lines are replaced by the AFM summary.
+        .animation(.easeInOut(duration: 0.2), value: displayedLines)
+    }
+
+    private var trailingControls: some View {
+        HStack(spacing: 6) {
             // The call count makes the block's collapsed scope obvious at a glance.
             Text("\(calls.count)")
                 .font(.caption2.weight(.semibold).monospacedDigit())
@@ -399,9 +416,33 @@ private struct ToolGroupRow: View {
                 .foregroundStyle(.tertiary)
                 .rotationEffect(.degrees(blockExpanded ? 90 : 0))
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        // Cross-fade the headline when the heuristic lines are replaced by the AFM summary.
-        .animation(.easeInOut(duration: 0.2), value: summaryLines)
+    }
+
+    private var seeMore: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { blockExpanded = true }
+        } label: {
+            Text("See \(hiddenLineCount) more…")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.accent)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, 25)  // align with the text column, past the icon gutter
+    }
+
+    /// A per-line glyph from the line's leading verb (Read / Edited / Ran / Searched …),
+    /// so each merged line is identifiable at a glance. Works for heuristic and AI lines
+    /// alike — the model is told to lead with the same verbs.
+    private static func icon(for line: String) -> String {
+        let verb = line.split(separator: " ").first.map { $0.lowercased() } ?? ""
+        switch verb {
+        case "read": return "doc.text"
+        case "edited", "wrote", "created": return "pencil"
+        case "ran": return "terminal"
+        case "searched", "listed", "grepped", "found": return "magnifyingglass"
+        case "fetched": return "globe"
+        default: return "square.stack.3d.up"
+        }
     }
 }
 
