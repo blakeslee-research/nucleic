@@ -12,11 +12,13 @@ enum ModelCatalog {
     ]
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-    /// A pretty, human label for a model SKU (e.g. "claude-opus-4-8[1m]" → "Opus
-    /// 4.8 (1M)"). Falls back to a best-effort prettifier for unknown SKUs.
+    /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet
+    /// 4.6"). The two Opus 4.8 SKUs share the name "Opus 4.8"; their context window
+    /// is conveyed by the picker badge (see `contextBadge`). Falls back to a
+    /// best-effort prettifier for unknown SKUs.
     static func displayName(_ sku: String) -> String {
         switch sku {
-        case "claude-opus-4-8[1m]": return "Opus 4.8 (1M)"
+        case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
@@ -52,10 +54,15 @@ enum ModelCatalog {
     }
 
     /// Short, grayed annotation shown beside a SKU in the model picker to call out
-    /// its context window — e.g. "256K" next to standard Opus 4.8. The `[1m]`
-    /// variant already says "(1M)" in its name, so it needs no badge; nil otherwise.
+    /// its context window — "1M" for the `[1m]` Opus 4.8 and "256K" for the
+    /// standard one — so the two same-named Opus entries are distinguishable. Nil
+    /// for other models.
     static func contextBadge(for sku: String) -> String? {
-        sku == "claude-opus-4-8" ? "256K" : nil
+        switch sku {
+        case "claude-opus-4-8[1m]": return "1M"
+        case "claude-opus-4-8": return "256K"
+        default: return nil
+        }
     }
 
     static let defaultModelKey = "nucleic.defaultModel"
