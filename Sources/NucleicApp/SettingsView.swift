@@ -18,7 +18,9 @@ struct SettingsView: View {
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
 
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
@@ -60,6 +62,15 @@ struct SettingsView: View {
                 Text(summarizeToolCalls
                      ? "Runs of consecutive tool calls collapse into one block headlined by a summary of what they did. Tap to expand the individual calls."
                      : "Runs of consecutive tool calls still collapse into one block, but it lists each call plainly instead of a summary.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Chat composer") {
+                Picker("Send with", selection: $submitKeyRaw) {
+                    ForEach(SubmitKeyMode.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(submitMode.detail)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

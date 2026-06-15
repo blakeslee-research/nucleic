@@ -10,6 +10,7 @@ struct HomeView: View {
     /// Persisted so the home chat bar reopens on the last project you picked.
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
     @AppStorage(StreakBadge.showKey) private var showStreak = true
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
@@ -25,7 +26,9 @@ struct HomeView: View {
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
-    private let sendButtonWidth: CGFloat = 24
+    private let sendButtonWidth: CGFloat = 28
+
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
     /// Consecutive days (ending today, or yesterday if today is still idle) that
     /// have at least one message. Derived from the same activity data as the grid.
@@ -172,18 +175,17 @@ struct HomeView: View {
             }
             .font(.callout)
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Start a new chat…", text: $store.homeDraft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...6)
+                ChatInputField(
+                    text: $store.homeDraft, placeholder: "Start a new chat…",
+                    submitMode: submitMode, isEnabled: selectedProject != nil, onSend: start)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                    .onSubmit(start)
-                    .disabled(selectedProject == nil)
                 Button(action: start) {
-                    Image(systemName: "paperplane.fill").font(.title2)
+                    SubmitKeyIcon(mode: submitMode)
                 }
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
+                .help(submitMode.detail)
                 .disabled(selectedProject == nil || store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             HStack(spacing: 8) {

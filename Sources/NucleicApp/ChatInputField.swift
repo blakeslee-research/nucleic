@@ -1,0 +1,222 @@
+import SwiftUI
+import AppKit
+
+/// Which keystroke sends a message from the chat composer. Persisted in
+/// `UserDefaults` and surfaced in Settings; both the home chat bar and the session
+/// composer read it so the behavior — and the send-button glyph — stay consistent.
+enum SubmitKeyMode: String, CaseIterable, Identifiable {
+    /// Return sends the message; Shift+Return inserts a newline. (⌘Return also sends.)
+    case returnSends
+    /// Return and Shift+Return both insert a newline; only ⌘Return sends.
+    case modifierSends
+
+    var id: String { rawValue }
+    static let storageKey = "nucleic.composer.submitKey"
+
+    var label: String {
+        switch self {
+        case .returnSends: "Return to send"
+        case .modifierSends: "⌘Return to send"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .returnSends: "Press Return to send. Shift+Return adds a new line."
+        case .modifierSends: "Press ⌘Return to send. Return and Shift+Return add a new line."
+        }
+    }
+}
+
+/// Small glyph mirroring the keystroke that sends the message — the Return symbol on
+/// its own, or ⌘ + Return — so the send button shows exactly which key fires it.
+struct SubmitKeyIcon: View {
+    let mode: SubmitKeyMode
+
+    var body: some View {
+        switch mode {
+        case .returnSends:
+            Image(systemName: "return")
+                .font(.system(size: 16, weight: .semibold))
+        case .modifierSends:
+            HStack(spacing: 1) {
+                Image(systemName: "command")
+                Image(systemName: "return")
+            }
+            .font(.system(size: 12, weight: .semibold))
+        }
+    }
+}
+
+/// A multiline chat input backed by `NSTextView` so the composer can grow with the
+/// text, scroll once it reaches its max height, and distinguish Return /
+/// Shift+Return / ⌘Return for sending vs. inserting a newline — none of which the
+/// SwiftUI `TextField` exposes on macOS. Visual chrome (padding, background) is
+/// applied by the caller; this view draws only the text and placeholder.
+struct ChatInputField: NSViewRepresentable {
+    @Binding var text: String
+    var placeholder: String
+    var submitMode: SubmitKeyMode
+    var isEnabled: Bool
+    var minLines: Int = 1
+    var maxLines: Int = 6
+    var onSend: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> HeightTrackingScrollView {
+        let textView = ComposerTextView()
+        textView.delegate = context.coordinator
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .labelColor
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.textContainerInset = NSSize(width: 0, height: 2)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.string = text
+        textView.placeholderString = placeholder
+
+        let scroll = HeightTrackingScrollView()
+        scroll.documentView = textView
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+
+        context.coordinator.textView = textView
+        context.coordinator.scrollView = scroll
+        scroll.onLayout = { [weak coordinator = context.coordinator] in
+            coordinator?.recomputeHeight()
+        }
+        apply(to: textView, coordinator: context.coordinator)
+        context.coordinator.recomputeHeight()
+        return scroll
+    }
+
+    func updateNSView(_ scroll: HeightTrackingScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scroll.documentView as? ComposerTextView else { return }
+        if textView.string != text { textView.string = text }
+        apply(to: textView, coordinator: context.coordinator)
+        context.coordinator.recomputeHeight()
+    }
+
+    /// Push the current SwiftUI-side configuration onto the text view. Called from
+    /// both make/update so the two paths can't drift.
+    private func apply(to textView: ComposerTextView, coordinator: Coordinator) {
+        textView.placeholderString = placeholder
+        textView.isEditable = isEnabled
+        textView.isSelectable = isEnabled
+        textView.alphaValue = isEnabled ? 1 : 0.5
+        textView.submitMode = submitMode
+        textView.onSend = { [weak textView, weak coordinator] in
+            guard let textView, textView.isEditable else { return }
+            coordinator?.parent.onSend()
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ChatInputField
+        weak var textView: ComposerTextView?
+        weak var scrollView: HeightTrackingScrollView?
+
+        init(_ parent: ChatInputField) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView else { return }
+            parent.text = textView.string
+            recomputeHeight()
+        }
+
+        /// Size the scroll view to fit the text, clamped between `minLines` and
+        /// `maxLines`; beyond that the text view scrolls inside the fixed frame.
+        func recomputeHeight() {
+            guard let textView, let scrollView,
+                  let layoutManager = textView.layoutManager,
+                  let container = textView.textContainer else { return }
+            layoutManager.ensureLayout(for: container)
+            let font = textView.font ?? .systemFont(ofSize: NSFont.systemFontSize)
+            let lineHeight = layoutManager.defaultLineHeight(for: font)
+            let inset = textView.textContainerInset.height * 2
+            let content = layoutManager.usedRect(for: container).height + inset
+            let minH = lineHeight * CGFloat(parent.minLines) + inset
+            let maxH = lineHeight * CGFloat(parent.maxLines) + inset
+            let clamped = min(max(content, minH), maxH)
+            if abs(scrollView.preferredHeight - clamped) > 0.5 {
+                scrollView.preferredHeight = clamped
+                scrollView.invalidateIntrinsicContentSize()
+            }
+        }
+    }
+}
+
+/// Scroll view that reports a caller-set height as its intrinsic size, so SwiftUI
+/// grows/shrinks the composer as the text changes, and notifies on relayout (e.g.
+/// width changes) so the height can be recomputed for the new wrapping.
+final class HeightTrackingScrollView: NSScrollView {
+    var preferredHeight: CGFloat = 0
+    var onLayout: (() -> Void)?
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: preferredHeight)
+    }
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+}
+
+/// Text view that routes Return/Shift+Return/⌘Return to send-or-newline per the
+/// active `SubmitKeyMode`, and paints a placeholder when empty.
+final class ComposerTextView: NSTextView {
+    var placeholderString: String = "" { didSet { needsDisplay = true } }
+    var submitMode: SubmitKeyMode = .returnSends
+    var onSend: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let isReturn = event.keyCode == 36 || event.keyCode == 76  // Return, numeric-keypad Enter
+        // Don't hijack Return while an input method is composing (e.g. confirming
+        // a Pinyin/Kana candidate), and never send from a disabled composer.
+        if isReturn, isEditable, !hasMarkedText() {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let shift = flags.contains(.shift)
+            let command = flags.contains(.command)
+            let send: Bool
+            switch submitMode {
+            case .returnSends: send = command || !shift   // Return / ⌘Return send; Shift+Return = newline
+            case .modifierSends: send = command           // only ⌘Return sends
+            }
+            if send {
+                onSend?()
+                return
+            }
+            // Otherwise fall through so AppKit inserts the newline.
+        }
+        super.keyDown(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !placeholderString.isEmpty else { return }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .foregroundColor: NSColor.placeholderTextColor,
+            .font: font ?? .systemFont(ofSize: NSFont.systemFontSize),
+        ]
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        let point = NSPoint(x: textContainerInset.width + padding, y: textContainerInset.height)
+        placeholderString.draw(at: point, withAttributes: attrs)
+    }
+}
