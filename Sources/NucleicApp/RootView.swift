@@ -441,7 +441,11 @@ struct SessionRow: View {
                     Text(summary.status.label(disposition: summary.disposition))
                         .font(.caption2).foregroundStyle(.secondary)
                     if summary.auto {
-                        Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(palette.accent)
+                        // Against the mid-gray selection highlight the saturated teal
+                        // accent nearly disappears; switch to high-contrast white when
+                        // the row is selected so the bolt stays legible.
+                        Image(systemName: "bolt.fill").font(.system(size: 8))
+                            .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
                 }
             }
