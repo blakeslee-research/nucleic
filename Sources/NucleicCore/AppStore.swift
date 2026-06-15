@@ -974,31 +974,53 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// React to a merge-queue status change: mirror it for the UI, and on a terminal
-    /// outcome update the session (disable ship + surface error on conflict/failure).
+    /// React to a merge-queue status change: mirror it for the UI, log a transcript note
+    /// so the chat shows what autoship did, and on a terminal outcome update the session
+    /// (disable ship + surface error on conflict/failure).
     private func handleShipUpdate(_ update: ShipUpdate) async {
         shipStatuses[update.sessionID] = update.status
+        let controller = controllers[update.sessionID]
         switch update.status {
-        case .queued, .merging, .skipped:
+        case .queued, .skipped:
             break
-        case .merged:
+        case .merging:
+            let target = await shipTargetLabel(update.sessionID)
+            await controller?.note("Autoship: merging into \(target)…", icon: "arrow.triangle.merge")
+        case .merged(let commit):
             // Landed — the worktree branch is merged; nothing else to do here. The diff
             // recompute on the next status refresh will show it as integrated.
-            break
+            let target = await shipTargetLabel(update.sessionID)
+            await controller?.note(
+                "Autoship: merged into \(target) · \(commit.prefix(7))", icon: "checkmark.seal")
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
             await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
             let who = await shipErrorLabel(update.sessionID)
             let list = paths.prefix(3).joined(separator: ", ")
-            lastError = "Autoship for \(who) hit a merge conflict (\(list)\(paths.count > 3 ? "…" : "")). "
+            let more = paths.count > 3 ? "…" : ""
+            await controller?.note(
+                "Autoship: merge conflict in \(list)\(more) — branch left intact, autoship turned off.",
+                icon: "exclamationmark.triangle")
+            lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). "
                 + "Branch left intact; autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
         case .failed(let reason):
             await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
             let who = await shipErrorLabel(update.sessionID)
+            await controller?.note(
+                "Autoship: failed — \(reason). Autoship turned off.", icon: "exclamationmark.triangle")
             lastError = "Autoship for \(who) failed: \(reason). Autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
         }
+    }
+
+    /// The branch autoship merges a session into, for transcript notes (e.g. `dev`).
+    /// Falls back to a generic label when the project can't be resolved.
+    private func shipTargetLabel(_ sessionID: SessionID) async -> String {
+        guard let session = await controllers[sessionID]?.snapshot.session,
+              let project = projectsByID[session.projectID]
+        else { return "the default branch" }
+        return project.defaultBranch.value
     }
 
     /// Human label for an autoship error, naming the responsible chat and its branch
