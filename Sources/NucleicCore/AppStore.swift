@@ -1224,12 +1224,12 @@ public final class AppStore: ConflictArbiter {
         activityByDay = activity
     }
 
-    /// Non-archived chats for a project, favorites first, then in creation order
-    /// (oldest first) so the list stays stable as sessions see activity.
+    /// Non-archived chats for a project, favorites first, then newest-created
+    /// first so the list stays stable as sessions see activity.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
             .filter { $0.projectID == projectID && !$0.archived }
-            .sorted { ($0.favorite ? 0 : 1, $0.createdAt) < ($1.favorite ? 0 : 1, $1.createdAt) }
+            .sorted { ($0.favorite ? 0 : 1, $1.createdAt) < ($1.favorite ? 0 : 1, $0.createdAt) }
     }
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
