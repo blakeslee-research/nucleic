@@ -184,6 +184,43 @@ struct SessionControllerTests {
         #expect(assistantTexts == ["First answer.", "Second answer."])
     }
 
+    @Test func autoshipNoteIsMarkedLatestUntilSomethingElseHappens() async throws {
+        // Drives the sidebar's autoship icon: an autoship merge-queue note becomes the
+        // most recent event (flag set), and a later user message clears it.
+        let backend = ScriptedBackend(multiTurn: { e, _, inputs in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "a1", text: "Shipped.", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            var iterator = inputs.makeAsyncIterator()
+            if await iterator.next() != nil {
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            }
+        })
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "do the work"))
+        await waitForStatus(controller, .awaitingInput)
+        #expect(await controller.snapshot.session.lastEventWasAutoship == false)
+
+        // The merge queue logs an autoship note — now the newest event in the session.
+        await controller.note(
+            "\(NoteEvent.autoshipPrefix) merged into dev · abc1234", icon: "checkmark.seal")
+        #expect(await controller.snapshot.session.lastEventWasAutoship == true)
+
+        // A later user message means autoship is no longer the most recent thing.
+        try await controller.sendInput(AgentInput(text: "one more thing"))
+        var elapsed = 0
+        while await controller.snapshot.session.lastEventWasAutoship && elapsed < 3000 {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+        #expect(await controller.snapshot.session.lastEventWasAutoship == false)
+
+        await controller.shutdown()
+    }
+
     @Test func conversationalModeResumesPerTurnAndStaysAlive() async throws {
         // Each turn is its own single-shot run that emits a terminal runFinished;
         // in conversational mode that means "awaiting input", and the next message

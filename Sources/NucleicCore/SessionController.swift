@@ -650,6 +650,15 @@ public actor SessionController {
         session.lastSeq = canonical.seq
         session.updatedAt = now()
 
+        // Track whether autoship is the most recent thing to happen here: true while the
+        // newest event is a merge-queue note, cleared the moment anything else lands
+        // (a fresh user message, agent turn, etc.). Drives the sidebar's autoship icon.
+        if case .note(let note) = canonical.kind {
+            session.lastEventWasAutoship = note.isAutoship
+        } else {
+            session.lastEventWasAutoship = false
+        }
+
         switch canonical.kind {
         case .sessionStarted(let started):
             session.backendSessionID = started.backendSessionID

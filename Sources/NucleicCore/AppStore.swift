@@ -37,6 +37,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// The chat finished its work but the user hasn't opened it since — drives the
     /// sidebar's unread dot. Only meaningful together with `isCompleted`.
     public var unseenCompletion: Bool
+    /// Autoship was the most recent thing to happen in this chat (a merge-queue note,
+    /// with nothing since) — drives the sidebar's autoship icon. See
+    /// `Session.lastEventWasAutoship`.
+    public var lastEventWasAutoship: Bool
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -52,6 +56,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.favorite = session.favorite
         self.archived = session.archived
         self.unseenCompletion = session.unseenCompletion
+        self.lastEventWasAutoship = session.lastEventWasAutoship
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
     }
@@ -1141,13 +1146,15 @@ public final class AppStore: ConflictArbiter {
             break
         case .merging:
             let target = await shipTargetLabel(update.sessionID)
-            await controller?.note("Autoship: merging into \(target)…", icon: "arrow.triangle.merge")
+            await controller?.note(
+                "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
         case .merged(let commit):
             // Landed — the worktree branch is merged; nothing else to do here. The diff
             // recompute on the next status refresh will show it as integrated.
             let target = await shipTargetLabel(update.sessionID)
             await controller?.note(
-                "Autoship: merged into \(target) · \(commit.prefix(7))", icon: "checkmark.seal")
+                "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
+                icon: "checkmark.seal")
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
             await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
@@ -1155,7 +1162,8 @@ public final class AppStore: ConflictArbiter {
             let list = paths.prefix(3).joined(separator: ", ")
             let more = paths.count > 3 ? "…" : ""
             await controller?.note(
-                "Autoship: merge conflict in \(list)\(more) — branch left intact, autoship turned off.",
+                "\(NoteEvent.autoshipPrefix) merge conflict in \(list)\(more) — "
+                    + "branch left intact, autoship turned off.",
                 icon: "exclamationmark.triangle")
             lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). "
                 + "Branch left intact; autoship turned off for this chat."
@@ -1164,7 +1172,8 @@ public final class AppStore: ConflictArbiter {
             await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
             let who = await shipErrorLabel(update.sessionID)
             await controller?.note(
-                "Autoship: failed — \(reason). Autoship turned off.", icon: "exclamationmark.triangle")
+                "\(NoteEvent.autoshipPrefix) failed — \(reason). Autoship turned off.",
+                icon: "exclamationmark.triangle")
             lastError = "Autoship for \(who) failed: \(reason). Autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
         }
