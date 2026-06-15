@@ -252,27 +252,57 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     }
 
     /// One AI-merged line (or a few) for a single family of redundant calls, or nil when
-    /// the model is off/unavailable/errored so the caller falls back to the heuristic.
+    /// the model is off/unavailable/errored (or only parroted the command back) so the
+    /// caller falls back to the heuristic line.
     private func summarizeFamily(_ family: HeuristicSummary.ToolFamily) async -> [String]? {
-        let instructions = """
-            You summarize a run of \(family.verb.lowercased()) tool calls a coding agent just \
-            made, for a glanceable collapsed view. Merge the redundant calls into ONE line — \
-            three file reads become "Read auth.swift, store.swift, view.swift", not three \
-            lines. State the PURPOSE only when a bare list would be ambiguous. Output a single \
-            short line under ~12 words, leading with the verb (\(family.verb)). No preamble, no \
-            bullets, no code fences, no numbering — just the line.
-            """
-        // Ground the model in the agent's own actions rather than letting it invent work.
-        let prompt = family.calls.compactMap { HeuristicSummary.actionDescription($0) }.joined(separator: "\n")
+        let instructions: String
+        let prompt: String
+        if family.isBash {
+            // Bash is summarized by PURPOSE, not by relisting the commands: echoing the
+            // command line back ("Ran swift test") isn't a summary. Tell the model what the
+            // run accomplished and forbid the raw command text, so the collapsed line reads
+            // "Ran the test suite" instead.
+            instructions = """
+                You summarize a run of shell commands a coding agent just executed, for a \
+                glanceable collapsed view. Say in ONE short line what the run ACCOMPLISHED — \
+                its purpose — and NEVER repeat the raw command, its flags, or file paths. \
+                Write "Ran the test suite", "Built the app", "Staged and committed the \
+                changes", NOT "Ran swift test" or "Ran git add, git commit". Lead with a \
+                past-tense verb (Ran, Built, Installed, Committed, Checked…). Under ~12 words. \
+                No preamble, bullets, code fences, backticks, or command text — just the line.
+                """
+            // Give the model the commands themselves as the evidence of what happened —
+            // not the "ran `…`" wrapper, which primes it to echo them straight back.
+            prompt = "Shell commands the agent ran, in order:\n"
+                + family.calls.compactMap { $0.input["command"]?.stringValue }
+                    .map { "- \($0)" }.joined(separator: "\n")
+        } else {
+            instructions = """
+                You summarize a run of \(family.verb.lowercased()) tool calls a coding agent just \
+                made, for a glanceable collapsed view. Merge the redundant calls into ONE line — \
+                three file reads become "Read auth.swift, store.swift, view.swift", not three \
+                lines. State the PURPOSE only when a bare list would be ambiguous. Output a single \
+                short line under ~12 words, leading with the verb (\(family.verb)). No preamble, no \
+                bullets, no code fences, no numbering — just the line.
+                """
+            // Ground the model in the agent's own actions rather than letting it invent work.
+            prompt = family.calls.compactMap { HeuristicSummary.actionDescription($0) }.joined(separator: "\n")
+        }
         // Collapsed tool-call summaries — background-tier; they fire often, so they must
         // yield to user-facing work on the device model.
-        if let raw = await generate(priority: .background, instructions: instructions, prompt: prompt) {
-            let lines = raw.split(whereSeparator: \.isNewline)
-                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
-                .filter { !$0.isEmpty }
-            if !lines.isEmpty { return lines }
+        guard let raw = await generate(priority: .background, instructions: instructions, prompt: prompt) else {
+            return nil
         }
-        return nil
+        var lines = raw.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
+            .filter { !$0.isEmpty }
+        if family.isBash {
+            // Reject a line that merely parrots the commands back: a regurgitation isn't a
+            // summary, so drop it and let the deterministic heuristic line stand instead.
+            let commands = family.calls.compactMap { $0.input["command"]?.stringValue }
+            lines = lines.filter { !HeuristicSummary.echoesCommands($0, commands: commands) }
+        }
+        return lines.isEmpty ? nil : lines
     }
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
