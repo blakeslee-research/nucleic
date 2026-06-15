@@ -627,6 +627,10 @@ struct ApprovalBar: View {
 /// this collects the user's choice per question and folds the selections into the
 /// approval reply's `updatedInput` (see `AskUserQuestion`); replying with a plain
 /// allow makes the CLI report "the user did not answer the questions".
+///
+/// The questions are presented one at a time as a wizard — Back/Next to move
+/// between them and Submit on the final step — so a multi-question ask reads as a
+/// focused sequence rather than one long stacked form.
 struct AskUserQuestionBar: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
@@ -639,11 +643,17 @@ struct AskUserQuestionBar: View {
     @State private var otherActive: [String: Bool] = [:]
     /// The free-text "Other" answer per question text.
     @State private var otherText: [String: String] = [:]
+    /// Index of the question currently shown (the wizard step).
+    @State private var step = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            ForEach(questions) { question in
+            if let question = currentQuestion {
                 VStack(alignment: .leading, spacing: 6) {
+                    if questions.count > 1 {
+                        Text("Question \(step + 1) of \(questions.count)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                     if let header = question.header, !header.isEmpty {
                         Text(header.uppercased())
                             .font(.caption2).bold().foregroundStyle(.secondary)
@@ -656,17 +666,40 @@ struct AskUserQuestionBar: View {
                 }
             }
             HStack {
-                Spacer()
                 Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
-                Button("Submit") { submit() }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!allAnswered)
+                Spacer()
+                if step > 0 {
+                    Button("Back") { step -= 1 }
+                }
+                if isLastStep {
+                    Button("Submit") { submit() }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!allAnswered)
+                } else {
+                    Button("Next") { step += 1 }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!currentAnswered)
+                }
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.08))
+    }
+
+    /// The question for the active step, or `nil` if the index is somehow out of range.
+    private var currentQuestion: AskUserQuestion.Question? {
+        questions.indices.contains(step) ? questions[step] : nil
+    }
+
+    private var isLastStep: Bool { step >= questions.count - 1 }
+
+    /// Whether the question on the current step has at least one answer — gates `Next`.
+    private var currentAnswered: Bool {
+        guard let currentQuestion else { return false }
+        return !answers(for: currentQuestion).isEmpty
     }
 
     @ViewBuilder
