@@ -175,6 +175,10 @@ public final class AppStore: ConflictArbiter {
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
 
+    /// A safe-move (relocate a project's repo to a new path) is in flight — drives the
+    /// move sheet's spinner and guards against re-entrancy. See `moveProject`.
+    public private(set) var moving = false
+
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
@@ -538,6 +542,158 @@ public final class AppStore: ConflictArbiter {
             await loadProjects()
         } catch {
             lastError = "Delete project failed: \(error)"
+        }
+    }
+
+    /// Safe-move: relocate a project's repository tree to a new parent directory (e.g.
+    /// out of iCloud) without breaking Nucleic's link to it. Stops the project's live
+    /// sessions, materializes/cleans iCloud state, copies the tree, repairs git's linked
+    /// worktrees, rewrites the stored paths, rebuilds the sessions against the new
+    /// location, and only then deletes the source. On any failure before the DB is
+    /// updated, the original is left untouched and a partial copy is cleaned up.
+    ///
+    /// The new repo folder keeps the source's folder name: `destParent/<repoFolderName>`.
+    public func moveProject(_ id: ProjectID, toParent destParent: URL) async {
+        guard !moving, let project = projectsByID[id] else { return }
+        let relocator = ProjectRelocator()
+        let oldRoot = GitWorktreeManager.canonical(project.rootPath)
+        let folderName = (oldRoot as NSString).lastPathComponent
+        let newRoot = destParent.appendingPathComponent(folderName).path
+        let canonNew = GitWorktreeManager.canonical(newRoot)
+
+        // Guards: don't clobber an existing dir, don't move a project into itself, and
+        // don't collide with another registered project's repo.
+        if FileManager.default.fileExists(atPath: newRoot) {
+            lastError = "Can't move: “\(newRoot)” already exists."
+            return
+        }
+        if canonNew == oldRoot || canonNew.hasPrefix(oldRoot + "/") {
+            lastError = "Can't move a project inside its own folder."
+            return
+        }
+        if let existing = projects.first(where: {
+            $0.id != id && GitWorktreeManager.canonical($0.rootPath) == canonNew
+        }) {
+            lastError = "“\(existing.name)” already uses that location."
+            return
+        }
+
+        moving = true
+        defer { moving = false }
+
+        // 1. Stop the project's live sessions (leave their worktrees on disk — they move
+        //    with the tree). Capture the real linked worktrees from the still-valid source.
+        let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        await stopSessions(sessions)
+        let oldWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
+        let newWorktrees = oldWorktrees.map {
+            ProjectRelocator.rewrite(path: $0, oldRoot: oldRoot, newRoot: newRoot)
+        }
+
+        // 2. Make the iCloud source safe to copy (download placeholders, drop conflicts).
+        await relocator.prepareICloud(at: oldRoot)
+
+        // 3. Copy the tree, then repair + verify the relocated repo.
+        do {
+            try relocator.copyTree(from: oldRoot, to: newRoot)
+            try await relocator.repairGit(newRoot: newRoot, worktreePaths: newWorktrees)
+            try await relocator.verify(newRoot: newRoot, worktreePaths: newWorktrees)
+        } catch {
+            try? relocator.remove(newRoot)  // clean up the partial copy
+            await loadSessions()            // rebuild controllers at the untouched source
+            lastError = "Move failed; the original was left untouched. \(error)"
+            return
+        }
+
+        // 4. Rewrite the stored paths (source still intact, so a save failure is recoverable).
+        var moved = project
+        moved.rootPath = newRoot
+        if let base = moved.worktreeBase {
+            moved.worktreeBase = ProjectRelocator.rewrite(path: base, oldRoot: oldRoot, newRoot: newRoot)
+        }
+        do {
+            try await database.saveProject(moved)
+        } catch {
+            try? relocator.remove(newRoot)
+            await loadSessions()
+            lastError = "Move failed saving the project; the original was left untouched. \(error)"
+            return
+        }
+        for var session in sessions {
+            if let path = session.worktreePath {
+                session.worktreePath = ProjectRelocator.rewrite(path: path, oldRoot: oldRoot, newRoot: newRoot)
+            }
+            if let native = session.nativeTranscriptPath {
+                session.nativeTranscriptPath = ProjectRelocator.rewrite(path: native, oldRoot: oldRoot, newRoot: newRoot)
+            }
+            try? await database.saveSession(session)
+        }
+
+        // 5. Best-effort: carry each session's Claude native transcript to its new
+        //    cwd-derived directory so `--resume` keeps finding prior history.
+        migrateNativeTranscripts(sessions: sessions, oldRoot: oldRoot, newRoot: newRoot)
+
+        // 6. Reload from the rewritten DB and rebuild controllers at the new location.
+        await loadProjects()
+        await loadSessions()
+
+        // 7. The new copy is live — remove the iCloud source. If this fails the move still
+        //    succeeded (Nucleic points at the new copy); just tell the user to clean up.
+        do {
+            try relocator.remove(oldRoot)
+        } catch {
+            lastError = "Moved to \(newRoot), but the original at \(oldRoot) couldn't be "
+                + "removed: \(error.localizedDescription). Delete it manually."
+        }
+    }
+
+    /// Stop the given sessions' live controllers (shutdown, drop observer + controller)
+    /// and tear down any sandbox containers — without touching their worktrees. Shared by
+    /// `deleteProject` and `moveProject`.
+    private func stopSessions(_ sessions: [Session]) async {
+        var failedContainers: [String] = []
+        for session in sessions {
+            if controllers[session.id] != nil {
+                await controllers[session.id]?.shutdown()
+                observers[session.id]?.cancel()
+                observers[session.id] = nil
+                controllers[session.id] = nil
+            }
+            if let name = await containerManager?.teardown(session.id, waitForActive: false) {
+                failedContainers.append(name)
+            }
+        }
+        reportSandboxCleanupFailures(failedContainers)
+    }
+
+    /// Copy each session's Claude Code native transcript JSONL from its old cwd-derived
+    /// project directory under `~/.claude` to the new one. Claude names that directory by
+    /// the worktree it was launched in (`SessionController.claudeProjectDirName`), so a
+    /// moved worktree lands in a new directory; without this, resuming a moved session
+    /// would lose its prior native history. Best-effort and non-fatal.
+    private func migrateNativeTranscripts(sessions: [Session], oldRoot: String, newRoot: String) {
+        let fm = FileManager.default
+        let projectsDir = (NSHomeDirectory() as NSString)
+            .appendingPathComponent(".claude/projects")
+        for session in sessions {
+            guard let sid = session.backendSessionID, !sid.isEmpty,
+                  let oldWorktree = session.worktreePath else { continue }
+            let newWorktree = ProjectRelocator.rewrite(path: oldWorktree, oldRoot: oldRoot, newRoot: newRoot)
+            let newDir = (projectsDir as NSString)
+                .appendingPathComponent(SessionController.claudeProjectDirName(newWorktree))
+            // Claude derives the dir from the cwd it was launched with, which may be the raw
+            // or symlink-resolved worktree path — try both source names.
+            for variant in Set([oldWorktree, GitWorktreeManager.canonical(oldWorktree)]) {
+                let oldFile = (projectsDir as NSString)
+                    .appendingPathComponent(SessionController.claudeProjectDirName(variant))
+                    + "/\(sid).jsonl"
+                guard fm.fileExists(atPath: oldFile) else { continue }
+                try? fm.createDirectory(atPath: newDir, withIntermediateDirectories: true)
+                let newFile = (newDir as NSString).appendingPathComponent("\(sid).jsonl")
+                if !fm.fileExists(atPath: newFile) {
+                    try? fm.copyItem(atPath: oldFile, toPath: newFile)
+                }
+            }
         }
     }
 
