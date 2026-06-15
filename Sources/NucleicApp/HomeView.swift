@@ -378,18 +378,22 @@ struct StreakBadge: View {
         let pulsing = active && charged
         let scaleAmp = 0.04 + 0.16 * intensity
         let tiltAmp = 1.5 + 6.0 * intensity      // degrees of jitter
-        let brightAmp = 0.1 + 0.35 * intensity
-        let glowBoost = pulsing ? (1 + 1.5 * intensity) : 1
+        // The bolt never fades back to base: it rests brighter than base and pulses
+        // brighter still, so the animation only ever lights it up further.
+        let restBright = active ? 0.08 + 0.10 * intensity : 0
+        let peakBright = active ? 0.22 + 0.45 * intensity : 0
+        // Glow likewise rests boosted and crests stronger — never collapsing to base.
+        let glowFactor = active ? (pulsing ? 1.4 + 1.5 * intensity : 1.2 + 0.4 * intensity) : 1
         return HStack(spacing: 8) {
             Image(systemName: "bolt.fill")
                 // Grows from ~22pt to ~32pt as the charge intensifies.
                 .font(.system(size: 22 + 10 * intensity))
                 .foregroundStyle(active ? AnyShapeStyle(boltGradient) : AnyShapeStyle(Color.secondary))
-                .brightness(pulsing ? brightAmp : 0)
+                .brightness(pulsing ? peakBright : restBright)
                 .scaleEffect(pulsing ? 1 + scaleAmp : 1)
                 .rotationEffect(.degrees(pulsing ? tiltAmp : 0))
-                .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity((0.30 + 0.50 * intensity) * glowBoost) : .clear,
-                        radius: active ? (1 + 7 * intensity) * glowBoost : 0)
+                .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity((0.30 + 0.50 * intensity) * glowFactor) : .clear,
+                        radius: active ? (1 + 7 * intensity) * glowFactor : 0)
                 .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
                            value: pulsing)
                 .onAppear { charged = true }
