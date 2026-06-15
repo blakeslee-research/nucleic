@@ -1,12 +1,14 @@
 import SwiftUI
 import NucleicCore
 
-/// A compact, account-wide quota indicator for the window toolbar. The Claude CLI
-/// reports its usage-limit window out of band (`rate_limit_event`); since the quota
-/// is per-account rather than per-session, `AppStore.latestRateLimit` holds the most
-/// recent telemetry from any running agent and this view surfaces it: a gauge glyph
-/// that escalates from calm → amber → red as the window approaches its cap, plus the
-/// time until the window resets. It renders nothing until the first event arrives.
+/// A compact, account-wide subscription-quota indicator for the window toolbar.
+///
+/// Primary source is `AppStore.subscriptionUsage` — the real Pro/Max plan utilization
+/// (rolling 5-hour + weekly windows, as percentages) from the OAuth usage endpoint. It
+/// shows the most-constrained window's `%` with a gauge glyph that escalates calm →
+/// amber → red, and breaks every window down in the tooltip. When that endpoint is
+/// unavailable (logged out, offline, token expired), it falls back to the coarse
+/// `rate_limit_event` status. Renders nothing until one of the two has data.
 struct QuotaIndicator: View {
     @Environment(AppStore.self) private var store
     /// Passed in rather than read from `\.appPalette`: the palette environment is
@@ -14,24 +16,82 @@ struct QuotaIndicator: View {
     let palette: AppPalette
 
     var body: some View {
-        if let rl = store.latestRateLimit {
-            // Re-evaluate every 30s so the "resets in" countdown stays current without
-            // a tight per-second timer.
-            TimelineView(.periodic(from: .now, by: 30)) { context in
+        // Re-evaluate every 30s so the "resets in" countdowns stay current without a
+        // tight per-second timer.
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            if let usage = store.subscriptionUsage, let peak = usage.peakUtilization {
                 Label {
-                    Text(text(rl, now: context.date))
+                    Text(usageText(usage))
                 } icon: {
-                    Image(systemName: icon(for: rl.status))
+                    Image(systemName: gauge(forPercent: peak))
                 }
                 .font(.caption)
-                .foregroundStyle(color(for: rl.status))
-                .help(helpText(rl, now: context.date))
+                .foregroundStyle(color(forPercent: peak))
+                .help(usageHelp(usage, now: context.date))
+            } else if let rl = store.latestRateLimit {
+                Label {
+                    Text(statusText(rl, now: context.date))
+                } icon: {
+                    Image(systemName: gauge(forStatus: rl.status))
+                }
+                .font(.caption)
+                .foregroundStyle(color(forStatus: rl.status))
+                .help(statusHelp(rl, now: context.date))
             }
         }
     }
 
-    /// Pill text: the window name plus the reset countdown when known.
-    private func text(_ rl: RateLimit, now: Date) -> String {
+    // MARK: - Subscription usage (primary)
+
+    /// Headline pill: the two main windows' utilization, e.g. "5h 37% · wk 14%".
+    private func usageText(_ u: SubscriptionUsage) -> String {
+        var parts: [String] = []
+        if let f = u.fiveHour { parts.append("5h \(percent(f.utilization))") }
+        if let w = u.sevenDay { parts.append("wk \(percent(w.utilization))") }
+        // Degenerate case (only a per-model window present): show the peak.
+        if parts.isEmpty, let peak = u.peakUtilization { parts.append(percent(peak)) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func usageHelp(_ u: SubscriptionUsage, now: Date) -> String {
+        var lines = ["Claude subscription usage"]
+        func line(_ name: String, _ w: UsageWindow?) {
+            guard let w else { return }
+            var s = "\(name): \(percent(w.utilization)) used"
+            if let r = w.resetsAt {
+                let remaining = r.timeIntervalSince(now)
+                if remaining > 0 { s += " · resets in \(duration(remaining))" }
+            }
+            lines.append(s)
+        }
+        line("5-hour", u.fiveHour)
+        line("Weekly", u.sevenDay)
+        line("Weekly · Opus", u.sevenDayOpus)
+        line("Weekly · Sonnet", u.sevenDaySonnet)
+        return lines.joined(separator: "\n")
+    }
+
+    private func percent(_ value: Double) -> String { "\(Int(value.rounded()))%" }
+
+    private func gauge(forPercent value: Double) -> String {
+        switch value {
+        case ..<34: return "gauge.with.dots.needle.33percent"
+        case ..<67: return "gauge.with.dots.needle.67percent"
+        default: return "gauge.with.dots.needle.100percent"
+        }
+    }
+
+    private func color(forPercent value: Double) -> Color {
+        switch value {
+        case ..<75: return .secondary
+        case ..<90: return palette.attention
+        default: return palette.danger
+        }
+    }
+
+    // MARK: - Rate-limit status (fallback)
+
+    private func statusText(_ rl: RateLimit, now: Date) -> String {
         let window = windowLabel(rl.rateLimitType)
         guard let resetsAt = rl.resetsAt else { return window }
         let remaining = resetsAt.timeIntervalSince(now)
@@ -39,7 +99,7 @@ struct QuotaIndicator: View {
         return "\(window) · \(duration(remaining)) left"
     }
 
-    private func helpText(_ rl: RateLimit, now: Date) -> String {
+    private func statusHelp(_ rl: RateLimit, now: Date) -> String {
         var parts = ["Usage quota: \(statusLabel(rl.status))"]
         if let resetsAt = rl.resetsAt {
             let remaining = resetsAt.timeIntervalSince(now)
@@ -62,7 +122,7 @@ struct QuotaIndicator: View {
         }
     }
 
-    private func icon(for status: String?) -> String {
+    private func gauge(forStatus status: String?) -> String {
         switch status {
         case "rejected": return "gauge.with.dots.needle.100percent"
         case "allowed_warning": return "gauge.with.dots.needle.67percent"
@@ -70,7 +130,7 @@ struct QuotaIndicator: View {
         }
     }
 
-    private func color(for status: String?) -> Color {
+    private func color(forStatus status: String?) -> Color {
         switch status {
         case "rejected": return palette.danger
         case "allowed_warning": return palette.attention
@@ -86,6 +146,8 @@ struct QuotaIndicator: View {
         case nil: return "quota"
         }
     }
+
+    // MARK: - Shared
 
     /// "2h 14m" / "14m" — coarse, since the pill only refreshes every 30s.
     private func duration(_ interval: TimeInterval) -> String {

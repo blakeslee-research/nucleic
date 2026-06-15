@@ -64,6 +64,7 @@ struct NucleicApp: App {
                     await store.loadProjects()
                     await store.loadSessions()
                     await store.loadTodos()
+                    store.startQuotaPolling()
                 }
         }
         .windowToolbarStyle(.unified)

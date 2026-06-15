@@ -214,8 +214,17 @@ public final class AppStore: ConflictArbiter {
     /// The most recent rate-limit telemetry seen from any session (`rate_limit_event`).
     /// The Claude usage quota is per-account, not per-session, so the latest event from
     /// *any* running agent reflects the current window state — the UI's global quota
-    /// indicator mirrors this. Nil until the first agent turn reports one.
+    /// indicator mirrors this. Nil until the first agent turn reports one. Used as the
+    /// coarse fallback when `subscriptionUsage` (the richer source) is unavailable.
     public private(set) var latestRateLimit: RateLimit?
+
+    /// Quantitative Pro/Max subscription usage (rolling 5-hour + weekly windows, as
+    /// percentages) from the OAuth usage endpoint — the primary source for the quota
+    /// indicator. Refreshed by `startQuotaPolling()` on a timer and at turn boundaries;
+    /// nil until the first successful fetch (and stays at the last good value if a
+    /// later fetch fails, so a transient error doesn't blank the indicator).
+    public private(set) var subscriptionUsage: SubscriptionUsage?
+    private var quotaPollTask: Task<Void, Never>?
 
     /// Sync server fan-out (SYNC_PROTOCOL): the host projects every controller event to any
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
@@ -1375,6 +1384,31 @@ public final class AppStore: ConflictArbiter {
         await deleteSession(sessionID)
     }
 
+    // MARK: - Subscription quota
+
+    /// Begin polling the Pro/Max subscription usage endpoint into `subscriptionUsage`
+    /// (idempotent — the app calls it once at launch). Fetches immediately, then every
+    /// 60s; turn completions also trigger an out-of-band refresh (see `ingestUI`).
+    public func startQuotaPolling() {
+        guard quotaPollTask == nil else { return }
+        quotaPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshSubscriptionUsage()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    /// Fetch subscription usage once. A failure (logged out, offline, token expired, or
+    /// the internal endpoint changing) leaves the last good value in place rather than
+    /// blanking the indicator — the next `claude` run refreshes the keychain token, and
+    /// the next poll recovers.
+    public func refreshSubscriptionUsage() async {
+        if let usage = try? await SubscriptionUsageFetcher.fetch() {
+            subscriptionUsage = usage
+        }
+    }
+
     // MARK: - Observation bridge (controller → @Observable state)
 
     private func observe(_ controller: SessionController, _ sessionID: SessionID) {
@@ -1391,8 +1425,13 @@ public final class AppStore: ConflictArbiter {
     private func ingestUI(_ sessionID: SessionID, _ event: AgentEvent) async {
         guard let controller = controllers[sessionID] else { return }
         // The account-wide rate-limit window the CLI reports out of band: mirror the
-        // latest one for the global quota indicator (see `latestRateLimit`).
+        // latest one as the coarse fallback for the global quota indicator.
         if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
+        // A finished turn just consumed quota; refresh the precise subscription usage
+        // so the indicator reflects it promptly rather than waiting for the next poll.
+        if case .runFinished = event.kind, quotaPollTask != nil {
+            Task { await refreshSubscriptionUsage() }
+        }
         // Recompute the live diff at turn boundaries so the summary's diffstat is fresh.
         switch event.kind {
         case .turnCompleted, .runFinished:
