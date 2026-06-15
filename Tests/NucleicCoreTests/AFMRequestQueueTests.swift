@@ -1,0 +1,126 @@
+import XCTest
+@testable import NucleicCore
+
+final class AFMRequestQueueTests: XCTestCase {
+    /// A waiting backlog must be released highest-priority-first, regardless of the order
+    /// requests arrived in — chat naming ahead of completion ahead of triage.
+    func testHigherPriorityWaitersRunFirst() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+
+        // Occupy the single slot first, and hold it until every other request has queued
+        // behind it — so the queue, not arrival timing, decides who runs next.
+        let blockerRunning = expectation(description: "blocker holds the slot")
+        let gate = Gate()
+        let blocker = Task {
+            await queue.run(priority: .completion) {
+                await blockerRunning.fulfill_()
+                await gate.wait()
+            }
+        }
+        // Don't enqueue the others until the blocker actually holds the only slot —
+        // otherwise one of them races in and runs immediately instead of queueing.
+        await fulfillment(of: [blockerRunning], timeout: 2)
+
+        let order = Recorder()
+        // Enqueue in deliberately "wrong" order: a background request first, an
+        // interactive one last. Priority must reorder them on release.
+        async let a: Void = queue.run(priority: .background) { await order.append("background") }
+        async let b: Void = queue.run(priority: .interactive) { await order.append("interactive") }
+        async let c: Void = queue.run(priority: .completion) { await order.append("completion") }
+
+        // Give the three a beat to actually suspend in the queue before we release.
+        try? await Task.sleep(for: .milliseconds(50))
+        await gate.open()
+
+        _ = await (a, b, c)
+        await blocker.value
+
+        let seen = await order.values
+        XCTAssertEqual(seen, ["interactive", "completion", "background"])
+    }
+
+    /// `maxConcurrent` is honored: with a cap of 1 the queue never runs two operations at
+    /// once, even under a burst.
+    func testConcurrencyCapIsRespected() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        let meter = ConcurrencyMeter()
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    await queue.run(priority: .background) {
+                        await meter.enter()
+                        try? await Task.sleep(for: .milliseconds(5))
+                        await meter.leave()
+                    }
+                }
+            }
+        }
+        let peak = await meter.peak
+        XCTAssertEqual(peak, 1, "queue ran \(peak) operations at once; cap was 1")
+    }
+
+    /// Same-priority requests keep FIFO arrival order.
+    func testSamePriorityIsFIFO() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        let blockerRunning = expectation(description: "blocker holds the slot")
+        let gate = Gate()
+        let blocker = Task {
+            await queue.run(priority: .background) {
+                await blockerRunning.fulfill_()
+                await gate.wait()
+            }
+        }
+        await fulfillment(of: [blockerRunning], timeout: 2)
+
+        // Enqueue strictly in order, yielding between each so they suspend in sequence.
+        let order = Recorder()
+        async let a: Void = queue.run(priority: .background) { await order.append("1") }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let b: Void = queue.run(priority: .background) { await order.append("2") }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let c: Void = queue.run(priority: .background) { await order.append("3") }
+        try? await Task.sleep(for: .milliseconds(20))
+        await gate.open()
+        _ = await (a, b, c)
+        await blocker.value
+
+        let seen = await order.values
+        XCTAssertEqual(seen, ["1", "2", "3"])
+    }
+}
+
+/// Records the order operations run in.
+private actor Recorder {
+    private(set) var values: [String] = []
+    func append(_ value: String) { values.append(value) }
+}
+
+/// A one-shot gate the blocking operation waits on until the test opens it.
+private actor Gate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func open() {
+        isOpen = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
+    }
+}
+
+/// Tracks how many operations are inside the critical section at once.
+private actor ConcurrencyMeter {
+    private var current = 0
+    private(set) var peak = 0
+    func enter() { current += 1; peak = max(peak, current) }
+    func leave() { current -= 1 }
+}
+
+private extension XCTestExpectation {
+    /// `fulfill()` is `@MainActor`-isolated to nonisolated callers in some toolchains;
+    /// this hop keeps the actor-isolated operation bodies above able to signal it.
+    func fulfill_() async { await MainActor.run { self.fulfill() } }
+}
