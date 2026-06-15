@@ -34,6 +34,56 @@ struct IntelligenceTests {
         #expect(lines[1].hasPrefix("Ran "))
     }
 
+    @Test func toolGroupLinesShowPathsRelativeToWorktree() {
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/Sources/A.swift"]),
+            ToolCall(toolCallID: "2", name: "Read", input: ["file_path": "/repo/Sources/sub/B.swift"]),
+            ToolCall(toolCallID: "3", name: "Read", input: ["file_path": "/elsewhere/C.swift"]),
+        ]
+        let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
+        // In-tree paths drop the worktree prefix; an out-of-tree path falls back to basename.
+        #expect(lines == ["Read Sources/A.swift, Sources/sub/B.swift, C.swift"])
+    }
+
+    @Test func displayPathStripsWorktreePrefix() {
+        #expect(HeuristicSummary.displayPath("/repo/dir/file.swift", relativeTo: "/repo") == "dir/file.swift")
+        #expect(HeuristicSummary.displayPath("/repo/file.swift", relativeTo: "/repo/") == "file.swift")
+        #expect(HeuristicSummary.displayPath("/other/file.swift", relativeTo: "/repo") == "file.swift")
+        #expect(HeuristicSummary.displayPath("/repo/file.swift", relativeTo: nil) == "file.swift")
+    }
+
+    @Test func aiEligibilityNeverIncludesReadAndRespectsScope() {
+        let reads = [
+            ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/r/A.swift"]),
+            ToolCall(toolCallID: "2", name: "Read", input: ["file_path": "/r/B.swift"]),
+        ]
+        let bash = [
+            ToolCall(toolCallID: "3", name: "Bash", input: ["command": "swift build"]),
+            ToolCall(toolCallID: "4", name: "Bash", input: ["command": "swift test"]),
+        ]
+        let edits = [
+            ToolCall(toolCallID: "5", name: "Edit", input: ["file_path": "/r/A.swift"]),
+            ToolCall(toolCallID: "6", name: "Edit", input: ["file_path": "/r/B.swift"]),
+        ]
+        let families = HeuristicSummary.families(reads + bash + edits)
+        let readFamily = families.first { $0.isRead }!
+        let bashFamily = families.first { $0.isBash }!
+        let editFamily = families.first { $0.key == "edit" }!
+
+        // Read is never AI-eligible, whatever the scope.
+        #expect(!readFamily.aiEligible(scope: .all))
+        #expect(!readFamily.aiEligible(scope: .bashOnly))
+        // Bash is eligible under both scopes; non-bash, non-read only under `.all`.
+        #expect(bashFamily.aiEligible(scope: .bashOnly))
+        #expect(bashFamily.aiEligible(scope: .all))
+        #expect(!editFamily.aiEligible(scope: .bashOnly))
+        #expect(editFamily.aiEligible(scope: .all))
+
+        // A lone call has nothing to merge, so it's never AI-eligible.
+        let loneBash = HeuristicSummary.families([bash[0]])[0]
+        #expect(!loneBash.aiEligible(scope: .all))
+    }
+
     @Test func summaryIsGroundedInAgentActionsNotProse() {
         let sid = SessionID(rawValue: "S")
         func ev(_ kind: AgentEvent.Kind) -> AgentEvent {

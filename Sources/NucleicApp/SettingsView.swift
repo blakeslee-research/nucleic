@@ -125,6 +125,7 @@ private struct ChatSettingsTab: View {
 
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.all.rawValue
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
     @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
@@ -132,6 +133,7 @@ private struct ChatSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
+    private var toolSummaryScope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .all }
 
     var body: some View {
         Form {
@@ -144,6 +146,14 @@ private struct ChatSettingsTab: View {
                      ? "Runs of consecutive tool calls collapse into one block headlined by a summary of what they did. Tap to expand the individual calls."
                      : "Runs of consecutive tool calls still collapse into one block, but it lists each call plainly instead of a summary.")
                     .settingsCaption()
+                if summarizeToolCalls {
+                    Picker("AI summarizes", selection: $toolSummaryScopeRaw) {
+                        Text("Bash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
+                        Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
+                    }
+                    Text("Read calls always collapse to a plain merged list (\u{201C}Read x, y, z\u{201D}) and are never AI-summarized.")
+                        .settingsCaption()
+                }
             }
 
             Section("Composer") {
@@ -172,6 +182,7 @@ private struct ChatSettingsTab: View {
         .formStyle(.grouped)
         .onAppear { pushDefaults() }
         .onChange(of: summarizeToolCalls) { _, _ in pushDefaults() }
+        .onChange(of: toolSummaryScopeRaw) { _, _ in pushDefaults() }
         .onChange(of: defaultModel) { _, _ in pushDefaults() }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
@@ -187,6 +198,7 @@ private struct ChatSettingsTab: View {
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
         store.summarizeToolCalls = summarizeToolCalls
+        store.toolSummaryScope = toolSummaryScope
     }
 }
 

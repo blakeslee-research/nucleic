@@ -184,6 +184,18 @@ public final class AppStore: ConflictArbiter {
         didSet { if summarizeToolCalls != oldValue { regenerateToolGroupSummaries() } }
     }
 
+    /// Which tool-call families the AI rewrites when `summarizeToolCalls` is on (Bash
+    /// only, or every non-Read family — Read is always a deterministic merge). The
+    /// summary cache is keyed by group content alone, so a scope change must clear it
+    /// before re-summarizing or stale lines from the old scope would survive.
+    public var toolSummaryScope: ToolSummaryScope = .all {
+        didSet {
+            guard toolSummaryScope != oldValue else { return }
+            toolGroupSummaries = [:]
+            regenerateToolGroupSummaries()
+        }
+    }
+
     /// The home chat bar's in-progress message. Held here (not in the transient
     /// HomeView) so it survives bouncing between the dashboard and open sessions.
     public var homeDraft: String = ""
@@ -1576,13 +1588,19 @@ public final class AppStore: ConflictArbiter {
         toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
 
         let intelligence = self.intelligence
+        let scope = toolSummaryScope
+        let root = openSession?.worktreePath
         for group in groups where group.allFinished {
             let signature = group.signature
             if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
+            // Nothing for the model to rewrite (e.g. an all-Read run, or no Bash under
+            // Bash-only scope) → leave it to the identical heuristic placeholder.
+            let families = HeuristicSummary.families(group.calls)
+            guard families.contains(where: { $0.aiEligible(scope: scope) }) else { continue }
             let calls = group.calls
             intelligenceWorkSeq += 1
             toolGroupTask = Task {
-                let lines = await intelligence.summarizeToolGroup(calls)
+                let lines = await intelligence.summarizeToolGroup(calls, scope: scope, worktreeRoot: root)
                 // Only apply if a live group still wants this exact signature.
                 guard self.currentToolGroupSignatures().contains(signature) else { return }
                 self.toolGroupSummaries[signature] = lines

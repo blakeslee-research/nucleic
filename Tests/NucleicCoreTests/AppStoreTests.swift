@@ -90,45 +90,78 @@ struct AppStoreTests {
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
     }
 
-    @Test func consecutiveToolCallsCoalesceAndGetMergedSummary() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
+    /// Builds a store whose scripted agent emits one finished tool call per `(id, name,
+    /// input)`, all in a row, so they coalesce into a single group.
+    private func storeEmitting(
+        _ calls: [(id: String, name: String, input: JSONValue)],
+        repo: GitTestRepo
+    ) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
         let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
             .appendingPathComponent("transcripts"))
         // Default intelligence is HeuristicIntelligence — deterministic merged lines.
-        let store = AppStore(
+        return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         ) { session in
             let wtPath = session.worktreePath ?? ""
             return ScriptedBackend { e, _ in
                 e.emit(.sessionStarted(SessionStarted(
-                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Read"])))
-                for (id, path) in [("t1", "A.swift"), ("t2", "B.swift"), ("t3", "C.swift")] {
-                    let call = ToolCall(toolCallID: id, name: "Read", input: ["file_path": .string(path)])
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                for spec in calls {
+                    let call = ToolCall(toolCallID: spec.id, name: spec.name, input: spec.input)
                     e.emit(.toolCallStarted(call))
                     e.emit(.toolCallCompleted(call))
-                    e.emit(.toolResult(ToolResult(toolCallID: id, content: "contents", isError: false)))
+                    e.emit(.toolResult(ToolResult(toolCallID: spec.id, content: "ok", isError: false)))
                 }
                 e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
                 e.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
+    }
 
-        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
-        let projectID = try #require(project?.id)
+    private func openSettled(_ store: AppStore, repo: GitTestRepo, title: String) async throws {
+        let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
         let sessionID = try await store.createSession(
-            in: store.project(projectID)!, title: "reads", prompt: "go")
+            in: store.project(project.id)!, title: title, prompt: "go")
         store.openSessionID = sessionID
         await store.awaitOpenSessionSettled()
+    }
 
-        // The three reads coalesce into one group, summarized into a single merged line.
+    @Test func consecutiveReadsCoalesceButAreNeverAISummarized() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = storeEmitting([
+            ("t1", "Read", ["file_path": .string("A.swift")]),
+            ("t2", "Read", ["file_path": .string("B.swift")]),
+            ("t3", "Read", ["file_path": .string("C.swift")]),
+        ], repo: repo)
+        try await openSettled(store, repo: repo, title: "reads")
+
+        // The three reads coalesce into one group, but Read is never AI-summarized, so no
+        // summary is cached — the block renders the deterministic heuristic merge directly.
         let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
         #expect(group.calls.count == 3)
+        #expect(store.toolGroupSummary(group.signature) == nil)
+        #expect(HeuristicSummary.toolGroupLines(group.calls) == ["Read A.swift, B.swift, C.swift"])
+    }
+
+    @Test func consecutiveBashCallsGetACachedMergedSummary() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = storeEmitting([
+            ("t1", "Bash", ["command": .string("swift build")]),
+            ("t2", "Bash", ["command": .string("swift test")]),
+        ], repo: repo)
+        try await openSettled(store, repo: repo, title: "builds")
+
+        // A Bash run IS AI-eligible, so the store caches a merged summary (HeuristicIntelligence
+        // backs it here, producing the deterministic line).
+        let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
+        #expect(group.calls.count == 2)
         let lines = try #require(store.toolGroupSummary(group.signature))
-        #expect(lines == ["Read A.swift, B.swift, C.swift"])
+        #expect(lines == ["Ran swift build, swift test"])
     }
 
     @Test func todoDispatchSpawnsAndOpensSession() async throws {

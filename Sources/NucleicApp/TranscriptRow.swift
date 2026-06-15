@@ -10,10 +10,21 @@ enum TranscriptDisplay {
     /// summarized block; when `false`, every tool call shows as its own card.
     static let summarizeToolCallsKey = "nucleic.summarizeToolCalls"
 
+    /// Which tool-call families the AI rewrites when summarization is on (Bash only, or
+    /// every non-Read family). Read is always a plain deterministic merge.
+    static let toolSummaryScopeKey = "nucleic.toolSummaryScope"
+
     /// The persisted "summarize tool calls" preference, defaulting to `true` when
     /// unset (so the store mirrors `@AppStorage`'s default before Settings is opened).
     static var storedSummarizeToolCalls: Bool {
         UserDefaults.standard.object(forKey: summarizeToolCallsKey) as? Bool ?? true
+    }
+
+    /// The persisted tool-summary scope, defaulting to `.all` when unset (mirrors the
+    /// `@AppStorage` default so the store agrees before Settings is opened).
+    static var storedToolSummaryScope: ToolSummaryScope {
+        UserDefaults.standard.string(forKey: toolSummaryScopeKey)
+            .flatMap(ToolSummaryScope.init(rawValue:)) ?? .all
     }
 }
 
@@ -21,6 +32,7 @@ enum TranscriptDisplay {
 /// assistant text reads as prose; thinking shows muted/italic (UX_MACOS "Session detail").
 struct TranscriptRow: View {
     @Environment(\.appPalette) private var palette
+    @Environment(AppStore.self) private var store
     let item: TranscriptItem
 
     var body: some View {
@@ -32,7 +44,8 @@ struct TranscriptRow: View {
         case .thinking(_, let text, _):
             thinkingRow(text).modifier(NonResponsePadding())
         case .tool(_, let call, let result, let finished):
-            ToolCallRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
+            ToolCallRow(call: call, result: result, finished: finished,
+                        worktreeRoot: store.openSession?.worktreePath).modifier(NonResponsePadding())
         case .toolGroup(_, let signature, let calls):
             // The block supplies the single rounded container + padding; its inner
             // rows render chrome-less so they read as one contiguous card.
@@ -93,13 +106,14 @@ struct TranscriptRow: View {
         }
     }
 
-    /// The single most informative argument of a tool call, for the compact row.
-    static func toolDetail(_ call: ToolCall) -> String? {
+    /// The single most informative argument of a tool call, for the compact row. File
+    /// paths render relative to `root` (the project working directory) when given.
+    static func toolDetail(_ call: ToolCall, relativeTo root: String? = nil) -> String? {
         func arg(_ key: String) -> String? { call.input[key]?.stringValue }
         let detail: String? = switch call.name {
         case "Bash": arg("command")
-        case "Read", "Edit", "MultiEdit", "Write": arg("file_path")
-        case "NotebookEdit": arg("notebook_path")
+        case "Read", "Edit", "MultiEdit", "Write": arg("file_path").map { HeuristicSummary.displayPath($0, relativeTo: root) }
+        case "NotebookEdit": arg("notebook_path").map { HeuristicSummary.displayPath($0, relativeTo: root) }
         case "Grep", "Glob": arg("pattern")
         case "WebFetch": arg("url")
         case "WebSearch": arg("query")
@@ -206,6 +220,8 @@ private struct ToolCallRow: View {
     let call: ToolCall
     let result: ToolResult?
     let finished: Bool
+    /// The project working directory, so the header's file path renders relative to it.
+    var worktreeRoot: String? = nil
     /// When true, the row renders flush (no card background/border) because an
     /// enclosing `ToolGroupRow` supplies the single contiguous container.
     var inGroup: Bool = false
@@ -250,7 +266,7 @@ private struct ToolCallRow: View {
             Image(systemName: TranscriptRow.toolIcon(call.name))
                 .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
             Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-            if let detail = TranscriptRow.toolDetail(call) {
+            if let detail = TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
                 Text(detail)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -307,16 +323,19 @@ private struct ToolGroupRow: View {
     /// the heuristic lines (also the live placeholder until a streaming group settles).
     /// With summaries off, the plain per-call text — one line per call, naming the tool
     /// and its primary argument, just as a standalone card would.
+    private var worktreeRoot: String? { store.openSession?.worktreePath }
+
     private var summaryLines: [String] {
-        guard summarizeToolCalls else { return calls.map { Self.plainLine($0.call) } }
+        let root = worktreeRoot
+        guard summarizeToolCalls else { return calls.map { Self.plainLine($0.call, relativeTo: root) } }
         if let cached = store.toolGroupSummary(signature), !cached.isEmpty { return cached }
-        return HeuristicSummary.toolGroupLines(calls.map(\.call))
+        return HeuristicSummary.toolGroupLines(calls.map(\.call), relativeTo: root)
     }
 
     /// One call's "normal" one-line text: its name and most informative argument — the
     /// same content a lone `ToolCallRow` header shows, flattened to a single string.
-    private static func plainLine(_ call: ToolCall) -> String {
-        guard let detail = TranscriptRow.toolDetail(call) else { return call.name }
+    private static func plainLine(_ call: ToolCall, relativeTo root: String?) -> String {
+        guard let detail = TranscriptRow.toolDetail(call, relativeTo: root) else { return call.name }
         return "\(call.name)  \(detail)"
     }
 
@@ -331,7 +350,7 @@ private struct ToolGroupRow: View {
                 ForEach(Array(calls.enumerated()), id: \.element.call.toolCallID) { _, entry in
                     Divider().overlay(palette.accent.opacity(0.14))
                     ToolCallRow(call: entry.call, result: entry.result,
-                                finished: entry.finished, inGroup: true)
+                                finished: entry.finished, worktreeRoot: worktreeRoot, inGroup: true)
                 }
             }
         }
