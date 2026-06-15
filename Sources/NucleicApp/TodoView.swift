@@ -34,6 +34,7 @@ struct QuickTodoSheet: View {
                 Text("⌘↵ to add").font(.caption2).foregroundStyle(.tertiary)
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
                 Button("Add") { save() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
@@ -98,6 +99,7 @@ struct EditTodoSheet: View {
                 Text("⌘↵ to save").font(.caption2).foregroundStyle(.tertiary)
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
                 Button("Save") { save() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
