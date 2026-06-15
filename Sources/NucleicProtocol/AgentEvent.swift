@@ -275,6 +275,15 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.text = text
         self.icon = icon
     }
+
+    /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).
+    /// Lets the event pipeline recognize when autoship was the most recent thing to
+    /// happen in a session without coupling to each outcome's exact wording.
+    public static let autoshipPrefix = "Autoship:"
+
+    /// Whether this note records autoship activity — the signal behind the sidebar's
+    /// autoship icon.
+    public var isAutoship: Bool { text.hasPrefix(Self.autoshipPrefix) }
 }
 
 public struct AgentError: Sendable, Codable, Equatable {

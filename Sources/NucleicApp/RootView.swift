@@ -459,6 +459,15 @@ struct SessionRow: View {
                 }
             }
             Spacer()
+            if summary.lastEventWasAutoship {
+                // Autoship was the most recent thing to happen here (e.g. the branch
+                // shipped) and nothing's happened since — a glanceable marker that this
+                // chat reached the merge queue. Cleared once a new turn lands. White on
+                // the selection highlight so it stays legible.
+                Image(systemName: "shippingbox.fill").font(.caption2)
+                    .foregroundStyle(isSelected ? Color.white : palette.accent)
+                    .accessibilityLabel("Autoship ran")
+            }
             if summary.pendingApprovalCount > 0 {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)
             }
