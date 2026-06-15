@@ -77,6 +77,17 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// local user hasn't opened yet — drives the sidebar's "unread" dot. Set when a
     /// turn finishes while the chat isn't the open one; cleared when the user opens it.
     public var unseenCompletion: Bool
+    /// Whether the most recent thing to happen in this session was autoship activity
+    /// (a merge-queue note). Set/cleared by the event pipeline as transcript events
+    /// arrive; drives the sidebar's autoship icon. A later user message or agent turn
+    /// clears it. See `NoteEvent.isAutoship`.
+    public var lastEventWasAutoship: Bool
+    /// Whether autoship disabled itself on a failure (merge conflict or merge error)
+    /// and hasn't been re-enabled since — drives a distinct "autoship needs attention"
+    /// sidebar icon. Sticky (unlike `lastEventWasAutoship`): set when the merge queue
+    /// aborts and turns autoship off, cleared when the user re-enables autoship. A
+    /// clean user-initiated toggle-off does *not* set it.
+    public var autoShipFailed: Bool
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?
     /// How the last turn ended (asking vs. done), refining `.awaitingInput` for the
@@ -109,6 +120,8 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         favorite: Bool = false,
         archived: Bool = false,
         unseenCompletion: Bool = false,
+        lastEventWasAutoship: Bool = false,
+        autoShipFailed: Bool = false,
         summary: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
         createdAt: Date,
@@ -136,6 +149,8 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.favorite = favorite
         self.archived = archived
         self.unseenCompletion = unseenCompletion
+        self.lastEventWasAutoship = lastEventWasAutoship
+        self.autoShipFailed = autoShipFailed
         self.summary = summary
         self.lastTurnDisposition = lastTurnDisposition
         self.createdAt = createdAt

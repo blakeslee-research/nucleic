@@ -184,6 +184,69 @@ struct SessionControllerTests {
         #expect(assistantTexts == ["First answer.", "Second answer."])
     }
 
+    @Test func autoshipNoteIsMarkedLatestUntilSomethingElseHappens() async throws {
+        // Drives the sidebar's autoship icon: an autoship merge-queue note becomes the
+        // most recent event (flag set), and a later user message clears it.
+        let backend = ScriptedBackend(multiTurn: { e, _, inputs in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "a1", text: "Shipped.", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            var iterator = inputs.makeAsyncIterator()
+            if await iterator.next() != nil {
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            }
+        })
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "do the work"))
+        await waitForStatus(controller, .awaitingInput)
+        #expect(await controller.snapshot.session.lastEventWasAutoship == false)
+
+        // The merge queue logs an autoship note — now the newest event in the session.
+        await controller.note(
+            "\(NoteEvent.autoshipPrefix) merged into dev · abc1234", icon: "checkmark.seal")
+        #expect(await controller.snapshot.session.lastEventWasAutoship == true)
+
+        // A later user message means autoship is no longer the most recent thing.
+        try await controller.sendInput(AgentInput(text: "one more thing"))
+        var elapsed = 0
+        while await controller.snapshot.session.lastEventWasAutoship && elapsed < 3000 {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+        #expect(await controller.snapshot.session.lastEventWasAutoship == false)
+
+        await controller.shutdown()
+    }
+
+    @Test func autoshipFailureSetsStickyFlagClearedOnReenable() async throws {
+        // Drives the sidebar's "autoship needs attention" icon: a merge-queue abort
+        // turns autoship off and sets a sticky failure marker, and re-enabling autoship
+        // clears it. A clean user toggle-off must NOT set the marker.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+
+        // A clean toggle-off is not a failure.
+        await controller.setAutoShip(false)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+
+        // A merge-queue abort: autoship off + sticky failure marker.
+        await controller.markAutoShipFailed()
+        #expect(await controller.snapshot.session.autoShip == false)
+        #expect(await controller.snapshot.session.autoShipFailed == true)
+
+        // Re-enabling autoship clears the marker (the user opted back in).
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+    }
+
     @Test func conversationalModeResumesPerTurnAndStaysAlive() async throws {
         // Each turn is its own single-shot run that emits a terminal runFinished;
         // in conversational mode that means "awaiting input", and the next message

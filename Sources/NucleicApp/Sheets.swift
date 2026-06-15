@@ -64,6 +64,7 @@ struct ProjectSettingsSheet: View {
     @State private var image: String
     @State private var idleMinutes: Int
     @State private var allowHostExec: Bool
+    @State private var showMove = false
 
     init(project: Project) {
         self.project = project
@@ -134,6 +135,26 @@ struct ProjectSettingsSheet: View {
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
 
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Repository location")
+                        Text(project.rootPath)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("Move…") { showMove = true }
+                }
+                Text("Relocate this repo to a new folder — e.g. out of iCloud. Live chats "
+                    + "pause and resume automatically; the original is removed only after the "
+                    + "move is verified.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
@@ -144,6 +165,7 @@ struct ProjectSettingsSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+        .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
     }
 
     private func save() async {
@@ -159,6 +181,68 @@ struct ProjectSettingsSheet: View {
             idleTimeoutSeconds: idleMinutes * 60,
             allowHostExec: allowHostExec)
         await store.updateProject(updated)
+        dismiss()
+    }
+}
+
+/// Safe-move a project's repository to a new location (typically out of iCloud). Picks a
+/// destination *parent* folder; the repo keeps its current folder name. Delegates the
+/// stop-sessions → copy → repair → verify → rewrite → delete-source work to
+/// `AppStore.moveProject`.
+struct MoveProjectSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    let project: Project
+
+    @State private var destParent = ""
+
+    private var folderName: String { (project.rootPath as NSString).lastPathComponent }
+    private var resolvedPath: String {
+        destParent.isEmpty ? "" : (destParent as NSString).appendingPathComponent(folderName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Move Repository").font(.title2).bold()
+            Text("Copies “\(project.name)” into the chosen folder, repairs its git "
+                + "worktrees, updates Nucleic, then removes the original. Any running "
+                + "chats are paused and become resumable.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                TextField("Destination folder", text: $destParent)
+                Button("Choose…") { chooseFolder() }
+            }
+            if !resolvedPath.isEmpty {
+                Text("New location: \(resolvedPath)")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle)
+            }
+            HStack {
+                if store.moving { ProgressView().controlSize(.small); Text("Moving…").font(.caption) }
+                Spacer()
+                Button("Cancel") { dismiss() }.disabled(store.moving)
+                Button("Move") { Task { await move() } }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(destParent.isEmpty || store.moving)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose Destination"
+        if panel.runModal() == .OK, let url = panel.url { destParent = url.path }
+    }
+
+    private func move() async {
+        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
         dismiss()
     }
 }

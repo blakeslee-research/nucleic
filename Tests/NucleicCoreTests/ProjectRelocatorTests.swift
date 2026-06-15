@@ -1,0 +1,181 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+@Suite("ProjectRelocator — path math + git relink")
+struct ProjectRelocatorTests {
+
+    // MARK: - rewrite (pure)
+
+    @Test func rewriteSwapsPrefixUnderRoot() {
+        let out = ProjectRelocator.rewrite(
+            path: "/old/repo/.nucleic/worktrees/feat",
+            oldRoot: "/old/repo", newRoot: "/new/place/repo")
+        #expect(out == "/new/place/repo/.nucleic/worktrees/feat")
+    }
+
+    @Test func rewriteMapsTheRootItself() {
+        let out = ProjectRelocator.rewrite(
+            path: "/old/repo", oldRoot: "/old/repo", newRoot: "/new/repo")
+        #expect(out == "/new/repo")
+    }
+
+    @Test func rewriteLeavesPathsOutsideRootUntouched() {
+        // A worktree base (or external worktree) that doesn't live under the moved tree
+        // must not be rewritten.
+        let out = ProjectRelocator.rewrite(
+            path: "/somewhere/else/wt", oldRoot: "/old/repo", newRoot: "/new/repo")
+        #expect(out == "/somewhere/else/wt")
+        // A sibling that merely shares a name prefix is not "under" the root.
+        let sibling = ProjectRelocator.rewrite(
+            path: "/old/repo-2/x", oldRoot: "/old/repo", newRoot: "/new/repo")
+        #expect(sibling == "/old/repo-2/x")
+    }
+
+    @Test func rewriteToleratesTrailingSlash() {
+        let out = ProjectRelocator.rewrite(
+            path: "/old/repo/a", oldRoot: "/old/repo/", newRoot: "/new/repo")
+        #expect(out == "/new/repo/a")
+    }
+
+    // MARK: - placeholder derivation (pure)
+
+    @Test func placeholderRealURLsMapsStubsBackToVisibleNames() throws {
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-icloud-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        // iCloud stores undownloaded "foo.txt" as a hidden ".foo.txt.icloud" stub.
+        let stub = (dir as NSString).appendingPathComponent(".foo.txt.icloud")
+        try Data().write(to: URL(fileURLWithPath: stub))
+
+        let urls = ProjectRelocator.placeholderRealURLs(under: dir)
+        #expect(urls.map(\.lastPathComponent) == ["foo.txt"])
+    }
+
+    // MARK: - copy + repair + verify on a real worktree
+
+    @Test func movePreservesLinkedWorktree() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "feat")
+        #expect(FileManager.default.fileExists(atPath: wt.path))
+
+        let relocator = ProjectRelocator()
+        let oldRoot = GitWorktreeManager.canonical(repo.root)
+        let destParent = (repo.container as NSString).appendingPathComponent("moved")
+        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
+        let newRoot = (destParent as NSString).appendingPathComponent("repo")
+
+        let oldWorktrees = try await relocator.linkedWorktrees(in: oldRoot)
+        #expect(oldWorktrees.contains(GitWorktreeManager.canonical(wt.path)))
+        let newWorktrees = oldWorktrees.map {
+            ProjectRelocator.rewrite(path: $0, oldRoot: oldRoot, newRoot: newRoot)
+        }
+
+        await relocator.prepareICloud(at: oldRoot)  // no-op on a non-ubiquitous temp dir
+        try relocator.copyTree(from: oldRoot, to: newRoot)
+        try await relocator.repairGit(newRoot: newRoot, worktreePaths: newWorktrees)
+        try await relocator.verify(newRoot: newRoot, worktreePaths: newWorktrees)
+
+        // The relocated worktree is linked and usable from the new location.
+        let newWorktree = ProjectRelocator.rewrite(path: wt.path, oldRoot: oldRoot, newRoot: newRoot)
+        #expect(FileManager.default.fileExists(atPath: newWorktree))
+        let listing = try await GitRunner().checked(["worktree", "list", "--porcelain"], in: newRoot)
+        #expect(listing.contains(GitWorktreeManager.canonical(newWorktree)))
+        let status = try await GitRunner().run(["status", "--porcelain"], in: newWorktree)
+        #expect(status.ok)
+    }
+}
+
+@MainActor
+@Suite("AppStore.moveProject — end to end", .serialized)
+struct AppStoreMoveTests {
+    private func makeStore(repo: GitTestRepo) -> AppStore {
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        return AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-move", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                let file = (wtPath as NSString).appendingPathComponent("made.txt")
+                try? "by agent\n".write(toFile: file, atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: "made.txt", kind: .add)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+    }
+
+    private func waitFor(_ condition: @escaping () -> Bool, timeoutMs: Int = 3000) async {
+        var elapsed = 0
+        while !condition() && elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+    }
+
+    @Test func moveRelocatesRepoAndRewritesPaths() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let oldWorktree = try #require(await store.sessions(for: projectID).first?.worktreePath)
+        #expect(oldWorktree.hasPrefix(GitWorktreeManager.canonical(repo.root)))
+
+        let destParent = (repo.container as NSString).appendingPathComponent("relocated")
+        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
+        await store.moveProject(projectID, toParent: URL(fileURLWithPath: destParent))
+        await waitFor { !store.moving }
+
+        #expect(store.lastError == nil)
+        let newRoot = (destParent as NSString).appendingPathComponent("repo")
+        let moved = try #require(store.project(projectID))
+        #expect(moved.rootPath == newRoot)
+
+        // Session worktree was rewritten and still works from the new location.
+        let newWorktree = try #require(await store.sessions(for: projectID).first?.worktreePath)
+        #expect(newWorktree.hasPrefix(newRoot))
+        #expect(FileManager.default.fileExists(atPath: newWorktree))
+        let status = try await GitRunner().run(["status", "--porcelain"], in: newWorktree)
+        #expect(status.ok)
+
+        // Source is gone; new location is a valid repo.
+        #expect(!FileManager.default.fileExists(atPath: GitWorktreeManager.canonical(repo.root)))
+        let top = try await GitRunner().run(["rev-parse", "--show-toplevel"], in: newRoot)
+        #expect(top.ok)
+    }
+
+    @Test func moveRejectsExistingDestination() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        // A destParent that already contains a "repo" folder must be refused.
+        let destParent = (repo.container as NSString).appendingPathComponent("taken")
+        let clash = (destParent as NSString).appendingPathComponent("repo")
+        try FileManager.default.createDirectory(atPath: clash, withIntermediateDirectories: true)
+
+        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+        #expect(store.lastError != nil)
+        #expect(store.project(project.id)?.rootPath == repo.root)  // unchanged
+    }
+}

@@ -531,10 +531,25 @@ public actor SessionController {
     }
 
     /// Toggle autoship. Enabling it also enables `auto` (shipping implies autonomous
-    /// approval). Disabling leaves `auto` as-is.
+    /// approval). Disabling leaves `auto` as-is. Enabling clears any prior failure
+    /// marker — the user is opting back in, so the "needs attention" icon goes away.
     public func setAutoShip(_ autoShip: Bool) async {
         session.autoShip = autoShip
-        if autoShip { session.auto = true }
+        if autoShip {
+            session.auto = true
+            session.autoShipFailed = false
+        }
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Record that autoship aborted on a failure (merge conflict or merge error): turn
+    /// autoship off and set the sticky failure marker that drives the sidebar's
+    /// "autoship needs attention" icon. Distinct from a clean user toggle-off, which
+    /// leaves the marker untouched. Cleared when the user re-enables autoship.
+    public func markAutoShipFailed() async {
+        session.autoShip = false
+        session.autoShipFailed = true
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -649,6 +664,15 @@ public actor SessionController {
         session.status = derivedStatus(session.status, canonical.kind)
         session.lastSeq = canonical.seq
         session.updatedAt = now()
+
+        // Track whether autoship is the most recent thing to happen here: true while the
+        // newest event is a merge-queue note, cleared the moment anything else lands
+        // (a fresh user message, agent turn, etc.). Drives the sidebar's autoship icon.
+        if case .note(let note) = canonical.kind {
+            session.lastEventWasAutoship = note.isAutoship
+        } else {
+            session.lastEventWasAutoship = false
+        }
 
         switch canonical.kind {
         case .sessionStarted(let started):

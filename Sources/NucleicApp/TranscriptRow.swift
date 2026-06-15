@@ -221,6 +221,16 @@ private struct UserMessageBubble: View {
     let text: String
     let onRevert: (() -> Void)?
     @State private var hovering = false
+    @State private var expanded = false
+
+    /// Collapsed bubbles show at most this many lines before a "Show more". A message
+    /// only counts as "long" (and gets the toggle) once it would overflow this.
+    private static let collapsedLineLimit = 12
+    /// A cheap pre-check so most messages never pay for the toggle: only text past this
+    /// many characters or newlines can plausibly exceed `collapsedLineLimit` lines.
+    private var isLong: Bool {
+        text.count > 700 || text.filter(\.isNewline).count >= Self.collapsedLineLimit
+    }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -230,9 +240,21 @@ private struct UserMessageBubble: View {
                     .lineSpacing(4)
                     .foregroundStyle(AppTheme.primaryText)
                     .textSelection(.enabled)
+                    .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
                     .frame(alignment: .trailing)
+            }
+            if isLong {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                } label: {
+                    Text(expanded ? "Show less" : "Show more")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.accent)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 2)
             }
             if let onRevert {
                 Button(action: onRevert) {
@@ -382,15 +404,35 @@ private struct ToolGroupRow: View {
         return HeuristicSummary.toolGroupLines(calls.map(\.call), relativeTo: worktreeRoot)
     }
 
+    /// When the block *leads* with a sub-agent spawn (`Task`/`Agent`), the short
+    /// `description` the parent gave it. Surfaced as an emphasized headline so a
+    /// collapsed agent block says what the subagent was sent to do rather than a
+    /// generic "Ran a subagent".
+    private var agentPurpose: String? {
+        guard let first = calls.first?.call, first.name == "Task" || first.name == "Agent"
+        else { return nil }
+        let purpose = (first.input["description"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return purpose.isEmpty ? nil : purpose
+    }
+
+    /// Summary lines beneath the headline. When an agent-purpose headline is shown it
+    /// replaces the generic sub-agent line, so drop that from the body to avoid a
+    /// redundant "Ran a subagent" right under the purpose.
+    private var bodyLines: [String] {
+        guard agentPurpose != nil else { return summaryLines }
+        return summaryLines.filter { $0 != HeuristicSummary.subagentVerb }
+    }
+
     /// Lines actually shown: all of them when expanded, else capped to the collapsed
     /// limit, with the remainder reached via "See more".
     private var displayedLines: [String] {
-        let lines = summaryLines
+        let lines = bodyLines
         guard !blockExpanded, lines.count > Self.collapsedLineLimit else { return lines }
         return Array(lines.prefix(Self.collapsedLineLimit))
     }
 
-    private var hiddenLineCount: Int { max(0, summaryLines.count - Self.collapsedLineLimit) }
+    private var hiddenLineCount: Int { max(0, bodyLines.count - Self.collapsedLineLimit) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -414,6 +456,24 @@ private struct ToolGroupRow: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 7) {
+            // A block led by a sub-agent reads as "Agent: <purpose>", emphasized and a
+            // touch larger than the activity lines, even collapsed.
+            if let agentPurpose {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Image(systemName: TranscriptRow.toolIcon(calls[0].call.name))
+                        .font(.body)
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 18)
+                    Text("Agent: \(agentPurpose)")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(AppTheme.primaryText)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    trailingControls
+                }
+            }
             ForEach(Array(displayedLines.enumerated()), id: \.offset) { index, line in
                 HStack(alignment: .firstTextBaseline, spacing: 9) {
                     Image(systemName: Self.icon(for: line))
@@ -427,8 +487,9 @@ private struct ToolGroupRow: View {
                         .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
-                    // Pin the count + chevron to the first line so they have a stable home.
-                    if index == 0 { trailingControls }
+                    // Pin the count + chevron to the headline: the purpose row carries them
+                    // when present, otherwise the first summary line does.
+                    if agentPurpose == nil, index == 0 { trailingControls }
                 }
             }
             if !blockExpanded, hiddenLineCount > 0 { seeMore }
