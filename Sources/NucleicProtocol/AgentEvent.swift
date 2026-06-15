@@ -190,11 +190,18 @@ public struct Usage: Sendable, Codable, Equatable {
     public let outputTokens: Int?
     public let reasoningTokens: Int?
     public let costUSD: Double?
+    /// The input size (regular + cache-read + cache-creation) of the turn's *final*
+    /// model call — i.e. the live context-window occupancy. Distinct from the token
+    /// fields above, which are summed across every call in an agentic turn (and so far
+    /// exceed the window): use this, not their sum, for context-usage %. From the result
+    /// `usage.iterations` last entry; nil if the backend doesn't report per-call usage.
+    public let contextInputTokens: Int?
 
     public init(
         inputTokens: Int? = nil, cachedInputTokens: Int? = nil,
         cacheCreationInputTokens: Int? = nil, outputTokens: Int? = nil,
-        reasoningTokens: Int? = nil, costUSD: Double? = nil
+        reasoningTokens: Int? = nil, costUSD: Double? = nil,
+        contextInputTokens: Int? = nil
     ) {
         self.inputTokens = inputTokens
         self.cachedInputTokens = cachedInputTokens
@@ -202,6 +209,7 @@ public struct Usage: Sendable, Codable, Equatable {
         self.outputTokens = outputTokens
         self.reasoningTokens = reasoningTokens
         self.costUSD = costUSD
+        self.contextInputTokens = contextInputTokens
     }
 }
 
