@@ -40,21 +40,19 @@ struct SessionDetailView: View {
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
     private var effectiveEffort: String { session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
 
-    /// Session context-window occupancy: the most recent turn's input tokens (regular +
-    /// cached + cache-creation = the full prompt sent) against the model's window. Uses
-    /// per-turn usage, not the cumulative run total. Nil until a turn reports usage.
+    /// Session context-window occupancy: the most recent turn's *final-call* input
+    /// (`contextInputTokens`) against the model's window. Not the summed token fields —
+    /// those accumulate across an agentic turn's many calls and overflow the window.
+    /// Nil until a turn reports per-call usage.
     private var contextUsage: ContextWindowUsage? {
-        let latest = store.openTranscript.reversed().lazy.compactMap { event -> Usage? in
+        let used = store.openTranscript.reversed().lazy.compactMap { event -> Int? in
             switch event.kind {
-            case .turnCompleted(let turn): return turn.usage
-            case .usage(let usage): return usage
+            case .turnCompleted(let turn): return turn.usage?.contextInputTokens
+            case .usage(let usage): return usage.contextInputTokens
             default: return nil
             }
         }.first
-        guard let usage = latest else { return nil }
-        let used = (usage.inputTokens ?? 0) + (usage.cachedInputTokens ?? 0)
-            + (usage.cacheCreationInputTokens ?? 0)
-        guard used > 0 else { return nil }
+        guard let used, used > 0 else { return nil }
         return ContextWindowUsage(
             usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
     }
