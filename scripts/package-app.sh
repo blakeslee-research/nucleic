@@ -118,6 +118,13 @@ PLIST
 
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 
+# Strip extended attributes (resource forks / Finder info) that iCloud and Finder
+# attach to copied files — codesign rejects them with "resource fork, Finder
+# information, or similar detritus not allowed". SwiftPM ships some resource files
+# read-only, so make the tree writable first or xattr -c gets EACCES.
+chmod -R u+w "$APP"
+xattr -cr "$APP"
+
 echo "▸ Code-signing (identity: $SIGN_ID)"
 codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP"
 codesign --verify --verbose=1 "$APP"
