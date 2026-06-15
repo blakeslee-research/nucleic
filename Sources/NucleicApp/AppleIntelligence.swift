@@ -237,9 +237,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
 
     func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String] {
         // Compose the headline family-by-family, in run order: an AI-rewritten line where
-        // the scope allows it (never for Read, never for a lone call), the deterministic
-        // merge everywhere else. The model only ever touches the top-level line — the
-        // individual calls under the disclosure keep their own raw detail.
+        // the family is eligible (never for Read; Bash always, even a lone command; other
+        // families only when there's more than one call to merge), the deterministic merge
+        // everywhere else. The model only ever touches the top-level line — the individual
+        // calls under the disclosure keep their own raw detail.
         var out: [String] = []
         for family in HeuristicSummary.families(calls) {
             if family.aiEligible(scope: scope), let lines = await summarizeFamily(family) {

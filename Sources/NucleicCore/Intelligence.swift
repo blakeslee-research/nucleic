@@ -264,10 +264,15 @@ public enum HeuristicSummary {
         public var isFileFamily: Bool { key == "read" || key == "write" || key == "edit" }
 
         /// Whether the model should rewrite this family's line. Read families never are
-        /// (they read best as a plain merged list); a lone call has nothing to merge, so
-        /// only families of ≥2 qualify; `scope` then gates Bash-only vs. every family.
+        /// (they read best as a plain merged list). Bash is summarized by PURPOSE rather
+        /// than by merging redundant calls, so even a lone command qualifies — "Ran the
+        /// test suite" beats echoing `swift test` — and it's allowed under both scopes.
+        /// Every other family only benefits from the model when there's more than one
+        /// call to merge, and only the broader "all tool calls" scope opts it in.
         public func aiEligible(scope: ToolSummaryScope) -> Bool {
-            !isRead && calls.count > 1 && (scope == .all || isBash)
+            if isRead { return false }
+            if isBash { return true }
+            return calls.count > 1 && scope == .all
         }
     }
 
