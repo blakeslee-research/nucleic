@@ -382,15 +382,35 @@ private struct ToolGroupRow: View {
         return HeuristicSummary.toolGroupLines(calls.map(\.call), relativeTo: worktreeRoot)
     }
 
+    /// When the block *leads* with a sub-agent spawn (`Task`/`Agent`), the short
+    /// `description` the parent gave it. Surfaced as an emphasized headline so a
+    /// collapsed agent block says what the subagent was sent to do rather than a
+    /// generic "Ran a subagent".
+    private var agentPurpose: String? {
+        guard let first = calls.first?.call, first.name == "Task" || first.name == "Agent"
+        else { return nil }
+        let purpose = (first.input["description"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return purpose.isEmpty ? nil : purpose
+    }
+
+    /// Summary lines beneath the headline. When an agent-purpose headline is shown it
+    /// replaces the generic sub-agent line, so drop that from the body to avoid a
+    /// redundant "Ran a subagent" right under the purpose.
+    private var bodyLines: [String] {
+        guard agentPurpose != nil else { return summaryLines }
+        return summaryLines.filter { $0 != HeuristicSummary.subagentVerb }
+    }
+
     /// Lines actually shown: all of them when expanded, else capped to the collapsed
     /// limit, with the remainder reached via "See more".
     private var displayedLines: [String] {
-        let lines = summaryLines
+        let lines = bodyLines
         guard !blockExpanded, lines.count > Self.collapsedLineLimit else { return lines }
         return Array(lines.prefix(Self.collapsedLineLimit))
     }
 
-    private var hiddenLineCount: Int { max(0, summaryLines.count - Self.collapsedLineLimit) }
+    private var hiddenLineCount: Int { max(0, bodyLines.count - Self.collapsedLineLimit) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -414,6 +434,23 @@ private struct ToolGroupRow: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 7) {
+            // A block led by a sub-agent reads as its purpose, emphasized, even collapsed.
+            if let agentPurpose {
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Image(systemName: TranscriptRow.toolIcon(calls[0].call.name))
+                        .font(.caption)
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 16)
+                    Text(agentPurpose)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(AppTheme.primaryText)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    trailingControls
+                }
+            }
             ForEach(Array(displayedLines.enumerated()), id: \.offset) { index, line in
                 HStack(alignment: .firstTextBaseline, spacing: 9) {
                     Image(systemName: Self.icon(for: line))
@@ -427,8 +464,9 @@ private struct ToolGroupRow: View {
                         .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
-                    // Pin the count + chevron to the first line so they have a stable home.
-                    if index == 0 { trailingControls }
+                    // Pin the count + chevron to the headline: the purpose row carries them
+                    // when present, otherwise the first summary line does.
+                    if agentPurpose == nil, index == 0 { trailingControls }
                 }
             }
             if !blockExpanded, hiddenLineCount > 0 { seeMore }
