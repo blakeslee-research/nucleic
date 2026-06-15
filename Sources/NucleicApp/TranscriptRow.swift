@@ -122,9 +122,11 @@ struct TranscriptRow: View {
         case "Task", "Agent": arg("description")
         default: nil
         }
-        if let detail { return detail }
+        // Trim any worktree path mentioned anywhere in the detail (commands, patterns,
+        // the JSON fallback), not just the dedicated file-path argument.
+        if let detail { return HeuristicSummary.relativizePaths(detail, relativeTo: root) }
         let compacted = compact(call.input)
-        return compacted.isEmpty ? nil : compacted
+        return compacted.isEmpty ? nil : HeuristicSummary.relativizePaths(compacted, relativeTo: root)
     }
 
     /// Human-readable tool-result text: a plain string, the joined text of an MCP
@@ -288,17 +290,24 @@ private struct ToolCallRow: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
     }
 
+    @ViewBuilder
     private func resultBody(_ output: String) -> some View {
         let isError = result?.isError == true
-        return HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
                 .font(.caption2)
                 .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
                 .frame(width: 15)
-            Text(output)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
-                .textSelection(.enabled)
+            if !isError, output.contains("```") {
+                // Tool output that comes back as Markdown (fenced code blocks, tables)
+                // renders formatted rather than as one flat monospaced blob.
+                MarkdownText(markdown: output, bodySize: 12)
+            } else {
+                Text(output)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                    .textSelection(.enabled)
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)

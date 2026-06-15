@@ -164,6 +164,60 @@ struct AppStoreTests {
         #expect(lines == ["Ran swift build, swift test"])
     }
 
+    @Test func openingAChatFromAPriorRunSkipsAISummaryOfItsHistory() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                for (id, cmd) in [("t1", "swift build"), ("t2", "swift test")] {
+                    let call = ToolCall(toolCallID: id, name: "Bash", input: ["command": .string(cmd)])
+                    e.emit(.toolCallStarted(call))
+                    e.emit(.toolCallCompleted(call))
+                    e.emit(.toolResult(ToolResult(toolCallID: id, content: "ok", isError: false)))
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        // First launch: a chat created + run this session has only live activity, so its
+        // Bash group IS summarized.
+        let sessionID: SessionID
+        do {
+            let db = try GRDBMetadataStore(path: dbPath)
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            sessionID = try await store.createSession(in: project, title: "builds", prompt: "go")
+            store.openSessionID = sessionID
+            await store.awaitOpenSessionSettled()
+            let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
+            #expect(store.toolGroupSummary(group.signature) != nil)  // live activity → summarized
+        }
+
+        // Second launch: a fresh store over the same DB + transcripts. The chat is now
+        // pre-existing history, so opening it must NOT AI-summarize its tool groups.
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let store2 = AppStore(
+            database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+        store2.openSessionID = sessionID
+        await waitFor { !store2.openTranscript.isEmpty }
+        let group = try #require(TranscriptProjection.toolGroups(store2.openTranscript).first)
+        #expect(group.calls.count == 2)
+        #expect(store2.toolGroupSummary(group.signature) == nil)  // history → heuristic only
+    }
+
     @Test func todoDispatchSpawnsAndOpensSession() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
