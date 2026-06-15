@@ -180,6 +180,11 @@ struct RootView: View {
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         }
+        // Pin the unified toolbar's glass so it always renders its material. Left to the
+        // automatic scroll-edge behavior it intermittently dropped to a flat, unblurred
+        // fill (showing the BuildBanner color flat beneath it) until a resize or sidebar
+        // toggle forced it to re-materialize; pinning `.visible` keeps the glass on.
+        .toolbarBackground(.visible, for: .windowToolbar)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)

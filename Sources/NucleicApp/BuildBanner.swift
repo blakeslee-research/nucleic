@@ -88,30 +88,13 @@ struct BuildBanner: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity)
-            .modifier(BannerBackground(tint: style.tint))
+            // A plain translucent tint, not its own glass: this strip sits directly
+            // under the window's unified toolbar, whose Liquid Glass samples and blurs it
+            // — so the *toolbar* is the glassy header and this is just its colored
+            // backdrop. Giving the strip its own `glassEffect` drew a bright glass edge on
+            // it; the toolbar's own glass is pinned visible in `RootView` instead.
+            .background(style.tint.opacity(0.5))
             .help(style.tooltip(version: info.version, build: info.buildLabel))
-        }
-    }
-
-    /// The banner's translucent tint as a *self-owned* material rather than letting it
-    /// ride on the window's system glass. On macOS 26 the title-bar/toolbar Liquid Glass
-    /// intermittently fails to composite over the strip directly beneath it, dropping the
-    /// banner to a flat, fully-saturated tint until a relayout (resize / sidebar toggle)
-    /// re-renders it — the same "Liquid Glass doesn't register until a state change" quirk
-    /// worked around for the Settings tabs. Owning a `glassEffect` here makes the glassy
-    /// look render reliably and independent of the flaky window chrome. The `.clear`
-    /// variant (not `.regular`) keeps the strip see-through so the channel color reads
-    /// through it rather than sitting behind a dark frosted layer. Pre-26 keeps the plain
-    /// translucent tint.
-    private struct BannerBackground: ViewModifier {
-        let tint: Color
-
-        func body(content: Content) -> some View {
-            if #available(macOS 26.0, *) {
-                content.glassEffect(.clear.tint(tint.opacity(0.5)), in: .rect)
-            } else {
-                content.background(tint.opacity(0.5))
-            }
         }
     }
 
