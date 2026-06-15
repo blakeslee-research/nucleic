@@ -39,6 +39,21 @@ struct SessionDetailView: View {
     /// running edge to edge.
     private let contentMaxWidth: CGFloat = 900
 
+    /// The summary card's expanded width — the breakpoint below uses this (not the
+    /// live width) so the card doesn't hop between margin and overlay as it grows.
+    private let summaryCardMaxWidth: CGFloat = 240
+    /// Minimum clearance the card keeps from the centered transcript column once it's
+    /// docked in the margin, so it never visually crowds the prose.
+    private let summaryCardColumnGap: CGFloat = 16
+
+    /// Whether the side margin beside the centered column is wide enough to hold the
+    /// (expanded) summary card clear of the text — at which point the card moves out
+    /// of the transcript into the right margin instead of floating over the prose.
+    private func summaryCardFitsInMargin(width: CGFloat) -> Bool {
+        let sideMargin = (width - contentMaxWidth) / 2
+        return sideMargin >= summaryCardMaxWidth + transcriptInset + summaryCardColumnGap
+    }
+
     private var session: Session? { store.openSession }
 
     // Effective concrete values (never shows "Default"): the session's override, or
@@ -374,29 +389,45 @@ struct SessionDetailView: View {
         // Keying by `openSessionID` and only building the scroll view once content exists
         // means it first appears with the full, eagerly-laid-out transcript present, so the
         // bottom anchor initializes at the true end in one layout pass — no scrolling at all.
-        Group {
-            if transcriptLoaded {
-                scrollableTranscript
-                    .id(store.openSessionID)
-            } else {
-                // Brief placeholder while the (fast, local) reload fills the transcript.
-                Color.clear
+        GeometryReader { geo in
+            // On a wide window the card docks in the right margin, clear of the prose;
+            // when the margin is too narrow it falls back to floating over the column.
+            let cardInMargin = showSummaryCard && summaryCardFitsInMargin(width: geo.size.width)
+            Group {
+                if transcriptLoaded {
+                    // The hidden twin only needs to reserve space while the card floats
+                    // over the column; a margin-docked card overlaps no content.
+                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin)
+                        .id(store.openSessionID)
+                } else {
+                    // Brief placeholder while the (fast, local) reload fills the transcript.
+                    Color.clear
+                }
             }
-        }
-        // The visible summary floats in the top-right corner over the transcript;
-        // the hidden twin inside reserves the space it needs.
-        .overlay(alignment: .top) {
-            if showSummaryCard {
-                summaryCardView()
-                    .frame(maxWidth: contentMaxWidth, alignment: .trailing)
-                    .padding(.horizontal, transcriptInset)
-                    .padding(.top, 14)
-                    .frame(maxWidth: .infinity)
+            .overlay(alignment: .top) {
+                if showSummaryCard {
+                    if cardInMargin {
+                        // Docked at the window's trailing edge, in the margin beside the
+                        // centered column (the breakpoint guarantees it clears the prose).
+                        summaryCardView()
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.trailing, transcriptInset)
+                            .padding(.top, 14)
+                    } else {
+                        // Floats in the top-right corner over the transcript, aligned to
+                        // the column's trailing edge; the hidden twin reserves its space.
+                        summaryCardView()
+                            .frame(maxWidth: contentMaxWidth, alignment: .trailing)
+                            .padding(.horizontal, transcriptInset)
+                            .padding(.top, 14)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
             }
         }
     }
 
-    private var scrollableTranscript: some View {
+    private func scrollableTranscript(reserveCardSpace: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 // Eager VStack (not Lazy): the whole transcript is already in memory,
@@ -410,8 +441,9 @@ struct SessionDetailView: View {
                     // An invisible twin of the floating summary card: it occupies the
                     // card's exact height at the top so the first message is pushed
                     // down below the (pinned, right-aligned) visible card rather than
-                    // being covered by it. Same binding ⇒ identical height.
-                    if showSummaryCard {
+                    // being covered by it. Same binding ⇒ identical height. Skipped when
+                    // the card is docked in the margin, where it overlaps no content.
+                    if reserveCardSpace {
                         summaryCardView()
                             .hidden()
                             .frame(maxWidth: .infinity, alignment: .trailing)
