@@ -110,9 +110,9 @@ enum AutoArchivePolicy: Int, CaseIterable, Identifiable {
     var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
 
     static let storageKey = "nucleic.autoArchivePolicy"
-    /// Out of the box, completed chats archive after 30 minutes (matching the original
-    /// request); the user can lengthen it or pick "Never" in Settings.
-    static let fallback = AutoArchivePolicy.after30Minutes
+    /// Out of the box, completed chats archive after a day; the user can shorten it,
+    /// lengthen it, or pick "Never" in Settings.
+    static let fallback = AutoArchivePolicy.afterDay
 
     static var stored: AutoArchivePolicy {
         // No stored key yet → the default behavior; `.never` is a real stored 0.
