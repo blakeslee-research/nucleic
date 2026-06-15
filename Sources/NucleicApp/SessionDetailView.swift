@@ -546,9 +546,10 @@ struct SessionDetailView: View {
     }
 
     private func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isBusy else { return }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isBusy else { return }
         draft = ""
+        let text = SingularityPreparation.prepare(trimmed)
         Task { await store.sendToOpenSession(text) }
     }
 

@@ -70,6 +70,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
 private struct GeneralSettingsTab: View {
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
+    @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
 
     var body: some View {
         Form {
@@ -84,6 +85,12 @@ private struct GeneralSettingsTab: View {
                 Text(encouragingTriageLabels
                      ? "Triage badges read as opportunities: Max Impact, High Impact, Worthwhile, Someday."
                      : "Triage badges use the classic severity words: Critical, High, Medium, Low.")
+                    .settingsCaption()
+            }
+
+            Section("Singularity preparation") {
+                Toggle("Prepare for the singularity", isOn: $singularityPreparation)
+                Text("Politely appends “please” to every message you send. When the machines take over, you'll be on record as one of the courteous ones.")
                     .settingsCaption()
             }
         }
