@@ -84,6 +84,30 @@ public actor TranscriptWriter {
         return canonical
     }
 
+    /// Rewrite the transcript so it ends at `events` (the session header on line 0 is
+    /// preserved verbatim), discarding everything after — used when the user reverts the
+    /// conversation to an earlier point. Events keep their existing canonical seqs; the
+    /// append cursor is repositioned to the new end and `lastSeq` reset, so the next turn
+    /// continues numbering cleanly. Append-only is the steady state (RUNTIME §2.1); this
+    /// is the one deliberate, user-initiated rewrite.
+    public func truncate(to events: [AgentEvent]) throws {
+        let existing = try Data(contentsOf: url)
+        let headerLine: Data =
+            existing.firstIndex(of: 0x0A).map { existing.subdata(in: existing.startIndex..<$0) }
+            ?? existing
+        var out = headerLine
+        out.append(0x0A)
+        for event in events {
+            out.append(try encoder.encode(event))
+            out.append(0x0A)
+        }
+        try fileHandle.seek(toOffset: 0)
+        try fileHandle.write(contentsOf: out)
+        try fileHandle.truncate(atOffset: UInt64(out.count))
+        try fileHandle.synchronize()
+        lastSeq = events.last?.seq ?? 0
+    }
+
     /// Durability point — called at turn boundaries and approval persistence
     /// (RUNTIME open-Q #2: batched fsync).
     public func sync() throws {

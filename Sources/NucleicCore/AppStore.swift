@@ -1327,6 +1327,26 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Revert the open chat to just before the user message at `seq`: wipe the transcript
+    /// after it (and rewind the agent's memory, best-effort — see `SessionController.revert`)
+    /// and return the reverted message's text so the composer can be refilled for editing.
+    /// Returns `nil` if it isn't revertable (not a user message, or a turn is in flight).
+    @discardableResult
+    public func revertOpenSession(toSeq seq: UInt64) async -> String? {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
+        guard let text = await controller.revert(toSeq: seq) else { return nil }
+        // The transcript just *shrank*; `applyOpenTranscript` only ever grows, so set the
+        // authoritative history directly (this is a deliberate, user-initiated rewrite).
+        let history = await controller.transcriptSoFar()
+        let snapshot = await controller.snapshot
+        openTranscript = history
+        openSession = snapshot.session
+        openApprovals = snapshot.pendingApprovals
+        lastIngestedSeq[sessionID] = snapshot.session.lastSeq
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        return text
+    }
+
     /// Recompute the open session's worktree status/diffstat on demand (a UI
     /// "refresh" affordance, and a deterministic settle point once a run is idle).
     public func refreshOpenStatus() async {

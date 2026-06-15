@@ -318,6 +318,144 @@ public actor SessionController {
         return TextChunk(messageID: "user-\(userTurnCount)", text: text, isPartial: false)
     }
 
+    // MARK: - Revert (undo to a point)
+
+    /// Revert the conversation to just before the user message at `seq`: drop that message
+    /// and everything after it from the canonical transcript, and — best-effort — rewind the
+    /// backend's native session so the next turn genuinely resumes from before it (the agent
+    /// forgets the reverted exchanges, the same mechanism as Claude Code's own rewind). The
+    /// worktree's files are left untouched. Returns the reverted message's text so the UI can
+    /// drop it back into the composer for editing, or `nil` if `seq` isn't a user message or a
+    /// turn is currently in flight (a transcript rewrite must never race a live run).
+    public func revert(toSeq seq: UInt64) async -> String? {
+        guard runTask == nil else { return nil }
+        guard let target = history.first(where: { $0.seq == seq }),
+            case .userText(let chunk) = target.kind
+        else { return nil }
+
+        let retained = history.filter { $0.seq < seq }
+        let retainedUserTurns = retained.reduce(into: 0) { count, event in
+            if case .userText = event.kind { count += 1 }
+        }
+
+        // Best-effort native rewind so the agent truly forgets the reverted turns. If the
+        // session file can't be located or its prompt count doesn't line up, we keep the
+        // native session as-is: the visual revert + edit still work; only the agent's memory
+        // of the reverted turns survives.
+        if retainedUserTurns == 0 {
+            // Reverting the very first message: nothing to keep — let the next turn start a
+            // fresh native session instead of resuming an emptied one.
+            session.backendSessionID = nil
+        } else if let nativePath = locateNativeTranscript() {
+            _ = Self.truncateNativeTranscript(at: nativePath, keepingRealUserPrompts: retainedUserTurns)
+        }
+
+        try? await transcript.truncate(to: retained)
+
+        history = retained
+        userTurnCount = retainedUserTurns
+        pendingApprovals.removeAll()
+        session.lastSeq = retained.last?.seq ?? 0
+        session.lastTurnDisposition = nil
+        session.status = .awaitingInput
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+        return chunk.text
+    }
+
+    /// Locate the Claude Code native session JSONL for the current `backendSessionID`, trying
+    /// the host `~/.claude` and (for a sandboxed project) the per-session writable claude-home,
+    /// each against the raw and symlink-resolved worktree path (Claude names the project dir by
+    /// replacing every non-alphanumeric character of its cwd with `-`). Returns the first that
+    /// exists, else `nil`.
+    private func locateNativeTranscript() -> String? {
+        guard let sid = session.backendSessionID, !sid.isEmpty else { return nil }
+        let fm = FileManager.default
+        let canon = GitWorktreeManager.canonical
+
+        var homes: [String] = []
+        if let project, let sandbox = project.sandbox, sandbox.enabled {
+            let claudeHome = canon(
+                ((session.transcriptPath as NSString).deletingLastPathComponent as NSString)
+                    .appendingPathComponent("claude-home"))
+            homes.append(claudeHome)
+        }
+        homes.append((NSHomeDirectory() as NSString).appendingPathComponent(".claude"))
+
+        let cwds = Set([worktreePath, canon(worktreePath)].filter { !$0.isEmpty })
+        for home in homes {
+            for cwd in cwds {
+                let path = "\(home)/projects/\(Self.claudeProjectDirName(cwd))/\(sid).jsonl"
+                if fm.fileExists(atPath: path) { return path }
+            }
+        }
+        return nil
+    }
+
+    /// Claude Code's project-directory name for a working directory: every character that
+    /// isn't an ASCII letter or digit becomes `-` (e.g. `/Users/me/proj` → `-Users-me-proj`).
+    static func claudeProjectDirName(_ cwd: String) -> String {
+        String(
+            cwd.unicodeScalars.map { scalar in
+                let v = scalar.value
+                let isAlnum =
+                    (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+                return isAlnum ? Character(scalar) : "-"
+            })
+    }
+
+    /// Truncate a Claude Code native session transcript so it ends just before its
+    /// `(keep + 1)`-th real user prompt — dropping that turn and everything after, the clean
+    /// turn boundary the next resume continues from. Tool-result and meta user records don't
+    /// count as prompts. Returns `false` and leaves the file untouched if it can't be read or
+    /// has fewer real prompts than expected (a mismatch we'd rather skip than corrupt).
+    static func truncateNativeTranscript(at path: String, keepingRealUserPrompts keep: Int)
+        -> Bool
+    {
+        let url = URL(fileURLWithPath: path)
+        guard let data = try? Data(contentsOf: url) else { return false }
+        let lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
+
+        var prompts = 0
+        var cutLineIndex: Int?
+        for (i, line) in lines.enumerated() where !line.isEmpty {
+            if isRealUserPrompt(Data(line)) {
+                prompts += 1
+                if prompts == keep + 1 { cutLineIndex = i; break }
+            }
+        }
+        guard let cut = cutLineIndex else { return false }
+
+        var out = Data()
+        for line in lines[..<cut] where !line.isEmpty {
+            out.append(contentsOf: line)
+            out.append(0x0A)
+        }
+        do {
+            try out.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Whether a native transcript line is a real user prompt (type `user`, carrying text)
+    /// rather than a tool-result echo (Claude stores those as user-role records too) or an
+    /// injected meta message.
+    static func isRealUserPrompt(_ lineData: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+            (obj["type"] as? String) == "user"
+        else { return false }
+        if (obj["isMeta"] as? Bool) == true { return false }
+        guard let message = obj["message"] as? [String: Any] else { return false }
+        if message["content"] is String { return true }
+        if let blocks = message["content"] as? [[String: Any]] {
+            if blocks.contains(where: { ($0["type"] as? String) == "tool_result" }) { return false }
+            return blocks.contains { ($0["type"] as? String) == "text" }
+        }
+        return false
+    }
+
     /// In conversational mode a turn's terminal `runFinished` means "ready for the
     /// next message", not "session over".
     private func derivedStatus(_ current: SessionStatus, _ kind: AgentEvent.Kind) -> SessionStatus {
