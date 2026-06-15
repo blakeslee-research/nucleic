@@ -213,13 +213,15 @@ struct HomeView: View {
 
     /// Menu item: checkmark on the selected value, a "house" on the app default.
     @ViewBuilder
-    private func choiceLabel(_ display: String, isSelected: Bool, isDefault: Bool) -> some View {
+    private func choiceLabel(_ display: String, badge: String? = nil, isSelected: Bool, isDefault: Bool) -> some View {
+        let title = Text(display + (isDefault ? "  (default)" : ""))
+            + (badge.map { Text("  \($0)").foregroundColor(.secondary) } ?? Text(""))
         if isSelected {
-            Label(display, systemImage: "checkmark")
+            Label { title } icon: { Image(systemName: "checkmark") }
         } else if isDefault {
-            Label("\(display)  (default)", systemImage: "house")
+            Label { title } icon: { Image(systemName: "house") }
         } else {
-            Text(display)
+            title
         }
     }
 
@@ -228,6 +230,7 @@ struct HomeView: View {
             ForEach(ModelCatalog.models, id: \.self) { sku in
                 Button { modelOverride = sku } label: {
                     choiceLabel(ModelCatalog.displayName(sku),
+                                badge: ModelCatalog.contextBadge(for: sku),
                                 isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
                 }
             }
