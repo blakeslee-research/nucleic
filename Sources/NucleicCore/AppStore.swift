@@ -1149,12 +1149,17 @@ public final class AppStore: ConflictArbiter {
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
         case .merged(let commit):
-            // Landed — the worktree branch is merged; nothing else to do here. The diff
-            // recompute on the next status refresh will show it as integrated.
+            // Landed — the worktree branch is merged. Release this session's file locks: a
+            // merged session stays idle (non-terminal, non-archived), so it keeps appearing
+            // as a holder in `gatherActiveWork` until its unmerged-file footprint clears on
+            // the next git recompute. Force-releasing now suppresses the footprint immediately
+            // — any "Wait for Access" agents it was blocking are granted on the next poll — and
+            // self-re-arms once the footprint genuinely empties (which it does post-merge).
             let target = await shipTargetLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal")
+            await forceReleaseLocks(update.sessionID)
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
             await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
