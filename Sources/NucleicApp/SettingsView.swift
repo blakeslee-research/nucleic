@@ -7,25 +7,58 @@ struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
 
+    /// Starts unset so the first `onAppear` assignment counts as a selection
+    /// change — without it the initially-selected tab renders without its Liquid
+    /// Glass highlight until the user switches tabs and back.
+    @State private var selection: Int?
+
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
 
     var body: some View {
-        TabView {
+        TabView(selection: $selection) {
             GeneralSettingsTab()
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(0 as Int?)
             AppearanceSettingsTab()
                 .tabItem { Label("Appearance", systemImage: "paintbrush") }
+                .tag(1 as Int?)
             ChatSettingsTab()
                 .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
+                .tag(2 as Int?)
             IntelligenceSettingsTab()
                 .tabItem { Label("Intelligence", systemImage: "sparkles") }
+                .tag(3 as Int?)
             RemoteSettingsTab()
                 .tabItem { Label("Remote", systemImage: "iphone") }
+                .tag(4 as Int?)
         }
-        .frame(width: 520, height: 420)
+        .frame(minWidth: 520, maxWidth: 520, minHeight: 420, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
+        .background(SettingsWindowConfigurator(reapplyToken: selection))
+        .onAppear { if selection == nil { selection = 0 } }
+    }
+}
+
+/// Pins the Settings window's chrome that SwiftUI's `Settings` scene otherwise
+/// manages on its own: a constant "Nucleic Settings" title (the default would
+/// track the selected tab), float-above-everything level so the main window can't
+/// cover it, and a vertically resizable frame.
+private struct SettingsWindowConfigurator: NSViewRepresentable {
+    /// Re-runs `updateNSView` whenever the selected tab changes so we can restore
+    /// the title after the tab switch overwrites it.
+    var reapplyToken: Int?
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            guard let window = nsView.window else { return }
+            window.title = "Nucleic Settings"
+            window.level = .floating
+            window.styleMask.insert(.resizable)
+        }
     }
 }
 
