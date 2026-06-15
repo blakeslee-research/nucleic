@@ -12,6 +12,7 @@ struct LockQueueView: View {
 
     @State private var snapshot = LockQueueSnapshot(files: [], waiters: [])
     @State private var loaded = false
+    @State private var confirmingReleaseAll = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -28,6 +29,24 @@ struct LockQueueView: View {
         }
         .frame(width: 560, height: 560)
         .task { await poll() }
+        .confirmationDialog(
+            "Release all file locks?",
+            isPresented: $confirmingReleaseAll, titleVisibility: .visible
+        ) {
+            Button("Release All Locks", role: .destructive) { releaseAll() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Clears every session's hold on its changed files so all queued agents "
+                + "can proceed. Each lock re-arms once that session merges or edits again.")
+        }
+    }
+
+    /// Sessions currently holding at least one file lock.
+    private var holderIDs: [SessionID] {
+        var seen = Set<SessionID>()
+        return snapshot.files
+            .flatMap { $0.holders.map(\.sessionID) }
+            .filter { seen.insert($0).inserted }
     }
 
     // Poll the snapshot while the sheet is open. Cancels automatically on dismiss.
@@ -49,6 +68,12 @@ struct LockQueueView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
+            if !holderIDs.isEmpty {
+                Button("Release All", systemImage: "lock.open") {
+                    confirmingReleaseAll = true
+                }
+                .help("Force-release every session's file locks so all queued agents can proceed")
+            }
         }
         .padding(16)
     }
@@ -128,6 +153,14 @@ struct LockQueueView: View {
     private func release(_ sessionID: SessionID) {
         Task {
             await store.forceReleaseLocks(sessionID)
+            snapshot = await store.lockQueueSnapshot()
+        }
+    }
+
+    private func releaseAll() {
+        let ids = holderIDs
+        Task {
+            for id in ids { await store.forceReleaseLocks(id) }
             snapshot = await store.lockQueueSnapshot()
         }
     }
