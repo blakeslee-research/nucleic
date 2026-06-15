@@ -6,18 +6,16 @@ enum ModelCatalog {
     /// Full model SKUs the picker offers (not friendly aliases).
     static let models: [String] = [
         "claude-opus-4-8",
-        "claude-opus-4-8[1m]",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
     ]
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-    /// A pretty, human label for a model SKU (e.g. "claude-opus-4-8[1m]" → "Opus
-    /// 4.8 (1M)"). Falls back to a best-effort prettifier for unknown SKUs.
+    /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet
+    /// 4.6"). Falls back to a best-effort prettifier for unknown SKUs.
     static func displayName(_ sku: String) -> String {
         switch sku {
         case "claude-opus-4-8": return "Opus 4.8"
-        case "claude-opus-4-8[1m]": return "Opus 4.8 (1M)"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
         default: return prettify(sku)
@@ -39,14 +37,14 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-opus-4-8[1m]"
+    static let fallbackModel = "claude-opus-4-8"
     static let fallbackEffort = "high"
 
     /// Approximate input context-window size (tokens) for a model SKU, used by the
-    /// composer's session context-usage indicator. `[1m]` variants get the 1M window;
-    /// every other Claude model uses the standard 200K.
+    /// composer's session context-usage indicator. Opus 4.8 ships a 1M window (the
+    /// discontinued 200K variant is gone); every other Claude model uses 200K.
     static func contextWindow(for sku: String) -> Int {
-        sku.contains("[1m]") ? 1_000_000 : 200_000
+        sku.hasPrefix("claude-opus-4-8") ? 1_000_000 : 200_000
     }
 
     static let defaultModelKey = "nucleic.defaultModel"
