@@ -434,6 +434,9 @@ private struct ToolGroupRow: View {
     /// so each merged line is identifiable at a glance. Works for heuristic and AI lines
     /// alike — the model is told to lead with the same verbs.
     private static func icon(for line: String) -> String {
+        // A combined "Read, Edited …" / "Read, Wrote …" line is a modification at heart —
+        // show the edit glyph rather than the leading Read's.
+        if line.hasPrefix("Read, ") { return "pencil" }
         let verb = line.split(separator: " ").first.map { $0.lowercased() } ?? ""
         switch verb {
         case "read": return "doc.text"
