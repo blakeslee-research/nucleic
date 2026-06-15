@@ -236,6 +236,7 @@ struct HomeView: View {
             }
         } label: {
             Text("Model: \(ModelCatalog.displayName(effectiveModel))")
+                + (ModelCatalog.contextBadge(for: effectiveModel).map { Text("  \($0)").foregroundColor(.secondary) } ?? Text(""))
         }
         .menuStyle(.button)
         .fixedSize()
