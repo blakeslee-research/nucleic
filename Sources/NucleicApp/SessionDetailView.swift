@@ -414,6 +414,8 @@ struct SessionDetailView: View {
             HStack(spacing: 8) {
                 branchLabel
                 Spacer()
+                // Subscription quota, sitting just above the chat box's upper-right corner.
+                QuotaIndicator(palette: palette)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Message the agent…", text: $draft, axis: .vertical)
