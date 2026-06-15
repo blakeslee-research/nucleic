@@ -131,9 +131,11 @@ private struct ChatSettingsTab: View {
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
+    @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
     private var toolSummaryScope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
+    private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
 
     var body: some View {
         Form {
@@ -189,6 +191,16 @@ private struct ChatSettingsTab: View {
                 Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode.")
                     .settingsCaption()
             }
+
+            Section("Archiving") {
+                Picker("Auto-archive completed chats", selection: $autoArchiveRaw) {
+                    ForEach(AutoArchivePolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(autoArchivePolicy == .never
+                     ? "Completed chats stay in the sidebar until you archive them yourself."
+                     : "Chats whose work is done move to the project's archive after \(autoArchivePolicy.durationPhrase) without activity. Favorites and the chat you have open are never auto-archived, and a chat waiting on your reply is left until you answer.")
+                    .settingsCaption()
+            }
         }
         .formStyle(.grouped)
         .onAppear { pushDefaults() }
@@ -201,6 +213,7 @@ private struct ChatSettingsTab: View {
             if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
             pushDefaults()
         }
+        .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
     }
 
     private func pushDefaults() {
@@ -210,6 +223,7 @@ private struct ChatSettingsTab: View {
         store.defaultAutoShip = defaultAutoShip
         store.summarizeToolCalls = summarizeToolCalls
         store.toolSummaryScope = toolSummaryScope
+        store.autoArchiveIdleInterval = autoArchivePolicy.interval
     }
 }
 

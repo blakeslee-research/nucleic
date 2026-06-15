@@ -49,6 +49,18 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.archived = session.archived
         self.updatedAt = session.updatedAt
     }
+
+    /// Whether the chat's work is *done* and nothing is required from the user — a
+    /// finished run, or an interactive chat whose last turn was classified
+    /// `.completed`. A chat that ended asking a question, has a pending approval, or
+    /// hasn't been classified yet is not "completed". Drives auto-archive eligibility.
+    public var isCompleted: Bool {
+        switch status {
+        case .finished: return true
+        case .awaitingInput: return disposition == .completed
+        default: return false
+        }
+    }
 }
 
 /// Open to-dos for one project (or the unassigned bucket), with a glanceable
@@ -186,6 +198,12 @@ public final class AppStore: ConflictArbiter {
     public var defaultEffort: String?
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
+
+    /// Idle window after which a *completed* chat is auto-archived, in seconds (set by
+    /// the app from Settings). `nil` — the "Never" choice — disables the sweep. Left
+    /// `nil` by default so a store that's never configured (tests, headless) doesn't
+    /// archive anything on its own; the app sets the real threshold at launch.
+    public var autoArchiveIdleInterval: TimeInterval?
 
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
@@ -1439,6 +1457,49 @@ public final class AppStore: ConflictArbiter {
                 await self?.refreshSubscriptionUsage()
                 try? await Task.sleep(for: .seconds(120))
             }
+        }
+    }
+
+    // MARK: - Auto-archive
+
+    /// The running auto-archive sweep loop; nil until `startAutoArchivePolling()`.
+    private var autoArchiveTask: Task<Void, Never>?
+
+    /// How often the auto-archive sweep runs. The idle threshold is far coarser than
+    /// this (30 minutes at the shortest), so a minute's granularity keeps archiving
+    /// prompt without busy-work.
+    private let autoArchiveSweepInterval: Duration = .seconds(60)
+
+    /// Begin the periodic auto-archive sweep (idempotent — the app calls it once at
+    /// launch). The loop runs for the app's lifetime regardless of the current setting,
+    /// so changing the threshold (or turning it back on) in Settings takes effect
+    /// without a relaunch; when `autoArchiveIdleInterval` is nil ("Never") each pass is
+    /// a no-op.
+    public func startAutoArchivePolling() {
+        guard autoArchiveTask == nil else { return }
+        autoArchiveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.sweepAutoArchive()
+                try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
+            }
+        }
+    }
+
+    /// One auto-archive pass. Archives every chat that is *done* — a finished run, or
+    /// an interactive chat whose last turn was classified `.completed` — and that has
+    /// sat untouched longer than `autoArchiveIdleInterval`. Favorites and the chat
+    /// you currently have open are spared, and anything that still needs you (a turn
+    /// that ended asking a question, a pending approval, or a turn not yet classified)
+    /// is deliberately left alone so nothing requiring a reply gets buried.
+    func sweepAutoArchive() async {
+        guard let interval = autoArchiveIdleInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        let stale = summaries.filter { summary in
+            summary.isCompleted && !summary.archived && !summary.favorite
+                && summary.id != openSessionID && summary.updatedAt <= cutoff
+        }
+        for summary in stale {
+            await setSessionArchived(summary.id, true)
         }
     }
 
