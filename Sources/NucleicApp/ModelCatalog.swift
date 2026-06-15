@@ -42,6 +42,13 @@ enum ModelCatalog {
     static let fallbackModel = "claude-opus-4-8"
     static let fallbackEffort = "high"
 
+    /// Approximate input context-window size (tokens) for a model SKU, used by the
+    /// composer's session context-usage indicator. `[1m]` variants get the 1M window;
+    /// every other Claude model uses the standard 200K.
+    static func contextWindow(for sku: String) -> Int {
+        sku.contains("[1m]") ? 1_000_000 : 200_000
+    }
+
     static let defaultModelKey = "nucleic.defaultModel"
     static let defaultEffortKey = "nucleic.defaultEffort"
     static let defaultAutoKey = "nucleic.defaultAuto"

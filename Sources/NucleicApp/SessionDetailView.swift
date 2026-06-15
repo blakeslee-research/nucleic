@@ -40,6 +40,25 @@ struct SessionDetailView: View {
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
     private var effectiveEffort: String { session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
 
+    /// Session context-window occupancy: the most recent turn's input tokens (regular +
+    /// cached + cache-creation = the full prompt sent) against the model's window. Uses
+    /// per-turn usage, not the cumulative run total. Nil until a turn reports usage.
+    private var contextUsage: ContextWindowUsage? {
+        let latest = store.openTranscript.reversed().lazy.compactMap { event -> Usage? in
+            switch event.kind {
+            case .turnCompleted(let turn): return turn.usage
+            case .usage(let usage): return usage
+            default: return nil
+            }
+        }.first
+        guard let usage = latest else { return nil }
+        let used = (usage.inputTokens ?? 0) + (usage.cachedInputTokens ?? 0)
+            + (usage.cacheCreationInputTokens ?? 0)
+        guard used > 0 else { return nil }
+        return ContextWindowUsage(
+            usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -414,9 +433,12 @@ struct SessionDetailView: View {
             HStack(spacing: 8) {
                 branchLabel
                 Spacer()
-                // Subscription quota, sitting just above the chat box's upper-right corner.
-                QuotaIndicator(palette: palette)
+                // Context window + subscription quota, sitting just above the chat box's
+                // upper-right corner. Trailing-inset to line the text up with the text
+                // field's trailing edge (matching the controls row below the field).
+                QuotaIndicator(palette: palette, contextUsage: contextUsage)
             }
+            .padding(.trailing, sendButtonWidth + 8)
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Message the agent…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)

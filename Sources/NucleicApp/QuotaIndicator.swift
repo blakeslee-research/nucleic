@@ -1,11 +1,30 @@
 import SwiftUI
 import NucleicCore
 
+// MARK: - Context-window usage
+
+/// Per-session context-window occupancy, derived from the latest turn's input tokens
+/// against the model's window. Drives the document-icon metric in the composer pill.
+struct ContextWindowUsage: Equatable {
+    let usedTokens: Int
+    let windowTokens: Int
+    var utilization: Double {
+        guard windowTokens > 0 else { return 0 }
+        return min(100, Double(usedTokens) / Double(windowTokens) * 100)
+    }
+}
+
 // MARK: - Shared formatting
 
 /// Formatting + color helpers shared by the compact pill and the dashboard card, so
 /// both read the same `AppStore` quota state identically.
 private enum QuotaFormat {
+    /// SF Symbols for each metric: a clock for the 5-hour window, a calendar for the
+    /// weekly window, a document for the session context window.
+    static let fiveHourIcon = "clock"
+    static let weeklyIcon = "calendar"
+    static let contextIcon = "doc.text"
+
     static func percent(_ value: Double) -> String { "\(Int(value.rounded()))%" }
 
     /// "2h 14m" / "14m" — coarse, since the views only refresh every 30s.
@@ -23,14 +42,6 @@ private enum QuotaFormat {
         let remaining = resetsAt.timeIntervalSince(now)
         guard remaining > 0 else { return "resetting…" }
         return "resets in \(duration(remaining))"
-    }
-
-    static func gauge(forPercent value: Double) -> String {
-        switch value {
-        case ..<34: return "gauge.with.dots.needle.33percent"
-        case ..<67: return "gauge.with.dots.needle.67percent"
-        default: return "gauge.with.dots.needle.100percent"
-        }
     }
 
     /// A filled-bar / glyph tint: calm accent until 75%, amber to 90%, red beyond.
@@ -66,32 +77,32 @@ private enum QuotaFormat {
         default: return .secondary
         }
     }
-
-    static func windowLabel(_ type: String?) -> String {
-        switch type {
-        case "five_hour": return "5h"
-        case "seven_day", "weekly": return "weekly"
-        case .some(let t): return t.replacingOccurrences(of: "_", with: " ")
-        case nil: return "quota"
-        }
-    }
 }
 
 // MARK: - Compact pill
 
 /// A compact, account-wide subscription-quota pill (used above the chat composer).
 ///
-/// Primary source is `AppStore.subscriptionUsage` — real Pro/Max plan utilization
-/// (rolling 5-hour + weekly windows, as percentages) from the OAuth usage endpoint —
-/// shown as the most-constrained window's `%` with a gauge glyph that escalates calm →
-/// amber → red, with a per-window breakdown in the tooltip. When that endpoint is
-/// unavailable it falls back to the coarse `rate_limit_event` status, and before either
-/// has data it shows a muted "Usage" placeholder so the control is always visible.
+/// Shows, left to right: the session **context-window** usage (document icon), the
+/// **5-hour** window (clock icon), and the **weekly** window (calendar icon) — each as a
+/// `%` colored calm → amber → red. The account windows come from
+/// `AppStore.subscriptionUsage` (real Pro/Max plan utilization via the OAuth usage
+/// endpoint); when unavailable it falls back to the coarse `rate_limit_event` status,
+/// and before any data arrives it shows a muted "Usage" placeholder so it's never blank.
 struct QuotaIndicator: View {
     @Environment(AppStore.self) private var store
     /// Passed in rather than read from `\.appPalette`: the palette environment is
     /// injected inside `RootView`'s body, which doesn't reliably reach every host.
     let palette: AppPalette
+    /// Session context-window usage, when shown in a chat (nil elsewhere).
+    var contextUsage: ContextWindowUsage? = nil
+
+    private struct Metric: Identifiable {
+        let id: String
+        let icon: String
+        let text: String
+        let color: Color
+    }
 
     var body: some View {
         // Re-evaluate every 30s so the "resets in" countdown stays current without a
@@ -104,22 +115,15 @@ struct QuotaIndicator: View {
 
     @ViewBuilder
     private func content(now: Date) -> some View {
-        if let usage = store.subscriptionUsage, let peak = usage.peakUtilization {
-            Label {
-                Text(usageText(usage))
-            } icon: {
-                Image(systemName: QuotaFormat.gauge(forPercent: peak))
+        let metrics = metrics()
+        if !metrics.isEmpty {
+            HStack(spacing: 10) {
+                ForEach(metrics) { metric in
+                    Label(metric.text, systemImage: metric.icon)
+                        .foregroundStyle(metric.color)
+                }
             }
-            .foregroundStyle(QuotaFormat.color(forPercent: peak, palette: palette))
-            .help(usageHelp(usage, now: now))
-        } else if let rl = store.latestRateLimit {
-            Label {
-                Text(statusText(rl, now: now))
-            } icon: {
-                Image(systemName: QuotaFormat.gauge(forStatus: rl.status))
-            }
-            .foregroundStyle(QuotaFormat.color(forStatus: rl.status, palette: palette))
-            .help(statusHelp(rl, now: now))
+            .help(helpText(now: now))
         } else {
             Label("Usage", systemImage: "gauge.with.dots.needle.33percent")
                 .foregroundStyle(.secondary)
@@ -127,60 +131,79 @@ struct QuotaIndicator: View {
         }
     }
 
-    /// Headline: the two main windows' utilization, e.g. "5h 37% · wk 14%".
-    private func usageText(_ u: SubscriptionUsage) -> String {
-        var parts: [String] = []
-        if let f = u.fiveHour { parts.append("5h \(QuotaFormat.percent(f.utilization))") }
-        if let w = u.sevenDay { parts.append("wk \(QuotaFormat.percent(w.utilization))") }
-        if parts.isEmpty, let peak = u.peakUtilization { parts.append(QuotaFormat.percent(peak)) }
-        return parts.joined(separator: " · ")
+    private func metrics() -> [Metric] {
+        var result: [Metric] = []
+        if let ctx = contextUsage {
+            result.append(Metric(
+                id: "context", icon: QuotaFormat.contextIcon,
+                text: QuotaFormat.percent(ctx.utilization),
+                color: QuotaFormat.color(forPercent: ctx.utilization, palette: palette)))
+        }
+        if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
+            if let f = usage.fiveHour {
+                result.append(Metric(
+                    id: "fiveHour", icon: QuotaFormat.fiveHourIcon,
+                    text: QuotaFormat.percent(f.utilization),
+                    color: QuotaFormat.color(forPercent: f.utilization, palette: palette)))
+            }
+            if let w = usage.sevenDay {
+                result.append(Metric(
+                    id: "weekly", icon: QuotaFormat.weeklyIcon,
+                    text: QuotaFormat.percent(w.utilization),
+                    color: QuotaFormat.color(forPercent: w.utilization, palette: palette)))
+            }
+        } else if let rl = store.latestRateLimit {
+            result.append(Metric(
+                id: "status", icon: QuotaFormat.gauge(forStatus: rl.status),
+                text: QuotaFormat.statusLabel(rl.status),
+                color: QuotaFormat.color(forStatus: rl.status, palette: palette)))
+        }
+        return result
     }
 
-    private func usageHelp(_ u: SubscriptionUsage, now: Date) -> String {
-        var lines = ["Claude subscription usage"]
-        func line(_ name: String, _ w: UsageWindow?) {
-            guard let w else { return }
-            var s = "\(name): \(QuotaFormat.percent(w.utilization)) used"
-            if let caption = QuotaFormat.resetCaption(w, now: now) { s += " · \(caption)" }
+    private func helpText(now: Date) -> String {
+        var lines: [String] = []
+        if let ctx = contextUsage {
+            lines.append("Context window: \(QuotaFormat.percent(ctx.utilization)) "
+                + "(\(ctx.usedTokens.formatted()) / \(ctx.windowTokens.formatted()) tokens)")
+        }
+        if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
+            lines.append("Claude subscription usage")
+            func line(_ name: String, _ w: UsageWindow?) {
+                guard let w else { return }
+                var s = "  \(name): \(QuotaFormat.percent(w.utilization)) used"
+                if let caption = QuotaFormat.resetCaption(w, now: now) { s += " · \(caption)" }
+                lines.append(s)
+            }
+            line("5-hour", usage.fiveHour)
+            line("Weekly", usage.sevenDay)
+            line("Weekly · Opus", usage.sevenDayOpus)
+            line("Weekly · Sonnet", usage.sevenDaySonnet)
+        } else if let rl = store.latestRateLimit {
+            var s = "Usage quota: \(QuotaFormat.statusLabel(rl.status))"
+            if let resetsAt = rl.resetsAt {
+                let remaining = resetsAt.timeIntervalSince(now)
+                if remaining > 0 { s += " · resets in \(QuotaFormat.duration(remaining))" }
+            }
             lines.append(s)
         }
-        line("5-hour", u.fiveHour)
-        line("Weekly", u.sevenDay)
-        line("Weekly · Opus", u.sevenDayOpus)
-        line("Weekly · Sonnet", u.sevenDaySonnet)
         return lines.joined(separator: "\n")
-    }
-
-    private func statusText(_ rl: RateLimit, now: Date) -> String {
-        let window = QuotaFormat.windowLabel(rl.rateLimitType)
-        guard let resetsAt = rl.resetsAt else { return window }
-        let remaining = resetsAt.timeIntervalSince(now)
-        guard remaining > 0 else { return window }
-        return "\(window) · \(QuotaFormat.duration(remaining)) left"
-    }
-
-    private func statusHelp(_ rl: RateLimit, now: Date) -> String {
-        var parts = ["Usage quota: \(QuotaFormat.statusLabel(rl.status))"]
-        if let resetsAt = rl.resetsAt {
-            let remaining = resetsAt.timeIntervalSince(now)
-            if remaining > 0 {
-                parts.append("\(QuotaFormat.windowLabel(rl.rateLimitType)) resets in \(QuotaFormat.duration(remaining))")
-            }
-        }
-        if rl.isUsingOverage == true { parts.append("Using overage") }
-        return parts.joined(separator: " · ")
     }
 }
 
 // MARK: - Dashboard card
 
 /// The home-dashboard form of the quota indicator: a card (matching the stat cards)
-/// that breaks subscription usage into labeled progress bars for the 5-hour and weekly
-/// windows, with reset countdowns. Falls back to the `rate_limit_event` status, then to
-/// a "checking…" placeholder, so it always shows something next to the activity chart.
+/// with labeled progress bars for the 5-hour (clock) and weekly (calendar) windows and
+/// reset countdowns. `matchHeight` lets the home view size it to the activity chart so
+/// the two columns line up; it falls back to the `rate_limit_event` status, then a
+/// "checking…" placeholder, so it always shows something next to the chart.
 struct QuotaCard: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    /// When > 0, the card stretches to at least this height (set to the activity
+    /// chart's measured height so the two columns are the same height).
+    var matchHeight: CGFloat = 0
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
@@ -191,8 +214,9 @@ struct QuotaCard: View {
                 }
                 content(now: context.date)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .padding(16)
+            .frame(minHeight: matchHeight > 0 ? matchHeight : nil, alignment: .top)
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
         }
@@ -202,10 +226,8 @@ struct QuotaCard: View {
     private func content(now: Date) -> some View {
         if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
             VStack(alignment: .leading, spacing: 14) {
-                windowRow("5-hour limit", usage.fiveHour, now: now)
-                windowRow("Weekly limit", usage.sevenDay, now: now)
-                windowRow("Weekly · Opus", usage.sevenDayOpus, now: now)
-                windowRow("Weekly · Sonnet", usage.sevenDaySonnet, now: now)
+                windowRow("5-hour limit", icon: QuotaFormat.fiveHourIcon, usage.fiveHour, now: now)
+                windowRow("Weekly limit", icon: QuotaFormat.weeklyIcon, usage.sevenDay, now: now)
             }
         } else if let rl = store.latestRateLimit {
             HStack(spacing: 6) {
@@ -221,13 +243,14 @@ struct QuotaCard: View {
         }
     }
 
-    /// One window's bar; renders nothing for an absent window (e.g. no Opus sub-limit).
+    /// One window's bar; renders nothing for an absent window.
     @ViewBuilder
-    private func windowRow(_ label: String, _ window: UsageWindow?, now: Date) -> some View {
+    private func windowRow(_ label: String, icon: String, _ window: UsageWindow?, now: Date) -> some View {
         if let window {
             let color = QuotaFormat.color(forPercent: window.utilization, palette: palette)
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
+                HStack(spacing: 5) {
+                    Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
                     Text(label).font(.subheadline)
                     Spacer()
                     Text(QuotaFormat.percent(window.utilization))
