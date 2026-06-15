@@ -81,7 +81,7 @@ struct HomeView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Color.clear.frame(maxWidth: .infinity)
+                        QuotaCard().frame(maxWidth: .infinity, alignment: .top)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
