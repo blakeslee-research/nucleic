@@ -159,7 +159,14 @@ public final class AppStore: ConflictArbiter {
     public private(set) var openSummary: String = ""
     public private(set) var summarizing: Bool = false
     /// Surfaced transient error for the UI; settable so views can post their own.
-    public var lastError: String?
+    /// Changing the message clears any deep-link (`lastErrorSessionID`) so a generic
+    /// error never inherits a stale chat target — set the link *after* the message.
+    public var lastError: String? {
+        didSet { if lastError != oldValue { lastErrorSessionID = nil } }
+    }
+    /// When `lastError` was raised by a specific chat (e.g. autoship), the session it
+    /// belongs to — lets the error banner deep-link straight to the responsible chat.
+    public internal(set) var lastErrorSessionID: SessionID?
     /// The conflict currently shown to the user (head of `conflictQueue`), or nil. The
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
@@ -977,13 +984,30 @@ public final class AppStore: ConflictArbiter {
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
             await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
+            let who = await shipErrorLabel(update.sessionID)
             let list = paths.prefix(3).joined(separator: ", ")
-            lastError = "Autoship hit a merge conflict (\(list)\(paths.count > 3 ? "…" : "")). "
+            lastError = "Autoship for \(who) hit a merge conflict (\(list)\(paths.count > 3 ? "…" : "")). "
                 + "Branch left intact; autoship turned off for this chat."
+            lastErrorSessionID = update.sessionID
         case .failed(let reason):
             await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
-            lastError = "Autoship failed: \(reason). Autoship turned off for this chat."
+            let who = await shipErrorLabel(update.sessionID)
+            lastError = "Autoship for \(who) failed: \(reason). Autoship turned off for this chat."
+            lastErrorSessionID = update.sessionID
         }
+    }
+
+    /// Human label for an autoship error, naming the responsible chat and its branch
+    /// (e.g. `“Fix login” on branch nucleic/fix-login`). Falls back gracefully when the
+    /// session or its branch can't be resolved.
+    private func shipErrorLabel(_ sessionID: SessionID) async -> String {
+        guard let session = await controllers[sessionID]?.snapshot.session else {
+            return "this chat"
+        }
+        if let branch = session.branch {
+            return "“\(session.title)” on branch \(branch)"
+        }
+        return "“\(session.title)”"
     }
 
     /// `ConflictArbiter`: an agent (in `sessionID`) is about to start `task` touching

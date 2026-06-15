@@ -173,13 +173,18 @@ struct RootView: View {
             // pane so it centers over the chat interface, not the full window width.
             .overlay(alignment: .bottom) {
                 if let error = store.lastError {
+                    let target = store.lastErrorSessionID
                     Text(error)
                         .font(.caption).padding(8)
                         .background(.red.opacity(0.85), in: .rect(cornerRadius: 8))
                         .foregroundStyle(.white).padding()
-                        // Click anywhere on the bubble to dismiss it immediately…
-                        .onTapGesture { store.lastError = nil }
-                        .help("Click to dismiss")
+                        // Click the bubble to dismiss; if it names a responsible chat
+                        // (e.g. an autoship failure), jump to that chat on the way out.
+                        .onTapGesture {
+                            if let target { store.openSessionID = target }
+                            store.lastError = nil
+                        }
+                        .help(target == nil ? "Click to dismiss" : "Click to open the responsible chat")
                         // …and auto-dismiss after a few seconds so it never sticks. The
                         // task is keyed on the message so a new error restarts the timer.
                         .task(id: error) {

@@ -652,6 +652,21 @@ struct AppStoreTests {
         #expect(store.lastError != nil)
     }
 
+    @Test func changingLastErrorClearsDeepLink() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        // An error that names a responsible chat carries a deep-link to it…
+        store.lastError = "Autoship failed."
+        store.lastErrorSessionID = SessionID(rawValue: "s1")
+        #expect(store.lastErrorSessionID != nil)
+
+        // …but a subsequent, unrelated error must not inherit that stale target.
+        store.lastError = "Something else broke."
+        #expect(store.lastErrorSessionID == nil)
+    }
+
     @Test func renameSessionAndProject() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
