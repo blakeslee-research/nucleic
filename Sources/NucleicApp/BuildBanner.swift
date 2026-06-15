@@ -99,14 +99,16 @@ struct BuildBanner: View {
     /// banner to a flat, fully-saturated tint until a relayout (resize / sidebar toggle)
     /// re-renders it — the same "Liquid Glass doesn't register until a state change" quirk
     /// worked around for the Settings tabs. Owning a `glassEffect` here makes the glassy
-    /// look render reliably and independent of the flaky window chrome. Pre-26 keeps the
-    /// plain translucent tint.
+    /// look render reliably and independent of the flaky window chrome. The `.clear`
+    /// variant (not `.regular`) keeps the strip see-through so the channel color reads
+    /// through it rather than sitting behind a dark frosted layer. Pre-26 keeps the plain
+    /// translucent tint.
     private struct BannerBackground: ViewModifier {
         let tint: Color
 
         func body(content: Content) -> some View {
             if #available(macOS 26.0, *) {
-                content.glassEffect(.regular.tint(tint.opacity(0.5)), in: .rect)
+                content.glassEffect(.clear.tint(tint.opacity(0.5)), in: .rect)
             } else {
                 content.background(tint.opacity(0.5))
             }
