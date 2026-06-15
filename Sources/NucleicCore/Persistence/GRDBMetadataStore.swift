@@ -129,6 +129,10 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session ADD COLUMN last_event_was_autoship INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v13-autoship-failed") { db in
+            try db.execute(
+                sql: "ALTER TABLE session ADD COLUMN auto_ship_failed INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -318,6 +322,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var archived: Bool
     var unseen_completion: Bool
     var last_event_was_autoship: Bool
+    var auto_ship_failed: Bool
     var summary: String?
     var last_turn_disposition: String?
     var created_at: Date
@@ -349,6 +354,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         archived = s.archived
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
+        auto_ship_failed = s.autoShipFailed
         summary = s.summary
         last_turn_disposition = s.lastTurnDisposition?.rawValue
         created_at = s.createdAt
@@ -383,6 +389,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             archived: archived,
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
+            autoShipFailed: auto_ship_failed,
             summary: summary,
             lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),
             createdAt: created_at,

@@ -221,6 +221,32 @@ struct SessionControllerTests {
         await controller.shutdown()
     }
 
+    @Test func autoshipFailureSetsStickyFlagClearedOnReenable() async throws {
+        // Drives the sidebar's "autoship needs attention" icon: a merge-queue abort
+        // turns autoship off and sets a sticky failure marker, and re-enabling autoship
+        // clears it. A clean user toggle-off must NOT set the marker.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+
+        // A clean toggle-off is not a failure.
+        await controller.setAutoShip(false)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+
+        // A merge-queue abort: autoship off + sticky failure marker.
+        await controller.markAutoShipFailed()
+        #expect(await controller.snapshot.session.autoShip == false)
+        #expect(await controller.snapshot.session.autoShipFailed == true)
+
+        // Re-enabling autoship clears the marker (the user opted back in).
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+    }
+
     @Test func conversationalModeResumesPerTurnAndStaysAlive() async throws {
         // Each turn is its own single-shot run that emits a terminal runFinished;
         // in conversational mode that means "awaiting input", and the next message

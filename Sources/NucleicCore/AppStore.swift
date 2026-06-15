@@ -41,6 +41,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// with nothing since) — drives the sidebar's autoship icon. See
     /// `Session.lastEventWasAutoship`.
     public var lastEventWasAutoship: Bool
+    /// Autoship disabled itself on a failure (conflict/error) and hasn't been
+    /// re-enabled — drives the sidebar's "autoship needs attention" icon. See
+    /// `Session.autoShipFailed`.
+    public var autoShipFailed: Bool
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -57,6 +61,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.archived = session.archived
         self.unseenCompletion = session.unseenCompletion
         self.lastEventWasAutoship = session.lastEventWasAutoship
+        self.autoShipFailed = session.autoShipFailed
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
     }
@@ -1162,7 +1167,7 @@ public final class AppStore: ConflictArbiter {
             await forceReleaseLocks(update.sessionID)
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
-            await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
+            await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
             let who = await shipErrorLabel(update.sessionID)
             let list = paths.prefix(3).joined(separator: ", ")
             let more = paths.count > 3 ? "…" : ""
@@ -1174,7 +1179,7 @@ public final class AppStore: ConflictArbiter {
                 + "Branch left intact; autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
         case .failed(let reason):
-            await mutateSession(update.sessionID) { await $0.setAutoShip(false) }
+            await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
             let who = await shipErrorLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) failed — \(reason). Autoship turned off.",
