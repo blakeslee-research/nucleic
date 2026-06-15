@@ -9,6 +9,7 @@ struct SessionDetailView: View {
     @Environment(\.appPalette) private var palette
     @State private var integrating = false
     @State private var draft = ""
+    @State private var composerHeight = ChatInputField.restingHeight
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
@@ -448,7 +449,9 @@ struct SessionDetailView: View {
                 // while a turn runs.)
                 ChatInputField(
                     text: $draft, placeholder: "Message the agent…",
-                    submitMode: submitMode, isEnabled: session != nil, onSend: send)
+                    submitMode: submitMode, isEnabled: session != nil,
+                    height: $composerHeight, onSend: send)
+                    .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                 if isBusy {

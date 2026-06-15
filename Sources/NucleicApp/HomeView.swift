@@ -11,6 +11,7 @@ struct HomeView: View {
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    @State private var composerHeight = ChatInputField.restingHeight
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
@@ -177,7 +178,9 @@ struct HomeView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ChatInputField(
                     text: $store.homeDraft, placeholder: "Start a new chat…",
-                    submitMode: submitMode, isEnabled: selectedProject != nil, onSend: start)
+                    submitMode: submitMode, isEnabled: selectedProject != nil,
+                    height: $composerHeight, onSend: start)
+                    .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                 Button(action: start) {
