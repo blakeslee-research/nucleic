@@ -142,9 +142,13 @@ struct IntelligenceTests {
         #expect(!editFamily.aiEligible(scope: .bashOnly))
         #expect(editFamily.aiEligible(scope: .all))
 
-        // A lone call has nothing to merge, so it's never AI-eligible.
+        // A lone Bash call is still eligible — its summary is the run's PURPOSE, not a
+        // merge — but a lone non-bash call has nothing to merge, so it isn't.
         let loneBash = HeuristicSummary.families([bash[0]])[0]
-        #expect(!loneBash.aiEligible(scope: .all))
+        #expect(loneBash.aiEligible(scope: .all))
+        #expect(loneBash.aiEligible(scope: .bashOnly))
+        let loneEdit = HeuristicSummary.families([edits[0]])[0]
+        #expect(!loneEdit.aiEligible(scope: .all))
     }
 
     @Test func echoesCommandsCatchesParrotedBashLines() {
