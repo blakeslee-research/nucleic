@@ -98,7 +98,8 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             (e.g. only one turn so far), omit **Done:** and show only **Just now:** and \
             **Next:**.
             """
-        if let text = await generate(instructions: instructions, prompt: digest) {
+        // Session summary card — completion-tier: shown as a session wraps up.
+        if let text = await generate(priority: .completion, instructions: instructions, prompt: digest) {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return HeuristicSummary.text(session: session, events: events)
@@ -120,7 +121,9 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             Request: "\(message)"
             Title:
             """
-        if let raw = await generate(instructions: instructions, prompt: prompt),
+        // Chat naming — interactive-tier: the user just opened this chat and is
+        // watching for its title, so it preempts queued background work.
+        if let raw = await generate(priority: .interactive, instructions: instructions, prompt: prompt),
             let name = Self.sanitizeName(raw), HeuristicTitle.looksLikeTitle(name) {
             return name
         }
@@ -142,7 +145,8 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             no quotes — just the sentence.
             """
         let prompt = cleaned.map { "- \($0)" }.joined(separator: "\n")
-        if let text = await generate(instructions: instructions, prompt: prompt) {
+        // To-do group gisting — background-tier backlog work.
+        if let text = await generate(priority: .background, instructions: instructions, prompt: prompt) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
@@ -163,7 +167,8 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             truth — never invent detail. No quotes, no preamble, no trailing \
             punctuation — output only the title.
             """
-        if let out = await generate(instructions: instructions, prompt: trimmed) {
+        // Per-idea to-do compression — background-tier backlog work.
+        if let out = await generate(priority: .background, instructions: instructions, prompt: trimmed) {
             let line = out.trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
             if !line.isEmpty { return line }
@@ -187,7 +192,8 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             back from the user.
             If you are genuinely unsure, answer DONE.
             """
-        if let raw = await generate(instructions: instructions, prompt: tail) {
+        // Turn classification (awaiting vs. done) — completion-tier session wrap-up.
+        if let raw = await generate(priority: .completion, instructions: instructions, prompt: tail) {
             let upper = raw.uppercased()
             if upper.contains("AWAIT") { return .awaitingInput }
             if upper.contains("DONE") { return .completed }
@@ -214,8 +220,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             .map { "\($0.offset + 1). \($0.element.text)" }
             .joined(separator: "\n")
         #if canImport(FoundationModels)
+        // Backlog triage — background-tier: the lowest priority, yielding to chat
+        // naming and session completion when the device model is busy.
         if #available(macOS 26, *),
-           let ranking = await rankTriage(instructions: instructions, prompt: prompt),
+           let ranking = await rankTriage(priority: .background, instructions: instructions, prompt: prompt),
            !ranking.items.isEmpty {
             let verdicts = ranking.items.map {
                 HeuristicTriage.ModelVerdict(number: $0.number, level: $0.level, reason: $0.reason)
@@ -256,7 +264,9 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             """
         // Ground the model in the agent's own actions rather than letting it invent work.
         let prompt = family.calls.compactMap { HeuristicSummary.actionDescription($0) }.joined(separator: "\n")
-        if let raw = await generate(instructions: instructions, prompt: prompt) {
+        // Collapsed tool-call summaries — background-tier; they fire often, so they must
+        // yield to user-facing work on the device model.
+        if let raw = await generate(priority: .background, instructions: instructions, prompt: prompt) {
             let lines = raw.split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
                 .filter { !$0.isEmpty }
@@ -267,7 +277,12 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
     /// off, unavailable, or on any error (callers fall back to the heuristic).
-    private func generate(instructions: String, prompt: String) async -> String? {
+    ///
+    /// On-device requests pass through the shared ``AFMRequestQueue`` at `priority`, so a
+    /// burst of soft-AI work can't saturate the Neural Engine — user-facing generations
+    /// (chat naming) are released ahead of background ones (triage). Private Cloud
+    /// Compute runs on Apple's servers, not this device, so it isn't queued.
+    private func generate(priority: AFMRequestQueue.Priority, instructions: String, prompt: String) async -> String? {
         #if canImport(FoundationModels)
         switch IntelligenceChoice.current {
         case .onDevice:
@@ -275,8 +290,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             if #available(macOS 26, *) {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
-                return try? await LanguageModelSession(model: model, instructions: instructions)
-                    .respond(to: prompt).content
+                return await AFMRequestQueue.shared.run(priority: priority) {
+                    try? await LanguageModelSession(model: model, instructions: instructions)
+                        .respond(to: prompt).content
+                }
             }
         case .privateCloudCompute:
             // Private Cloud Compute (and the generic session init) need macOS 27.
@@ -298,13 +315,15 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// it returns a validated structured list (not free-form text the on-device model
     /// formats unreliably). Returns nil if off / unavailable / on error.
     @available(macOS 26, *)
-    private func rankTriage(instructions: String, prompt: String) async -> TriageRanking? {
+    private func rankTriage(priority: AFMRequestQueue.Priority, instructions: String, prompt: String) async -> TriageRanking? {
         switch IntelligenceChoice.current {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
-            return try? await LanguageModelSession(model: model, instructions: instructions)
-                .respond(to: prompt, generating: TriageRanking.self).content
+            return await AFMRequestQueue.shared.run(priority: priority) {
+                try? await LanguageModelSession(model: model, instructions: instructions)
+                    .respond(to: prompt, generating: TriageRanking.self).content
+            }
         case .privateCloudCompute:
             if #available(macOS 27, *) {
                 let model = PrivateCloudComputeLanguageModel()
