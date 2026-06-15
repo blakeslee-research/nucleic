@@ -814,12 +814,18 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Dispatch an idea: start a chat in `project` seeded with the idea's text, mark
-    /// the idea dispatched (linking the spawned session), and open it. The user
-    /// chooses when to do this — e.g. once other agents are idle.
+    /// the idea dispatched (linking the spawned session), and — when `follow` is set —
+    /// navigate to the new session. The user chooses when to do this — e.g. once other
+    /// agents are idle. With `follow` false the agent fires but the current view stays
+    /// put, so you can dispatch several ideas without being pulled into each one.
     @discardableResult
-    public func dispatchTodo(_ id: TodoID, in project: Project) async -> SessionID? {
+    public func dispatchTodo(_ id: TodoID, in project: Project, follow: Bool = true) async -> SessionID? {
         guard let todo = todos.first(where: { $0.id == id }) else { return nil }
+        // startChat opens the new session; remember where we were so we can stay put
+        // when the caller only wants to fire-and-forget.
+        let previousOpen = openSessionID
         guard let sessionID = await startChat(in: project, message: todo.text) else { return nil }
+        if !follow { openSessionID = previousOpen }
         var updated = todo
         updated.status = .dispatched
         updated.projectID = project.id
