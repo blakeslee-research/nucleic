@@ -15,13 +15,6 @@ struct SessionDetailView: View {
     @State private var summaryExpanded = false
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
-    /// Set when a session is opened; the next transcript load jumps to the bottom
-    /// without animation so an existing chat appears already scrolled down. The
-    /// transcript loads asynchronously after `openSessionID` changes, so the
-    /// instant jump has to ride the first content arrival, not the id change.
-    /// Starts armed so the first navigation into a chat (which creates this view
-    /// fresh, with no `openSessionID` change to observe) also lands at the bottom.
-    @State private var pendingOpenScroll = true
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
 
@@ -363,7 +356,14 @@ struct SessionDetailView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
+                // Eager VStack (not Lazy): the whole transcript is already in memory,
+                // and eager layout gives the ScrollView the true total content height
+                // up front. That's what lets `.defaultScrollAnchor(.bottom)` *initialize*
+                // at the real bottom in a single pass — no scrolling. A LazyVStack only
+                // realizes rows as they're scrolled into view, so the bottom anchor lands
+                // on an estimated (partial) height and drifts as rows resolve, which is
+                // what made opening land partway down or render blank.
+                VStack(alignment: .leading, spacing: 6) {
                     // An invisible twin of the floating summary card: it occupies the
                     // card's exact height at the top so the first message is pushed
                     // down below the (pinned, right-aligned) visible card rather than
@@ -396,25 +396,15 @@ struct SessionDetailView: View {
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity)
             }
-            // Anchor initial layout at the bottom so an opened chat renders already
-            // scrolled down — without this the ScrollView lays out at the top first,
-            // producing a visible top-then-scroll flash on open.
+            // Initial layout is anchored at the bottom, so an opened chat renders
+            // already scrolled down with no scroll action at all. Combined with the
+            // eager VStack above, the anchor lands on the true content bottom.
             .defaultScrollAnchor(.bottom)
             .scrollContentBackground(.hidden)
-            .onChange(of: store.openTranscript.count) { _, _ in
-                // The first load after opening jumps instantly; later appends (new
-                // content while reading) animate as usual.
-                if pendingOpenScroll {
-                    pendingOpenScroll = false
-                    scrollToEnd(proxy, animated: false)
-                } else {
-                    scrollToEnd(proxy)
-                }
-            }
-            // Opening a session should land already scrolled down, not scroll into
-            // place after the fact. The transcript loads asynchronously, so arm the
-            // flag here and let the first content arrival do the instant jump.
-            .onChange(of: store.openSessionID) { _, _ in pendingOpenScroll = true }
+            // These only follow *live* output during an active session — new content
+            // appended while watching. On open they're no-ops: the anchor already put
+            // us at the bottom, so scrolling to the same spot does nothing visible.
+            .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
             .onChange(of: isBusy) { _, busy in if busy { scrollToEnd(proxy) } }
         }
         // The visible summary floats in the top-right corner over the transcript;
