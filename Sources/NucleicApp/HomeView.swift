@@ -298,7 +298,14 @@ struct HomeView: View {
                 }
             }
         } label: {
-            Text("Branch: \(effectiveBranch)")
+            // Mirror the project selector to its left (icon + name + chevron) so the
+            // two read as the same control; a plain Text label rendered as a near-
+            // invisible white field against the chat bar.
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.branch")
+                Text(effectiveBranch)
+                Image(systemName: "chevron.down").font(.caption2)
+            }
         }
         .menuStyle(.button)
         .fixedSize()

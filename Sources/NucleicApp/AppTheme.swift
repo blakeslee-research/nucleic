@@ -28,11 +28,20 @@ enum AppTheme {
     static let hairline = dynamic(
         light: NSColor(white: 0, alpha: 0.10),
         dark: NSColor(white: 1, alpha: 0.12))
+    /// Tint for the home dashboard's usage-card progress bars and percentages at
+    /// normal utilization. Deliberately softer than the saturated `palette.accent`:
+    /// on the white card the accent reads as a harsh dark stripe in light mode, and
+    /// sits too dim in dark — so this is a muted teal that's lower-contrast in light
+    /// and distinctly lighter in dark. The amber/red warning states still come from
+    /// the palette so an over-budget window stays attention-grabbing.
+    static let usageBar = dynamic(
+        light: NSColor(srgbRed: 0.42, green: 0.60, blue: 0.64, alpha: 1),
+        dark: NSColor(srgbRed: 0.52, green: 0.74, blue: 0.78, alpha: 1))
     /// Primary prose color for chat text. Deliberately *not* pure black/white:
     /// a soft off-white on the deep dark background reads calmly at night instead
     /// of glowing, and a near-black (not 0) keeps light mode from feeling harsh.
     static let primaryText = dynamic(
-        light: NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 1),
+        light: NSColor(srgbRed: 0.24, green: 0.24, blue: 0.27, alpha: 1),
         dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1))
 
     /// A `Color` that resolves to `light`/`dark` against the view's effective

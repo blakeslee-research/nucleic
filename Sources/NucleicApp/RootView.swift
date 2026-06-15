@@ -111,12 +111,18 @@ struct RootView: View {
                 ToolbarItem {
                     Button(action: toggleSidebar) {
                         Label("Toggle Sidebar", systemImage: "sidebar.leading")
+                            // Color the symbol explicitly: the split view's `.tint`
+                            // doesn't reliably reach items hoisted into the window
+                            // toolbar, so in light mode these rendered as a near-
+                            // invisible white. The accent reads clearly in both modes.
+                            .foregroundStyle(palette.accent)
                     }
                     .help("Show or hide the sidebar")
                 }
                 ToolbarItem {
                     Button { store.goHome() } label: {
                         Label("Home", systemImage: "house")
+                            .foregroundStyle(palette.accent)
                     }
                     .help("Back to the dashboard")
                     // Intentionally always enabled. A conditional `.disabled` here makes
@@ -128,6 +134,7 @@ struct RootView: View {
                 ToolbarItem {
                     Button { showingAddProject = true } label: {
                         Label("Add Project", systemImage: "folder.badge.plus")
+                            .foregroundStyle(palette.accent)
                     }
                     .help("Add a project")
                 }

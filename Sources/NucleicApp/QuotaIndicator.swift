@@ -254,7 +254,7 @@ struct QuotaCard: View {
     @ViewBuilder
     private func windowRow(_ label: String, icon: String, _ window: UsageWindow?, now: Date) -> some View {
         if let window {
-            let color = QuotaFormat.color(forPercent: window.utilization, palette: palette)
+            let color = barColor(window.utilization)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
@@ -269,6 +269,18 @@ struct QuotaCard: View {
                     Text(caption).font(.caption2).foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    /// Bar/label tint for the card. Uses the softer, appearance-aware `usageBar`
+    /// (lighter in dark, lower-contrast in light than the saturated accent) while a
+    /// window sits in normal range, then escalates to the shared amber/red once it
+    /// runs low / over so the warning still reads loudly.
+    private func barColor(_ utilization: Double) -> Color {
+        switch utilization {
+        case ..<75: return AppTheme.usageBar
+        case ..<90: return palette.attention
+        default: return palette.danger
         }
     }
 
