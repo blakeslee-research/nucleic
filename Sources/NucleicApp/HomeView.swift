@@ -351,6 +351,9 @@ struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
     let days: Int
 
+    /// Drives the repeating charge pulse; toggled on appear so the animation runs forever.
+    @State private var charged = false
+
     /// 0 for a one-day streak, ramping to 1 around three weeks — how charged to glow.
     private var intensity: Double { min(1, Double(max(0, days - 1)) / 20) }
 
@@ -364,15 +367,32 @@ struct StreakBadge: View {
         return LinearGradient(colors: [tip, mid, base], startPoint: .top, endPoint: .bottom)
     }
 
+    /// One pulse cycle: a lazy ~1.5s throb for a fresh streak, accelerating to a frantic
+    /// ~0.35s flicker once fully charged — the higher the streak, the more electric.
+    private var pulsePeriod: Double { 1.5 - 1.15 * intensity }
+
     var body: some View {
         let active = days > 0
+        // Pulse amplitudes scale with the streak: a barely-there flutter early, a hard
+        // strobe of scale, brightness, rotation and glow by the time it's fully charged.
+        let pulsing = active && charged
+        let scaleAmp = 0.04 + 0.16 * intensity
+        let tiltAmp = 1.5 + 6.0 * intensity      // degrees of jitter
+        let brightAmp = 0.1 + 0.35 * intensity
+        let glowBoost = pulsing ? (1 + 1.5 * intensity) : 1
         return HStack(spacing: 8) {
             Image(systemName: "bolt.fill")
                 // Grows from ~22pt to ~32pt as the charge intensifies.
                 .font(.system(size: 22 + 10 * intensity))
                 .foregroundStyle(active ? AnyShapeStyle(boltGradient) : AnyShapeStyle(Color.secondary))
-                .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity(0.30 + 0.50 * intensity) : .clear,
-                        radius: active ? 1 + 7 * intensity : 0)
+                .brightness(pulsing ? brightAmp : 0)
+                .scaleEffect(pulsing ? 1 + scaleAmp : 1)
+                .rotationEffect(.degrees(pulsing ? tiltAmp : 0))
+                .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity((0.30 + 0.50 * intensity) * glowBoost) : .clear,
+                        radius: active ? (1 + 7 * intensity) * glowBoost : 0)
+                .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
+                           value: pulsing)
+                .onAppear { charged = true }
             VStack(alignment: .leading, spacing: 0) {
                 Text("\(days)")
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
