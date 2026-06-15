@@ -1100,8 +1100,13 @@ public final class AppStore: ConflictArbiter {
         var result: [ActiveWork] = []
         for (sid, controller) in controllers where sid != caller {
             let session = await controller.snapshot.session
-            guard !session.status.isTerminal else {
-                forciblyReleased.remove(sid)  // a dead session holds nothing; drop any override
+            // A terminal or archived session holds nothing. A finished session has no live
+            // work; archiving is an explicit "put it away" that must release every lock it
+            // held — otherwise its unmerged files block other agents indefinitely, and the
+            // "Release File Locks" button can't reach it (that only acts on the open chat,
+            // and an archived session is never the open one).
+            guard !session.status.isTerminal, !session.archived else {
+                forciblyReleased.remove(sid)  // nothing to hold; drop any override
                 continue
             }
             let files = (try? await controller.unmergedFiles()) ?? []
