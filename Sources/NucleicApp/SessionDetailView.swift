@@ -511,7 +511,7 @@ struct SessionDetailView: View {
         for event in store.openTranscript.reversed() {
             switch event.kind {
             case .toolCallStarted(let call), .toolCallCompleted(let call):
-                return "Running \(call.name)…"
+                return Self.gerund(for: call.name)
             case .thinking:
                 return "Thinking…"
             case .assistantText(let chunk) where chunk.isPartial:
@@ -523,6 +523,23 @@ struct SessionDetailView: View {
             }
         }
         return "Working…"
+    }
+
+    /// Turns a tool name into a present-progressive status line — "Read" → "Reading…",
+    /// mirroring the past-tense families in `ConversationIntelligence`. Unknown tools
+    /// fall back to "Running <name>…" so we never guess a malformed gerund.
+    private static func gerund(for name: String) -> String {
+        switch name {
+        case "Read":                                 return "Reading…"
+        case "Write":                                return "Writing…"
+        case "Edit", "MultiEdit", "NotebookEdit":    return "Editing…"
+        case "Bash", "BashOutput":                   return "Running…"
+        case "Grep", "Glob":                         return "Searching…"
+        case "WebFetch":                             return "Fetching…"
+        case "WebSearch":                            return "Searching the web…"
+        case "Task":                                 return "Delegating…"
+        default:                                     return "Running \(name)…"
+        }
     }
 
     private var isBusy: Bool {
