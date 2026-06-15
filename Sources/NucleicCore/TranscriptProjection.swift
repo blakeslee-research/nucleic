@@ -41,6 +41,19 @@ public enum TranscriptItem: Identifiable {
         default: return false
         }
     }
+
+    /// Items that draw no visible row: hidden debug events, and a `.thinking` block
+    /// whose text is empty/whitespace (Claude streams a finalized empty thinking item
+    /// whenever the reasoning itself is redacted — the view renders nothing for it).
+    /// These must not break a run of tool calls when coalescing: an invisible row
+    /// sitting between two calls would otherwise split them into two cards with a gap.
+    var rendersNothing: Bool {
+        if isDebug { return true }
+        if case .thinking(_, let text, _) = self {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return false
+    }
 }
 
 /// Collapses the raw canonical event stream into live, display-ready items: partial
@@ -60,16 +73,15 @@ public enum TranscriptProjection {
 
     /// Coalesces maximal runs of adjacent `.tool` items (length ≥2) into `.toolGroup`.
     ///
-    /// Debug-level items (token-usage tallies, rate-limit notices, turn markers, raw
-    /// passthrough) never break a run: they're diagnostic noise that's hidden by
-    /// default, so a `usage` event landing between two tool calls must not split them
-    /// into two cards (which would leave a gap where the invisible row used to be).
-    /// Such items are held aside and re-emitted right after the group, so they still
-    /// render in place when "advanced detail" is on, while the calls stay one block.
+    /// Items that draw nothing (hidden debug events, empty `.thinking` blocks — see
+    /// `rendersNothing`) never break a run: an invisible row landing between two tool
+    /// calls must not split them into two cards with a gap where it used to be. Such
+    /// items are held aside and re-emitted right after the group, so they still render
+    /// in place when shown (e.g. "advanced detail" on) while the calls stay one block.
     public static func coalesceToolRuns(_ flat: [TranscriptItem]) -> [TranscriptItem] {
         var out: [TranscriptItem] = []
         var run: [(call: ToolCall, result: ToolResult?, finished: Bool)] = []
-        var pendingDebug: [TranscriptItem] = []  // debug rows seen mid-run, held so they don't split it
+        var held: [TranscriptItem] = []  // non-rendering rows seen mid-run, held so they don't split it
         func flush() {
             if run.count == 1 {
                 let only = run[0]
@@ -82,14 +94,14 @@ public enum TranscriptProjection {
                                       signature: toolGroupSignature(calls), calls: run))
             }
             run.removeAll(keepingCapacity: true)
-            out.append(contentsOf: pendingDebug)
-            pendingDebug.removeAll(keepingCapacity: true)
+            out.append(contentsOf: held)
+            held.removeAll(keepingCapacity: true)
         }
         for item in flat {
             if case .tool(_, let call, let result, let finished) = item {
                 run.append((call, result, finished))
-            } else if item.isDebug, !run.isEmpty {
-                pendingDebug.append(item)  // inside a run: hold so it doesn't break the group
+            } else if item.rendersNothing, !run.isEmpty {
+                held.append(item)  // inside a run: hold so it doesn't break the group
             } else {
                 flush()
                 out.append(item)
