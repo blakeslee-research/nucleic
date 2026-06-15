@@ -58,11 +58,18 @@ struct ChatInputField: NSViewRepresentable {
     var placeholder: String
     var submitMode: SubmitKeyMode
     var isEnabled: Bool
-    var minLines: Int = 1
-    var maxLines: Int = 6
+    /// The fitted height (one line at rest, growing with the text, capped at half the
+    /// window). The caller applies it via `.frame(height:)`; past the cap the text
+    /// view scrolls inside that frame. A binding rather than `intrinsicContentSize`
+    /// because SwiftUI lets an unconstrained `NSScrollView` grow to fill its parent.
+    @Binding var height: CGFloat
     var onSend: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    /// Resting height when no window is available yet — one line plus insets, so the
+    /// composer starts at its prior single-line size instead of flashing tall/short.
+    static let restingHeight: CGFloat = 24
 
     func makeNSView(context: Context) -> HeightTrackingScrollView {
         let textView = ComposerTextView()
@@ -140,10 +147,10 @@ struct ChatInputField: NSViewRepresentable {
             recomputeHeight()
         }
 
-        /// Size the scroll view to fit the text, clamped between `minLines` and
-        /// `maxLines`; beyond that the text view scrolls inside the fixed frame.
+        /// Report the fitted height: one line at rest, growing with the text, capped
+        /// at half the window's height (beyond which the text view scrolls).
         func recomputeHeight() {
-            guard let textView, let scrollView,
+            guard let textView,
                   let layoutManager = textView.layoutManager,
                   let container = textView.textContainer else { return }
             layoutManager.ensureLayout(for: container)
@@ -151,27 +158,25 @@ struct ChatInputField: NSViewRepresentable {
             let lineHeight = layoutManager.defaultLineHeight(for: font)
             let inset = textView.textContainerInset.height * 2
             let content = layoutManager.usedRect(for: container).height + inset
-            let minH = lineHeight * CGFloat(parent.minLines) + inset
-            let maxH = lineHeight * CGFloat(parent.maxLines) + inset
+            let minH = lineHeight + inset
+            // No taller than half the window; fall back to ~6 lines before it's onscreen.
+            let windowHalf = textView.window.map { $0.contentLayoutRect.height / 2 }
+            let maxH = max(minH, windowHalf ?? (lineHeight * 6 + inset))
             let clamped = min(max(content, minH), maxH)
-            if abs(scrollView.preferredHeight - clamped) > 0.5 {
-                scrollView.preferredHeight = clamped
-                scrollView.invalidateIntrinsicContentSize()
+            guard abs(parent.height - clamped) > 0.5 else { return }
+            // Defer the binding write: recompute can fire from inside a SwiftUI
+            // update (updateNSView) or AppKit layout pass.
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.height = clamped
             }
         }
     }
 }
 
-/// Scroll view that reports a caller-set height as its intrinsic size, so SwiftUI
-/// grows/shrinks the composer as the text changes, and notifies on relayout (e.g.
-/// width changes) so the height can be recomputed for the new wrapping.
+/// Scroll view that notifies on relayout (e.g. width changes from a window resize)
+/// so the fitted height can be recomputed for the new text wrapping.
 final class HeightTrackingScrollView: NSScrollView {
-    var preferredHeight: CGFloat = 0
     var onLayout: (() -> Void)?
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: NSView.noIntrinsicMetric, height: preferredHeight)
-    }
 
     override func layout() {
         super.layout()
