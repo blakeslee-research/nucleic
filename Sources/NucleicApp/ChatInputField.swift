@@ -15,8 +15,8 @@ enum SubmitKeyMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .returnSends: "Return to send"
-        case .modifierSends: "⌘Return to send"
+        case .returnSends: "Return"
+        case .modifierSends: "⌘ + Return"
         }
     }
 
