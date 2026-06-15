@@ -131,6 +131,11 @@ struct RootView: View {
                     }
                     .help("Add a project")
                 }
+                // Account-wide usage-quota indicator, pinned to the trailing edge so it
+                // stays visible regardless of which session (if any) is open.
+                ToolbarItem(placement: .primaryAction) {
+                    QuotaIndicator(palette: palette)
+                }
             }
         } detail: {
             VStack(spacing: 0) {
