@@ -42,16 +42,19 @@ struct SessionDetailView: View {
     /// The summary card's expanded width — the breakpoint below uses this (not the
     /// live width) so the card doesn't hop between margin and overlay as it grows.
     private let summaryCardMaxWidth: CGFloat = 240
-    /// Minimum clearance the card keeps from the centered transcript column once it's
-    /// docked in the margin, so it never visually crowds the prose.
-    private let summaryCardColumnGap: CGFloat = 16
+    /// Clearance kept between the transcript column and a margin-docked card — both the
+    /// gap the card leaves beside the prose and the slack in the fit test below.
+    private let summaryCardColumnGap: CGFloat = 12
 
     /// Whether the side margin beside the centered column is wide enough to hold the
-    /// (expanded) summary card clear of the text — at which point the card moves out
-    /// of the transcript into the right margin instead of floating over the prose.
+    /// (expanded) summary card — at which point the card moves out of the transcript
+    /// into the right margin instead of floating over the prose. The card docks flush
+    /// against the column edge (not the window edge), so the margin only needs to fit
+    /// the card itself plus one gap — no window inset — which keeps the switch from
+    /// demanding excessive width.
     private func summaryCardFitsInMargin(width: CGFloat) -> Bool {
         let sideMargin = (width - contentMaxWidth) / 2
-        return sideMargin >= summaryCardMaxWidth + transcriptInset + summaryCardColumnGap
+        return sideMargin >= summaryCardMaxWidth + summaryCardColumnGap
     }
 
     private var session: Session? { store.openSession }
@@ -407,11 +410,13 @@ struct SessionDetailView: View {
             .overlay(alignment: .top) {
                 if showSummaryCard {
                     if cardInMargin {
-                        // Docked at the window's trailing edge, in the margin beside the
-                        // centered column (the breakpoint guarantees it clears the prose).
+                        // Docked just past the column's trailing edge, in the margin: left
+                        // edge pinned a gap beyond the column so it sits next to the prose
+                        // and grows rightward into the empty margin (the breakpoint
+                        // guarantees the margin can hold it).
                         summaryCardView()
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                            .padding(.trailing, transcriptInset)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, (geo.size.width + contentMaxWidth) / 2 + summaryCardColumnGap)
                             .padding(.top, 14)
                     } else {
                         // Floats in the top-right corner over the transcript, aligned to
