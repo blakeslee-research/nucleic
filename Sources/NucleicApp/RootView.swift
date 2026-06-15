@@ -459,7 +459,16 @@ struct SessionRow: View {
                 }
             }
             Spacer()
-            if summary.lastEventWasAutoship {
+            if summary.autoShipFailed {
+                // Autoship aborted on a conflict/error and turned itself off — a sticky
+                // "needs attention" marker that persists until the user re-enables
+                // autoship. Takes precedence over the shipped marker below (a failure
+                // note is itself the latest autoship event, but the warning is what
+                // matters here).
+                Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
+                    .foregroundStyle(palette.attention)
+                    .accessibilityLabel("Autoship failed — turned off")
+            } else if summary.lastEventWasAutoship {
                 // Autoship was the most recent thing to happen here (e.g. the branch
                 // shipped) and nothing's happened since — a glanceable marker that this
                 // chat reached the merge queue. Cleared once a new turn lands. White on
