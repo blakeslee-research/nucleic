@@ -6,6 +6,7 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
+    @State private var showingLockQueue = false
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
@@ -138,6 +139,17 @@ struct RootView: View {
                     }
                     .help("Add a project")
                 }
+                ToolbarItem {
+                    Button { showingLockQueue = true } label: {
+                        // Amber while agents are queued for access, so the toolbar
+                        // surfaces contention at a glance; the accent otherwise.
+                        Label("File Locks", systemImage: store.sessionsWaitingForAccess.isEmpty
+                            ? "lock.doc" : "lock.doc.fill")
+                            .foregroundStyle(store.sessionsWaitingForAccess.isEmpty
+                                ? palette.accent : palette.attention)
+                    }
+                    .help("See which sessions hold file locks and which are waiting for one")
+                }
             }
         } detail: {
             VStack(spacing: 0) {
@@ -184,6 +196,7 @@ struct RootView: View {
             // including the sidebar's title-bar region — which paints an odd overlay over
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
+            .sheet(isPresented: $showingLockQueue) { LockQueueView() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         }

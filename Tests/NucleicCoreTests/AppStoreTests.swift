@@ -568,6 +568,48 @@ struct AppStoreTests {
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
 
+    @Test func lockQueueSnapshotReportsHoldersAndWaiters() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.waiterPollInterval = .milliseconds(20)  // grant promptly during cleanup
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == doer }?.status == .awaitingInput
+                && store.summaries.first { $0.id == asker }?.status == .awaitingInput
+        }
+
+        // Before anyone queues, the doer already holds made.txt as an implicit lock.
+        let held = await store.lockQueueSnapshot()
+        let madeHeld = held.files.first { $0.path == "made.txt" }
+        #expect(madeHeld?.holders.contains { $0.sessionID == doer } == true)
+        #expect(madeHeld?.waiters.isEmpty == true)
+        #expect(held.waiters.isEmpty)
+
+        // The asker queues behind the conflict (the lock persists — no merge).
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.pendingConflict != nil }
+        await store.resolveConflict(.waitForAccess)
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+
+        // Now the snapshot shows the doer holding made.txt and the asker waiting on it.
+        let queued = await store.lockQueueSnapshot()
+        let madeQueued = try #require(queued.files.first { $0.path == "made.txt" })
+        #expect(madeQueued.holders.contains { $0.sessionID == doer })
+        #expect(madeQueued.waiters.contains { $0.sessionID == asker })
+        let waiter = try #require(queued.waiters.first { $0.sessionID == asker })
+        #expect(waiter.wantedFiles.contains("made.txt"))
+        #expect(waiter.blockedBy.contains { $0.sessionID == doer })
+
+        // Clean up the blocked arbitration so the task doesn't outlive the test.
+        await store.forceReleaseLocks(doer)
+        _ = await arbitration.value
+    }
+
     @Test func archivingReleasesLocksAndGrantsWaiter() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

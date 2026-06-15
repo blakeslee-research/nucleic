@@ -100,6 +100,73 @@ public struct ConflictPrompt: Identifiable, Sendable, Equatable {
     }
 }
 
+// MARK: - Queue viewer
+
+/// A session participating in the file-lock queue — either holding a lock or waiting
+/// for one. `task` is its current objective, shown for context in the queue viewer.
+public struct LockParticipant: Sendable, Equatable, Identifiable {
+    public let sessionID: SessionID
+    public let title: String
+    public let task: String
+    public var id: String { sessionID.rawValue }
+    public init(sessionID: SessionID, title: String, task: String) {
+        self.sessionID = sessionID
+        self.title = title
+        self.task = task
+    }
+}
+
+/// One locked file and the sessions around it: who currently holds it (its unmerged
+/// changes to the file are the implicit lock) and who is queued ("Wait for Access")
+/// behind it. Sorted holders first, then waiters, for the queue viewer.
+public struct FileLock: Sendable, Equatable, Identifiable {
+    public let path: String
+    public let holders: [LockParticipant]
+    public let waiters: [LockParticipant]
+    public var id: String { path }
+    public init(path: String, holders: [LockParticipant], waiters: [LockParticipant]) {
+        self.path = path
+        self.holders = holders
+        self.waiters = waiters
+    }
+}
+
+/// A session queued for access via "Wait for Access", with the files it expects to
+/// touch and the sessions currently blocking it (re-checked live, not at prompt time).
+/// Intent-only waiters (no predicted files) still appear, with an empty `wantedFiles`.
+public struct WaitingSession: Sendable, Equatable, Identifiable {
+    public let sessionID: SessionID
+    public let title: String
+    public let task: String
+    public let wantedFiles: [String]
+    public let blockedBy: [LockParticipant]
+    public var id: String { sessionID.rawValue }
+    public init(
+        sessionID: SessionID, title: String, task: String,
+        wantedFiles: [String], blockedBy: [LockParticipant]
+    ) {
+        self.sessionID = sessionID
+        self.title = title
+        self.task = task
+        self.wantedFiles = wantedFiles
+        self.blockedBy = blockedBy
+    }
+}
+
+/// A point-in-time view of the file-lock queue across every active session, for the
+/// queue viewer. `files` lists each locked path with its holder(s) and queued
+/// waiter(s); `waiters` lists every queued session (including intent-only ones that
+/// map to no specific file). Built from the same footprints the detector reasons over.
+public struct LockQueueSnapshot: Sendable, Equatable {
+    public let files: [FileLock]
+    public let waiters: [WaitingSession]
+    public init(files: [FileLock], waiters: [WaitingSession]) {
+        self.files = files
+        self.waiters = waiters
+    }
+    public var isEmpty: Bool { files.isEmpty && waiters.isEmpty }
+}
+
 /// The seam the backend's `check_conflict` handler calls. `AppStore` (which alone
 /// knows every session) conforms; the shared `ConflictCoordinator` forwards to it.
 public protocol ConflictArbiter: AnyObject, Sendable {

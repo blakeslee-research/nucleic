@@ -1061,6 +1061,71 @@ public final class AppStore: ConflictArbiter {
         await forceReleaseLocks(sessionID)
     }
 
+    /// A point-in-time snapshot of which sessions hold file locks and which are queued
+    /// ("Wait for Access") behind them, for the queue viewer. Holders come from each
+    /// active session's unmerged-file footprint (the same implicit lock the detector
+    /// reasons over); waiters come from `conflictWaiters`, re-checked live against the
+    /// current holders so the "blocked by" links reflect the present, not prompt time.
+    public func lockQueueSnapshot() async -> LockQueueSnapshot {
+        let active = await gatherActiveWork(excluding: nil)
+
+        // Index holders by session and by the files they hold (normalized repo paths).
+        var holderByID: [SessionID: LockParticipant] = [:]
+        var fileHolders: [String: [LockParticipant]] = [:]
+        var orderedPaths: [String] = []
+        for work in active {
+            let participant = LockParticipant(
+                sessionID: work.sessionID, title: work.title, task: work.task)
+            holderByID[work.sessionID] = participant
+            for file in work.changedFiles {
+                let path = ConflictDetector.normalize(file)
+                guard !path.isEmpty else { continue }
+                if fileHolders[path] == nil { orderedPaths.append(path) }
+                fileHolders[path, default: []].append(participant)
+            }
+        }
+
+        // Map each queued waiter onto the held files it overlaps, and record what it's
+        // blocked by — detected live against the current holders, not prompt-time matches.
+        var fileWaiters: [String: [LockParticipant]] = [:]
+        var waitingSessions: [WaitingSession] = []
+        for waiter in conflictWaiters {
+            let session = await controllers[waiter.prompt.sessionID]?.snapshot.session
+            let title = session?.title ?? waiter.prompt.sessionTitle
+            let participant = LockParticipant(
+                sessionID: waiter.prompt.sessionID, title: title, task: waiter.candidate.task)
+            let wanted = waiter.candidate.files
+                .map(ConflictDetector.normalize).filter { !$0.isEmpty }
+
+            let matches = ConflictDetector.detect(waiter.candidate, against: active)
+            let blockedBy = matches.compactMap { holderByID[$0.sessionID] }
+
+            for want in wanted {
+                for path in orderedPaths where ConflictDetector.pathsOverlap(want, path) {
+                    fileWaiters[path, default: []].append(participant)
+                }
+            }
+            waitingSessions.append(WaitingSession(
+                sessionID: waiter.prompt.sessionID, title: title, task: waiter.candidate.task,
+                wantedFiles: wanted, blockedBy: blockedBy))
+        }
+
+        let files = orderedPaths.sorted().map { path in
+            FileLock(
+                path: path,
+                holders: dedupedParticipants(fileHolders[path] ?? []),
+                waiters: dedupedParticipants(fileWaiters[path] ?? []))
+        }
+        return LockQueueSnapshot(files: files, waiters: waitingSessions)
+    }
+
+    /// Drop repeat sessions (a session can hold/want a path via more than one entry),
+    /// keeping first-seen order.
+    private func dedupedParticipants(_ items: [LockParticipant]) -> [LockParticipant] {
+        var seen = Set<SessionID>()
+        return items.filter { seen.insert($0.sessionID).inserted }
+    }
+
     /// Re-check interval for queued "Wait for Access" agents. Two seconds is responsive
     /// without hammering git, and the implicit lock only changes on merge anyway. Internal
     /// (not private) so tests can shorten it for deterministic grants.
@@ -1145,7 +1210,7 @@ public final class AppStore: ConflictArbiter {
     /// (those it has "borrowed"), so it clears once the work lands in the default branch
     /// — a session no longer holds files it has already merged. A transient git failure
     /// yields an empty footprint (intent matching can still fire).
-    private func gatherActiveWork(excluding caller: SessionID) async -> [ActiveWork] {
+    private func gatherActiveWork(excluding caller: SessionID?) async -> [ActiveWork] {
         var result: [ActiveWork] = []
         for (sid, controller) in controllers where sid != caller {
             let session = await controller.snapshot.session
