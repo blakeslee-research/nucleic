@@ -188,7 +188,7 @@ public final class AppStore: ConflictArbiter {
     /// only, or every non-Read family — Read is always a deterministic merge). The
     /// summary cache is keyed by group content alone, so a scope change must clear it
     /// before re-summarizing or stale lines from the old scope would survive.
-    public var toolSummaryScope: ToolSummaryScope = .all {
+    public var toolSummaryScope: ToolSummaryScope = .bashOnly {
         didSet {
             guard toolSummaryScope != oldValue else { return }
             toolGroupSummaries = [:]

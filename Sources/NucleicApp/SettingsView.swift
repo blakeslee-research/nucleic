@@ -125,7 +125,7 @@ private struct ChatSettingsTab: View {
 
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
-    @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.all.rawValue
+    @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
     @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
@@ -133,7 +133,7 @@ private struct ChatSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
-    private var toolSummaryScope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .all }
+    private var toolSummaryScope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
 
     var body: some View {
         Form {
@@ -153,6 +153,17 @@ private struct ChatSettingsTab: View {
                     }
                     Text("Read calls always collapse to a plain merged list (\u{201C}Read x, y, z\u{201D}) and are never AI-summarized.")
                         .settingsCaption()
+                    if toolSummaryScope == .all {
+                        Label {
+                            Text("Summarizing every tool call runs the on-device model far more often — heavy work best suited to an M4 Pro or stronger chip. \(DeviceCapability.heavySummaryAdvice)")
+                        } icon: {
+                            Image(systemName: DeviceCapability.handlesHeavySummaries
+                                  ? "checkmark.seal" : "exclamationmark.triangle.fill")
+                        }
+                        .settingsCaption()
+                        .foregroundStyle(DeviceCapability.handlesHeavySummaries
+                                         ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                    }
                 }
             }
 

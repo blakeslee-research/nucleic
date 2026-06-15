@@ -20,11 +20,13 @@ enum TranscriptDisplay {
         UserDefaults.standard.object(forKey: summarizeToolCallsKey) as? Bool ?? true
     }
 
-    /// The persisted tool-summary scope, defaulting to `.all` when unset (mirrors the
-    /// `@AppStorage` default so the store agrees before Settings is opened).
+    /// The persisted tool-summary scope, defaulting to `.bashOnly` when unset (mirrors
+    /// the `@AppStorage` default so the store agrees before Settings is opened). Bash-only
+    /// is the safe default: the "all tool calls" scope drives the on-device model much
+    /// harder and only suits strong chips (see `DeviceCapability`).
     static var storedToolSummaryScope: ToolSummaryScope {
         UserDefaults.standard.string(forKey: toolSummaryScopeKey)
-            .flatMap(ToolSummaryScope.init(rawValue:)) ?? .all
+            .flatMap(ToolSummaryScope.init(rawValue:)) ?? .bashOnly
     }
 }
 

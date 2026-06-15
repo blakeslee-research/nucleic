@@ -352,3 +352,46 @@ enum IntelligenceAvailability {
         #endif
     }
 }
+
+/// A coarse read of whether this Mac can comfortably run the on-device model on EVERY
+/// tool-call group (the "All tool calls" summary scope), which fires the model far more
+/// often than Bash-only. Gauged from the chip: an M4 Pro / Max / Ultra, or any later
+/// generation, clears the bar. Used only to advise in Settings — it gates nothing.
+enum DeviceCapability {
+    /// The CPU brand string, e.g. "Apple M4 Pro" or "Apple M1" (empty if unreadable).
+    static var chipName: String {
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0 else { return "" }
+        return String(cString: buffer).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// True when the chip is an M4 Pro/Max/Ultra or a newer generation — strong enough
+    /// that summarizing every tool call on-device is reasonable.
+    static var handlesHeavySummaries: Bool {
+        guard let (generation, tier) = parse(chipName) else { return false }
+        return generation >= 5 || (generation == 4 && tier >= .pro)
+    }
+
+    /// A one-line recommendation for the heavy "all tool calls" scope on this machine.
+    static var heavySummaryAdvice: String {
+        handlesHeavySummaries
+            ? "Your machine should be able to handle this."
+            : "This is not recommended for your machine."
+    }
+
+    private enum Tier: Int, Comparable { case base, pro, max, ultra
+        static func < (a: Tier, b: Tier) -> Bool { a.rawValue < b.rawValue } }
+
+    /// (generation, tier) parsed from an Apple-silicon brand string; nil for Intel/unknown.
+    private static func parse(_ brand: String) -> (generation: Int, tier: Tier)? {
+        guard let match = brand.range(of: #"M(\d+)"#, options: .regularExpression),
+              let generation = Int(brand[match].dropFirst()) else { return nil }
+        let lower = brand.lowercased()
+        let tier: Tier = lower.contains("ultra") ? .ultra
+            : lower.contains("max") ? .max
+            : lower.contains("pro") ? .pro : .base
+        return (generation, tier)
+    }
+}
