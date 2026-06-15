@@ -397,11 +397,12 @@ struct StreakBadge: View {
                 .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
                            value: pulsing)
                 .onAppear { charged = true }
-            VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(days)")
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
                 Text("day streak")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
         }
         .opacity(active ? 1 : 0.55)
