@@ -100,6 +100,9 @@ struct QuotaIndicator: View {
     let palette: AppPalette
     /// Session context-window usage, when shown in a chat (nil elsewhere).
     var contextUsage: ContextWindowUsage? = nil
+    /// When true, render every metric in `.secondary` (to sit quietly beside the chat
+    /// composer's branch label) instead of the per-utilization calm/amber/red colors.
+    var monochrome: Bool = false
 
     private struct Metric: Identifiable {
         let id: String
@@ -124,7 +127,7 @@ struct QuotaIndicator: View {
             HStack(spacing: 10) {
                 ForEach(metrics) { metric in
                     Label(metric.text, systemImage: metric.icon)
-                        .foregroundStyle(metric.color)
+                        .foregroundStyle(monochrome ? AnyShapeStyle(.secondary) : AnyShapeStyle(metric.color))
                 }
             }
             .help(helpText(now: now))

@@ -434,7 +434,7 @@ struct SessionDetailView: View {
                 // Context window + subscription quota, sitting just above the chat box's
                 // upper-right corner. Trailing-inset to line the text up with the text
                 // field's trailing edge (matching the controls row below the field).
-                QuotaIndicator(palette: palette, contextUsage: contextUsage)
+                QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
             HStack(alignment: .bottom, spacing: 8) {
