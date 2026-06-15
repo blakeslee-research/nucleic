@@ -2,7 +2,8 @@ import SwiftUI
 import NucleicCore
 
 /// App settings, organized into focused tabs so the panel stays legible as the
-/// number of preferences grows: General, Appearance, Chats, Intelligence, Remote.
+/// number of preferences grows: General, Appearance, Chats, Agents, Intelligence,
+/// Remote.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
@@ -26,12 +27,15 @@ struct SettingsView: View {
             ChatSettingsTab()
                 .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
                 .tag(2 as Int?)
+            AgentsSettingsTab()
+                .tabItem { Label("Agents", systemImage: "cpu") }
+                .tag(3 as Int?)
             IntelligenceSettingsTab()
                 .tabItem { Label("Intelligence", systemImage: "sparkles") }
-                .tag(3 as Int?)
+                .tag(4 as Int?)
             RemoteSettingsTab()
                 .tabItem { Label("Remote", systemImage: "iphone") }
-                .tag(4 as Int?)
+                .tag(5 as Int?)
         }
         .frame(minWidth: 520, maxWidth: 520, minHeight: 420, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
@@ -118,23 +122,16 @@ private struct AppearanceSettingsTab: View {
 }
 
 /// Everything about the chat experience: how the transcript renders, the composer
-/// send key, and the defaults applied to new chats. Defaults sync to `AppStore`
-/// via `pushDefaults()`.
+/// send key, and how completed chats are archived. The auto-archive policy syncs
+/// to `AppStore` via `pushDefaults()`.
 private struct ChatSettingsTab: View {
     @Environment(AppStore.self) private var store
 
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
-    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
-    @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
-    @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
-    @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
-    @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
-    @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
-    private var toolSummaryScope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
     private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
 
     var body: some View {
@@ -143,6 +140,113 @@ private struct ChatSettingsTab: View {
                 Toggle("Show advanced detail", isOn: $showDebugLines)
                 Text("Adds debug-level lines like rate limits, token usage, and turn markers to the chat. Thinking and tool calls always show.")
                     .settingsCaption()
+            }
+
+            Section("Composer") {
+                Picker("Send with", selection: $submitKeyRaw) {
+                    ForEach(SubmitKeyMode.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(submitMode.detail)
+                    .settingsCaption()
+            }
+
+            Section("Archiving") {
+                Picker("Auto-archive completed chats", selection: $autoArchiveRaw) {
+                    ForEach(AutoArchivePolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(autoArchivePolicy == .never
+                     ? "Completed chats stay in the sidebar until you archive them yourself."
+                     : "Chats whose work is done move to the project's archive after \(autoArchivePolicy.durationPhrase) without activity. Favorites and the chat you have open are never auto-archived, and a chat waiting on your reply is left until you answer.")
+                    .settingsCaption()
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { pushDefaults() }
+        .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
+    }
+
+    private func pushDefaults() {
+        store.autoArchiveIdleInterval = autoArchivePolicy.interval
+    }
+}
+
+/// Per-agent configuration. Claude holds the defaults applied to new chats
+/// (synced to `AppStore` via `pushDefaults()`); Codex is a placeholder until its
+/// integration lands.
+private struct AgentsSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
+    @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
+    @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
+    @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
+    @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
+
+    var body: some View {
+        Form {
+            Section("Claude") {
+                Picker("Default model", selection: $defaultModel) {
+                    ForEach(ModelCatalog.models, id: \.self) { Text(ModelCatalog.displayName($0)).tag($0) }
+                }
+                Picker("Default effort", selection: $defaultEffort) {
+                    ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }
+                }
+                Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
+                Text("Auto mode lets Claude auto-approve safe actions; destructive ones still ask.")
+                    .settingsCaption()
+                Toggle("Autoship new chats", isOn: $defaultAutoShip)
+                Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode.")
+                    .settingsCaption()
+            }
+
+            Section("Codex") {
+                Text("Codex agent support is coming soon.")
+                    .settingsCaption()
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { pushDefaults() }
+        .onChange(of: defaultModel) { _, _ in pushDefaults() }
+        .onChange(of: defaultEffort) { _, _ in pushDefaults() }
+        .onChange(of: defaultAuto) { _, _ in pushDefaults() }
+        .onChange(of: defaultAutoShip) { _, _ in
+            if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
+            pushDefaults()
+        }
+    }
+
+    private func pushDefaults() {
+        store.defaultModel = defaultModel
+        store.defaultEffort = defaultEffort
+        store.defaultAuto = defaultAuto
+        store.defaultAutoShip = defaultAutoShip
+    }
+}
+
+/// Apple Intelligence model choice (used for summaries and auto-named chats), the
+/// AI tool-call summarization options that depend on it, and its live availability
+/// status. Summarization preferences sync to `AppStore` via `pushDefaults()`.
+private struct IntelligenceSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
+    @AppStorage(IntelligenceChoice.storageKey) private var choiceRaw = IntelligenceChoice.onDevice.rawValue
+    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
+
+    private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
+    private var toolSummaryScope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
+
+    var body: some View {
+        Form {
+            Section("Model") {
+                Picker("Model", selection: $choiceRaw) {
+                    ForEach(IntelligenceChoice.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.radioGroup)
+                Text(choice.detail)
+                    .settingsCaption()
+            }
+
+            Section("Tool call summaries") {
                 Toggle("Summarize tool calls with AI", isOn: $summarizeToolCalls)
                 Text(summarizeToolCalls
                      ? "Consecutive calls always merge into one line per tool (\u{201C}Read a, b from dir/\u{201D}); with this on, eligible lines are rephrased by the on-device model. Tap a block to expand the individual calls."
@@ -169,82 +273,6 @@ private struct ChatSettingsTab: View {
                 }
             }
 
-            Section("Composer") {
-                Picker("Send with", selection: $submitKeyRaw) {
-                    ForEach(SubmitKeyMode.allCases) { Text($0.label).tag($0.rawValue) }
-                }
-                Text(submitMode.detail)
-                    .settingsCaption()
-            }
-
-            Section("New chat defaults") {
-                Picker("Default model", selection: $defaultModel) {
-                    ForEach(ModelCatalog.models, id: \.self) { Text(ModelCatalog.displayName($0)).tag($0) }
-                }
-                Picker("Default effort", selection: $defaultEffort) {
-                    ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }
-                }
-                Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Text("Auto mode lets Claude auto-approve safe actions; destructive ones still ask.")
-                    .settingsCaption()
-                Toggle("Autoship new chats", isOn: $defaultAutoShip)
-                Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode.")
-                    .settingsCaption()
-            }
-
-            Section("Archiving") {
-                Picker("Auto-archive completed chats", selection: $autoArchiveRaw) {
-                    ForEach(AutoArchivePolicy.allCases) { Text($0.label).tag($0.rawValue) }
-                }
-                Text(autoArchivePolicy == .never
-                     ? "Completed chats stay in the sidebar until you archive them yourself."
-                     : "Chats whose work is done move to the project's archive after \(autoArchivePolicy.durationPhrase) without activity. Favorites and the chat you have open are never auto-archived, and a chat waiting on your reply is left until you answer.")
-                    .settingsCaption()
-            }
-        }
-        .formStyle(.grouped)
-        .onAppear { pushDefaults() }
-        .onChange(of: summarizeToolCalls) { _, _ in pushDefaults() }
-        .onChange(of: toolSummaryScopeRaw) { _, _ in pushDefaults() }
-        .onChange(of: defaultModel) { _, _ in pushDefaults() }
-        .onChange(of: defaultEffort) { _, _ in pushDefaults() }
-        .onChange(of: defaultAuto) { _, _ in pushDefaults() }
-        .onChange(of: defaultAutoShip) { _, _ in
-            if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
-            pushDefaults()
-        }
-        .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
-    }
-
-    private func pushDefaults() {
-        store.defaultModel = defaultModel
-        store.defaultEffort = defaultEffort
-        store.defaultAuto = defaultAuto
-        store.defaultAutoShip = defaultAutoShip
-        store.summarizeToolCalls = summarizeToolCalls
-        store.toolSummaryScope = toolSummaryScope
-        store.autoArchiveIdleInterval = autoArchivePolicy.interval
-    }
-}
-
-/// Apple Intelligence model choice (used for summaries and auto-named chats) and
-/// its live availability status.
-private struct IntelligenceSettingsTab: View {
-    @AppStorage(IntelligenceChoice.storageKey) private var choiceRaw = IntelligenceChoice.onDevice.rawValue
-
-    private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
-
-    var body: some View {
-        Form {
-            Section("Model") {
-                Picker("Model", selection: $choiceRaw) {
-                    ForEach(IntelligenceChoice.allCases) { Text($0.label).tag($0.rawValue) }
-                }
-                .pickerStyle(.radioGroup)
-                Text(choice.detail)
-                    .settingsCaption()
-            }
-
             Section("Status") {
                 LabeledContent("On-device model", value: IntelligenceAvailability.status(for: .onDevice))
                 LabeledContent("Private Cloud Compute", value: IntelligenceAvailability.status(for: .privateCloudCompute))
@@ -252,6 +280,14 @@ private struct IntelligenceSettingsTab: View {
             .font(.callout)
         }
         .formStyle(.grouped)
+        .onAppear { pushDefaults() }
+        .onChange(of: summarizeToolCalls) { _, _ in pushDefaults() }
+        .onChange(of: toolSummaryScopeRaw) { _, _ in pushDefaults() }
+    }
+
+    private func pushDefaults() {
+        store.summarizeToolCalls = summarizeToolCalls
+        store.toolSummaryScope = toolSummaryScope
     }
 }
 
