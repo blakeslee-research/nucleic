@@ -438,8 +438,18 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
         }
 
+        // `AskUserQuestion` is not a gate — it *collects* the user's choices, which we must
+        // fold into the reply's `updatedInput` (see `AskUserQuestion`). Any short-circuit that
+        // replies `allow` with the input unchanged makes the CLI report "the user did not
+        // answer the questions." So it must always surface (the UI renders it as a picker, not
+        // allow/deny) — never auto-answered by the always-rule cache or the auto-approve
+        // blanket below.
+        let collectsUserInput = call.toolName == AskUserQuestion.toolName
+
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
-        if let cached = await approvals.cachedDecision(toolName: call.toolName, input: call.input) {
+        if !collectsUserInput,
+            let cached = await approvals.cachedDecision(toolName: call.toolName, input: call.input)
+        {
             return ClaudeDecisionMapping.reply(for: cached.decision, originalInput: call.input)
         }
 
@@ -447,7 +457,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // call routes here), so we reproduce auto mode ourselves — approve everything except
         // destructive actions, which still surface for explicit approval. The edit conflict
         // pre-check above already ran, so an auto-approved edit is conflict-clean.
-        if conflictCoordinator != nil, autoApprove,
+        if !collectsUserInput, conflictCoordinator != nil, autoApprove,
             RiskClassifier.classify(toolName: call.toolName, input: call.input) != .destructive
         {
             return ClaudeDecisionMapping.reply(for: .allow(), originalInput: call.input)
