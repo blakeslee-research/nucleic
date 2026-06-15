@@ -185,7 +185,11 @@ private struct AgentsSettingsTab: View {
         Form {
             Section("Claude") {
                 Picker("Default model", selection: $defaultModel) {
-                    ForEach(ModelCatalog.models, id: \.self) { Text(ModelCatalog.displayName($0)).tag($0) }
+                    ForEach(ModelCatalog.models, id: \.self) { sku in
+                        (Text(ModelCatalog.displayName(sku))
+                            + (ModelCatalog.contextBadge(for: sku).map { Text("  \($0)").foregroundColor(.secondary) } ?? Text(""))
+                        ).tag(sku)
+                    }
                 }
                 Picker("Default effort", selection: $defaultEffort) {
                     ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }

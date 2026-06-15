@@ -5,16 +5,18 @@ import Foundation
 enum ModelCatalog {
     /// Full model SKUs the picker offers (not friendly aliases).
     static let models: [String] = [
+        "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
     ]
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-    /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet
-    /// 4.6"). Falls back to a best-effort prettifier for unknown SKUs.
+    /// A pretty, human label for a model SKU (e.g. "claude-opus-4-8[1m]" → "Opus
+    /// 4.8 (1M)"). Falls back to a best-effort prettifier for unknown SKUs.
     static func displayName(_ sku: String) -> String {
         switch sku {
+        case "claude-opus-4-8[1m]": return "Opus 4.8 (1M)"
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
@@ -37,14 +39,23 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-opus-4-8"
+    static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
 
     /// Approximate input context-window size (tokens) for a model SKU, used by the
-    /// composer's session context-usage indicator. Opus 4.8 ships a 1M window (the
-    /// discontinued 200K variant is gone); every other Claude model uses 200K.
+    /// composer's session context-usage indicator. The `[1m]` variant gets the 1M
+    /// window; standard Opus 4.8 gets 256K; every other Claude model uses 200K.
     static func contextWindow(for sku: String) -> Int {
-        sku.hasPrefix("claude-opus-4-8") ? 1_000_000 : 200_000
+        if sku.contains("[1m]") { return 1_000_000 }
+        if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
+        return 200_000
+    }
+
+    /// Short, grayed annotation shown beside a SKU in the model picker to call out
+    /// its context window — e.g. "256K" next to standard Opus 4.8. The `[1m]`
+    /// variant already says "(1M)" in its name, so it needs no badge; nil otherwise.
+    static func contextBadge(for sku: String) -> String? {
+        sku == "claude-opus-4-8" ? "256K" : nil
     }
 
     static let defaultModelKey = "nucleic.defaultModel"
