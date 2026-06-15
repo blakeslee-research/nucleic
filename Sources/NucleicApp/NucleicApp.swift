@@ -48,6 +48,7 @@ struct NucleicApp: App {
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls
+            store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")

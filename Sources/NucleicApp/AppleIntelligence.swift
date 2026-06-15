@@ -227,27 +227,42 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTriage.triage(items)
     }
 
-    func summarizeToolGroup(_ calls: [ToolCall]) async -> [String] {
-        // One call has nothing to merge — the heuristic line is already as good as it gets.
-        guard calls.count > 1 else { return HeuristicSummary.toolGroupLines(calls) }
+    func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String] {
+        // Compose the headline family-by-family, in run order: an AI-rewritten line where
+        // the scope allows it (never for Read, never for a lone call), the deterministic
+        // merge everywhere else. The model only ever touches the top-level line — the
+        // individual calls under the disclosure keep their own raw detail.
+        var out: [String] = []
+        for family in HeuristicSummary.families(calls) {
+            if family.aiEligible(scope: scope), let lines = await summarizeFamily(family) {
+                out.append(contentsOf: lines)
+            } else {
+                out.append(HeuristicSummary.line(for: family, relativeTo: worktreeRoot))
+            }
+        }
+        return out
+    }
+
+    /// One AI-merged line (or a few) for a single family of redundant calls, or nil when
+    /// the model is off/unavailable/errored so the caller falls back to the heuristic.
+    private func summarizeFamily(_ family: HeuristicSummary.ToolFamily) async -> [String]? {
         let instructions = """
-            You summarize a run of tool calls a coding agent just made, for a glanceable \
-            collapsed view. Merge redundant actions into ONE line — three file reads become \
-            "Read auth.swift, store.swift, view.swift", not three lines. State the PURPOSE only \
-            when a bare list would be ambiguous. Output one short line per distinct activity, \
-            each under ~12 words, lead with the verb (Read / Edited / Ran / Searched). No \
-            preamble, no bullets, no code fences, no numbering — just the lines.
+            You summarize a run of \(family.verb.lowercased()) tool calls a coding agent just \
+            made, for a glanceable collapsed view. Merge the redundant calls into ONE line — \
+            three file reads become "Read auth.swift, store.swift, view.swift", not three \
+            lines. State the PURPOSE only when a bare list would be ambiguous. Output a single \
+            short line under ~12 words, leading with the verb (\(family.verb)). No preamble, no \
+            bullets, no code fences, no numbering — just the line.
             """
         // Ground the model in the agent's own actions rather than letting it invent work.
-        let prompt = calls.compactMap { HeuristicSummary.actionDescription($0) }.joined(separator: "\n")
+        let prompt = family.calls.compactMap { HeuristicSummary.actionDescription($0) }.joined(separator: "\n")
         if let raw = await generate(instructions: instructions, prompt: prompt) {
             let lines = raw.split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
                 .filter { !$0.isEmpty }
             if !lines.isEmpty { return lines }
         }
-        // Off / unavailable / errored / empty — deterministic heuristic.
-        return HeuristicSummary.toolGroupLines(calls)
+        return nil
     }
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
@@ -335,5 +350,48 @@ enum IntelligenceAvailability {
         #else
         return "Unavailable"
         #endif
+    }
+}
+
+/// A coarse read of whether this Mac can comfortably run the on-device model on EVERY
+/// tool-call group (the "All tool calls" summary scope), which fires the model far more
+/// often than Bash-only. Gauged from the chip: an M4 Pro / Max / Ultra, or any later
+/// generation, clears the bar. Used only to advise in Settings — it gates nothing.
+enum DeviceCapability {
+    /// The CPU brand string, e.g. "Apple M4 Pro" or "Apple M1" (empty if unreadable).
+    static var chipName: String {
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0 else { return "" }
+        return String(cString: buffer).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// True when the chip is an M4 Pro/Max/Ultra or a newer generation — strong enough
+    /// that summarizing every tool call on-device is reasonable.
+    static var handlesHeavySummaries: Bool {
+        guard let (generation, tier) = parse(chipName) else { return false }
+        return generation >= 5 || (generation == 4 && tier >= .pro)
+    }
+
+    /// A one-line recommendation for the heavy "all tool calls" scope on this machine.
+    static var heavySummaryAdvice: String {
+        handlesHeavySummaries
+            ? "Your machine should be able to handle this."
+            : "This is not recommended for your machine."
+    }
+
+    private enum Tier: Int, Comparable { case base, pro, max, ultra
+        static func < (a: Tier, b: Tier) -> Bool { a.rawValue < b.rawValue } }
+
+    /// (generation, tier) parsed from an Apple-silicon brand string; nil for Intel/unknown.
+    private static func parse(_ brand: String) -> (generation: Int, tier: Tier)? {
+        guard let match = brand.range(of: #"M(\d+)"#, options: .regularExpression),
+              let generation = Int(brand[match].dropFirst()) else { return nil }
+        let lower = brand.lowercased()
+        let tier: Tier = lower.contains("ultra") ? .ultra
+            : lower.contains("max") ? .max
+            : lower.contains("pro") ? .pro : .base
+        return (generation, tier)
     }
 }

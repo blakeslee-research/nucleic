@@ -30,7 +30,22 @@ public protocol IntelligenceProviding: Sendable {
     /// redundant actions merged (three reads → one "Read a, b, c"; the purpose stated
     /// when a bare list would be ambiguous). Drives the collapsed tool-call block. Has
     /// a heuristic default; the model-backed provider overrides it.
-    func summarizeToolGroup(_ calls: [ToolCall]) async -> [String]
+    ///
+    /// `scope` selects which families the model rewrites (Bash only, or every family);
+    /// Read families are NEVER model-summarized — they always get the deterministic
+    /// "Read x, y, z" merge. `worktreeRoot`, when given, makes file paths render
+    /// relative to the project's working directory rather than as bare basenames.
+    func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String]
+}
+
+/// Which tool-call families the AI rewrites in the collapsed block. Read families are
+/// never summarized regardless (they get the deterministic "Read x, y, z" merge); this
+/// only governs the rest, so the model's effort goes where a bare list is least useful.
+public enum ToolSummaryScope: String, CaseIterable, Sendable {
+    /// Only Bash families are model-summarized; every other family stays deterministic.
+    case bashOnly
+    /// Every non-Read family is model-summarized.
+    case all
 }
 
 extension IntelligenceProviding {
@@ -61,8 +76,8 @@ extension IntelligenceProviding {
 
     /// Default: dependency-free merged action lines (see `summarizeTodos` for why this
     /// is both a requirement and an extension default).
-    public func summarizeToolGroup(_ calls: [ToolCall]) async -> [String] {
-        HeuristicSummary.toolGroupLines(calls)
+    public func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String] {
+        HeuristicSummary.toolGroupLines(calls, relativeTo: worktreeRoot)
     }
 }
 
@@ -229,49 +244,110 @@ public enum HeuristicSummary {
         return phrases
     }
 
+    /// A run of same-kind tool calls grouped under one verb ("Read", "Ran", …). The
+    /// unit a tool-call block's headline is built from: each family becomes one line —
+    /// either the deterministic merge (`line(for:relativeTo:)`) or, when the family is
+    /// `aiEligible`, a model-written line in its place.
+    public struct ToolFamily: Sendable {
+        public let key: String
+        public let verb: String
+        public let calls: [ToolCall]
+        public var isRead: Bool { key == "read" }
+        public var isBash: Bool { key == "bash" }
+
+        /// Whether the model should rewrite this family's line. Read families never are
+        /// (they read best as a plain merged list); a lone call has nothing to merge, so
+        /// only families of ≥2 qualify; `scope` then gates Bash-only vs. every family.
+        public func aiEligible(scope: ToolSummaryScope) -> Bool {
+            !isRead && calls.count > 1 && (scope == .all || isBash)
+        }
+    }
+
+    /// The display verb for a tool's family, and the key that buckets calls into it
+    /// (Edit/MultiEdit/NotebookEdit all share the "edit" family).
+    private static func familyKind(_ name: String) -> (key: String, verb: String) {
+        switch name {
+        case "Read":              ("read", "Read")
+        case "Write":             ("write", "Wrote")
+        case "Edit", "MultiEdit": ("edit", "Edited")
+        case "NotebookEdit":      ("edit", "Edited")
+        case "Bash":              ("bash", "Ran")
+        case "Grep":              ("grep", "Searched for")
+        case "Glob":              ("glob", "Listed")
+        case "WebFetch":          ("webfetch", "Fetched")
+        case "WebSearch":         ("websearch", "Searched the web for")
+        case "Task":              ("task", "Ran a subagent")
+        default:                  (name, name)
+        }
+    }
+
+    /// Buckets a run of tool calls into families, keeping them in the order each first
+    /// appears so the headline reads in run order.
+    public static func families(_ calls: [ToolCall]) -> [ToolFamily] {
+        var order: [String] = []
+        var verbs: [String: String] = [:]
+        var grouped: [String: [ToolCall]] = [:]
+        for call in calls {
+            let kind = familyKind(call.name)
+            if grouped[kind.key] == nil { order.append(kind.key); verbs[kind.key] = kind.verb }
+            grouped[kind.key, default: []].append(call)
+        }
+        return order.map { ToolFamily(key: $0, verb: verbs[$0] ?? $0, calls: grouped[$0] ?? []) }
+    }
+
+    /// The most informative argument of a call, for a headline item: a working-dir-relative
+    /// path for file tools, an ~40-char clip of the command/pattern/query for the rest.
+    private static func itemLabel(_ call: ToolCall, relativeTo root: String?) -> String? {
+        func arg(_ k: String) -> String? { call.input[k]?.stringValue }
+        func clip(_ s: String) -> String { String(s.prefix(40)) }
+        switch call.name {
+        case "Read", "Write", "Edit", "MultiEdit": return arg("file_path").map { displayPath($0, relativeTo: root) }
+        case "NotebookEdit":                       return arg("notebook_path").map { displayPath($0, relativeTo: root) }
+        case "Bash":                               return arg("command").map(clip)
+        case "Grep":                               return arg("pattern").map(clip)
+        case "Glob":                               return arg("pattern").map(clip)
+        case "WebFetch":                           return arg("url").map(clip)
+        case "WebSearch":                          return arg("query").map(clip)
+        default:                                   return nil
+        }
+    }
+
+    /// One family's deterministic line: its verb plus the deduped, order-preserving list
+    /// of its calls' labels, clipped to the first four so it stays glanceable.
+    public static func line(for family: ToolFamily, relativeTo root: String? = nil) -> String {
+        var seen = Set<String>(); var unique: [String] = []
+        for call in family.calls {
+            guard let label = itemLabel(call, relativeTo: root), !label.isEmpty,
+                  seen.insert(label).inserted else { continue }
+            unique.append(label)
+        }
+        guard !unique.isEmpty else { return family.verb }
+        let shown = unique.prefix(4).joined(separator: ", ")
+        let more = unique.count > 4 ? " +\(unique.count - 4) more" : ""
+        return "\(family.verb) \(shown)\(more)"
+    }
+
     /// Merges a run of consecutive tool calls into a few glanceable action lines,
     /// collapsing redundant calls of the same kind into one ("Read x, y, z"). This is
     /// both the model-free fallback and the live placeholder a tool-call block shows
-    /// before its AFM summary lands.
-    public static func toolGroupLines(_ calls: [ToolCall]) -> [String] {
-        // Accumulate item labels per family, keeping families in the order they first
-        // appear so the lines read in run order.
-        var order: [String] = []
-        var verbs: [String: String] = [:]
-        var items: [String: [String]] = [:]
-        func add(_ key: String, _ verb: String, _ label: String?) {
-            if items[key] == nil { order.append(key); verbs[key] = verb; items[key] = [] }
-            if let label, !label.isEmpty { items[key, default: []].append(label) }
-        }
-        func clip(_ s: String) -> String { String(s.prefix(40)) }
+    /// before its AFM summary lands. `root`, when given, renders file paths relative to
+    /// the project's working directory.
+    public static func toolGroupLines(_ calls: [ToolCall], relativeTo root: String? = nil) -> [String] {
+        families(calls).map { line(for: $0, relativeTo: root) }
+    }
 
-        for call in calls {
-            func arg(_ k: String) -> String? { call.input[k]?.stringValue }
-            switch call.name {
-            case "Read":              add("read", "Read", arg("file_path").map(fileName))
-            case "Write":             add("write", "Wrote", arg("file_path").map(fileName))
-            case "Edit", "MultiEdit": add("edit", "Edited", arg("file_path").map(fileName))
-            case "NotebookEdit":      add("edit", "Edited", arg("notebook_path").map(fileName))
-            case "Bash":              add("bash", "Ran", arg("command").map(clip))
-            case "Grep":              add("grep", "Searched for", arg("pattern").map(clip))
-            case "Glob":              add("glob", "Listed", arg("pattern").map(clip))
-            case "WebFetch":          add("webfetch", "Fetched", arg("url").map(clip))
-            case "WebSearch":         add("websearch", "Searched the web for", arg("query").map(clip))
-            case "Task":              add("task", "Ran a subagent", nil)
-            default:                  add(call.name, call.name, nil)
+    /// A file path trimmed to where it sits inside the project: the working-directory
+    /// prefix removed ("/Users/me/proj/src/x.swift" → "src/x.swift"). Paths outside the
+    /// worktree (or when no root is known) fall back to the bare filename.
+    public static func displayPath(_ path: String, relativeTo root: String?) -> String {
+        if let root, !root.isEmpty {
+            for prefix in [root, GitWorktreeManager.canonical(root)] where path.hasPrefix(prefix) {
+                let rel = String(path.dropFirst(prefix.count))
+                let trimmed = rel.hasPrefix("/") ? String(rel.dropFirst()) : rel
+                return trimmed.isEmpty ? fileName(path) : trimmed
             }
         }
-
-        return order.map { key in
-            let verb = verbs[key] ?? key
-            // De-dupe while preserving order, then clip the list so the line stays glanceable.
-            var seen = Set<String>(); var unique: [String] = []
-            for label in items[key] ?? [] where seen.insert(label).inserted { unique.append(label) }
-            guard !unique.isEmpty else { return verb }
-            let shown = unique.prefix(4).joined(separator: ", ")
-            let more = unique.count > 4 ? " +\(unique.count - 4) more" : ""
-            return "\(verb) \(shown)\(more)"
-        }
+        return fileName(path)
     }
 
     /// The index of the last user message (start of the most recent turn).
