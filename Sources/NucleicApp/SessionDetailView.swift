@@ -13,10 +13,13 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
-    private let sendButtonWidth: CGFloat = 24
+    private let sendButtonWidth: CGFloat = 28
 
     /// Horizontal breathing room between transcript text and the column edges, and
     /// the base prose size — chat is for reading, so it gets generous margins and a
@@ -418,18 +421,16 @@ struct SessionDetailView: View {
                 QuotaIndicator(palette: palette)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message the agent…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...6)
+                // Conversational sessions can always be resumed by sending — even
+                // after an interrupt or an errored turn — so the composer stays
+                // usable whenever a session is open. (Sending is still gated on
+                // `!isBusy` in `send()`, and the send button is swapped for Stop
+                // while a turn runs.)
+                ChatInputField(
+                    text: $draft, placeholder: "Message the agent…",
+                    submitMode: submitMode, isEnabled: session != nil, onSend: send)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                    .onSubmit(send)
-                    // Conversational sessions can always be resumed by sending — even
-                    // after an interrupt or an errored turn — so the composer stays
-                    // usable whenever a session is open. (Sending is still gated on
-                    // `!isBusy` in `send()`, and the send button is swapped for Stop
-                    // while a turn runs.)
-                    .disabled(session == nil)
                 if isBusy {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
@@ -439,10 +440,11 @@ struct SessionDetailView: View {
                     .help("Interrupt the running turn")
                 } else {
                     Button(action: send) {
-                        Image(systemName: "paperplane.fill").font(.title2)
+                        SubmitKeyIcon(mode: submitMode)
                     }
                     .buttonStyle(.plain)
                     .frame(width: sendButtonWidth)
+                    .help(submitMode.detail)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
