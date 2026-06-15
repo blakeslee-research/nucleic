@@ -187,7 +187,7 @@ private struct AgentsSettingsTab: View {
                 Picker("Default model", selection: $defaultModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
                         (Text(ModelCatalog.displayName(sku))
-                            + (ModelCatalog.contextBadge(for: sku).map { Text("  \($0)").foregroundColor(.secondary) } ?? Text(""))
+                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
                         ).tag(sku)
                     }
                 }
