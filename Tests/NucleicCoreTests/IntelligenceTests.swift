@@ -305,6 +305,26 @@ struct IntelligenceTests {
         #expect(!HeuristicSummary.echoesCommands("Ran the tests", commands: []))
     }
 
+    @Test func groundingCatchesParrotedExampleInMerge() {
+        // A merge of read-only inspections that comes back as the merge prompt's first
+        // example ("Built and tested the app") shares no content word with the gists — the
+        // on-device model parroted the instruction. Rejected so the deterministic line shows.
+        let inspections = ["Listed the project files", "Searched the codebase", "Searched the codebase"]
+        #expect(!HeuristicSummary.isGrounded("Built and tested the app", in: inspections))
+        // A merge that actually reflects the gists is grounded and kept.
+        #expect(HeuristicSummary.isGrounded("Searched and listed the project files", in: inspections))
+        // A genuine build + test run still merges to the canonical line — "built"/"tested"
+        // are present in the gists, so the line is grounded (light stemming aligns test↔tests).
+        let buildTest = ["Built the app", "Ran the tests"]
+        #expect(HeuristicSummary.isGrounded("Built and tested the app", in: buildTest))
+        // Staging + commit, likewise grounded.
+        #expect(HeuristicSummary.isGrounded("Staged and committed the changes",
+                                            in: ["Staged the changes", "Committed the work"]))
+        // An empty line, or no gists to ground against, are handled without false positives.
+        #expect(!HeuristicSummary.isGrounded("", in: inspections))
+        #expect(HeuristicSummary.isGrounded("Built and tested the app", in: []))
+    }
+
     @Test func summaryIsGroundedInAgentActionsNotProse() {
         let sid = SessionID(rawValue: "S")
         func ev(_ kind: AgentEvent.Kind) -> AgentEvent {

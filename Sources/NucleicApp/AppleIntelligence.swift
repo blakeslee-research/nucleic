@@ -248,11 +248,13 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         let instructions = """
             You summarize a single shell command a coding agent just ran, for a glanceable \
             collapsed view. Say in ONE short line what the command ACCOMPLISHED — its purpose — \
-            and NEVER repeat the raw command, its flags, or file paths. Write "Ran the test \
-            suite", "Built the app", "Staged and committed the changes", NOT "Ran swift test" \
-            or "Ran git commit". Lead with a past-tense verb (Ran, Built, Installed, \
-            Committed, Checked…). Under ~10 words. No preamble, bullets, code fences, \
-            backticks, or command text — just the line.
+            and NEVER repeat the raw command, its flags, or file paths. The line MUST describe \
+            what THIS command did: `swift test` → "Ran the test suite", `git commit` → "Staged \
+            and committed the changes", and a read-only inspection like `ls`, `cat`, `find`, or \
+            `grep` → "Listed the project files" or "Searched the codebase". Do not borrow an \
+            example that doesn't fit the command. Lead with a past-tense verb (Ran, Built, \
+            Listed, Searched, Committed, Checked…). Under ~10 words. No preamble, bullets, code \
+            fences, backticks, or command text — just the line.
             """
         // Collapsed tool-call summaries are background-tier — they fire often, so they must
         // yield to user-facing work on the device model. Fall back to the command itself
@@ -273,16 +275,22 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         let instructions = """
             You merge a coding agent's per-command summaries of one run of shell commands into \
             ONE shorter line for a glanceable collapsed view. State what the whole run \
-            ACCOMPLISHED — "Built and tested the app", "Staged and committed the changes" — \
-            not a list of the steps. Lead with a past-tense verb. Under ~12 words. No preamble, \
-            bullets, code fences, backticks, or command text — just the line.
+            ACCOMPLISHED using ONLY what the summaries below say — never invent steps they don't \
+            mention. Build + test summaries merge to "Built and tested the app"; staging + commit \
+            to "Staged and committed the changes"; a run of inspections (listing, reading, \
+            searching) to "Looked through the project files". Lead with a past-tense verb. Under \
+            ~12 words. No preamble, bullets, code fences, backticks, or command text — just the line.
             """
         let prompt = "Per-command summaries, in order:\n" + summaries.map { "- \($0)" }.joined(separator: "\n")
         guard let raw = await generate(priority: .background, label: "Command summary", instructions: instructions, prompt: prompt) else {
             return fallback
         }
+        // On-device models, uncertain, parrot an instruction's example verbatim ("Built and
+        // tested the app" for a run of `ls`/`find`). Such a line shares no content word with the
+        // gists it was given — drop it for the deterministic merge rather than show invented work.
         let line = firstLine(of: raw)
-        return line.isEmpty ? fallback : line
+        if line.isEmpty || !HeuristicSummary.isGrounded(line, in: summaries) { return fallback }
+        return line
     }
 
     func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String] {

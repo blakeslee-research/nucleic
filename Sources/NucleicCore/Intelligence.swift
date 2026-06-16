@@ -383,6 +383,47 @@ public enum HeuristicSummary {
         return core(String(afterVerb)) == joined
     }
 
+    /// Whether a model-written summary line is grounded in the material it was asked to
+    /// condense — i.e. it shares at least one significant content word with the input.
+    ///
+    /// A small on-device model, when the input doesn't strongly match anything it knows,
+    /// regurgitates one of the instruction's *examples* verbatim — the merge of a run of
+    /// `ls`/`find` came back as "Built and tested the app" (the first example in the merge
+    /// prompt) rather than a summary of those inspections. Such a line shares no content
+    /// word with the actual per-command gists, so `mergeBashSummaries` rejects it and falls
+    /// back to the deterministic "Ran a, b, c" line. Verbs and stopwords still count as
+    /// content, so a genuine "Built and tested the app" stays grounded in gists that mention
+    /// building or testing; light suffix-stemming keeps test/tests/tested aligned.
+    public static func isGrounded(_ line: String, in inputs: [String]) -> Bool {
+        let lineWords = contentWords(line)
+        guard !lineWords.isEmpty else { return false }
+        let inputWords = inputs.reduce(into: Set<String>()) { $0.formUnion(contentWords($1)) }
+        // Nothing to ground against (empty/degenerate input) — don't reject the model.
+        guard !inputWords.isEmpty else { return true }
+        return !lineWords.isDisjoint(with: inputWords)
+    }
+
+    /// The significant words of a summary line: lowercased alphanumeric tokens, light
+    /// suffix-stemmed (drop a trailing -ing/-ed/-es/-s so test/tests/tested align), with
+    /// connective stopwords removed. Verbs are kept — "built"/"staged" are exactly the
+    /// signal that tells a grounded summary apart from a parroted example.
+    private static func contentWords(_ string: String) -> Set<String> {
+        let stopwords: Set<String> = [
+            "the", "and", "for", "with", "into", "from", "its", "was", "were",
+            "are", "then", "just", "that", "this", "all", "out", "any",
+        ]
+        var words = Set<String>()
+        for rawToken in string.lowercased().split(whereSeparator: { !CharacterSet.alphanumerics.contains($0.unicodeScalars.first!) }) {
+            var token = String(rawToken)
+            for suffix in ["ing", "ed", "es", "s"] where token.count > suffix.count + 2 && token.hasSuffix(suffix) {
+                token = String(token.dropLast(suffix.count)); break
+            }
+            guard token.count >= 3, !stopwords.contains(token) else { continue }
+            words.insert(token)
+        }
+        return words
+    }
+
     /// Renders a Grep pattern for display: a top-level regex alternation reads as a
     /// natural list ("auth|login|session" → "auth, login, or session") so the headline
     /// isn't a wall of raw pipes. A pattern with a single top-level term is returned
