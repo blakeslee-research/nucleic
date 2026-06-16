@@ -226,11 +226,19 @@ private struct UserMessageBubble: View {
     /// Collapsed bubbles show at most this many lines before a "Show more". A message
     /// only counts as "long" (and gets the toggle) once it would overflow this.
     private static let collapsedLineLimit = 12
-    /// A cheap pre-check so most messages never pay for the toggle: only text past this
-    /// many characters or newlines can plausibly exceed `collapsedLineLimit` lines.
+    /// A cheap pre-check so most messages never pay for the measurement probe: only text
+    /// past this many characters or newlines can *plausibly* exceed `collapsedLineLimit`
+    /// lines. This is necessary but not sufficient — a 700-char message can still wrap to
+    /// fewer than 12 lines, so the probe below confirms before showing the toggle.
     private var isLong: Bool {
         text.count > 700 || text.filter(\.isNewline).count >= Self.collapsedLineLimit
     }
+    /// Measured heights of the message clipped to `collapsedLineLimit` vs. unbounded. The
+    /// limit only hides something — and the toggle is only meaningful — when the unbounded
+    /// text is actually taller. Without this the button could appear yet toggle nothing.
+    @State private var collapsedHeight: CGFloat = 0
+    @State private var fullHeight: CGFloat = 0
+    private var isTruncated: Bool { fullHeight > collapsedHeight + 0.5 }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -243,9 +251,10 @@ private struct UserMessageBubble: View {
                     .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
+                    .background { if isLong { truncationProbe } }
                     .frame(alignment: .trailing)
             }
-            if isLong {
+            if isTruncated {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 } label: {
@@ -272,6 +281,45 @@ private struct UserMessageBubble: View {
         .onHover { hovering = $0 }
         .animation(.easeInOut(duration: 0.12), value: hovering)
     }
+
+    /// Hidden copies of the message — one clipped to `collapsedLineLimit`, one unbounded —
+    /// laid out as a background so they share the bubble's text width and wrap identically.
+    /// Their measured heights tell us whether collapsing actually hides any lines.
+    private var truncationProbe: some View {
+        ZStack {
+            probeText(limit: Self.collapsedLineLimit)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: CollapsedHeightKey.self, value: g.size.height)
+                })
+            probeText(limit: nil)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: FullHeightKey.self, value: g.size.height)
+                })
+        }
+        .hidden()
+        .onPreferenceChange(CollapsedHeightKey.self) { collapsedHeight = $0 }
+        .onPreferenceChange(FullHeightKey.self) { fullHeight = $0 }
+    }
+
+    /// A measurement-only copy of the bubble text, matching the visible text's spacing and
+    /// padding so its wrapped height matches what the user sees.
+    private func probeText(limit: Int?) -> some View {
+        Text(text)
+            .lineSpacing(4)
+            .lineLimit(limit)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct CollapsedHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct FullHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 /// A tool call rendered as a self-contained rounded "card". The header (icon,
