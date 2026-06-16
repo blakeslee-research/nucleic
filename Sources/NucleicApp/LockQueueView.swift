@@ -1,14 +1,14 @@
 import SwiftUI
 import NucleicCore
 
-/// Cross-session file-lock queue: which sessions hold a lock on each file (their
-/// unmerged changes are the implicit lock) and which sessions are queued behind them
-/// via "Wait for Access". Refreshes live while open — the holder footprints come from
-/// git (unmerged files), so this polls rather than binding to an observable.
-struct LockQueueView: View {
+/// Cross-session file-lock queue, rendered inline as a sidebar mode (see `SidebarMode`):
+/// which sessions hold a lock on each file (their unmerged changes are the implicit lock)
+/// and which sessions are queued behind them via "Wait for Access". Refreshes live while
+/// shown — the holder footprints come from git (unmerged files), so this polls rather than
+/// binding to an observable; the poll loop cancels when the mode switches away.
+struct SidebarLockPanel: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
-    @Environment(\.dismiss) private var dismiss
 
     @State private var snapshot = LockQueueSnapshot(files: [], waiters: [])
     @State private var loaded = false
@@ -22,15 +22,8 @@ struct LockQueueView: View {
             }
             Divider()
             content
-            Divider()
-            HStack {
-                Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-            }
-            .padding(16)
         }
-        .frame(width: 560, height: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task { await poll() }
         .confirmationDialog(
             "Release all file locks?",
@@ -62,23 +55,20 @@ struct LockQueueView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "lock.doc")
-                .font(.title2).foregroundStyle(palette.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("File Locks").font(.title2).bold()
-                Text("Which sessions hold each file and which are queued behind them.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
+        HStack(spacing: 8) {
+            Text(footerSummary)
+                .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
             if !holderIDs.isEmpty {
                 Button("Release All", systemImage: "lock.open") {
                     confirmingReleaseAll = true
                 }
+                .buttonStyle(.borderless).font(.caption).controlSize(.small)
                 .help("Force-release every session's file locks so all queued agents can proceed")
             }
         }
-        .padding(16)
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     /// Shown only when the lock manager finds a wait-for cycle: sessions queued on each other's
@@ -137,7 +127,7 @@ struct LockQueueView: View {
                         }
                     }
                 }
-                .padding(16)
+                .padding(12)
             }
         }
     }
@@ -167,7 +157,6 @@ struct LockQueueView: View {
 
     private func open(_ sessionID: SessionID) {
         store.openSessionID = sessionID
-        dismiss()
     }
 
     private func release(_ sessionID: SessionID) {

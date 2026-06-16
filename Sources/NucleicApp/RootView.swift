@@ -6,9 +6,13 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
-    @State private var showingLockQueue = false
-    @State private var showingAFMQueue = false
-    /// Polls the on-device Apple Foundation Model queue so the toolbar can show, at a
+    /// Which of the three things the sidebar's top region shows — recent chats (default),
+    /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
+    @State private var sidebarMode: SidebarMode = .recents
+    /// Direction of the last mode change, so the body slides in/out toward the segment the
+    /// user tapped (set synchronously in `selectMode` before the animated `sidebarMode` write).
+    @State private var slideForward = true
+    /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
     /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
     @State private var afmActivity = AFMActivityMonitor()
     @State private var renamingProject: Project?
@@ -45,71 +49,34 @@ struct RootView: View {
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
-            // We drive selection manually (tap sets `openSessionID`) and draw our own
-            // gray highlight via `.listRowBackground` below, rather than binding
-            // `List(selection:)`. On macOS the built-in sidebar selection paints a
-            // capsule in the *system* accent color (a saturated blue), which `.tint`
-            // cannot override and which drowns out each row's status dot and icons.
-            List {
-                if store.projects.isEmpty {
-                    Text("Add a project to begin").foregroundStyle(.secondary)
-                }
-                // "Recents" pins the most-recently-active chats across every project at
-                // the top, each tagged with its project name (see `recentsRow`), so the
-                // user lands back on what they were doing without hunting per-project.
-                let recents = store.recentSummaries()
-                if !recents.isEmpty {
-                    sidebarSectionHeader("Recents")
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    ForEach(recents) { summary in
-                        recentsRow(summary)
+            VStack(spacing: 0) {
+                // The mode switcher sits at the top of the sidebar; tapping a segment
+                // swaps the region below between recent chats, the on-device Intelligence
+                // queue, and the cross-session file-lock queue (each formerly its own
+                // toolbar button + sheet/overlay), sliding toward the tapped segment.
+                SidebarModeSwitcher(
+                    mode: sidebarMode,
+                    afmActive: afmActivity.hasActivity,
+                    afmWaiting: afmActivity.waiting,
+                    deadlocked: !store.deadlockedSessions.isEmpty
+                ) { selectMode($0) }
+                    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                Divider().opacity(0.6)
+                ZStack {
+                    if sidebarMode == .recents {
+                        recentsList.transition(modeTransition)
+                    }
+                    if sidebarMode == .intelligence {
+                        SidebarIntelligencePanel().transition(modeTransition)
+                    }
+                    if sidebarMode == .locks {
+                        SidebarLockPanel().transition(modeTransition)
                     }
                 }
-                // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
-                // list style indents everything nested inside a Section (to reserve room
-                // for a section collapse triangle), which pushes session titles right
-                // until they clip. Rendering the header as a top-level row and the
-                // sessions as its siblings keeps them flush to the column edge.
-                ForEach(store.projects) { project in
-                    // While the project's repo is relocating, lock the whole block: its
-                    // sessions gray out and stop responding to taps/swipes.
-                    let isMoving = store.moveProgress(of: project.id) != nil
-                    projectHeader(project)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    let sessions = store.summaries(for: project.id)
-                    if sessions.isEmpty {
-                        Text("No chats yet").font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(sessions) { summary in
-                        sessionRow(summary)
-                            .opacity(isMoving ? 0.45 : 1)
-                            .disabled(isMoving)
-                    }
-                    let archived = store.archivedSummaries(for: project.id)
-                    if !archived.isEmpty {
-                        archivedHeader(for: project, count: archived.count)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                        if expandedArchive.contains(project.id) {
-                            ForEach(archived) { summary in
-                                sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
-                                    .disabled(isMoving)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-                        }
-                    }
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Keep a sliding panel from spilling past the column edge mid-transition.
+                .clipped()
             }
-            // Inset the row content from the column edges so text/icons aren't flush
-            // against the sides. Applied before `.background` so the sidebar fill stays
-            // full-bleed — only the scrollable content is padded.
-            .safeAreaPadding(.horizontal, 5)
-            .scrollContentBackground(.hidden)
             .background(AppTheme.sidebar)
             .background {
                 GeometryReader { proxy in
@@ -163,48 +130,6 @@ struct RootView: View {
                     }
                     .help("Add a project")
                 }
-                ToolbarItem {
-                    Button { showingLockQueue = true } label: {
-                        // Orange only on a genuine deadlock — a wait-for cycle the queue
-                        // can't clear itself, worth surfacing at a glance. Ordinary queuing
-                        // resolves on its own, so it stays the neutral accent.
-                        let deadlocked = !store.deadlockedSessions.isEmpty
-                        Label("File Locks", systemImage: deadlocked ? "lock.doc.fill" : "lock.doc")
-                            .foregroundStyle(deadlocked ? palette.attention : Color.primary)
-                    }
-                    .help(store.deadlockedSessions.isEmpty
-                        ? "See which sessions hold file locks and which are waiting for one"
-                        : "Deadlock detected: sessions are waiting on each other's locks — open to release one")
-                }
-                ToolbarItem {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { showingAFMQueue.toggle() }
-                    } label: {
-                        // The on-device model is a single shared resource; this is the
-                        // glanceable "is it busy" light. The symbol stays the default
-                        // label color — tinting it strobed teal↔white as the queue drained
-                        // and refilled on every poll. Activity instead reads as a soft
-                        // light-colored glow that fades in while work is running or queued,
-                        // plus a gentle pulse; a waiting count rides alongside when soft-AI
-                        // work is backed up behind the running generation.
-                        HStack(spacing: 3) {
-                            Label("Apple Intelligence", systemImage: "sparkles")
-                                .foregroundStyle(.primary)
-                                .shadow(color: afmActivity.hasActivity ? glowColor.opacity(0.9) : .clear,
-                                        radius: 5)
-                                .shadow(color: afmActivity.hasActivity ? glowColor.opacity(0.7) : .clear,
-                                        radius: 2)
-                                .symbolEffect(.pulse, isActive: afmActivity.hasActivity)
-                                .animation(.easeInOut(duration: 0.35), value: afmActivity.hasActivity)
-                            if afmActivity.waiting > 0 {
-                                Text("\(afmActivity.waiting)")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .help(afmQueueHelp)
-                }
             }
         } detail: {
             VStack(spacing: 0) {
@@ -256,7 +181,6 @@ struct RootView: View {
             // including the sidebar's title-bar region — which paints an odd overlay over
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
-            .sheet(isPresented: $showingLockQueue) { LockQueueView() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         }
@@ -278,23 +202,6 @@ struct RootView: View {
         .environment(fileSelection)
         .environment(editor)
         .environment(\.appPalette, palette)
-        // The Apple Intelligence queue inspector floats as an always-on-top overlay over
-        // the sidebar rather than a modal sheet, so the rest of the app stays live and
-        // interactive while it's open. Anchored top-leading (over the sidebar) with a
-        // small inset to clear the toolbar; the panel itself is draggable from there.
-        .overlay(alignment: .topLeading) {
-            if showingAFMQueue {
-                // The window content runs under the unified toolbar glass, so offset the
-                // panel down by the top safe-area inset (the toolbar height) to sit just
-                // below the chrome rather than behind it.
-                GeometryReader { geo in
-                    AFMQueuePanel(isPresented: $showingAFMQueue, palette: palette)
-                        .padding(.top, geo.safeAreaInsets.top + 8)
-                        .padding(.leading, 8)
-                }
-                .transition(.move(edge: .leading).combined(with: .opacity))
-            }
-        }
         // App-level: the conflicting agent may not be the foreground session, so the
         // prompt isn't scoped to the open chat. `pendingConflict` is private(set), hence
         // a read-only isPresented binding; the content reads the live head of the queue.
@@ -347,23 +254,102 @@ struct RootView: View {
         }
     }
 
-    /// A pale, luminous glow for the active Apple Intelligence indicator — light enough
-    /// to read as a soft bloom around the default-colored symbol rather than recoloring
-    /// it. White blooms cleanly around the white symbol in the app's default dark
-    /// appearance; the pulse carries the signal in light mode where a light glow is faint.
-    private var glowColor: Color { .white }
-
-    /// Tooltip for the Apple Intelligence toolbar button: a one-line read of the queue's
-    /// live state (idle, running, and/or how much soft-AI work is waiting).
-    private var afmQueueHelp: String {
-        let running = afmActivity.running, waiting = afmActivity.waiting
-        guard running > 0 || waiting > 0 else {
-            return "Apple Intelligence model is idle — open to see queued on-device work"
+    /// Switch the sidebar's top region to `newMode`, recording the travel direction first
+    /// (so the body slides toward the tapped segment) and animating the swap. The slide
+    /// direction is set synchronously before the animated `sidebarMode` write so the
+    /// `modeTransition` reads the correct edge as the transition is built.
+    private func selectMode(_ newMode: SidebarMode) {
+        guard newMode != sidebarMode else { return }
+        slideForward = newMode.order > sidebarMode.order
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            sidebarMode = newMode
         }
-        var parts: [String] = []
-        if running > 0 { parts.append("\(running) running") }
-        if waiting > 0 { parts.append("\(waiting) waiting") }
-        return "Apple Intelligence queue: " + parts.joined(separator: " · ")
+    }
+
+    /// The page-style slide+fade used when swapping sidebar modes: the incoming panel
+    /// enters from the side it sits toward in the switcher, the outgoing one leaves the
+    /// opposite way, so the motion reads as moving across the segmented control.
+    private var modeTransition: AnyTransition {
+        .asymmetric(
+            insertion: .move(edge: slideForward ? .trailing : .leading).combined(with: .opacity),
+            removal: .move(edge: slideForward ? .leading : .trailing).combined(with: .opacity))
+    }
+
+    /// The default sidebar mode: the cross-project "Recents" list (most-recently-active
+    /// chats, each tagged with its project) above the per-project session tree. Pulled out
+    /// of `body` so the mode `switch` above stays legible.
+    @ViewBuilder
+    private var recentsList: some View {
+        // We drive selection manually (tap sets `openSessionID`) and draw our own
+        // gray highlight via `.listRowBackground` below, rather than binding
+        // `List(selection:)`. On macOS the built-in sidebar selection paints a
+        // capsule in the *system* accent color (a saturated blue), which `.tint`
+        // cannot override and which drowns out each row's status dot and icons.
+        List {
+            if store.projects.isEmpty {
+                Text("Add a project to begin").foregroundStyle(.secondary)
+            }
+            // "Recents" pins the most-recently-active chats across every project at
+            // the top, each tagged with its project name (see `recentsRow`), so the
+            // user lands back on what they were doing without hunting per-project.
+            let recents = store.recentSummaries()
+            if !recents.isEmpty {
+                sidebarSectionHeader("Recents")
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                ForEach(recents) { summary in
+                    recentsRow(summary)
+                }
+            }
+            // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
+            // list style indents everything nested inside a Section (to reserve room
+            // for a section collapse triangle), which pushes session titles right
+            // until they clip. Rendering the header as a top-level row and the
+            // sessions as its siblings keeps them flush to the column edge.
+            ForEach(store.projects) { project in
+                // While the project's repo is relocating, lock the whole block: its
+                // sessions gray out and stop responding to taps/swipes.
+                let isMoving = store.moveProgress(of: project.id) != nil
+                projectHeader(project)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                let sessions = store.summaries(for: project.id)
+                if sessions.isEmpty {
+                    Text("No chats yet").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(sessions) { summary in
+                    sessionRow(summary)
+                        .opacity(isMoving ? 0.45 : 1)
+                        .disabled(isMoving)
+                }
+                let archived = store.archivedSummaries(for: project.id)
+                if !archived.isEmpty {
+                    archivedHeader(for: project, count: archived.count)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    if expandedArchive.contains(project.id) {
+                        ForEach(archived) { summary in
+                            sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
+                                .disabled(isMoving)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                }
+            }
+        }
+        // Pin the sidebar list style: the List used to be the split view's column root
+        // (which applied `.sidebar` automatically), but nesting it under the mode switcher
+        // would otherwise drop it to the default inset style and break the flush-edge,
+        // flat-row layout the comments above depend on.
+        .listStyle(.sidebar)
+        // Inset the row content from the column edges so text/icons aren't flush
+        // against the sides. Applied before `.background` so the sidebar fill stays
+        // full-bleed — only the scrollable content is padded.
+        .safeAreaPadding(.horizontal, 5)
+        .scrollContentBackground(.hidden)
     }
 
     /// Window title: the app name on the dashboard, the project name once a chat is
