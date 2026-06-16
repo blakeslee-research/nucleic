@@ -610,7 +610,7 @@ private struct ToolGroupRow: View {
                     .font(.caption)
                     .foregroundStyle(palette.accent)
                     .frame(width: 16)
-                Text(HeuristicSummary.terminated(text))
+                Text(Self.styledLine(text))
                     .font(.callout)
                     .foregroundStyle(AppTheme.primaryText)
                     .lineLimit(2)
@@ -686,6 +686,23 @@ private struct ToolGroupRow: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, 25)  // align with the text column, past the icon gutter
+    }
+
+    /// A merged headline as styled text. For a file-family line (Read/Edited/Wrote …) the
+    /// path portion is set in the same monospaced, secondary style the per-call rows give
+    /// "Read <path>", so the path stands apart from the verb at a glance. Lines without a
+    /// file path — Ran/Searched/Fetched and any AI-rewritten prose — render plain.
+    private static func styledLine(_ line: String) -> AttributedString {
+        let terminated = HeuristicSummary.terminated(line)
+        guard let (verb, path) = HeuristicSummary.filePathBody(of: terminated) else {
+            return AttributedString(terminated)
+        }
+        var result = AttributedString(verb + " ")
+        var pathRun = AttributedString(path)
+        pathRun.font = .system(.caption, design: .monospaced)
+        pathRun.foregroundColor = .secondary
+        result.append(pathRun)
+        return result
     }
 
     /// A per-line glyph from the line's leading verb (Read / Edited / Ran / Searched …),

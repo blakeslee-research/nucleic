@@ -93,6 +93,24 @@ struct IntelligenceTests {
         #expect(HeuristicSummary.terminated("") == "")
     }
 
+    @Test func filePathBodySplitsFileFamilyLines() {
+        // File-family lines split into verb + path so the path can be styled apart.
+        #expect(HeuristicSummary.filePathBody(of: "Read A.swift")?.verb == "Read")
+        #expect(HeuristicSummary.filePathBody(of: "Read A.swift")?.path == "A.swift")
+        #expect(HeuristicSummary.filePathBody(of: "Read a, b from src/")?.path == "a, b from src/")
+        #expect(HeuristicSummary.filePathBody(of: "Wrote x.swift")?.verb == "Wrote")
+        #expect(HeuristicSummary.filePathBody(of: "Edited a.swift, b.swift from src/")?.verb == "Edited")
+        // The "Read, Edited"/"Read, Wrote" folds win over the bare "Read" prefix.
+        #expect(HeuristicSummary.filePathBody(of: "Read, Edited src/a.swift")?.verb == "Read, Edited")
+        #expect(HeuristicSummary.filePathBody(of: "Read, Edited src/a.swift")?.path == "src/a.swift")
+        #expect(HeuristicSummary.filePathBody(of: "Read, Wrote x.swift")?.verb == "Read, Wrote")
+        // Non-file lines have no path to set apart.
+        #expect(HeuristicSummary.filePathBody(of: "Ran the test suite") == nil)
+        #expect(HeuristicSummary.filePathBody(of: "Searched for needle") == nil)
+        // A bare verb with no body isn't a path line.
+        #expect(HeuristicSummary.filePathBody(of: "Read") == nil)
+    }
+
     @Test func topLevelAlternativesIgnoresGroupsClassesAndEscapes() {
         // Only depth-0, unescaped, out-of-class pipes split.
         #expect(HeuristicSummary.topLevelAlternatives("a|b|c") == ["a", "b", "c"])

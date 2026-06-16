@@ -576,6 +576,22 @@ public enum HeuristicSummary {
         return ".!?…".contains(last) ? trimmed : trimmed + "."
     }
 
+    /// Splits a deterministic file-family summary line into its leading verb and the
+    /// file-path body that follows ("Read a, b from src/" → ("Read", "a, b from src/"),
+    /// "Read, Edited src/x.swift" → ("Read, Edited", "src/x.swift")), so the transcript
+    /// can render the path portion in the same monospaced style the per-call rows use.
+    /// Returns nil for lines that don't lead with a file verb — Ran/Searched/Fetched and
+    /// any model-rewritten prose, whose body isn't a path to set apart.
+    public static func filePathBody(of line: String) -> (verb: String, path: String)? {
+        // Longest prefixes first so the "Read, Edited"/"Read, Wrote" folds win over "Read".
+        for verb in ["Read, Edited", "Read, Wrote", "Read", "Wrote", "Edited"]
+        where line.hasPrefix(verb + " ") {
+            let path = String(line.dropFirst(verb.count + 1))
+            return path.isEmpty ? nil : (verb, path)
+        }
+        return nil
+    }
+
     /// Renders a run of relative file paths, factoring out a shared directory: a run of
     /// consecutive paths in the same directory collapses to "a, b, c from dir/" (directory
     /// shown once); a lone path in its own directory stays inline ("dir/a"); files at the
