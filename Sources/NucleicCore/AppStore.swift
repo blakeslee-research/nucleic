@@ -1249,6 +1249,10 @@ public final class AppStore: ConflictArbiter {
         await mergeQueue.setIntegrator { [weak self] request in
             await self?.performShip(request) ?? .failed("app store gone")
         }
+        await lockManager.setUpdateOnGrant { [weak self] sid in
+            guard let self else { return .clean }
+            return await self.runUpdateOnGrant(sid)
+        }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -1382,6 +1386,13 @@ public final class AppStore: ConflictArbiter {
         return projectsByID[session.projectID].map { LockDomain($0.defaultBranch.value) }
     }
 
+    /// Update-on-grant hook for the LockManager (LOCKING §4.5): merge the parent into a just-
+    /// granted session's worktree so it sees the latest before proceeding. `.clean` if gone.
+    private func runUpdateOnGrant(_ id: SessionID) async -> LockUpdateResult {
+        guard let controller = controllers[id] else { return .clean }
+        return await controller.updateFromParent()
+    }
+
     /// `ConflictArbiter` (LOCKING §4.6): the agent in `sessionID` is about to edit `files`.
     /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
     /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
@@ -1403,6 +1414,15 @@ public final class AppStore: ConflictArbiter {
         switch outcome {
         case .granted: return .proceed
         case .cancelled: return .cancelled
+        case .updateConflict(let paths):
+            // The lock was granted but bringing the worktree up to the parent conflicted; the
+            // session keeps its lock and pauses for resolution (LOCKING §4.5). Stop this edit.
+            let list = paths.prefix(3).joined(separator: ", ")
+            await controller.note(
+                "Lock granted, but updating from the parent conflicted in \(list) — "
+                    + "resolve in the worktree and retry.",
+                icon: "exclamationmark.triangle")
+            return .cancelled
         }
     }
 

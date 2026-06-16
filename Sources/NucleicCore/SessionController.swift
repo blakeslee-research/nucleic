@@ -653,6 +653,15 @@ public actor SessionController {
             worktree, in: project, into: parentTarget(project), strategy: strategy, message: nil)
     }
 
+    /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
+    /// the latest before proceeding. `.clean` when up to date, merged cleanly, or worktree-less;
+    /// `.conflicted` (lock kept, session paused) on a real merge conflict.
+    func updateFromParent() async -> LockUpdateResult {
+        guard let (manager, worktree) = try? gitContext(), let project else { return .clean }
+        let conflicts = (try? await manager.updateFromParent(worktree, parentRef: parentTarget(project))) ?? []
+        return conflicts.isEmpty ? .clean : .conflicted(conflicts.map(\.path))
+    }
+
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
     /// git action from the header). Appears in the chat as a muted note and is
     /// persisted/broadcast like any other event; never changes lifecycle state.

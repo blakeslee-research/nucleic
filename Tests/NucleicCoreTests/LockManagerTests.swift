@@ -17,6 +17,13 @@ private func waitUntil(_ cond: @Sendable @escaping () async -> Bool, _ timeoutMs
     }
 }
 
+/// Records which sessions the update-on-grant hook was invoked for.
+private actor GrantRecorder {
+    var ids: [String] = []
+    func add(_ s: String) { ids.append(s) }
+    func snapshot() -> [String] { ids }
+}
+
 @Suite("LockManager — dedicated file locks", .serialized)
 struct LockManagerTests {
     @Test func disjointFilesBothGrantImmediately() async {
@@ -132,5 +139,34 @@ struct LockManagerTests {
         #expect(state.waiters == [.init(session: sid("waiter"), delta: ["f.swift"])])
         await lm.releaseAll(sid("holder"))
         #expect(await asker.value == .granted)
+    }
+
+    /// Update-on-grant runs when a *queued* waiter is granted (so it refreshes its worktree from
+    /// the parent), but not for an immediate, uncontended acquire.
+    @Test func updateOnGrantRunsForGrantedWaiterNotImmediate() async {
+        let lm = LockManager()
+        let recorder = GrantRecorder()
+        await lm.setUpdateOnGrant { sid in await recorder.add(sid.rawValue); return .clean }
+
+        _ = await lm.acquire(sid("a"), domain: dev, files: ["x"])   // immediate — no update-on-grant
+        #expect(await recorder.snapshot() == [])
+
+        let w = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        await lm.release(sid("a"), paths: ["x"])
+        #expect(await w.value == .granted)
+        #expect(await recorder.snapshot() == ["b"])               // ran for the granted waiter
+    }
+
+    /// An update-on-grant conflict keeps the lock and surfaces `.updateConflict` to the caller.
+    @Test func updateConflictKeepsLockAndSignalsCaller() async {
+        let lm = LockManager()
+        await lm.setUpdateOnGrant { _ in .conflicted(["x"]) }
+        _ = await lm.acquire(sid("a"), domain: dev, files: ["x"])
+        let w = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        await lm.release(sid("a"), paths: ["x"])
+        #expect(await w.value == .updateConflict(["x"]))
+        #expect(await lm.heldPaths(sid("b")) == ["x"])            // lock kept despite the conflict
     }
 }

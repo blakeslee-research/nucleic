@@ -136,6 +136,7 @@ public protocol WorktreeManaging: Sendable {
     func status(of worktree: Worktree) async throws -> WorktreeStatus
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
+    func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath]
     func finalize(_ worktree: Worktree, commit: CommitOption) async throws
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?) async throws -> IntegrationResult
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
@@ -546,6 +547,19 @@ public actor GitWorktreeManager: WorktreeManaging {
             throw GitError.commandFailed(command: "gh pr create", status: 0, stderr: "no URL in gh output: \(out)")
         }
         return url
+    }
+
+    /// Update-on-grant (LOCKING §4.5): merge `parentRef` into the worktree so a just-granted
+    /// session sees the latest parent content before it proceeds. Clean → `[]`. A real conflict →
+    /// abort the merge (leave the worktree intact, like an autoship conflict) and return the
+    /// conflicted paths. A non-conflict refusal (e.g. a dirty tree) returns `[]` — the session
+    /// proceeds on its current base and any divergence surfaces at the final merge.
+    public func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath] {
+        let merge = try await git.run(["merge", "--no-edit", parentRef.value], in: worktree.path)
+        if merge.ok { return [] }
+        let conflicts = try await conflictedPaths(in: worktree.path)
+        _ = try? await git.run(["merge", "--abort"], in: worktree.path)
+        return conflicts.map(ConflictedPath.init)
     }
 
     // MARK: discard

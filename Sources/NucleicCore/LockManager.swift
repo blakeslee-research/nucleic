@@ -14,6 +14,16 @@ public enum AcquireOutcome: Sendable, Equatable {
     case granted
     /// The asking session went away / was reaped while queued — its call unblocks without a lock.
     case cancelled
+    /// Granted, but updating the worktree to the parent (update-on-grant) hit a conflict; the
+    /// session keeps its locks and is paused for resolution (LOCKING §4.5).
+    case updateConflict([String])
+}
+
+/// Result of update-on-grant — `git merge <parentRef>` into the granted session's worktree
+/// (LOCKING §4.5). Supplied by the host via an injected collaborator.
+public enum LockUpdateResult: Sendable, Equatable {
+    case clean
+    case conflicted([String])
 }
 
 /// A point-in-time view of one domain's holders and waiters, for the UI (LOCKING §8). Raw
@@ -44,10 +54,14 @@ public actor LockManager {
     /// Whether a queued session is gone/terminal and should be reaped (resumed `.cancelled`) so
     /// its `acquire` call doesn't hang forever. Unset ⇒ never reap (the host drives removal).
     private var reapCheck: (@Sendable (SessionID) async -> Bool)?
+    /// Update-on-grant collaborator (LOCKING §4.5): merge the parent into a granted waiter's
+    /// worktree. Unset ⇒ grants resume immediately (pure mechanics, for unit tests).
+    private var updateOnGrant: (@Sendable (SessionID) async -> LockUpdateResult)?
 
     public init() {}
 
     public func setReapCheck(_ f: @escaping @Sendable (SessionID) async -> Bool) { reapCheck = f }
+    public func setUpdateOnGrant(_ f: @escaping @Sendable (SessionID) async -> LockUpdateResult) { updateOnGrant = f }
 
     // MARK: State (LOCKING §4.1)
 
@@ -143,7 +157,22 @@ public actor LockManager {
     public func poll(_ domain: LockDomain) async {
         await reapDeadWaiters(in: domain)
         let granted = grantReadyWaiters(in: domain)
-        for w in granted { w.continuation.resume(returning: .granted) }
+        for w in granted {
+            let outcome = await completeGrant(w.session)
+            w.continuation.resume(returning: outcome)
+        }
+    }
+
+    /// Run update-on-grant for a just-granted waiter (LOCKING §4.5): merge the parent into its
+    /// worktree so it sees the latest. Clean → `.granted`. Conflict → keep the lock and tell the
+    /// caller (`.updateConflict`). No hook set → `.granted` (the pure-mechanics default, so the
+    /// LockManager unit-tests exercise the queue without any git).
+    private func completeGrant(_ session: SessionID) async -> AcquireOutcome {
+        guard let updateOnGrant else { return .granted }
+        switch await updateOnGrant(session) {
+        case .clean: return .granted
+        case .conflicted(let paths): return .updateConflict(paths)
+        }
     }
 
     private func reapDeadWaiters(in domain: LockDomain) async {
