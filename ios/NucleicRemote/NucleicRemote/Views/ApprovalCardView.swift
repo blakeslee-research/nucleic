@@ -33,13 +33,19 @@ struct ApprovalCardView: View {
                     .background(approval.risk.color.opacity(0.2), in: Capsule())
                     .foregroundStyle(approval.risk.color)
             }
-            Text(approval.input.compactSummary)
-                .font(.caption.monospaced())
-                .lineLimit(8)
-                .textSelection(.enabled)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            // Full, untruncated content in a bounded scroll view — the user must be
+            // able to read exactly what they are granting, so long commands/paths/inputs
+            // scroll instead of being clipped to a few lines.
+            if !approval.input.approvalDetail.isEmpty {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(approval.input.approvalDetail)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .padding(8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: 200, alignment: .leading)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+            }
 
             if requiresBiometric && !biometricPassed {
                 Button {

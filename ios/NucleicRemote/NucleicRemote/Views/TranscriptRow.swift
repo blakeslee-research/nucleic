@@ -82,4 +82,27 @@ extension JSONValue {
         case .null: return "null"
         }
     }
+
+    /// The full, **untruncated** content of a tool input for the approval card —
+    /// the user must see exactly what they are granting before allowing. Unlike
+    /// `compactSummary` (a one-line gist that drops values for complex objects) this
+    /// returns the primary field verbatim, falling back to the pretty-printed input
+    /// so nothing is hidden. The caller scrolls; it never clips.
+    var approvalDetail: String {
+        switch self {
+        case .string(let s): return s
+        case .object(let o):
+            if let primary = o["command"]?.stringValue
+                ?? o["file_path"]?.stringValue
+                ?? o["path"]?.stringValue
+                ?? o["notebook_path"]?.stringValue
+                ?? o["url"]?.stringValue
+                ?? o["query"]?.stringValue {
+                return primary
+            }
+            return o.isEmpty ? "" : prettyString()
+        case .null: return ""
+        default: return prettyString()
+        }
+    }
 }
