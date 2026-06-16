@@ -70,6 +70,16 @@ struct AppStoreTests {
         }
     }
 
+    /// Async analogue of `waitFor`, for conditions that must hop to an actor (e.g. the
+    /// `lockQueueSnapshot()` accessor) and so can't run in `waitFor`'s synchronous closure.
+    private func waitForAsync(_ condition: @escaping () async -> Bool, timeoutMs: Int = 3000) async {
+        var elapsed = 0
+        while await !condition() && elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+    }
+
     /// Autoship transcript notes (e.g. "merging into main…", "merged into main · abc1234")
     /// in event order — the `Autoship:`-prefixed notes `handleShipUpdate` logs.
     private func autoshipNotes(_ events: [AgentEvent]) -> [String] {
@@ -775,6 +785,42 @@ struct AppStoreTests {
         #expect(await arbitration.value == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
+    }
+
+    /// Liveness regression (LOCKING §4.4): the release-reconcile driver must keep detecting
+    /// landings across the lock system going fully idle. A lone holder (no waiter forcing the loop
+    /// alive) acquires, its work lands by an agent-style merge, and the driver releases it with an
+    /// empty queue — then, *after* the driver has parked idle, a second session repeats the cycle
+    /// and is released too. The previous self-stopping loop decided to stop from a stale snapshot
+    /// and could terminate holding a lock no one was watching for its landing, stranding it until a
+    /// mediated merge or manual release; this proves the driver re-wakes on the next acquire.
+    @Test func detectedReleaseSurvivesTheLockSystemGoingIdle() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // One full acquire → land → detected-release cycle for a lone holder (no contention).
+        func landAndExpectRelease(_ title: String) async throws {
+            let s = try await store.createSession(in: project, title: title, prompt: "go")
+            await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+            #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]) == .proceed)
+            // It holds made.txt and nobody is queued behind it.
+            await waitForAsync { await store.lockQueueSnapshot().files.contains { $0.path == "made.txt" } }
+            // made.txt stops differing from the parent (its work "landed", agent-merge style).
+            store.openSessionID = s
+            await waitFor { store.openSession?.id == s }
+            let worktree = try #require(store.openSession?.worktreePath)
+            try FileManager.default.removeItem(
+                atPath: (worktree as NSString).appendingPathComponent("made.txt"))
+            // The driver detects the landing and releases — with an empty queue — then parks idle.
+            await waitForAsync { await store.lockQueueSnapshot().files.isEmpty }
+            #expect(await store.lockQueueSnapshot().files.isEmpty)
+        }
+
+        try await landAndExpectRelease("first")   // round 1: driver starts, releases, parks idle
+        try await landAndExpectRelease("second")  // round 2 (post-idle): driver must re-wake & release
     }
 
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that

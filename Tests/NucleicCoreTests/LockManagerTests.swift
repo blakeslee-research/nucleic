@@ -212,4 +212,44 @@ struct LockManagerTests {
         #expect(await w.value == .updateConflict(["x"]))
         #expect(await lm.heldPaths(sid("b")) == ["x"])            // lock kept despite the conflict
     }
+
+    // MARK: Reconcile-loop liveness (LOCKING §4.4)
+
+    /// `isIdle()` is the authoritative liveness gate for the host's release-reconcile loop: true
+    /// only when nothing is held and nobody waits. A held lock or a queued waiter keeps it false,
+    /// so the loop can never stop while a lock still needs watching for its landing.
+    @Test func isIdleTracksHoldersAndWaiters() async {
+        let lm = LockManager()
+        #expect(await lm.isIdle())                                          // empty → idle
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        #expect(await !lm.isIdle())                                         // a holder → busy
+        let waiter = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        #expect(await !lm.isIdle())                                         // holder + waiter → busy
+        await lm.release(sid("a"), paths: ["x"])                            // grants the waiter
+        #expect(await waiter.value == .granted)
+        #expect(await !lm.isIdle())                                         // b now holds x → busy
+        await lm.release(sid("b"), paths: ["x"])
+        #expect(await lm.isIdle())                                          // fully drained → idle
+    }
+
+    /// A grant yields on the reconcile-signal stream, so a loop parked while idle wakes the instant
+    /// a lock is acquired (rather than relying on a poll tick). `.bufferingNewest(1)` means the
+    /// wake survives even when raised before the consumer is awaiting.
+    @Test func reconcileSignalWakesOnGrant() async {
+        let lm = LockManager()
+        let stream = await lm.reconcileSignals()
+        let counter = SignalCounter()
+        let consumer = Task { for await _ in stream { await counter.bump() } }
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        await waitUntil { await counter.count >= 1 }
+        #expect(await counter.count >= 1)
+        consumer.cancel()
+    }
+}
+
+/// Counts wake-ups observed on a `reconcileSignals()` stream, for `reconcileSignalWakesOnGrant`.
+private actor SignalCounter {
+    private(set) var count = 0
+    func bump() { count += 1 }
 }
