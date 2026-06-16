@@ -146,6 +146,14 @@ public final class AppStore: ConflictArbiter {
     /// keyed by the group's content signature (see `TranscriptProjection.toolGroupSignature`).
     /// Filled asynchronously; the transcript's tool-group blocks read it as it lands.
     private var toolGroupSummaries: [Int: [String]] = [:]
+    /// Signatures with an AFM summary task in flight. `regenerateToolGroupSummaries` runs
+    /// on every controller event, but a settled group's summary lands asynchronously —
+    /// until it does, `toolGroupSummaries[signature]` stays nil. Without this guard each
+    /// subsequent event spawns ANOTHER task for the same signature; the on-device model is
+    /// non-deterministic, so the rival tasks write different lines and the headline visibly
+    /// flashes between them before settling on the last writer. A signature is summarized
+    /// exactly once: skipped while in flight, cleared when the task finishes.
+    private var toolGroupSummariesInFlight: Set<Int> = []
     /// Tool-group signatures already present when the open chat was loaded from a PRIOR
     /// app run — its pre-existing history. These are never AI-summarized: opening an old
     /// chat must not fire a burst of on-device model calls over its whole transcript.
@@ -2066,6 +2074,7 @@ public final class AppStore: ConflictArbiter {
         let groups = TranscriptProjection.toolGroups(openTranscript)
         let live = Set(groups.map(\.signature))
         toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
+        toolGroupSummariesInFlight = toolGroupSummariesInFlight.intersection(live)  // GC stale in-flight
 
         let intelligence = self.intelligence
         let scope = toolSummaryScope
@@ -2074,13 +2083,16 @@ public final class AppStore: ConflictArbiter {
             let signature = group.signature
             if historicalToolGroupSignatures.contains(signature) { continue }  // pre-open history → heuristic only
             if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
+            if toolGroupSummariesInFlight.contains(signature) { continue }  // a task is already on it — don't race
             // Nothing for the model to rewrite (e.g. an all-Read run, or no Bash under
             // Bash-only scope) → leave it to the identical heuristic placeholder.
             let families = HeuristicSummary.families(group.calls)
             guard families.contains(where: { $0.aiEligible(scope: scope) }) else { continue }
             let calls = group.calls
             intelligenceWorkSeq += 1
+            toolGroupSummariesInFlight.insert(signature)
             toolGroupTask = Task {
+                defer { self.toolGroupSummariesInFlight.remove(signature) }
                 let lines = await intelligence.summarizeToolGroup(calls, scope: scope, worktreeRoot: root)
                 // Only apply if a live group still wants this exact signature.
                 guard self.currentToolGroupSignatures().contains(signature) else { return }
