@@ -207,7 +207,9 @@ struct MoveProjectSheet: View {
             Text("Move Repository").font(.title2).bold()
             Text("Copies “\(project.name)” into the chosen folder, repairs its git "
                 + "worktrees, updates Nucleic, then removes the original. Any running "
-                + "chats are paused and become resumable.")
+                + "chats are paused and become resumable. The move runs in the "
+                + "background — you can keep using Nucleic; “\(project.name)” is locked "
+                + "until it finishes.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 TextField("Destination folder", text: $destParent)
@@ -219,13 +221,12 @@ struct MoveProjectSheet: View {
                     .lineLimit(2).truncationMode(.middle)
             }
             HStack {
-                if store.moving { ProgressView().controlSize(.small); Text("Moving…").font(.caption) }
                 Spacer()
-                Button("Cancel") { dismiss() }.disabled(store.moving)
-                Button("Move") { Task { await move() } }
+                Button("Cancel") { dismiss() }
+                Button("Move") { move() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(destParent.isEmpty || store.moving)
+                    .disabled(destParent.isEmpty)
             }
         }
         .padding(20)
@@ -241,8 +242,11 @@ struct MoveProjectSheet: View {
         if panel.runModal() == .OK, let url = panel.url { destParent = url.path }
     }
 
-    private func move() async {
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+    /// Kick the move off in the background and close the sheet immediately — progress and
+    /// the project lock are surfaced in the sidebar, so there's nothing to wait on here.
+    private func move() {
+        let parent = URL(fileURLWithPath: destParent)
+        Task { await store.moveProject(project.id, toParent: parent) }
         dismiss()
     }
 }
