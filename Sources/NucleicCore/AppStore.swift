@@ -2111,6 +2111,14 @@ public final class AppStore: ConflictArbiter {
         guard session.autoShip, !session.archived,
               let project = projectsByID[session.projectID]
         else { return }
+        // A worktree-less session runs directly in the project's main checkout on the chosen
+        // branch (typically the default branch) — its edits are already on that branch, so
+        // there is no isolated branch to merge (a branch can't merge into itself, and
+        // `integrate()` has no git context). Skip autoship explicitly: enqueuing would emit a
+        // spurious "merging into <default branch>…" note before the integrator could bail. The
+        // footprint guard below already happens to suppress this (a worktree-less session's
+        // `unmergedFiles` is empty), but that is incidental — this states the invariant directly.
+        guard await controller.hasWorktree else { return }
         // Only ship a turn that actually changed files. A conversational turn (no edits), or a
         // follow-up after the work already landed, has an empty footprint; enqueuing it would
         // emit a spurious "merging…" note — the queue emits `.merging` before the integrator

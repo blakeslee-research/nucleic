@@ -108,6 +108,12 @@ public actor SessionController {
     /// The session's worktree path (live worktree, else the persisted path).
     private var worktreePath: String { session.worktreePath ?? worktree?.path ?? "" }
 
+    /// Whether this session runs on its own isolated worktree branch. Worktree-less
+    /// sessions run directly in the project's main checkout on the chosen branch, so
+    /// there is nothing to merge (and `integrate()` has no git context). Drives whether
+    /// autoship has any branch to land.
+    public var hasWorktree: Bool { worktree != nil }
+
     /// Host build/run opt-in (HOST_EXEC): only when the project's sandbox is enabled AND host
     /// execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
     private var allowsHostExec: Bool {
