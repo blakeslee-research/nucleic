@@ -29,6 +29,15 @@ public actor AFMRequestQueue {
         public static func < (lhs: Priority, rhs: Priority) -> Bool {
             lhs.rawValue < rhs.rawValue
         }
+
+        /// A short human label for the queue inspector ("Running", "Completing"…).
+        public var label: String {
+            switch self {
+            case .background: "Background"
+            case .completion: "Completion"
+            case .interactive: "Interactive"
+            }
+        }
     }
 
     /// The one queue every provider shares. The on-device model is a single device
@@ -36,15 +45,23 @@ public actor AFMRequestQueue {
     public static let shared = AFMRequestQueue()
 
     private let maxConcurrent: Int
-    /// Slots currently held — by an executing operation, or handed to a waiter that's
-    /// about to start. A queued (still-waiting) request does NOT count here.
-    private var running = 0
-    /// Monotonic ticket, stamped on each waiter to break same-priority ties FIFO.
+    /// Monotonic ticket, stamped on each request to break same-priority ties FIFO and to
+    /// identify a request when it's released or cancelled.
     private var nextSeq: UInt64 = 0
 
-    private struct Waiter {
-        let priority: Priority
+    /// One pending or in-flight request: its priority, a human-readable description of
+    /// the work (for the queue inspector), and its FIFO ticket.
+    private struct Entry {
         let seq: UInt64
+        let priority: Priority
+        let label: String
+    }
+    /// Requests currently holding a slot — executing, or just handed one and about to
+    /// start. A queued (still-waiting) request is NOT here; it's in `waiters`.
+    private var runningEntries: [Entry] = []
+
+    private struct Waiter {
+        let entry: Entry
         /// Resumes the suspended `acquire`. `true` hands over a slot (the waiter may
         /// run); `false` means it was cancelled before getting one (no slot to release).
         let resume: @Sendable (Bool) -> Void
@@ -59,35 +76,39 @@ public actor AFMRequestQueue {
 
     /// Runs `operation` once a slot is free, with waiting requests ordered by `priority`.
     /// The operation itself runs outside the queue's isolation, so a long generation
-    /// never blocks the bookkeeping here — only slot accounting is serialized.
-    public func run<T: Sendable>(priority: Priority, _ operation: @Sendable () async -> T) async -> T {
-        let granted = await acquire(priority: priority)
+    /// never blocks the bookkeeping here — only slot accounting is serialized. `label`
+    /// describes the work for the queue inspector (e.g. "Chat name", "Backlog triage").
+    public func run<T: Sendable>(
+        priority: Priority, label: String = "", _ operation: @Sendable () async -> T
+    ) async -> T {
+        let seq = await acquire(priority: priority, label: label)
         // Only release a slot we were actually handed — a cancelled waiter never held one.
-        defer { if granted { release() } }
+        defer { if let seq { release(seq) } }
         return await operation()
     }
 
-    /// Suspends until a slot is free (immediately if one is). Returns `true` when a slot
-    /// was granted, `false` if the task was cancelled while waiting (so the caller must
-    /// not release). Cancellation-safe: a waiting request cancelled mid-queue is pulled
-    /// out and resumed rather than left to leak its continuation.
-    private func acquire(priority: Priority) async -> Bool {
-        if running < maxConcurrent {
-            running += 1
-            return true
-        }
+    /// Suspends until a slot is free (immediately if one is). Returns the request's ticket
+    /// when a slot was granted, `nil` if the task was cancelled while waiting (so the
+    /// caller must not release). Cancellation-safe: a waiting request cancelled mid-queue
+    /// is pulled out and resumed rather than left to leak its continuation.
+    private func acquire(priority: Priority, label: String) async -> UInt64? {
         let seq = nextSeq
         nextSeq += 1
+        let entry = Entry(seq: seq, priority: priority, label: label)
+        if runningEntries.count < maxConcurrent {
+            runningEntries.append(entry)
+            return seq
+        }
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            await withCheckedContinuation { (continuation: CheckedContinuation<UInt64?, Never>) in
                 // Already cancelled before we suspended — don't enqueue at all. (Actor
                 // isolation guarantees this body runs to completion before the onCancel
                 // task below can touch `waiters`, so there's no append-after-cancel gap.)
                 if Task.isCancelled {
-                    continuation.resume(returning: false)
+                    continuation.resume(returning: nil)
                 } else {
-                    waiters.append(Waiter(priority: priority, seq: seq,
-                                          resume: { continuation.resume(returning: $0) }))
+                    waiters.append(Waiter(entry: entry,
+                                          resume: { continuation.resume(returning: $0 ? seq : nil) }))
                 }
             }
         } onCancel: {
@@ -99,19 +120,19 @@ public actor AFMRequestQueue {
     /// "no slot". A no-op if it has already been granted a slot (it'll run and release
     /// normally; the operation can observe cancellation itself).
     private func cancelWaiter(_ seq: UInt64) {
-        guard let index = waiters.firstIndex(where: { $0.seq == seq }) else { return }
+        guard let index = waiters.firstIndex(where: { $0.entry.seq == seq }) else { return }
         let waiter = waiters.remove(at: index)
         waiter.resume(false)
     }
 
-    /// Hands the freed slot to the highest-priority waiter, or releases it if none wait.
-    private func release() {
-        guard let index = nextWaiterIndex() else {
-            running -= 1
-            return
-        }
-        // Transfer the slot directly to the next waiter — `running` stays put.
+    /// Frees the slot held by `seq`, then hands it to the highest-priority waiter (or lets
+    /// the slot go idle if none wait). Removing then re-adding keeps the running count at
+    /// `maxConcurrent` when a waiter is promoted, and drops it by one when none is.
+    private func release(_ seq: UInt64) {
+        runningEntries.removeAll { $0.seq == seq }
+        guard let index = nextWaiterIndex() else { return }
         let waiter = waiters.remove(at: index)
+        runningEntries.append(waiter.entry)  // promote the waiter into the freed slot
         waiter.resume(true)
     }
 
@@ -121,13 +142,47 @@ public actor AFMRequestQueue {
         guard !waiters.isEmpty else { return nil }
         var best = waiters.startIndex
         for index in waiters.indices where index != best {
-            let candidate = waiters[index]
-            let leader = waiters[best]
+            let candidate = waiters[index].entry
+            let leader = waiters[best].entry
             if candidate.priority > leader.priority
                 || (candidate.priority == leader.priority && candidate.seq < leader.seq) {
                 best = index
             }
         }
         return best
+    }
+
+    // MARK: - Inspection
+
+    /// A point-in-time view of the queue for the inspector UI: what's running now and
+    /// what's waiting (already ordered by release order — highest priority first, ties
+    /// FIFO). On-device requests only; Private Cloud Compute work never queues here.
+    public struct Snapshot: Sendable {
+        public var running: [Request]
+        public var waiting: [Request]
+        public var isEmpty: Bool { running.isEmpty && waiting.isEmpty }
+
+        public init(running: [Request], waiting: [Request]) {
+            self.running = running
+            self.waiting = waiting
+        }
+    }
+
+    /// One request in a ``Snapshot``: its priority and the work's description.
+    public struct Request: Sendable, Identifiable {
+        public let id: UInt64
+        public let priority: Priority
+        public let label: String
+    }
+
+    /// A snapshot of the queue right now — running requests in start order, waiting ones
+    /// in the order they'll be released.
+    public func snapshot() -> Snapshot {
+        let running = runningEntries.map { Request(id: $0.seq, priority: $0.priority, label: $0.label) }
+        let ordered = waiters.map(\.entry).sorted {
+            $0.priority != $1.priority ? $0.priority > $1.priority : $0.seq < $1.seq
+        }
+        let waiting = ordered.map { Request(id: $0.seq, priority: $0.priority, label: $0.label) }
+        return Snapshot(running: running, waiting: waiting)
     }
 }
