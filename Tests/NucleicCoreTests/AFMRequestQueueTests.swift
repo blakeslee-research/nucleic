@@ -27,16 +27,18 @@ final class AFMRequestQueueTests: XCTestCase {
         async let a: Void = queue.run(priority: .background) { await order.append("background") }
         async let b: Void = queue.run(priority: .interactive) { await order.append("interactive") }
         async let c: Void = queue.run(priority: .completion) { await order.append("completion") }
+        async let d: Void = queue.run(priority: .bashSummary) { await order.append("bashSummary") }
 
-        // Give the three a beat to actually suspend in the queue before we release.
+        // Give them a beat to actually suspend in the queue before we release.
         try? await Task.sleep(for: .milliseconds(50))
         await gate.open()
 
-        _ = await (a, b, c)
+        _ = await (a, b, c, d)
         await blocker.value
 
+        // Bash summaries sit just below a live chat name and above session wrap-up.
         let seen = await order.values
-        XCTAssertEqual(seen, ["interactive", "completion", "background"])
+        XCTAssertEqual(seen, ["interactive", "bashSummary", "completion", "background"])
     }
 
     /// `maxConcurrent` is honored: with a cap of 1 the queue never runs two operations at

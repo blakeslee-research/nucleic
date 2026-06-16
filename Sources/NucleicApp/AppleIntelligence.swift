@@ -259,7 +259,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         // Collapsed tool-call summaries are background-tier — they fire often, so they must
         // yield to user-facing work on the device model. Fall back to the command itself
         // (the heuristic gist) when the model is off/unavailable or just parrots it back.
-        guard let raw = await generate(priority: .background, label: "Command summary", instructions: instructions, prompt: command) else {
+        guard let raw = await generate(priority: .bashSummary, label: "Command summary", instructions: instructions, prompt: command) else {
             return command
         }
         let line = firstLine(of: raw)
@@ -282,7 +282,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             ~12 words. No preamble, bullets, code fences, backticks, or command text — just the line.
             """
         let prompt = "Per-command summaries, in order:\n" + summaries.map { "- \($0)" }.joined(separator: "\n")
-        guard let raw = await generate(priority: .background, label: "Command summary", instructions: instructions, prompt: prompt) else {
+        guard let raw = await generate(priority: .bashSummary, label: "Command summary", instructions: instructions, prompt: prompt) else {
             return fallback
         }
         // On-device models, uncertain, parrot an instruction's example verbatim ("Built and

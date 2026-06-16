@@ -193,6 +193,7 @@ private struct PriorityBadge: View {
     private var tint: Color {
         switch priority {
         case .interactive: palette.accent
+        case .bashSummary: palette.active
         case .completion: palette.success
         case .background: .secondary
         }

@@ -17,14 +17,18 @@ public actor AFMRequestQueue {
     /// each soft-AI feature onto one of these so the queue can order a backlog of work.
     public enum Priority: Int, Comparable, Sendable {
         /// Background backlog work the user isn't actively watching: backlog triage,
-        /// to-do gisting, and collapsed tool-call summaries.
+        /// to-do gisting, and the non-Bash collapsed tool-call summaries (Grep/Glob folds).
         case background = 0
         /// Wrapping up a session: classifying whether a finished turn awaits the user,
         /// and writing its glanceable summary card.
         case completion = 1
+        /// Collapsed Bash tool-call summaries (the map/reduce gist of a run's commands):
+        /// they fold into a line the user reads in the open transcript, so they outrank
+        /// session wrap-up — but still yield to a live chat name.
+        case bashSummary = 2
         /// Directly tied to a fresh user action and visible immediately: naming a chat
         /// from its first message.
-        case interactive = 2
+        case interactive = 3
 
         public static func < (lhs: Priority, rhs: Priority) -> Bool {
             lhs.rawValue < rhs.rawValue
@@ -35,6 +39,7 @@ public actor AFMRequestQueue {
             switch self {
             case .background: "Background"
             case .completion: "Completion"
+            case .bashSummary: "Bash summary"
             case .interactive: "Interactive"
             }
         }
