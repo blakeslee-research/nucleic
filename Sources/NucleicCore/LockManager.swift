@@ -96,6 +96,10 @@ public actor LockManager {
     private var heldBySession: [SessionID: Set<LockKey>] = [:]
     /// FIFO waiter queue per domain, maintained with one-place demotion (LOCKING §4.3).
     private var queues: [LockDomain: [Waiter]] = [:]
+    /// Producer side of the activity stream the host's release-reconcile loop parks on. Yields
+    /// on every grant/enqueue so the loop wakes the instant there's something to watch, and stays
+    /// parked (no polling) while nothing is held (LOCKING §4.4). nil until the host subscribes.
+    private var reconcileSignal: AsyncStream<Void>.Continuation?
 
     // MARK: Acquisition (LOCKING §4.2)
 
@@ -118,6 +122,7 @@ public actor LockManager {
         return await withCheckedContinuation { cont in
             queues[domain, default: []].append(
                 Waiter(session: session, domain: domain, delta: needed, continuation: cont))
+            signalActivity()  // a waiter now exists — keep the reconcile loop alive to grant it
         }
     }
 
@@ -286,6 +291,29 @@ public actor LockManager {
     /// Every session currently holding at least one lock (for the host's release-reconcile poll).
     public func sessionsHoldingLocks() -> [SessionID] { Array(heldBySession.keys) }
 
+    // MARK: Reconcile-loop liveness (LOCKING §4.4)
+
+    /// True when nothing is held and nobody waits — the host's release-reconcile loop parks on
+    /// this. Authoritative (reads the live table, never a stale snapshot), so a lock granted
+    /// concurrently with the loop's idle check is always seen: the loop can never stop while a
+    /// lock is held, which is what stranded locks (a held lock with no loop watching it for its
+    /// landing) under the previous snapshot-based stop.
+    public func isIdle() -> Bool { holderOf.isEmpty && queues.isEmpty }
+
+    /// The stream the host's reconcile loop parks on while idle. Yields once per grant/enqueue.
+    /// `.bufferingNewest(1)` coalesces bursts into a single pending wake-up *and* guarantees a
+    /// signal raised between the loop's `isIdle()` check and its park is still delivered — closing
+    /// the lost-wake-up window. Single-consumer (the loop); re-subscribing replaces the producer.
+    public func reconcileSignals() -> AsyncStream<Void> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            reconcileSignal = continuation
+        }
+    }
+
+    /// Wake the host's reconcile loop. A no-op before the host subscribes (the loop's drain-on-
+    /// start instead covers any lock already held when it first runs).
+    private func signalActivity() { reconcileSignal?.yield(()) }
+
     // MARK: Deadlock detection (LOCKING §8)
 
     /// Sessions caught in a wait-for cycle — a genuine deadlock that the queue can never clear on
@@ -353,6 +381,7 @@ public actor LockManager {
             holderOf[key] = session
             heldBySession[session, default: []].insert(key)
         }
+        signalActivity()  // a lock is now held — wake the reconcile loop to watch for its landing
     }
 
     private static func normalize(_ files: [String]) -> Set<String> {

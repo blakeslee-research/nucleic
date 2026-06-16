@@ -1466,16 +1466,33 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Start the loop that releases locks once their files land in the parent and grants waiters,
-    /// if it isn't already running. Self-stops when no lock is held and nobody waits.
+    /// Start the release-reconcile driver if it isn't already running (LOCKING §4.4). The driver
+    /// is **persistent**: once started it lives until the store is torn down (the signal stream
+    /// finishing), parking with zero work while idle and polling only while locks are held.
+    ///
+    /// This replaces the old self-stopping loop, whose stop decision read a `rawState` snapshot
+    /// taken *before* a later `await`, so a lock acquired during that await could be missed and the
+    /// loop would stop *holding a lock no longer watched* — that lock then never got the detected
+    /// (agent/user-merge) release and leaked until a mediated merge or manual release. Liveness now
+    /// keys off the LockManager's authoritative `isIdle()`, so the driver cannot stop while a lock
+    /// is held; `reconcileSignals()` (coalesced) wakes it the instant a new lock is acquired.
     private func startLockReconcileIfNeeded() {
         guard lockReconcileTask == nil else { return }
-        let interval = lockReconcileInterval
         lockReconcileTask = Task { [weak self] in
-            while true {
-                try? await Task.sleep(for: interval)
-                guard let self else { return }
-                if await self.reconcileLocks() { return }
+            guard let self else { return }
+            var signals = await self.lockManager.reconcileSignals().makeAsyncIterator()
+            while !Task.isCancelled {
+                // Drain on the backstop cadence until the table is idle. Runs immediately on
+                // start, so a lock already held when the driver (re)starts is covered even though
+                // the grant that signaled it predated this subscription.
+                while await !self.lockManager.isIdle() {
+                    try? await Task.sleep(for: self.lockReconcileInterval)
+                    if Task.isCancelled { return }
+                    await self.reconcileLocks()
+                }
+                // Idle — park until the next acquire signals activity. A signal raised between the
+                // `isIdle()` check above and here is buffered (newest-1), so it is never lost.
+                if await signals.next() == nil { return }
             }
         }
     }
@@ -1483,8 +1500,9 @@ public final class AppStore: ConflictArbiter {
     /// One reconcile pass (LOCKING §4.4): for each holder, release files now landed in its parent
     /// (detected the same way for any merger — autoship, the agent's own `git merge`, or the
     /// user — by reusing `unmergedFiles`), and release everything for a terminal/archived holder.
-    /// Refreshes the "waiting" indicator. Returns true when no lock is held and no one waits.
-    private func reconcileLocks() async -> Bool {
+    /// Refreshes the "waiting"/deadlock indicators. Liveness is owned by the driver (`isIdle`), so
+    /// this no longer decides when to stop — it just does the work.
+    private func reconcileLocks() async {
         for sid in await lockManager.sessionsHoldingLocks() {
             guard let controller = controllers[sid] else { await lockManager.releaseAll(sid); continue }
             let session = await controller.snapshot.session
@@ -1503,11 +1521,6 @@ public final class AppStore: ConflictArbiter {
         let raw = await lockManager.rawState()
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
-        if raw.holds.isEmpty && raw.waits.isEmpty {
-            lockReconcileTask = nil
-            return true
-        }
-        return false
     }
 
     /// Retired: contention is handled automatically by the `LockManager` queue now (LOCKING
