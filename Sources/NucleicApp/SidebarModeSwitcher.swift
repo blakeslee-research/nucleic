@@ -27,15 +27,13 @@ enum SidebarMode: String, CaseIterable, Identifiable {
         case .locks: "lock.doc"
         }
     }
-
-    /// Left-to-right order, so the body can slide in the direction of travel.
-    var order: Int { Self.allCases.firstIndex(of: self) ?? 0 }
 }
 
-/// A compact segmented control pinned to the top of the sidebar that drives `SidebarMode`.
-/// Non-selected modes collapse to their icon; the selected one expands to icon + label with
-/// a single accent pill that slides between segments (`matchedGeometryEffect`). The two
-/// queue segments carry the same glanceable signals their old toolbar buttons did — the
+/// A slim, container-less row of icon "pills" pinned to the top of the sidebar that drives
+/// `SidebarMode` — deliberately echoing the unified toolbar's glass pill buttons just above
+/// rather than a heavy bordered segmented control. The selected mode gets a neutral glass
+/// (material) capsule that slides between icons (`matchedGeometryEffect`); the rest are bare
+/// icons. The two queue icons keep the glanceable signals their old toolbar buttons had — the
 /// Intelligence icon glows and pulses while the on-device model is busy and shows a waiting
 /// count, and the File Locks icon turns to the attention color on a genuine deadlock.
 struct SidebarModeSwitcher: View {
@@ -52,40 +50,27 @@ struct SidebarModeSwitcher: View {
     @Environment(\.appPalette) private var palette
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             ForEach(SidebarMode.allCases) { segment($0) }
         }
-        .padding(4)
-        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
     private func segment(_ m: SidebarMode) -> some View {
         let selected = mode == m
         Button { onSelect(m) } label: {
-            HStack(spacing: 5) {
-                icon(m, selected: selected)
-                if selected {
-                    Text(m.title)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(.opacity.combined(with: .scale(scale: 0.7)))
+            icon(m, selected: selected)
+                .frame(width: 34, height: 26)
+                .background {
+                    if selected {
+                        Capsule(style: .continuous)
+                            .fill(.regularMaterial)
+                            .overlay(Capsule().strokeBorder(AppTheme.hairline, lineWidth: 1))
+                            .matchedGeometryEffect(id: "switcherPill", in: pill)
+                    }
                 }
-            }
-            .frame(maxWidth: selected ? .infinity : nil)
-            .padding(.vertical, 6)
-            .padding(.horizontal, selected ? 10 : 9)
-            .foregroundStyle(selected ? .primary : tint(m))
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.primary.opacity(0.12))
-                        .matchedGeometryEffect(id: "switcherPill", in: pill)
-                }
-            }
-            .contentShape(Rectangle())
+                .contentShape(.capsule)
         }
         .buttonStyle(.plain)
         .help(helpText(m))
@@ -96,10 +81,11 @@ struct SidebarModeSwitcher: View {
         let glowing = m == .intelligence && afmActive
         return Image(systemName: name)
             .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(selected ? .primary : tint(m))
             // A soft white bloom (not a recolor) while the model is busy, mirroring the
             // old toolbar indicator; the pulse carries the signal where the glow is faint.
-            .shadow(color: glowing ? .white.opacity(selected ? 0.0 : 0.9) : .clear, radius: 4)
-            .shadow(color: glowing ? .white.opacity(selected ? 0.0 : 0.7) : .clear, radius: 2)
+            .shadow(color: glowing ? .white.opacity(0.9) : .clear, radius: 4)
+            .shadow(color: glowing ? .white.opacity(0.7) : .clear, radius: 2)
             .symbolEffect(.pulse, isActive: glowing)
             .animation(.easeInOut(duration: 0.35), value: glowing)
             .overlay(alignment: .topTrailing) { badge(m) }
