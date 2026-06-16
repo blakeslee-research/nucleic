@@ -93,6 +93,13 @@ public actor LockManager {
         }
     }
 
+    /// Whether `acquire(session, domain, files)` would block right now (a needed file is held by
+    /// another). Lets the host set its "waiting" indicator before the suspending `acquire`.
+    public func wouldBlock(_ session: SessionID, domain: LockDomain, files: [String]) -> Bool {
+        let needed = Self.normalize(files).subtracting(Set((heldBySession[session] ?? []).map(\.path)))
+        return !needed.isEmpty && !isFree(needed, in: domain, for: session)
+    }
+
     // MARK: Release (LOCKING §4.4)
 
     /// Release specific paths held by `session`, then re-poll so waiters advance.
@@ -204,6 +211,27 @@ public actor LockManager {
     public func heldPaths(_ session: SessionID) -> [String] {
         (heldBySession[session] ?? []).map(\.path).sorted()
     }
+
+    public struct RawHold: Sendable, Equatable {
+        public let session: SessionID
+        public let domain: LockDomain
+        public let path: String
+    }
+    public struct RawWait: Sendable, Equatable {
+        public let session: SessionID
+        public let domain: LockDomain
+        public let delta: [String]
+    }
+    /// All holds and waits across every domain, for the host's lock-queue viewer (LOCKING §8).
+    public func rawState() -> (holds: [RawHold], waits: [RawWait]) {
+        let holds = holderOf.map { RawHold(session: $0.value, domain: $0.key.domain, path: $0.key.path) }
+        let waits = queues.flatMap { domain, q in
+            q.map { RawWait(session: $0.session, domain: domain, delta: $0.delta.sorted()) }
+        }
+        return (holds, waits)
+    }
+    /// Every session currently holding at least one lock (for the host's release-reconcile poll).
+    public func sessionsHoldingLocks() -> [SessionID] { Array(heldBySession.keys) }
 
     // MARK: Helpers
 
