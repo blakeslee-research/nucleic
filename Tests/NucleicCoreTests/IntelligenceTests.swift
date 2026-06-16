@@ -56,6 +56,44 @@ struct IntelligenceTests {
         #expect(lines == ["Read file.txt, file2.txt, file3.txt from dir1/dir2/"])
     }
 
+    @Test func grepHeadlineRendersTopLevelPipesAsNaturalList() {
+        let one = HeuristicSummary.toolGroupLines(
+            [ToolCall(toolCallID: "1", name: "Grep", input: ["pattern": "auth|login|session"])])
+        // A top-level alternation reads as a comma list with a trailing "or", not raw pipes.
+        #expect(one == ["Searched for auth, login, or session"])
+
+        let two = HeuristicSummary.toolGroupLines(
+            [ToolCall(toolCallID: "1", name: "Grep", input: ["pattern": "foo|bar"])])
+        // Two alternatives: "a or b", no Oxford comma.
+        #expect(two == ["Searched for foo or bar"])
+    }
+
+    @Test func grepHeadlineLeavesNonSeparatorPipesAlone() {
+        // Pipe inside a group is not a top-level separator — pattern is shown unchanged.
+        #expect(HeuristicSummary.toolGroupLines(
+            [ToolCall(toolCallID: "1", name: "Grep", input: ["pattern": "(foo|bar)baz"])])
+            == ["Searched for (foo|bar)baz"])
+        // No pipe at all: untouched.
+        #expect(HeuristicSummary.toolGroupLines(
+            [ToolCall(toolCallID: "1", name: "Grep", input: ["pattern": "needle"])])
+            == ["Searched for needle"])
+    }
+
+    @Test func topLevelAlternativesIgnoresGroupsClassesAndEscapes() {
+        // Only depth-0, unescaped, out-of-class pipes split.
+        #expect(HeuristicSummary.topLevelAlternatives("a|b|c") == ["a", "b", "c"])
+        #expect(HeuristicSummary.topLevelAlternatives("(a|b)|c") == ["(a|b)", "c"])
+        #expect(HeuristicSummary.topLevelAlternatives("[a|b]|c") == ["[a|b]", "c"])
+        #expect(HeuristicSummary.topLevelAlternatives(#"a\|b|c"# ) == [#"a\|b"#, "c"])
+        #expect(HeuristicSummary.topLevelAlternatives("solo") == ["solo"])
+    }
+
+    @Test func naturalizeSearchPatternDropsEmptySegments() {
+        // A stray doubled/leading pipe shouldn't leave an empty list item.
+        #expect(HeuristicSummary.naturalizeSearchPattern("a||b") == "a or b")
+        #expect(HeuristicSummary.naturalizeSearchPattern("|a|b") == "a or b")
+    }
+
     @Test func toolGroupLinesFoldAdjacentReadThenEditOfSameFile() {
         let calls = [
             ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/src/a.swift"]),
