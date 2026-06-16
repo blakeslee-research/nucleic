@@ -50,8 +50,7 @@ struct TranscriptRow: View {
         case .thinking(_, let text, _):
             thinkingRow(text).modifier(NonResponsePadding())
         case .tool(_, let call, let result, let finished):
-            ToolCallRow(call: call, result: result, finished: finished,
-                        worktreeRoot: store.openSession?.worktreePath).modifier(NonResponsePadding())
+            toolRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
         case .toolGroup(_, let signature, let calls):
             // The block supplies the single rounded container + padding; its inner
             // rows render chrome-less so they read as one contiguous card.
@@ -59,6 +58,35 @@ struct TranscriptRow: View {
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
         }
+    }
+
+    // MARK: - Tool row
+
+    /// A completed `AskUserQuestion` renders as a pretty Q&A card (the question plus the
+    /// option the user picked) rather than the opaque "AskUserQuestion {…}" tool card;
+    /// every other tool — and an as-yet-unanswered question — stays the normal collapsible
+    /// `ToolCallRow`.
+    @ViewBuilder
+    private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool) -> some View {
+        if let card = answeredQuestionCard(call: call, result: result) {
+            card
+        } else {
+            ToolCallRow(call: call, result: result, finished: finished,
+                        worktreeRoot: store.openSession?.worktreePath)
+        }
+    }
+
+    /// The pretty card for a *completed* AskUserQuestion whose result records the user's
+    /// choices, or nil when this isn't that (wrong tool, still pending, errored, or an
+    /// unexpected result shape) — in which case the row falls back to a normal tool card.
+    private func answeredQuestionCard(call: ToolCall, result: ToolResult?) -> AskUserQuestionResultCard? {
+        guard call.name == AskUserQuestion.toolName,
+              let result, !result.isError,
+              let questions = AskUserQuestion.questions(from: call.input)
+        else { return nil }
+        let answers = AskUserQuestion.answers(in: Self.resultText(result.content), for: questions)
+        guard !answers.isEmpty else { return nil }
+        return AskUserQuestionResultCard(questions: questions, answers: answers)
     }
 
     // MARK: - Thinking
@@ -438,6 +466,87 @@ private struct ToolCallRow: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
+    }
+}
+
+/// Pretty rendering of a *completed* `AskUserQuestion` tool call. Once the user has
+/// answered, the raw "AskUserQuestion {…}" card reads as opaque JSON; instead we show each
+/// question with the option the user chose (and that option's description when the answer
+/// matches a known label — free-text "Other" answers won't, so they show none). The answers
+/// are recovered from the persisted tool result (`AskUserQuestion.answers(in:for:)`), so the
+/// card survives transcript replay across app restarts. Mirrors `AskUserQuestionBar`'s look —
+/// the question prompt set quiet, the chosen answer emphasized — so the answered card reads as
+/// the settled form of the picker the user filled in.
+private struct AskUserQuestionResultCard: View {
+    @Environment(\.appPalette) private var palette
+    let questions: [AskUserQuestion.Question]
+    /// Chosen answer text keyed by question text.
+    let answers: [String: String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.bubble")
+                    .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
+                Text("You answered")
+                    .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                Spacer(minLength: 0)
+            }
+            ForEach(Array(questions.enumerated()), id: \.offset) { index, question in
+                if index > 0 { Divider().overlay(palette.accent.opacity(0.12)) }
+                questionRow(question)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.accent.opacity(0.06))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func questionRow(_ question: AskUserQuestion.Question) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let header = question.header, !header.isEmpty {
+                Text(header.uppercased())
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            Text(question.question)
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let chosen = answers[question.question] {
+                answerRow(chosen, description: description(of: chosen, in: question))
+            } else {
+                // An answered card only shows for questions that parsed an answer; this is the
+                // honest fallback if one question in a multi-question ask somehow didn't.
+                Text("No answer recorded")
+                    .font(.callout).italic().foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func answerRow(_ label: String, description: String?) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption).foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if let description, !description.isEmpty {
+                    Text(description)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// The chosen option's description, when the answer matches a known option label.
+    private func description(of label: String, in question: AskUserQuestion.Question) -> String? {
+        question.options.first { $0.label == label }?.description
     }
 }
 

@@ -65,4 +65,34 @@ public enum AskUserQuestion {
         object["answers"] = .object(answers)
         return .object(object)
     }
+
+    /// Recover the user's recorded choices from the tool *result* the CLI emits once the
+    /// questions are answered. The streamed/persisted `tool_use` input carries only the
+    /// questions — the selections we fold into `updatedInput` never reappear there — so the
+    /// answer for each question lives in the result text, which has the shape:
+    ///
+    ///     Your questions have been answered: "<question>"="<answer>", "<q2>"="<a2>". You can now continue…
+    ///
+    /// For each known question we read the answer between the `="…"` quotes that follow its
+    /// exact text (matching the literal text, so punctuation inside a question doesn't trip a
+    /// pattern). Questions with no match — or an empty answer — are omitted, so an empty map
+    /// means "no answers found" (still pending, or an unexpected result shape).
+    public static func answers(in resultText: String, for questions: [Question]) -> [String: String] {
+        var out: [String: String] = [:]
+        for question in questions {
+            if let answer = answer(in: resultText, question: question.question), !answer.isEmpty {
+                out[question.question] = answer
+            }
+        }
+        return out
+    }
+
+    /// The answer recorded for `question` in `resultText`, or nil when absent: locate
+    /// `"<question>"="` and read up to the next `"`.
+    private static func answer(in resultText: String, question: String) -> String? {
+        guard let opened = resultText.range(of: "\"\(question)\"=\"") else { return nil }
+        let rest = resultText[opened.upperBound...]
+        guard let close = rest.firstIndex(of: "\"") else { return nil }
+        return String(rest[..<close])
+    }
 }
