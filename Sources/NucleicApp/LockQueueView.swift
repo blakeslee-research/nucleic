@@ -72,7 +72,9 @@ struct SidebarLockPanel: View {
                 .help("Force-release every session's file locks so all queued agents can proceed")
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        // Embedded, align with the session rows' content inset (8) so the cards below run
+        // nearly the full column width instead of sitting in a narrow inset stripe.
+        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
     }
 
     /// Shown only when the lock manager finds a wait-for cycle: sessions queued on each other's
@@ -87,7 +89,7 @@ struct SidebarLockPanel: View {
                 .font(.caption)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, embedded ? 8 : 16).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.12))
     }
@@ -132,7 +134,7 @@ struct SidebarLockPanel: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(.vertical, 12).padding(.horizontal, embedded ? 8 : 12)
             if embedded { rows } else { ScrollView { rows } }
         }
     }

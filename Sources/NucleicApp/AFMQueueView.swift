@@ -85,7 +85,9 @@ struct SidebarIntelligencePanel: View {
             Text(footerSummary).font(.caption).foregroundStyle(.secondary)
             Spacer(minLength: 8)
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        // Embedded, align with the session rows' content inset (8) so the cards below run
+        // nearly the full column width instead of sitting in a narrow inset stripe.
+        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
     }
 
     // MARK: Content
@@ -133,7 +135,7 @@ struct SidebarIntelligencePanel: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(.vertical, 12).padding(.horizontal, embedded ? 8 : 12)
             if embedded { rows } else { ScrollView { rows } }
         }
     }
