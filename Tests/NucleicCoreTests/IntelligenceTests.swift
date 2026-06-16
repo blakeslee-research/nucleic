@@ -139,6 +139,40 @@ struct IntelligenceTests {
         #expect(!line.contains(",,"))
     }
 
+    @Test func naturalizeGlobPatternReadsAsPlainEnglish() {
+        // A recursive `**` reads as "all"; a trailing `*.ext` becomes the language name.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.swift") == "all Swift files")
+        #expect(HeuristicSummary.naturalizeGlobPattern("*.ts") == "TypeScript files")
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*") == "all files")
+        #expect(HeuristicSummary.naturalizeGlobPattern("**") == "all files")
+        // A non-glob directory prefix is named; the `**` still reads as "all".
+        #expect(HeuristicSummary.naturalizeGlobPattern("Sources/**/*.py") == "all Python files in Sources")
+        #expect(HeuristicSummary.naturalizeGlobPattern("src/*.js") == "JavaScript files in src")
+    }
+
+    @Test func naturalizeGlobPatternHandlesBraceListsAndUnknownExtensions() {
+        // A brace list naturalizes each extension and dedupes to one name when they agree.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.{ts,tsx}") == "all TypeScript files")
+        // Distinct languages join with an Oxford "or".
+        #expect(HeuristicSummary.naturalizeGlobPattern("*.{js,json}") == "JavaScript or JSON files")
+        // An unmapped extension keeps its bare (lowercased) token rather than guessing.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.GRAPHQL") == "all graphql files")
+    }
+
+    @Test func naturalizeGlobPatternFallsBackOnUnparseableShapes() {
+        // A compound filename glob, a dotted double extension, or a glob in the directory
+        // prefix can't be phrased cleanly — the raw pattern comes back untouched.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/test_*.py") == "**/test_*.py")
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.d.ts") == "**/*.d.ts")
+        #expect(HeuristicSummary.naturalizeGlobPattern("src-*/*.js") == "src-*/*.js")
+    }
+
+    @Test func globHeadlineReadsListedAllSwiftFiles() {
+        // The end-to-end headline a "Listed **/*.swift" tool call produces.
+        let calls = [ToolCall(toolCallID: "1", name: "Glob", input: ["pattern": "**/*.swift"])]
+        #expect(HeuristicSummary.toolGroupLines(calls) == ["Listed all Swift files"])
+    }
+
     @Test func toolGroupLinesFoldAdjacentReadThenEditOfSameFile() {
         let calls = [
             ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/src/a.swift"]),

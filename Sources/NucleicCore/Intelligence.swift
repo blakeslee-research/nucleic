@@ -225,7 +225,7 @@ public enum HeuristicSummary {
         case "NotebookEdit": return path("notebook_path").map { "edited \($0)" }
         case "Bash": return path("command").map { "ran `\($0.prefix(80))`" }
         case "Grep": return path("pattern").map { "searched for “\(naturalizeSearchPattern($0))”" }
-        case "Glob": return path("pattern").map { "listed \($0)" }
+        case "Glob": return path("pattern").map { "listed \(naturalizeGlobPattern($0))" }
         case "WebFetch": return path("url").map { "fetched \($0)" }
         case "WebSearch": return path("query").map { "web-searched “\($0)”" }
         case "Task": return "ran a subagent"
@@ -339,7 +339,7 @@ public enum HeuristicSummary {
         case "NotebookEdit":                       return arg("notebook_path").map { displayPath($0, relativeTo: root) }
         case "Bash":                               return arg("command").map(clip)
         case "Grep":                               return arg("pattern").map { naturalizeSearchPattern(relativizePaths($0, relativeTo: root), limit: 40) }
-        case "Glob":                               return arg("pattern").map(clip)
+        case "Glob":                               return arg("pattern").map { naturalizeGlobPattern(relativizePaths($0, relativeTo: root), limit: 40) }
         case "WebFetch":                           return arg("url").map(clip)
         case "WebSearch":                          return arg("query").map(clip)
         default:                                   return nil
@@ -404,6 +404,100 @@ public enum HeuristicSummary {
         if kept.count == parts.count { return orList(parts) }
         guard !kept.isEmpty else { return String(parts[0].prefix(limit)) }
         return kept.joined(separator: ", ") + ", …"
+    }
+
+    /// A glob extension token mapped to its human language/format name, so a "Listed
+    /// *.swift" headline reads "Listed all Swift files". Extensions absent here fall back
+    /// to the bare lowercased token ("proto" → "proto files"), which still reads naturally.
+    private static let globExtensionNames: [String: String] = [
+        "swift": "Swift",
+        "ts": "TypeScript", "tsx": "TypeScript", "mts": "TypeScript", "cts": "TypeScript",
+        "js": "JavaScript", "jsx": "JavaScript", "mjs": "JavaScript", "cjs": "JavaScript",
+        "py": "Python", "rb": "Ruby", "go": "Go", "rs": "Rust", "php": "PHP",
+        "java": "Java", "kt": "Kotlin", "kts": "Kotlin", "cs": "C#",
+        "c": "C", "h": "C header", "hpp": "C++ header", "hh": "C++ header",
+        "cpp": "C++", "cc": "C++", "cxx": "C++", "m": "Objective-C", "mm": "Objective-C++",
+        "sh": "shell", "bash": "shell", "md": "Markdown", "markdown": "Markdown",
+        "json": "JSON", "yaml": "YAML", "yml": "YAML", "toml": "TOML", "xml": "XML",
+        "html": "HTML", "htm": "HTML", "css": "CSS", "scss": "Sass", "sass": "Sass",
+        "sql": "SQL", "proto": "Protocol Buffer",
+    ]
+
+    /// Renders a glob pattern as a natural-language noun phrase so a "Listed" headline reads
+    /// in plain language: `**/*.swift` → "all Swift files", `*.ts` → "TypeScript files",
+    /// `Sources/**/*.py` → "all Python files in Sources", `**/*` → "all files". A recursive
+    /// `**` segment reads as "all"; a trailing `*.ext` maps a known extension to its language
+    /// name (unknown extensions keep the bare token); a `*.{a,b}` brace list naturalizes each
+    /// extension and joins them ("all JavaScript or JSON files").
+    ///
+    /// Anything that doesn't fit this shape — a non-trivial filename glob like `test_*.py`, a
+    /// glob other than `**` in the directory prefix, or no parseable `*` — returns the pattern
+    /// clipped raw, so the caller still shows something faithful rather than a wrong guess.
+    /// `limit` bounds the rendered width.
+    static func naturalizeGlobPattern(_ pattern: String, limit: Int = .max) -> String {
+        func raw() -> String { String(pattern.prefix(limit)) }
+        let trimmed = pattern.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return raw() }
+
+        // Split into the directory prefix and the final segment (the filename glob).
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard let file = segments.last else { return raw() }
+
+        // The directory prefix may only contain plain names and `**` (recursion). Any other
+        // glob there ("src-*/") is too complex to phrase cleanly, so fall back to raw.
+        var recursive = false
+        var plainDirs: [String] = []
+        for seg in segments.dropLast() {
+            if seg == "**" { recursive = true; continue }
+            if seg.isEmpty { continue }
+            if seg.contains(where: { "*?{[".contains($0) }) { return raw() }
+            plainDirs.append(seg)
+        }
+
+        // A bare trailing `**` recurses over everything; otherwise parse the filename glob.
+        let noun: String
+        if file == "**" {
+            recursive = true
+            noun = "files"
+        } else if let parsed = globFileNoun(file) {
+            noun = parsed
+        } else {
+            return raw()
+        }
+
+        let prefix = recursive ? "all " : ""
+        let suffix = plainDirs.isEmpty ? "" : " in \(plainDirs.joined(separator: "/"))"
+        return String("\(prefix)\(noun)\(suffix)".prefix(limit))
+    }
+
+    /// The noun phrase for a glob's final segment: `*` → "files", `*.swift` → "Swift files",
+    /// `*.{ts,tsx}` → "TypeScript files". Returns nil for any other shape (a literal name, a
+    /// compound glob like `test_*.py`, a dotted `*.d.ts`) so the caller falls back to the raw
+    /// pattern rather than mis-describing it.
+    private static func globFileNoun(_ file: String) -> String? {
+        if file == "*" { return "files" }
+        guard file.hasPrefix("*.") else { return nil }
+        let extPart = String(file.dropFirst(2))
+
+        // Either a single extension token or a `{a,b,c}` brace list of them.
+        let tokens: [String]
+        if extPart.hasPrefix("{") && extPart.hasSuffix("}") {
+            tokens = extPart.dropFirst().dropLast().split(separator: ",").map(String.init)
+        } else {
+            tokens = [extPart]
+        }
+        // Every token must be a plain alphanumeric extension — anything else (a nested glob,
+        // the second dot in `*.d.ts`) isn't a clean "<lang> files" phrase.
+        guard !tokens.isEmpty,
+              tokens.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber } })
+        else { return nil }
+
+        var names: [String] = []
+        for token in tokens {
+            let name = globExtensionNames[token.lowercased()] ?? token.lowercased()
+            if !names.contains(name) { names.append(name) }
+        }
+        return "\(orList(names)) files"
     }
 
     /// Splits a regex pattern on its *top-level* `|` alternations only. Pipes that aren't
