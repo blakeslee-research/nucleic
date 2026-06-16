@@ -443,6 +443,7 @@ struct RootView: View {
         // a `.listRowBackground` is anchored to the cell and would stay fixed
         // while `.swipeActions` slides only the row content.
         SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
+                   isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
                    projectName: projectName)
             .contentShape(Rectangle())
             .onTapGesture { store.openSessionID = summary.id }
@@ -497,6 +498,10 @@ struct SessionRow: View {
     @Environment(\.appPalette) private var palette
     let summary: SessionSummary
     var isSelected: Bool = false
+    /// Blocked in the `LockManager` queue — the status dot becomes an hourglass so the
+    /// sidebar reads "waiting" at a glance, matching the open session's "Waiting for
+    /// access" label.
+    var isWaitingForLock: Bool = false
     /// When set (e.g. in the cross-project "Recents" section), the project name is
     /// shown as subtext below the title so a session reads in context away from its
     /// project header.
@@ -504,8 +509,16 @@ struct SessionRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(palette.status(summary.status, disposition: summary.disposition))
-                .frame(width: 8, height: 8)
+            if isWaitingForLock {
+                Image(systemName: "hourglass")
+                    .font(.system(size: 9))
+                    .foregroundStyle(palette.attention)
+                    .frame(width: 8, height: 8)
+                    .accessibilityLabel("Waiting for file access")
+            } else {
+                Circle().fill(palette.status(summary.status, disposition: summary.disposition))
+                    .frame(width: 8, height: 8)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     if summary.favorite {
