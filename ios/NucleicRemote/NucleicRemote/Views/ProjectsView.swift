@@ -74,7 +74,7 @@ struct ProjectDetailView: View {
                 ForEach(sessions, id: \.sessionID) { summary in
                     NavigationLink {
                         SessionDetailView(sessionID: summary.sessionID)
-                    } label: { SessionRow(summary: summary) }
+                    } label: { SessionRow(summary: summary, showProjectName: false) }
                 }
             }
         }
