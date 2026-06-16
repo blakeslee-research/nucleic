@@ -14,7 +14,7 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
     /// Branch names for the open session's project, populated for the autoship
-    /// destination picker (`shipDestinationMenu`).
+    /// destination picker inside `shipControl`.
     @State private var shipBranches: [String] = []
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
@@ -276,31 +276,47 @@ struct SessionDetailView: View {
             : "Manual approvals: every gated tool asks first.")
     }
 
-    private var shipToggle: some View {
+    /// Combined Merge toggle + destination picker, rendered as one bordered unit so the
+    /// "Merge" action and the branch it ships into read as a single control. The left half
+    /// toggles autoship; once autoship is on, a divider and the destination menu slide out
+    /// within the same border. The destination defaults to the project's autoship branch
+    /// (the project root repo) and can be redirected to any branch; "Project default"
+    /// clears the override.
+    private var shipControl: some View {
         let on = session?.autoShip ?? false
-        return Button {
-            Task { await store.setOpenSessionAutoShip(!on) }
-        } label: {
-            Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
-                .foregroundStyle(on ? palette.accent : Color.secondary)
-        }
-        .buttonStyle(.bordered)
-        .fixedSize()
-        .help(on
-            ? "Autoship on: when the agent finishes, squash-merge this branch into \(targetBranch) via the merge queue (keeps Auto on)."
-            : "Autoship off: finished work waits for a manual merge.")
-    }
-
-    /// Destination-branch picker for the open session's autoship, shown beside the Merge
-    /// toggle while autoship is on. Lets the user redirect this chat's merge to any branch,
-    /// or fall back to the project default (the project root repo). The currently selected
-    /// destination is shown in the label; picking "Project default" clears the override.
-    private var shipDestinationMenu: some View {
         let project = session.flatMap { store.project($0.projectID) }
         let inherited = project?.resolvedAutoShipBranch.value ?? "main"
         let override = session?.shipBranch
         let current = (override?.isEmpty == false) ? override! : inherited
-        return Menu {
+        return HStack(spacing: 0) {
+            Button {
+                Task { await store.setOpenSessionAutoShip(!on) }
+            } label: {
+                Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
+                    .foregroundStyle(on ? palette.accent : Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(on
+                ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
+                : "Autoship off: finished work waits for a manual merge.")
+
+            if on {
+                Divider().frame(height: 16)
+                shipDestinationMenu(inherited: inherited, override: override, current: current)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .fixedSize()
+    }
+
+    /// Destination-branch menu nested inside `shipControl`'s shared border.
+    private func shipDestinationMenu(inherited: String, override: String?, current: String) -> some View {
+        Menu {
             Button {
                 Task { await store.setOpenSessionShipBranch(nil) }
             } label: {
@@ -328,9 +344,12 @@ struct SessionDetailView: View {
                 Text(current)
                 Image(systemName: "chevron.down").font(.caption2)
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
         .menuStyle(.button)
-        .fixedSize()
+        .buttonStyle(.plain)
         .help("Destination branch autoship merges this chat into. Defaults to the project's "
             + "autoship branch (the project root repo).")
     }
@@ -842,16 +861,11 @@ struct SessionDetailView: View {
             }
             HStack(spacing: 8) {
                 autoToggle
-                // Shipping implies Auto, so the Ship toggle is only meaningful when Auto
+                // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
                 // and tucks back under it when Auto is turned off.
                 if session?.auto ?? false {
-                    shipToggle
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                }
-                // The destination picker only matters once autoship is actually on.
-                if session?.autoShip ?? false {
-                    shipDestinationMenu
+                    shipControl
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
                 Spacer()
