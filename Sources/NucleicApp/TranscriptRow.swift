@@ -338,6 +338,17 @@ private struct ToolCallRow: View {
     var inGroup: Bool = false
     @State private var expanded = false
 
+    /// For a lone `Grep` rendered on its own (not inside a group card), the same
+    /// "Searched for <pattern>" line the group headline uses — so a standalone search reads
+    /// in plain language, with a regex alternation naturalized into "a, b, or c", rather
+    /// than the raw "Grep <pattern>" tool label. Nil for other tools and for the raw per-call
+    /// rows under an expanded group, which intentionally keep their literal detail.
+    private var searchSummary: String? {
+        guard !inGroup, call.name == "Grep" else { return nil }
+        return HeuristicSummary.toolGroupLines([call], relativeTo: worktreeRoot)
+            .first.map(HeuristicSummary.terminated)
+    }
+
     /// The output text to reveal, or `nil` when there's nothing worth showing
     /// (no result yet, or an empty non-error result) — in which case the row
     /// isn't expandable and shows no disclosure chevron.
@@ -376,12 +387,21 @@ private struct ToolCallRow: View {
         HStack(spacing: 8) {
             Image(systemName: TranscriptRow.toolIcon(call.name))
                 .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
-            Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-            if let detail = TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
-                Text(detail)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
+            if let searchSummary {
+                // A standalone search reads as the plain "Searched for …" line rather than
+                // the "Grep <pattern>" tool label, matching the group card's phrasing.
+                Text(searchSummary)
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.primaryText)
                     .lineLimit(1).truncationMode(.middle)
+            } else {
+                Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                if let detail = TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
+                    Text(detail)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
             }
             Spacer(minLength: 0)
             if !finished {
@@ -532,7 +552,7 @@ private struct ToolGroupRow: View {
                         .font(.caption)
                         .foregroundStyle(palette.accent)
                         .frame(width: 16)
-                    Text(line)
+                    Text(HeuristicSummary.terminated(line))
                         .font(.callout)
                         .foregroundStyle(AppTheme.primaryText)
                         .lineLimit(2)

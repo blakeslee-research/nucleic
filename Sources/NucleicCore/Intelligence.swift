@@ -438,6 +438,16 @@ public enum HeuristicSummary {
         return items.prefix(4).joined(separator: ", ") + more
     }
 
+    /// Ensures a glanceable summary line reads as a finished sentence: appends a period
+    /// unless the line already closes with terminal punctuation (`.`, `!`, `?`, or an
+    /// ellipsis). Applied at display time so the deterministic merge and a model-written
+    /// line — which may already punctuate — both end in a period without doubling one.
+    public static func terminated(_ line: String) -> String {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard let last = trimmed.last else { return trimmed }
+        return ".!?…".contains(last) ? trimmed : trimmed + "."
+    }
+
     /// Renders a run of relative file paths, factoring out a shared directory: a run of
     /// consecutive paths in the same directory collapses to "a, b, c from dir/" (directory
     /// shown once); a lone path in its own directory stays inline ("dir/a"); files at the

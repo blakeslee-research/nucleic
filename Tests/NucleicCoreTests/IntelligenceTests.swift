@@ -79,6 +79,20 @@ struct IntelligenceTests {
             == ["Searched for needle"])
     }
 
+    @Test func terminatedAddsPeriodOnlyWhenMissing() {
+        // A bare summary line gains a period.
+        #expect(HeuristicSummary.terminated("Searched for needle") == "Searched for needle.")
+        #expect(HeuristicSummary.terminated("Read A.swift, B.swift") == "Read A.swift, B.swift.")
+        // A line that already ends in terminal punctuation is left alone — no doubling.
+        #expect(HeuristicSummary.terminated("Ran the test suite.") == "Ran the test suite.")
+        #expect(HeuristicSummary.terminated("Did it work?") == "Did it work?")
+        // A clipped alternation ending in an ellipsis stays as-is (no "….").
+        #expect(HeuristicSummary.terminated("Searched for a, b, …") == "Searched for a, b, …")
+        // Trailing whitespace is trimmed before the period lands.
+        #expect(HeuristicSummary.terminated("Wrote x.swift  ") == "Wrote x.swift.")
+        #expect(HeuristicSummary.terminated("") == "")
+    }
+
     @Test func topLevelAlternativesIgnoresGroupsClassesAndEscapes() {
         // Only depth-0, unescaped, out-of-class pipes split.
         #expect(HeuristicSummary.topLevelAlternatives("a|b|c") == ["a", "b", "c"])
