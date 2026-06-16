@@ -69,6 +69,10 @@ struct SessionDetailView: View {
 
     private var session: Session? { store.openSession }
 
+    /// An archived chat is read-only: the composer is dimmed and inert, its messages
+    /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
+    private var isArchived: Bool { session?.archived ?? false }
+
     // Effective concrete values (never shows "Default"): the session's override, or
     // the app default. Selecting a value sets a concrete override.
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
@@ -482,8 +486,9 @@ struct SessionDetailView: View {
                     }
                     ForEach(displayItems) { item in
                         // Revert is a transcript rewrite, so it's only offered while idle —
-                        // never mid-turn (the controller also refuses then).
-                        TranscriptRow(item: item, onRevert: isBusy ? nil : { revertSeq = $0 })
+                        // never mid-turn (the controller also refuses then) and never in an
+                        // archived chat, where messages are read-only until unarchived.
+                        TranscriptRow(item: item, onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 })
                             .id(item.id)
                     }
                     if isBusy {
@@ -650,13 +655,24 @@ struct SessionDetailView: View {
                 // *queues* the message (see `send()`); the trailing button shows Stop
                 // when the box is empty and a send/queue arrow once the user types.
                 ChatInputField(
-                    text: $draft, placeholder: "Message the agent…",
-                    submitMode: submitMode, isEnabled: session != nil,
+                    text: $draft,
+                    placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
+                    submitMode: submitMode, isEnabled: session != nil && !isArchived,
                     height: $composerHeight, onSend: send)
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                if isBusy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if isArchived {
+                    // Read-only chat: the send/cmd-return control is replaced by Unarchive,
+                    // the only way to make the composer and messages interactive again.
+                    Button(action: unarchive) {
+                        Text("Unarchive")
+                            .font(.callout.weight(.medium))
+                            .fixedSize()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help("Unarchive this chat to send messages and interact with it")
+                } else if isBusy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
                     }
@@ -691,6 +707,9 @@ struct SessionDetailView: View {
             .animation(.easeInOut(duration: 0.25), value: session?.auto)
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
+            // The mode/model controls go inert (and dim) alongside the field in an
+            // archived chat — only Unarchive stays live.
+            .disabled(isArchived)
         }
         .padding(.top, 22)
         .padding(.bottom, 12)
@@ -742,6 +761,13 @@ struct SessionDetailView: View {
         scrollToBottomRequest += 1
         let text = SingularityPreparation.prepare(trimmed)
         Task { await store.sendToOpenSession(text) }
+    }
+
+    /// Flip the open chat out of the archive, restoring an interactive composer and
+    /// transcript. Wired to the Unarchive button that replaces send while archived.
+    private func unarchive() {
+        guard let id = session?.id else { return }
+        Task { await store.setSessionArchived(id, false) }
     }
 
     /// Menu label for an integration strategy, reused in the chat log line.
