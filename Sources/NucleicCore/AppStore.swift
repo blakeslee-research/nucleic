@@ -1123,7 +1123,7 @@ public final class AppStore: ConflictArbiter {
         guard session.autoShip, !session.archived,
               session.status == .awaitingInput, session.lastTurnDisposition == .completed
         else { return .skipped("session no longer eligible to ship") }
-        guard (session.diffStat?.filesChanged ?? 0) > 0 else { return .skipped("nothing to ship") }
+        guard await hasShippableChanges(controller, session) else { return .skipped("nothing to ship") }
 
         do {
             // Reuses the manual-merge path: finalize (commit the worktree) then merge into
@@ -1138,6 +1138,19 @@ public final class AppStore: ConflictArbiter {
         } catch {
             return .failed("\(error)")
         }
+    }
+
+    /// Whether a session has file changes worth shipping: files this chat contributed that
+    /// aren't already merged into its target (`SessionController.unmergedFiles`). Empty for a
+    /// purely conversational turn (no edits) and for a follow-up turn after the work already
+    /// landed — the footprint is anchored at the target's merge base, so it empties the moment
+    /// the work merges, unlike `diffStat` (vs. the fixed fork base) which stays non-zero and
+    /// would re-ship the same already-merged work on every later turn. On a transient git error
+    /// the footprint can't be computed, so fall back to the coarser diff-vs-base count rather
+    /// than silently dropping a real ship.
+    private func hasShippableChanges(_ controller: SessionController, _ session: Session) async -> Bool {
+        if let footprint = try? await controller.unmergedFiles() { return !footprint.isEmpty }
+        return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
@@ -2098,6 +2111,11 @@ public final class AppStore: ConflictArbiter {
         guard session.autoShip, !session.archived,
               let project = projectsByID[session.projectID]
         else { return }
+        // Only ship a turn that actually changed files. A conversational turn (no edits), or a
+        // follow-up after the work already landed, has an empty footprint; enqueuing it would
+        // emit a spurious "merging…" note — the queue emits `.merging` before the integrator
+        // can skip — followed by a no-op merge. Re-checked at merge time in `performShip`.
+        guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,
             target: project.defaultBranch, strategy: .squash))

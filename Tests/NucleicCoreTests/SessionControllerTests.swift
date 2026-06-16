@@ -586,6 +586,37 @@ struct SessionControllerTests {
         }
         #expect(repo.read("agent.txt") == "from agent\n")
     }
+
+    /// A turn that only talks — no file edits — leaves the worktree clean, so its ship
+    /// footprint is empty. This is the exact signal the autoship gate
+    /// (`AppStore.hasShippableChanges` → `unmergedFiles`) keys off to skip a conversational
+    /// turn: autoship only runs when files were actually changed in the chat.
+    @Test func conversationalTurnHasNoShippableFootprint() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager(now: { fixedNow })
+        let project = repo.project()
+        let worktree = try await manager.create(
+            for: .generate(), in: project, base: "main", slug: "chat")
+
+        let wtPath = worktree.path
+        let backend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Read"])))
+            e.emit(.assistantText(TextChunk(messageID: "m", text: "Here's how it works.", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, worktreeManager: manager, project: project, worktree: worktree)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "explain this code"))
+        await controller.join()
+
+        // Nothing was edited, so there is nothing to ship — the gate skips this turn.
+        #expect(try await controller.unmergedFiles().isEmpty)
+    }
 }
 
 @Suite("SessionStatus — state machine")
