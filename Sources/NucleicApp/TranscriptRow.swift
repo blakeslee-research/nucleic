@@ -441,6 +441,15 @@ private struct ToolCallRow: View {
     }
 }
 
+/// One line in a tool-call block's collapsed headline: a finished line — the deterministic
+/// merge for a non-summarized family, or the model's rewrite once it lands — or a placeholder
+/// shown while a summarized family's AI line is still being generated, so the heuristic never
+/// flashes in for a call that's about to be rewritten.
+private enum SummaryLine: Equatable {
+    case ready(String)
+    case pending(verb: String)
+}
+
 /// A run of consecutive tool calls rendered as ONE contiguous rounded card. Same-tool
 /// calls are always folded into one line ("Read a, b from dir/"), whatever the AI toggle;
 /// with "Summarize tool calls with AI" on, eligible lines are rephrased by the on-device
@@ -451,9 +460,16 @@ private struct ToolGroupRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
+    private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     let signature: Int
     let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
     @State private var blockExpanded = false
+
+    /// Which families the AI rewrites — mirrors the store's scope so the view knows which
+    /// lines are summarized (and thus shown as a loading placeholder until their AI line
+    /// lands) versus a plain deterministic merge shown straight away.
+    private var scope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
 
     /// A collapsed block shows at most this many summary lines before a "See more".
     private static let collapsedLineLimit = 5
@@ -461,15 +477,38 @@ private struct ToolGroupRow: View {
     private var allFinished: Bool { calls.allSatisfy(\.finished) }
     private var worktreeRoot: String? { store.openSession?.worktreePath }
 
-    /// The block's merged headline: same-tool calls folded into one line each. The merge
-    /// happens regardless of the toggle — it only decides whether the on-device model gets
-    /// to rephrase the lines. With AI on, the model-rewritten lines once cached; otherwise
-    /// (and as the live placeholder) the deterministic heuristic merge.
-    private var summaryLines: [String] {
-        if summarizeToolCalls, let cached = store.toolGroupSummary(signature), !cached.isEmpty {
-            return cached
+    /// The block's headline lines. With AI off, the deterministic heuristic merge of the
+    /// whole run (read-then-edit folds included). With AI on, one entry per tool family in
+    /// run order: a non-summarized family (Read, or anything outside the scope) shows its
+    /// plain merge straight away, while a summarized family (Bash always; others under the
+    /// "all" scope) shows its model line once it lands — and a loading placeholder until
+    /// then, so the heuristic never flashes in for a call that's about to be rewritten.
+    private var displayLines: [SummaryLine] {
+        let rawCalls = calls.map(\.call)
+        guard summarizeToolCalls else {
+            return HeuristicSummary.toolGroupLines(rawCalls, relativeTo: worktreeRoot).map { .ready($0) }
         }
-        return HeuristicSummary.toolGroupLines(calls.map(\.call), relativeTo: worktreeRoot)
+        var out: [SummaryLine] = []
+        for family in HeuristicSummary.families(rawCalls) {
+            if !family.aiEligible(scope: scope) {
+                out.append(.ready(HeuristicSummary.line(for: family, relativeTo: worktreeRoot)))
+            } else if family.isBash {
+                // Bash's live line is keyed by the block's stable id (its first call's id).
+                if let first = family.calls.first, let line = store.bashBlockLine(first.toolCallID) {
+                    out.append(.ready(line))
+                } else {
+                    out.append(.pending(verb: family.verb))
+                }
+            } else {
+                let familySignature = TranscriptProjection.toolGroupSignature(family.calls)
+                if let lines = store.toolFamilyLines(familySignature), !lines.isEmpty {
+                    out.append(contentsOf: lines.map { SummaryLine.ready($0) })
+                } else {
+                    out.append(.pending(verb: family.verb))
+                }
+            }
+        }
+        return out
     }
 
     /// When the block *leads* with a sub-agent spawn (`Task`/`Agent`), the short
@@ -487,14 +526,17 @@ private struct ToolGroupRow: View {
     /// Summary lines beneath the headline. When an agent-purpose headline is shown it
     /// replaces the generic sub-agent line, so drop that from the body to avoid a
     /// redundant "Ran a subagent" right under the purpose.
-    private var bodyLines: [String] {
-        guard agentPurpose != nil else { return summaryLines }
-        return summaryLines.filter { $0 != HeuristicSummary.subagentVerb }
+    private var bodyLines: [SummaryLine] {
+        guard agentPurpose != nil else { return displayLines }
+        return displayLines.filter { line in
+            if case .ready(let text) = line, text == HeuristicSummary.subagentVerb { return false }
+            return true
+        }
     }
 
     /// Lines actually shown: all of them when expanded, else capped to the collapsed
     /// limit, with the remainder reached via "See more".
-    private var displayedLines: [String] {
+    private var displayedLines: [SummaryLine] {
         let lines = bodyLines
         guard !blockExpanded, lines.count > Self.collapsedLineLimit else { return lines }
         return Array(lines.prefix(Self.collapsedLineLimit))
@@ -547,28 +589,57 @@ private struct ToolGroupRow: View {
                 }
             }
             ForEach(Array(displayedLines.enumerated()), id: \.offset) { index, line in
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
-                    Image(systemName: Self.icon(for: line))
-                        .font(.caption)
-                        .foregroundStyle(palette.accent)
-                        .frame(width: 16)
-                    Text(HeuristicSummary.terminated(line))
-                        .font(.callout)
-                        .foregroundStyle(AppTheme.primaryText)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 6)
-                    // Pin the count + chevron to the headline: the purpose row carries them
-                    // when present, otherwise the first summary line does.
-                    if agentPurpose == nil, index == 0 { trailingControls }
-                }
+                summaryLineRow(line, index: index)
             }
             if !blockExpanded, hiddenLineCount > 0 { seeMore }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         // Cross-fade the headline when the heuristic lines are replaced by the AFM summary.
         .animation(.easeInOut(duration: 0.2), value: displayedLines)
+    }
+
+    /// One headline row: a finished line (glyph + prose) or, for a summarized family whose
+    /// AI line hasn't landed yet, a subtle loading placeholder (glyph + shimmer bar + spinner)
+    /// so the heuristic never flashes in first. The count + chevron pin to the first row.
+    @ViewBuilder
+    private func summaryLineRow(_ line: SummaryLine, index: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            switch line {
+            case .ready(let text):
+                Image(systemName: Self.icon(for: text))
+                    .font(.caption)
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 16)
+                Text(HeuristicSummary.terminated(text))
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.primaryText)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .pending(let verb):
+                Image(systemName: Self.icon(for: verb))
+                    .font(.caption)
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 16)
+                pendingPlaceholder
+            }
+            Spacer(minLength: 6)
+            // Pin the count + chevron to the headline: the purpose row carries them
+            // when present, otherwise the first summary line does.
+            if agentPurpose == nil, index == 0 { trailingControls }
+        }
+    }
+
+    /// The loading stand-in for a summarized line whose AI text is still being generated:
+    /// a muted bar (where the prose will land) plus a small spinner.
+    private var pendingPlaceholder: some View {
+        HStack(spacing: 7) {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(.tertiary)
+                .frame(width: 150, height: 10)
+                .opacity(0.45)
+            ProgressView().controlSize(.small).scaleEffect(0.6)
+        }
     }
 
     private var trailingControls: some View {

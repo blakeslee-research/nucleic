@@ -17,6 +17,18 @@ private final class CountingIntelligence: IntelligenceProviding, @unchecked Send
     func sessionName(fromFirstMessage message: String) async -> String? { nil }
 }
 
+/// Exercises the Bash map→reduce path: each command is gisted (map), then the gist list is
+/// merged into one line (reduce). The distinctive shapes let a test prove the per-command
+/// gists flow through the merge as a list rather than the raw commands being re-summarized.
+private struct MapReduceIntelligence: IntelligenceProviding {
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func summarizeBashCommand(_ command: String) async -> String { "gist(\(command))" }
+    func mergeBashSummaries(_ summaries: [String]) async -> String {
+        "MERGED[" + summaries.joined(separator: " | ") + "]"
+    }
+}
+
 @MainActor
 // Serialized: every test here drives an @MainActor AppStore and polls async state via
 // `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
@@ -151,7 +163,9 @@ struct AppStoreTests {
         // summary is cached — the block renders the deterministic heuristic merge directly.
         let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
         #expect(group.calls.count == 3)
-        #expect(store.toolGroupSummary(group.signature) == nil)
+        #expect(store.bashBlockLine("t1") == nil)  // not a Bash block
+        let familySignature = TranscriptProjection.toolGroupSignature(group.calls)
+        #expect(store.toolFamilyLines(familySignature) == nil)  // Read is never AI-summarized
         #expect(HeuristicSummary.toolGroupLines(group.calls) == ["Read A.swift, B.swift, C.swift"])
     }
 
@@ -164,12 +178,44 @@ struct AppStoreTests {
         ], repo: repo)
         try await openSettled(store, repo: repo, title: "builds")
 
-        // A Bash run IS AI-eligible, so the store caches a merged summary (HeuristicIntelligence
-        // backs it here, producing the deterministic line).
+        // A Bash run IS AI-eligible: each command is gisted (map) and the block's gist list
+        // is merged into one live line (reduce), keyed by the block's stable id (the first
+        // call's). HeuristicIntelligence backs it here, producing the deterministic line.
         let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
         #expect(group.calls.count == 2)
-        let lines = try #require(store.toolGroupSummary(group.signature))
-        #expect(lines == ["Ran swift build, swift test"])
+        let line = try #require(store.bashBlockLine("t1"))
+        #expect(line == "Ran swift build, swift test")
+    }
+
+    @Test func bashBlockLineIsTheReduceOverPerCommandGists() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = storeEmitting([
+            ("t1", "Bash", ["command": .string("swift build")]),
+            ("t2", "Bash", ["command": .string("swift test")]),
+        ], repo: repo)
+        store.intelligence = MapReduceIntelligence()
+        try await openSettled(store, repo: repo, title: "builds")
+
+        // The block's line is the reduce over the per-command gists (map), in order — proving
+        // the additive list-of-summaries is what gets merged, not the raw commands.
+        #expect(store.bashBlockLine("t1") == "MERGED[gist(swift build) | gist(swift test)]")
+    }
+
+    @Test func bashBlockLineGrowsAdditivelyAsCommandsLand() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = storeEmitting([
+            ("t1", "Bash", ["command": .string("git add -A")]),
+            ("t2", "Bash", ["command": .string("git commit -m x")]),
+            ("t3", "Bash", ["command": .string("git push")]),
+        ], repo: repo)
+        store.intelligence = MapReduceIntelligence()
+        try await openSettled(store, repo: repo, title: "ship")
+
+        // Every command that landed is folded into the one block line, in run order.
+        #expect(store.bashBlockLine("t1")
+            == "MERGED[gist(git add -A) | gist(git commit -m x) | gist(git push)]")
     }
 
     @Test func openingAChatFromAPriorRunSkipsAISummaryOfItsHistory() async throws {
@@ -207,8 +253,8 @@ struct AppStoreTests {
             sessionID = try await store.createSession(in: project, title: "builds", prompt: "go")
             store.openSessionID = sessionID
             await store.awaitOpenSessionSettled()
-            let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
-            #expect(store.toolGroupSummary(group.signature) != nil)  // live activity → summarized
+            _ = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
+            #expect(store.bashBlockLine("t1") != nil)  // live activity → summarized
         }
 
         // Second launch: a fresh store over the same DB + transcripts. The chat is now
@@ -223,7 +269,7 @@ struct AppStoreTests {
         await waitFor { !store2.openTranscript.isEmpty }
         let group = try #require(TranscriptProjection.toolGroups(store2.openTranscript).first)
         #expect(group.calls.count == 2)
-        #expect(store2.toolGroupSummary(group.signature) == nil)  // history → heuristic only
+        #expect(store2.bashBlockLine("t1") == nil)  // history → heuristic only
     }
 
     @Test func todoDispatchSpawnsAndOpensSession() async throws {

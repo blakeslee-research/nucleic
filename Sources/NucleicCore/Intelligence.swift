@@ -26,16 +26,24 @@ public protocol IntelligenceProviding: Sendable {
     /// floats to the top) and assign each a level for the inbox's colored badges. Has
     /// a heuristic default; the model-backed provider overrides it.
     func triageTodos(_ items: [TriageInput]) async -> [TriageItem]
-    /// A few glanceable lines summarizing a run of consecutive tool calls, with
-    /// redundant actions merged (three reads → one "Read a, b, c"; the purpose stated
-    /// when a bare list would be ambiguous). Drives the collapsed tool-call block. Has
-    /// a heuristic default; the model-backed provider overrides it.
-    ///
-    /// `scope` selects which families the model rewrites (Bash only, or every family);
-    /// Read families are NEVER model-summarized — they always get the deterministic
-    /// "Read x, y, z" merge. `worktreeRoot`, when given, makes file paths render
-    /// relative to the project's working directory rather than as bare basenames.
-    func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String]
+    /// Map step of the Bash summary: a one-line, purpose-first gist of a SINGLE shell
+    /// command for the collapsed tool-call block — "Ran the test suite" for `swift test`,
+    /// never the raw command echoed back. The per-command gists accumulate into the
+    /// block's running list (`AppStore`), which `mergeBashSummaries` then condenses. Has a
+    /// heuristic default (the command itself); the model-backed provider rephrases it.
+    func summarizeBashCommand(_ command: String) async -> String
+    /// Reduce step of the Bash summary: merge a block's per-command gists (from
+    /// `summarizeBashCommand`) into ONE shorter line. Called additively — re-run as the
+    /// block grows — so a long run of commands reads as a single "Built and tested the
+    /// app" rather than a command log. Has a heuristic default ("Ran a, b, c"); the
+    /// model-backed provider condenses the list.
+    func mergeBashSummaries(_ summaries: [String]) async -> String
+    /// A non-Read, non-Bash family's merged line(s) when summarization runs over "all tool
+    /// calls" — three Greps fold into one "Searched for …". Bash takes the map/reduce path
+    /// above; Read is never model-summarized (always the deterministic "Read x, y, z"
+    /// merge). `worktreeRoot`, when given, makes file paths render relative to the project's
+    /// working directory. Has a heuristic default; the model-backed provider rewrites it.
+    func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String]
 }
 
 /// Which tool-call families the AI rewrites in the collapsed block. Read families are
@@ -74,10 +82,21 @@ extension IntelligenceProviding {
         HeuristicTriage.triage(items)
     }
 
-    /// Default: dependency-free merged action lines (see `summarizeTodos` for why this
-    /// is both a requirement and an extension default).
-    public func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String] {
-        HeuristicSummary.toolGroupLines(calls, relativeTo: worktreeRoot)
+    /// Default: the command itself is its own "gist" — `mergeBashSummaries` then lists
+    /// these under the "Ran" verb (see `summarizeTodos` for why this is both a requirement
+    /// and an extension default).
+    public func summarizeBashCommand(_ command: String) async -> String { command }
+
+    /// Default: the deterministic "Ran a, b, c" merge of the per-command gists (deduped,
+    /// capped) — the model-free fallback for the reduce step.
+    public func mergeBashSummaries(_ summaries: [String]) async -> String {
+        HeuristicSummary.joinBashSummaries(summaries)
+    }
+
+    /// Default: the deterministic per-family merge ("Searched for x, y") — the model-free
+    /// fallback for a non-Bash eligible family.
+    public func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String] {
+        HeuristicSummary.families(calls).map { HeuristicSummary.line(for: $0, relativeTo: worktreeRoot) }
     }
 }
 
@@ -436,6 +455,21 @@ public enum HeuristicSummary {
     private static func clipList(_ items: [String]) -> String {
         let more = items.count > 4 ? " +\(items.count - 4) more" : ""
         return items.prefix(4).joined(separator: ", ") + more
+    }
+
+    /// The deterministic merge of a Bash block's per-command gists into one "Ran a, b, c"
+    /// line — deduped (order-preserving) and capped at four with "+N more". The model-free
+    /// reduce step (`mergeBashSummaries`), and the live placeholder before the model's
+    /// condensed line lands.
+    public static func joinBashSummaries(_ summaries: [String]) -> String {
+        var seen = Set<String>(); var unique: [String] = []
+        for summary in summaries {
+            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            unique.append(trimmed)
+        }
+        guard !unique.isEmpty else { return "Ran" }
+        return "Ran " + clipList(unique)
     }
 
     /// Ensures a glanceable summary line reads as a finished sentence: appends a period

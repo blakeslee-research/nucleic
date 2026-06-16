@@ -147,18 +147,39 @@ public final class AppStore: ConflictArbiter {
     /// Content fingerprint per group so a group is only re-summarized when its ideas
     /// actually change (avoids a model call on every unrelated mutation).
     private var todoSummarySignatures: [String: Int] = [:]
-    /// AFM-merged summary lines per coalesced tool-call group in the open transcript,
-    /// keyed by the group's content signature (see `TranscriptProjection.toolGroupSignature`).
-    /// Filled asynchronously; the transcript's tool-group blocks read it as it lands.
-    private var toolGroupSummaries: [Int: [String]] = [:]
-    /// Signatures with an AFM summary task in flight. `regenerateToolGroupSummaries` runs
-    /// on every controller event, but a settled group's summary lands asynchronously —
-    /// until it does, `toolGroupSummaries[signature]` stays nil. Without this guard each
-    /// subsequent event spawns ANOTHER task for the same signature; the on-device model is
-    /// non-deterministic, so the rival tasks write different lines and the headline visibly
-    /// flashes between them before settling on the last writer. A signature is summarized
-    /// exactly once: skipped while in flight, cleared when the task finishes.
-    private var toolGroupSummariesInFlight: Set<Int> = []
+    // The collapsed tool-call block's AI headline is built family-by-family. Bash takes a
+    // map→reduce path: each command is gisted once (`bashCallSummaries`), and the block's
+    // running list of gists is condensed into one live line (`bashBlockLines`), re-merged
+    // additively as the block grows. Every other eligible family (Grep/Glob/… under the
+    // "all" scope) is merged once it settles (`familySummaryLines`). The view composes
+    // these per-family, showing a loading placeholder for an eligible family until its
+    // line lands — so the deterministic heuristic never flashes in for a summarized call.
+
+    /// Per-command Bash gist (the map step), keyed by the single call's content signature
+    /// (`TranscriptProjection.toolGroupSignature([call])`) so each distinct command is
+    /// summarized exactly once and reused as the block grows. Filled asynchronously.
+    private var bashCallSummaries: [Int: String] = [:]
+    /// Single-call signatures with a map task in flight (don't re-summarize the same command).
+    private var bashCallSummariesInFlight: Set<Int> = []
+    /// The merged Bash line per block (the reduce step), keyed by the block's STABLE id —
+    /// the first Bash call's `toolCallID`, which doesn't change as the run appends — so the
+    /// line updates in place (no flicker) as the block grows. Filled asynchronously; the
+    /// transcript's Bash block reads it as it lands.
+    private var bashBlockLines: [String: String] = [:]
+    /// The signature of the per-command gist list that produced `bashBlockLines[id]`, so a
+    /// re-merge fires exactly when the block's gists actually change (a new command lands)
+    /// and not on every unrelated transcript mutation.
+    private var bashBlockInputs: [String: Int] = [:]
+    /// Block ids with a map/reduce task in flight. Without this guard each event spawns a
+    /// rival task; the on-device model is non-deterministic, so rivals write different lines
+    /// and the headline visibly flashes. A block is worked exactly once per gist-list change.
+    private var bashBlocksInFlight: Set<String> = []
+    /// AFM-merged lines per non-Bash eligible family (Grep/Glob/… under the "all tool calls"
+    /// scope), keyed by the family's content signature. Filled asynchronously once the
+    /// family settles. Read families are never here — they always get the heuristic merge.
+    private var familySummaryLines: [Int: [String]] = [:]
+    /// Family signatures with a summary task in flight (summarize each settled family once).
+    private var familyLinesInFlight: Set<Int> = []
     /// Tool-group signatures already present when the open chat was loaded from a PRIOR
     /// app run — its pre-existing history. These are never AI-summarized: opening an old
     /// chat must not fire a burst of on-device model calls over its whole transcript.
@@ -182,7 +203,7 @@ public final class AppStore: ConflictArbiter {
             openApprovals = []
             openSession = nil
             openSummary = ""
-            toolGroupSummaries = [:]  // the previous session's tool-group summaries don't apply
+            clearToolGroupSummaries()  // the previous session's tool-group summaries don't apply
             historicalToolGroupSignatures = []  // recomputed for the newly-opened chat in reloadOpen
             summaryToken += 1  // invalidate any in-flight summary for the previous session
             intelligenceWorkSeq += 1
@@ -295,7 +316,7 @@ public final class AppStore: ConflictArbiter {
     public var toolSummaryScope: ToolSummaryScope = .bashOnly {
         didSet {
             guard toolSummaryScope != oldValue else { return }
-            toolGroupSummaries = [:]
+            clearToolGroupSummaries()
             regenerateToolGroupSummaries()
         }
     }
@@ -2164,58 +2185,180 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// AFM-merged summary lines for a coalesced tool-call group, or nil while one is
-    /// pending (the transcript block shows its heuristic placeholder until then). Keyed
-    /// by the group's content signature (`TranscriptProjection.toolGroupSignature`).
-    public func toolGroupSummary(_ signature: Int) -> [String]? { toolGroupSummaries[signature] }
+    /// The live merged Bash line for a block, keyed by the block's stable id (its first
+    /// Bash call's `toolCallID`), or nil while the first merge is pending — the view shows a
+    /// loading placeholder until then. Updates in place as the block grows.
+    public func bashBlockLine(_ blockID: String) -> String? { bashBlockLines[blockID] }
 
-    /// Summarize each *finished* tool-call group of the open transcript that hasn't been
-    /// summarized yet, dropping summaries for groups no longer present. Mirrors
-    /// `regenerateTodoSummaries`: content-addressed by signature, so a settled group is
-    /// summarized exactly once and a still-streaming group is left to its heuristic
-    /// placeholder until it stabilizes. Each summary lands off the main run loop.
+    /// The AFM-merged lines for a non-Bash eligible family (keyed by its content signature),
+    /// or nil while pending — the view shows a loading placeholder until then.
+    public func toolFamilyLines(_ signature: Int) -> [String]? { familySummaryLines[signature] }
+
+    /// Drops every cached tool-call summary (and in-flight bookkeeping). Used when the open
+    /// session changes, the scope changes, or summarization is turned off.
+    private func clearToolGroupSummaries() {
+        bashCallSummaries = [:]; bashCallSummariesInFlight = []
+        bashBlockLines = [:]; bashBlockInputs = [:]; bashBlocksInFlight = []
+        familySummaryLines = [:]; familyLinesInFlight = []
+    }
+
+    /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are
+    /// summarized live (map each new command, re-merge the running gist list) so the
+    /// collapsed line tracks the block as it grows; every other eligible family is merged
+    /// once it settles. Content-addressed throughout, so each command/family is summarized
+    /// exactly once and stale entries are dropped. All model work lands off the main run loop.
     private func regenerateToolGroupSummaries() {
-        // Off → the transcript renders calls individually, so there are no group
-        // summaries to show; skip the AFM work and clear any stale cache.
+        // Off → the transcript renders the deterministic merge directly; skip the AFM work
+        // and clear any stale cache.
         guard summarizeToolCalls else {
-            if !toolGroupSummaries.isEmpty { toolGroupSummaries = [:] }
+            if !bashBlockLines.isEmpty || !familySummaryLines.isEmpty || !bashCallSummaries.isEmpty {
+                clearToolGroupSummaries()
+            }
             return
         }
         let groups = TranscriptProjection.toolGroups(openTranscript)
-        let live = Set(groups.map(\.signature))
-        toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
-        toolGroupSummariesInFlight = toolGroupSummariesInFlight.intersection(live)  // GC stale in-flight
-
-        let intelligence = self.intelligence
         let scope = toolSummaryScope
         let root = openSession?.worktreePath
-        for group in groups where group.allFinished {
-            let signature = group.signature
-            if historicalToolGroupSignatures.contains(signature) { continue }  // pre-open history → heuristic only
-            if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
-            if toolGroupSummariesInFlight.contains(signature) { continue }  // a task is already on it — don't race
-            // Nothing for the model to rewrite (e.g. an all-Read run, or no Bash under
-            // Bash-only scope) → leave it to the identical heuristic placeholder.
-            let families = HeuristicSummary.families(group.calls)
-            guard families.contains(where: { $0.aiEligible(scope: scope) }) else { continue }
-            let calls = group.calls
-            intelligenceWorkSeq += 1
-            toolGroupSummariesInFlight.insert(signature)
-            toolGroupTask = Task {
-                defer { self.toolGroupSummariesInFlight.remove(signature) }
-                let lines = await intelligence.summarizeToolGroup(calls, scope: scope, worktreeRoot: root)
-                // Only apply if a live group still wants this exact signature.
-                guard self.currentToolGroupSignatures().contains(signature) else { return }
-                self.toolGroupSummaries[signature] = lines
+
+        // Collect the live keys (per-command, per-block, per-family) to GC stale caches.
+        var liveCallSigs = Set<Int>(), liveBlockIDs = Set<String>(), liveFamilySigs = Set<Int>()
+        for group in groups {
+            for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
+                if family.isBash {
+                    if let first = family.calls.first { liveBlockIDs.insert(first.toolCallID) }
+                    for call in family.calls { liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call])) }
+                } else {
+                    liveFamilySigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
+                }
+            }
+        }
+        bashCallSummaries = bashCallSummaries.filter { liveCallSigs.contains($0.key) }
+        bashCallSummariesInFlight = bashCallSummariesInFlight.intersection(liveCallSigs)
+        bashBlockLines = bashBlockLines.filter { liveBlockIDs.contains($0.key) }
+        bashBlockInputs = bashBlockInputs.filter { liveBlockIDs.contains($0.key) }
+        bashBlocksInFlight = bashBlocksInFlight.intersection(liveBlockIDs)
+        familySummaryLines = familySummaryLines.filter { liveFamilySigs.contains($0.key) }
+        familyLinesInFlight = familyLinesInFlight.intersection(liveFamilySigs)
+
+        let intelligence = self.intelligence
+        for group in groups {
+            // Pre-open history (a chat carried over from a previous run) → heuristic only;
+            // opening it must not fire a burst of model calls over its whole transcript.
+            if historicalToolGroupSignatures.contains(group.signature) { continue }
+            for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
+                if family.isBash {
+                    scheduleBashBlock(family, root: root, intelligence: intelligence)
+                } else if group.allFinished {
+                    scheduleToolFamily(family, root: root, intelligence: intelligence)
+                }
             }
         }
     }
 
-    /// Signatures of the open transcript's tool-call groups right now — the staleness
-    /// guard for an in-flight summary (the open session, and thus its groups, may have
-    /// changed while the model was running).
-    private func currentToolGroupSignatures() -> Set<Int> {
-        Set(TranscriptProjection.toolGroups(openTranscript).map(\.signature))
+    /// Map+reduce one Bash block: gist each not-yet-summarized command, then condense the
+    /// block's running gist list into its one live line. Re-runs additively whenever the
+    /// gist list changes (a new command landed), guarded so a block is worked once per change.
+    private func scheduleBashBlock(_ family: HeuristicSummary.ToolFamily,
+                                   root: String?, intelligence: any IntelligenceProviding) {
+        guard let blockID = family.calls.first?.toolCallID else { return }
+        if bashBlocksInFlight.contains(blockID) { return }
+        // The gists already cached for this block's commands; if every command is gisted and
+        // the line was built from this exact list, there's nothing to do.
+        let callSigs = family.calls.map { TranscriptProjection.toolGroupSignature([$0]) }
+        let cachedGists = callSigs.compactMap { bashCallSummaries[$0] }
+        if cachedGists.count == family.calls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
+            return
+        }
+        let calls = family.calls
+        intelligenceWorkSeq += 1
+        bashBlocksInFlight.insert(blockID)
+        toolGroupTask = Task {
+            // Map: gist each command (cached ones are reused), in run order.
+            var gists: [String] = []
+            for call in calls {
+                let sig = TranscriptProjection.toolGroupSignature([call])
+                if let cached = self.bashCallSummaries[sig] { gists.append(cached); continue }
+                let command = call.input["command"]?.stringValue ?? ""
+                let relativized = HeuristicSummary.relativizePaths(command, relativeTo: root)
+                let gist = await intelligence.summarizeBashCommand(relativized)
+                guard self.currentBashBlockIDs().contains(blockID) else {  // block went away
+                    self.bashBlocksInFlight.remove(blockID); return
+                }
+                self.bashCallSummaries[sig] = gist
+                gists.append(gist)
+            }
+            // Reduce: condense the running gist list into the block's one live line.
+            let line = await intelligence.mergeBashSummaries(gists)
+            guard self.currentBashBlockIDs().contains(blockID) else {
+                self.bashBlocksInFlight.remove(blockID); return
+            }
+            self.bashBlockLines[blockID] = line
+            self.bashBlockInputs[blockID] = self.hashStrings(gists)
+            // Clear in-flight BEFORE re-checking so a command that landed while we were
+            // working gets picked up now (a fresh task), rather than waiting for the next
+            // transcript event. Converges: the input-signature guard makes this a no-op once
+            // the gist list is stable.
+            self.bashBlocksInFlight.remove(blockID)
+            self.regenerateToolGroupSummaries()
+        }
+    }
+
+    /// Merge one settled non-Bash family (Grep/Glob/… under the "all" scope) into its line(s),
+    /// once, keyed by content signature.
+    private func scheduleToolFamily(_ family: HeuristicSummary.ToolFamily,
+                                    root: String?, intelligence: any IntelligenceProviding) {
+        let signature = TranscriptProjection.toolGroupSignature(family.calls)
+        if familySummaryLines[signature] != nil { return }  // already summarized this exact family
+        if familyLinesInFlight.contains(signature) { return }  // a task is already on it — don't race
+        let calls = family.calls
+        intelligenceWorkSeq += 1
+        familyLinesInFlight.insert(signature)
+        toolGroupTask = Task {
+            defer { self.familyLinesInFlight.remove(signature) }
+            let lines = await intelligence.summarizeToolFamily(calls, worktreeRoot: root)
+            guard self.currentFamilySignatures().contains(signature) else { return }
+            self.familySummaryLines[signature] = lines
+        }
+    }
+
+    /// Stable ids of the open transcript's live Bash blocks right now — the staleness guard
+    /// for an in-flight map/reduce (the open session may have changed while the model ran).
+    private func currentBashBlockIDs() -> Set<String> {
+        guard summarizeToolCalls else { return [] }
+        let scope = toolSummaryScope
+        var ids = Set<String>()
+        for group in TranscriptProjection.toolGroups(openTranscript)
+        where !historicalToolGroupSignatures.contains(group.signature) {
+            for family in HeuristicSummary.families(group.calls)
+            where family.isBash && family.aiEligible(scope: scope) {
+                if let first = family.calls.first { ids.insert(first.toolCallID) }
+            }
+        }
+        return ids
+    }
+
+    /// Content signatures of the open transcript's live non-Bash eligible families right now
+    /// — the staleness guard for an in-flight family summary.
+    private func currentFamilySignatures() -> Set<Int> {
+        guard summarizeToolCalls else { return [] }
+        let scope = toolSummaryScope
+        var sigs = Set<Int>()
+        for group in TranscriptProjection.toolGroups(openTranscript)
+        where !historicalToolGroupSignatures.contains(group.signature) {
+            for family in HeuristicSummary.families(group.calls)
+            where !family.isBash && family.aiEligible(scope: scope) {
+                sigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
+            }
+        }
+        return sigs
+    }
+
+    /// A stable hash of an ordered list of strings (the block's gist list), so a re-merge
+    /// fires exactly when the list changes.
+    private func hashStrings(_ strings: [String]) -> Int {
+        var hasher = Hasher()
+        for string in strings { hasher.combine(string) }
+        return hasher.finalize()
     }
 
     private func regenerateSummary() {
