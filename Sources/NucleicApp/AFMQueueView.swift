@@ -43,7 +43,7 @@ final class AFMActivityMonitor {
 struct SidebarIntelligencePanel: View {
     @Environment(\.appPalette) private var palette
 
-    @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [])
+    @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
     @State private var loaded = false
     /// Which rows are expanded, keyed by request id so the state survives the poll
     /// rebuilding the `Request` values each tick.
@@ -90,7 +90,7 @@ struct SidebarIntelligencePanel: View {
     private func content(now: Date) -> some View {
         if !loaded {
             centered { ProgressView() }
-        } else if snapshot.isEmpty {
+        } else if snapshot.isEmpty && snapshot.history.isEmpty {
             centered {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
@@ -109,14 +109,21 @@ struct SidebarIntelligencePanel: View {
                     if !snapshot.running.isEmpty {
                         section("Running") {
                             ForEach(snapshot.running) { request in
-                                row(request, isRunning: true, position: nil, now: now)
+                                row(request, kind: .running, position: nil, now: now)
                             }
                         }
                     }
                     if !snapshot.waiting.isEmpty {
                         section("Waiting") {
                             ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
-                                row(request, isRunning: false, position: index + 1, now: now)
+                                row(request, kind: .waiting, position: index + 1, now: now)
+                            }
+                        }
+                    }
+                    if !snapshot.history.isEmpty {
+                        section("History") {
+                            ForEach(snapshot.history) { request in
+                                row(request, kind: .history, position: nil, now: now)
                             }
                         }
                     }
@@ -126,10 +133,10 @@ struct SidebarIntelligencePanel: View {
         }
     }
 
-    private func row(_ request: AFMRequestQueue.Request, isRunning: Bool,
+    private func row(_ request: AFMRequestQueue.Request, kind: AFMRequestRow.Kind,
                      position: Int?, now: Date) -> some View {
         AFMRequestRow(
-            request: request, isRunning: isRunning, position: position, now: now,
+            request: request, kind: kind, position: position, now: now,
             isExpanded: expanded.contains(request.id),
             palette: palette,
             onToggle: {
@@ -165,29 +172,32 @@ struct SidebarIntelligencePanel: View {
 }
 
 /// One request in the queue, expandable to reveal what that slot is actually doing.
-/// Collapsed: a spinner (running) or hourglass (waiting), the work's short label, and a
-/// priority badge. Expanded: how long it's been running or waiting, what its priority
-/// tier means, and a preview of the prompt the model is processing.
+/// Collapsed: a spinner (running), hourglass (waiting), or checkmark (finished), the work's
+/// short label, and a priority badge. Expanded: how long it ran or has been waiting, what
+/// its priority tier means, and a preview of the prompt the model is processing. Finished
+/// rows are rendered grayed out, since they're a record of past work, not live activity.
 private struct AFMRequestRow: View {
+    /// Which queue lane this row belongs to — drives its icon, status line, and (for
+    /// history) the grayed-out treatment.
+    enum Kind { case running, waiting, history }
+
     let request: AFMRequestQueue.Request
-    let isRunning: Bool
-    /// 1-based position in the waiting line (nil for running rows).
+    let kind: Kind
+    /// 1-based position in the waiting line (nil for running and history rows).
     let position: Int?
     let now: Date
     let isExpanded: Bool
     let palette: AppPalette
     let onToggle: () -> Void
 
+    private var isRunning: Bool { kind == .running }
+    private var isHistory: Bool { kind == .history }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onToggle) {
                 HStack(spacing: 10) {
-                    if isRunning {
-                        ProgressView().controlSize(.small).frame(width: 16)
-                    } else {
-                        Image(systemName: "hourglass")
-                            .foregroundStyle(palette.attention).frame(width: 16)
-                    }
+                    icon
                     Text(request.label.isEmpty ? "AI request" : request.label)
                         .font(.callout).lineLimit(1)
                     Spacer(minLength: 8)
@@ -207,6 +217,23 @@ private struct AFMRequestRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.surface, in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        // Finished work is past, not live — mute the whole row so the eye lands on the
+        // running and waiting sections above it.
+        .opacity(isHistory ? 0.55 : 1)
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        switch kind {
+        case .running:
+            ProgressView().controlSize(.small).frame(width: 16)
+        case .waiting:
+            Image(systemName: "hourglass")
+                .foregroundStyle(palette.attention).frame(width: 16)
+        case .history:
+            Image(systemName: "checkmark.circle")
+                .foregroundStyle(.secondary).frame(width: 16)
+        }
     }
 
     @ViewBuilder
@@ -214,8 +241,8 @@ private struct AFMRequestRow: View {
         VStack(alignment: .leading, spacing: 8) {
             Divider().padding(.top, 10).padding(.bottom, 2)
 
-            Label(statusText, systemImage: isRunning ? "bolt.fill" : "hourglass")
-                .font(.caption).foregroundStyle(isRunning ? palette.accent : palette.attention)
+            Label(statusText, systemImage: statusIcon)
+                .font(.caption).foregroundStyle(statusTint)
 
             Text(priorityExplanation)
                 .font(.caption).foregroundStyle(.secondary)
@@ -237,8 +264,13 @@ private struct AFMRequestRow: View {
         .padding(.top, 2)
     }
 
-    /// "Running for 3s" / "Waiting 5s · position 2" — the live status line.
+    /// "Running for 3s" / "Waiting 5s · position 2" / "Completed · ran for 2s" — the status
+    /// line, live for running and waiting rows and a final record for history rows.
     private var statusText: String {
+        if isHistory {
+            guard let ran = request.ranFor else { return "Completed" }
+            return ran < 1 ? "Completed" : "Completed · ran for \(Self.elapsed(ran))"
+        }
         if let running = request.runningFor(now: now) {
             return running < 1 ? "Running" : "Running for \(Self.elapsed(running))"
         }
@@ -246,6 +278,22 @@ private struct AFMRequestRow: View {
         let base = queued < 1 ? "Waiting" : "Waiting \(Self.elapsed(queued))"
         if let position { return "\(base) · position \(position)" }
         return base
+    }
+
+    private var statusIcon: String {
+        switch kind {
+        case .running: "bolt.fill"
+        case .waiting: "hourglass"
+        case .history: "checkmark.circle"
+        }
+    }
+
+    private var statusTint: Color {
+        switch kind {
+        case .running: palette.accent
+        case .waiting: palette.attention
+        case .history: .secondary
+        }
     }
 
     private var priorityExplanation: String {
