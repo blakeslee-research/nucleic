@@ -492,47 +492,37 @@ Startup reconciliation (extends WORKTREE_MANAGER §8) and live checks:
 
 ---
 
-## 6. Persistence & schema (RUNTIME §4)
+## 6. Persistence — reconstruct held locks from git on launch
 
-Lock ownership and queue order are scheduler state that is **not** reconstructable from git
-alone (git can tell you what's landed, not who was next in line). They persist.
+Lock **ownership** is reconstructable from git: a session holds a lock on each file it has
+changed but not yet landed in its parent — exactly its `unmergedFiles` (§4.4), in its root-tree
+domain. So rather than a persisted table, held locks are **rebuilt at launch** from that
+authoritative state. This is *not* the old ongoing git-derivation (at runtime locks are explicit
+and authoritative in the `LockManager`); it is a one-time cold-start seed.
 
-### 6.1 Migration `v15-locks`
+### 6.1 Launch reconstruction (extends WORKTREE_MANAGER §8)
 
-```sql
-CREATE TABLE file_lock (
-  domain            TEXT NOT NULL,        -- root ref = lock domain (LOCKING §2)
-  path              TEXT NOT NULL,        -- repo-relative, normalized
-  holder_session_id TEXT NOT NULL,
-  acquired_at       DATETIME NOT NULL,
-  PRIMARY KEY (domain, path)
-);
-CREATE INDEX idx_file_lock_holder ON file_lock(holder_session_id);
+After sessions load (`AppStore.loadSessions` reconstructs the controllers), `reconstructLocks`
+runs:
 
-CREATE TABLE lock_waiter (
-  domain         TEXT NOT NULL,
-  session_id     TEXT NOT NULL,
-  delta          TEXT NOT NULL,           -- JSON array of paths still awaited
-  position       INTEGER NOT NULL,        -- queue order within the domain
-  enqueued_at    DATETIME NOT NULL,
-  PRIMARY KEY (domain, session_id)
-);
-CREATE INDEX idx_lock_waiter_order ON lock_waiter(domain, position);
-```
+1. For each **live** session (non-terminal, non-archived, worktree-backed), compute its
+   `unmergedFiles` and seed a held lock on each path, keyed by its `rootRef` domain.
+2. `LockManager.restore` grants each path to the first claimant and **skips a path already
+   held**, so a stale double-claim can't overwrite a live one.
+3. Start the reconcile loop, so any reconstructed lock whose work has since landed releases on
+   the next pass.
 
-`CheckedContinuation`s are transient — a waiter row records *that* a session is queued and
-where; on launch the session's next `check_conflict`/edit re-suspends against the restored
-queue position. (Equivalently: queued agents re-issue their acquire on resume and the manager
-honors the persisted order.)
+It is **self-correcting**: already-landed work isn't in `unmergedFiles`, so no stale lock
+survives a restart — without the launch-time landed-sweep a persisted table would need.
 
-### 6.2 Reconciliation on launch (extends WORKTREE_MANAGER §8)
+### 6.2 Why queue order isn't persisted
 
-1. Drop `file_lock` rows whose `holder_session_id` is terminal/archived/absent.
-2. Drop rows whose `path` has already landed (`hasLanded` true) — work that merged while the
-   app was down.
-3. Drop `lock_waiter` rows for gone sessions; renumber `position` per domain to be dense.
-4. Rebuild the in-memory `held` / `queues` / `heldBySession` from the surviving rows.
-5. `poll(D)` every domain once, so anything unblocked during downtime is granted.
+A waiter is a *live* `CheckedContinuation` for an agent blocked mid-turn. A restart kills those
+agent processes, so there's no continuation to resume and no agent waiting — a persisted queue
+slot would be inert. Queued sessions simply re-acquire (and re-queue) on their next edit; held
+*ownership* is what matters across a restart, and §6.1 restores it. (A SQLite `file_lock` table
+could replace reconstruction later if launch-time git cost ever matters; it would still need the
+same landed-sweep that reconstruction gets for free.)
 
 ---
 

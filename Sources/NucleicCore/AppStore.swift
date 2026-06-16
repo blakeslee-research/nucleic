@@ -432,6 +432,8 @@ public final class AppStore: ConflictArbiter {
         }
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
+        // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
+        await reconstructLocks()
     }
 
     /// The last complete assistant reply in a transcript, or nil if unreadable/empty —
@@ -1365,6 +1367,29 @@ public final class AppStore: ConflictArbiter {
     private func runUpdateOnGrant(_ id: SessionID) async -> LockUpdateResult {
         guard let controller = controllers[id] else { return .clean }
         return await controller.updateFromParent()
+    }
+
+    /// Rebuild the LockManager's held locks at launch (LOCKING §6): every live worktree session
+    /// holds locks on the files it has changed but not yet landed in its parent (its
+    /// `unmergedFiles`, in its root-tree domain). Self-correcting — already-landed work isn't
+    /// reconstructed, so no stale lock survives a restart. Queue order is transient (a restart's
+    /// agents are gone; they re-acquire on their next edit).
+    public func reconstructLocks() async {
+        var locks: [PersistedLock] = []
+        for (sid, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard !session.status.isTerminal, !session.archived,
+                  await controller.hasWorktree, let domain = lockDomain(for: session)
+            else { continue }
+            let files = (try? await controller.unmergedFiles()) ?? []
+            for file in files {
+                let path = ConflictDetector.normalize(file)
+                if !path.isEmpty { locks.append(.init(domain: domain.ref, path: path, holder: sid)) }
+            }
+        }
+        guard !locks.isEmpty else { return }
+        await lockManager.restore(locks)
+        startLockReconcileIfNeeded()  // so reconstructed locks release once their work lands
     }
 
     /// `ConflictArbiter` (LOCKING §4.6): the agent in `sessionID` is about to edit `files`.

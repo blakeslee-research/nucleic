@@ -41,6 +41,20 @@ public struct DomainLockState: Sendable, Equatable {
     public let waiters: [Waiter]
 }
 
+/// A persisted lock record — domain + path + holder — used to rebuild held locks at launch
+/// (LOCKING §6). Queue order is *not* persisted: it's transient (a restart's agents are gone and
+/// re-acquire on their next edit), and held ownership is reconstructable from git anyway.
+public struct PersistedLock: Sendable, Equatable {
+    public let domain: String
+    public let path: String
+    public let holder: SessionID
+    public init(domain: String, path: String, holder: SessionID) {
+        self.domain = domain
+        self.path = path
+        self.holder = holder
+    }
+}
+
 /// Authoritative, in-memory file-lock system (LOCKING §4). Replaces the emergent
 /// `unmergedFiles`-derived "lock": locks are explicit records keyed by `(domain, path)`, scoped
 /// to a session's root tree (`rootRef`), so every session in one tree contends on a file and at
@@ -145,6 +159,16 @@ public actor LockManager {
             domains.insert(d)
         }
         for d in domains { await poll(d) }
+    }
+
+    /// Seed held locks at launch (LOCKING §6) from the host's reconstruction (each live session's
+    /// not-yet-landed files in its domain). Ownership only; grants each path to the first claimant
+    /// and skips a path already held, so a stale double-claim can't overwrite.
+    public func restore(_ locks: [PersistedLock]) {
+        for l in locks {
+            let key = LockKey(domain: LockDomain(l.domain), path: l.path)
+            if holderOf[key] == nil { grant([l.path], to: l.holder, in: LockDomain(l.domain)) }
+        }
     }
 
     // MARK: Queue maintenance (LOCKING §4.3)

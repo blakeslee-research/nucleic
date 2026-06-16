@@ -671,6 +671,35 @@ struct AppStoreTests {
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
 
+    /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that
+    /// edited a file but never merged it still holds it, so a fresh session contends.
+    @Test func reconstructLocksRestoresHeldFromGitOnLaunch() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // The doer writes made.txt (unmerged) but never went through arbitrate.
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == doer }?.status == .awaitingInput }
+
+        // A launch reconstruction recognizes the doer as holding made.txt (its unmerged file).
+        await store.reconstructLocks()
+        let snap = await store.lockQueueSnapshot()
+        #expect(snap.files.first { $0.path == "made.txt" }?.holders.contains { $0.sessionID == doer } == true)
+
+        // A fresh session now contends and queues behind the reconstructed lock.
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == asker }?.status == .awaitingInput }
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+
+        await store.forceReleaseLocks(doer)  // cleanup the blocked arbitration
+        _ = await arbitration.value
+    }
+
     @Test func rejectsDuplicateProject() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
