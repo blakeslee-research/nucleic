@@ -133,6 +133,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session ADD COLUMN auto_ship_failed INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v14-last-user-message") { db in
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN last_user_message_at DATETIME;")
+        }
         return migrator
     }
 
@@ -325,6 +328,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var auto_ship_failed: Bool
     var summary: String?
     var last_turn_disposition: String?
+    var last_user_message_at: Date?
     var created_at: Date
     var updated_at: Date
 
@@ -357,6 +361,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         auto_ship_failed = s.autoShipFailed
         summary = s.summary
         last_turn_disposition = s.lastTurnDisposition?.rawValue
+        last_user_message_at = s.lastUserMessageAt
         created_at = s.createdAt
         updated_at = s.updatedAt
     }
@@ -392,6 +397,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             autoShipFailed: auto_ship_failed,
             summary: summary,
             lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),
+            lastUserMessageAt: last_user_message_at,
             createdAt: created_at,
             updatedAt: updated_at)
     }
