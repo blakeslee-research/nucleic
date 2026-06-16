@@ -73,13 +73,14 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             switching between many sessions. The digest is your only source of truth.
 
             Every bullet must convey PURPOSE — what the work accomplished and why — \
-            not the mechanical step. Lead with the outcome: write "Fixed the flaky \
-            sync test" or "Widened the chat column for readability", NOT "Edited a \
+            not the mechanical step. Lead with the outcome (the bug fixed, the feature \
+            added, the thing made clearer), NOT the mechanical step like "Edited a \
             file" or "Ran swift test". Tie the agent's actions back to the user's \
             request to express intent. Fold several related steps into the one goal \
-            they served — "Refactored the summary builder", not three separate file \
-            edits. Never quote raw shell commands, flags, or file-by-file steps (say \
-            "explored the project structure", not "ran cd").
+            they served, rather than listing separate file edits. Never quote raw \
+            shell commands, flags, or file-by-file steps (say "explored the project \
+            structure", not "ran cd"). Describe ONLY work shown in the digest — never \
+            copy these instructions or their illustrative phrases into your output.
 
             The agent's reply is evidence — mine it for the PURPOSE of the work, but \
             never report the repo's contents, or work done by anyone else, as the \
