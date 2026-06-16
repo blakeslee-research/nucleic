@@ -7,6 +7,10 @@ struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
     @State private var showingLockQueue = false
+    @State private var showingAFMQueue = false
+    /// Polls the on-device Apple Foundation Model queue so the toolbar can show, at a
+    /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
+    @State private var afmActivity = AFMActivityMonitor()
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
@@ -172,6 +176,25 @@ struct RootView: View {
                         ? "See which sessions hold file locks and which are waiting for one"
                         : "Deadlock detected: sessions are waiting on each other's locks — open to release one")
                 }
+                ToolbarItem {
+                    Button { showingAFMQueue = true } label: {
+                        // The on-device model is a single shared resource; this is the
+                        // glanceable "is it busy" light. Sparkles tint to the accent and
+                        // pulse while a generation runs; a waiting count rides alongside
+                        // when soft-AI work is backed up behind it. Idle → quiet primary.
+                        HStack(spacing: 3) {
+                            Label("Apple Intelligence", systemImage: "sparkles")
+                                .foregroundStyle(afmActivity.isBusy ? palette.accent : Color.primary)
+                                .symbolEffect(.pulse, isActive: afmActivity.isBusy)
+                            if afmActivity.waiting > 0 {
+                                Text("\(afmActivity.waiting)")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(palette.accent)
+                            }
+                        }
+                    }
+                    .help(afmQueueHelp)
+                }
             }
         } detail: {
             VStack(spacing: 0) {
@@ -224,6 +247,7 @@ struct RootView: View {
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $showingLockQueue) { LockQueueView() }
+            .sheet(isPresented: $showingAFMQueue) { AFMQueueView() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         }
@@ -231,6 +255,9 @@ struct RootView: View {
         // automatic scroll-edge behavior it intermittently dropped to a flat, unblurred
         // fill (showing the BuildBanner color flat beneath it) until a resize or sidebar
         // toggle forced it to re-materialize; pinning `.visible` keeps the glass on.
+        // Keep the on-device-model activity light live the whole time the window is up,
+        // so the toolbar reflects soft-AI work running in any session, not just the open one.
+        .task { await afmActivity.run() }
         .toolbarBackground(.visible, for: .windowToolbar)
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
@@ -292,6 +319,19 @@ struct RootView: View {
             NSApp.keyWindow?.firstResponder?.tryToPerform(
                 #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
         }
+    }
+
+    /// Tooltip for the Apple Intelligence toolbar button: a one-line read of the queue's
+    /// live state (idle, running, and/or how much soft-AI work is waiting).
+    private var afmQueueHelp: String {
+        let running = afmActivity.running, waiting = afmActivity.waiting
+        guard running > 0 || waiting > 0 else {
+            return "Apple Intelligence model is idle — open to see queued on-device work"
+        }
+        var parts: [String] = []
+        if running > 0 { parts.append("\(running) running") }
+        if waiting > 0 { parts.append("\(waiting) waiting") }
+        return "Apple Intelligence queue: " + parts.joined(separator: " · ")
     }
 
     /// Window title: the app name on the dashboard, the project name once a chat is

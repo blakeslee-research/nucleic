@@ -256,7 +256,6 @@ private struct IntelligenceSettingsTab: View {
     @AppStorage(IntelligenceChoice.storageKey) private var choiceRaw = IntelligenceChoice.onDevice.rawValue
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
-    @State private var showingQueue = false
 
     private var choice: IntelligenceChoice { IntelligenceChoice(rawValue: choiceRaw) ?? .onDevice }
     private var toolSummaryScope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
@@ -304,19 +303,11 @@ private struct IntelligenceSettingsTab: View {
                 LabeledContent("Private Cloud Compute", value: IntelligenceAvailability.status(for: .privateCloudCompute))
             }
             .font(.callout)
-
-            Section("Queue") {
-                Button("Show Queue\u{2026}") { showingQueue = true }
-                Text("The on-device model runs one request at a time. See which soft-AI "
-                    + "generations are running now and which are waiting behind them.")
-                    .settingsCaption()
-            }
         }
         .formStyle(.grouped)
         .onAppear { pushDefaults() }
         .onChange(of: summarizeToolCalls) { _, _ in pushDefaults() }
         .onChange(of: toolSummaryScopeRaw) { _, _ in pushDefaults() }
-        .sheet(isPresented: $showingQueue) { AFMQueueView() }
     }
 
     private func pushDefaults() {
