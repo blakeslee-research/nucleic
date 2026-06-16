@@ -1324,6 +1324,7 @@ public final class AppStore: ConflictArbiter {
     /// (disable ship + surface error on conflict/failure).
     private func handleShipUpdate(_ update: ShipUpdate) async {
         shipStatuses[update.sessionID] = update.status
+        lockLog.notice("LOCKTRACE ship session=\(update.sessionID.rawValue, privacy: .public) status=\(String(describing: update.status), privacy: .public)")
         let controller = controllers[update.sessionID]
         switch update.status {
         case .queued, .skipped:
@@ -1504,19 +1505,34 @@ public final class AppStore: ConflictArbiter {
     /// this no longer decides when to stop — it just does the work.
     private func reconcileLocks() async {
         for sid in await lockManager.sessionsHoldingLocks() {
-            guard let controller = controllers[sid] else { await lockManager.releaseAll(sid); continue }
+            let heldPaths = await lockManager.heldPaths(sid)
+            guard let controller = controllers[sid] else {
+                lockLog.notice("LOCKTRACE reconcile releaseAll(no-controller) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
+                await lockManager.releaseAll(sid); continue
+            }
             let session = await controller.snapshot.session
             if session.status.isTerminal || session.archived {
+                lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived)) session=\(sid.rawValue, privacy: .public)")
                 await lockManager.releaseAll(sid); continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
             // follow-up — for now they release only via lifecycle/mediated/manual paths.
-            guard await controller.hasWorktree else { continue }
-            let held = Set(await lockManager.heldPaths(sid))
+            guard await controller.hasWorktree else {
+                lockLog.notice("LOCKTRACE reconcile skip(worktree-less) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
+                continue
+            }
+            let held = Set(heldPaths)
             guard !held.isEmpty else { continue }
             let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
             let landed = held.subtracting(unmerged)
-            if !landed.isEmpty { await lockManager.release(sid, paths: Array(landed)) }
+            if !landed.isEmpty {
+                await lockManager.release(sid, paths: Array(landed))
+            } else {
+                // Still held: its files still differ from the parent. This line reveals *why* a
+                // lock lingers — e.g. `unmerged` still lists them (target/parentRef mismatch, or
+                // the work didn't actually land where we look).
+                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")
+            }
         }
         let raw = await lockManager.rawState()
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
@@ -1536,6 +1552,7 @@ public final class AppStore: ConflictArbiter {
     /// the footprint genuinely empties or the session ends, then re-arms automatically. Any
     /// queued waiters this was blocking are granted on the next poll cycle (≤ a couple seconds).
     public func forceReleaseLocks(_ sessionID: SessionID) async {
+        lockLog.notice("LOCKTRACE manual releaseAll session=\(sessionID.rawValue, privacy: .public)")
         await lockManager.releaseAll(sessionID)
     }
 

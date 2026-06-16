@@ -1,4 +1,11 @@
 import Foundation
+import os
+
+/// Lock-lifecycle tracing. Every grant/release/queue is logged so a stuck lock can be diagnosed
+/// from `log stream --predicate 'subsystem == "com.nucleic"'` (or Console.app, category "locks").
+/// Messages are prefixed `LOCKTRACE` for easy grep; session ids and paths are `.public` (a local
+/// project's own data, not secrets). Cheap — these events are infrequent.
+let lockLog = Logger(subsystem: "com.nucleic", category: "locks")
 
 /// The top-level project branch a session's lineage flows to (its `rootRef`) — the key for a
 /// **lock domain** (LOCKING §2). Every session sharing a domain contends on files; sessions in
@@ -114,11 +121,16 @@ public actor LockManager {
         let paths = Self.normalize(files)
         let mine = Set((heldBySession[session] ?? []).map(\.path))
         let needed = paths.subtracting(mine)
-        if needed.isEmpty { return .granted }          // already holds everything requested
+        if needed.isEmpty {
+            lockLog.info("LOCKTRACE acquire noop session=\(session.rawValue, privacy: .public) already-holds \(paths.sorted().joined(separator: ","), privacy: .public)")
+            return .granted          // already holds everything requested
+        }
         if isFree(needed, in: domain, for: session) {
             grant(needed, to: session, in: domain)
+            lockLog.info("LOCKTRACE acquire granted session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) files=\(needed.sorted().joined(separator: ","), privacy: .public)")
             return .granted
         }
+        lockLog.info("LOCKTRACE acquire queued session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) delta=\(needed.sorted().joined(separator: ","), privacy: .public)")
         return await withCheckedContinuation { cont in
             queues[domain, default: []].append(
                 Waiter(session: session, domain: domain, delta: needed, continuation: cont))
@@ -144,6 +156,7 @@ public actor LockManager {
         var remaining = keys
         for k in dropped { holderOf[k] = nil; remaining.remove(k) }
         heldBySession[session] = remaining.isEmpty ? nil : remaining
+        lockLog.notice("LOCKTRACE release session=\(session.rawValue, privacy: .public) paths=\(dropped.map(\.path).sorted().joined(separator: ","), privacy: .public) remaining=\(remaining.count)")
         for d in Set(dropped.map(\.domain)) { await poll(d) }
     }
 
@@ -152,8 +165,11 @@ public actor LockManager {
     public func releaseAll(_ session: SessionID) async {
         var domains = Set<LockDomain>()
         if let keys = heldBySession[session] {
+            lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) paths=\(keys.map(\.path).sorted().joined(separator: ","), privacy: .public)")
             for k in keys { holderOf[k] = nil; domains.insert(k.domain) }
             heldBySession[session] = nil
+        } else {
+            lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) held-nothing")
         }
         for (d, q) in queues {
             guard q.contains(where: { $0.session == session }) else { continue }
