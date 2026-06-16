@@ -161,14 +161,16 @@ struct RootView: View {
                 }
                 ToolbarItem {
                     Button { showingLockQueue = true } label: {
-                        // Amber while agents are queued for access, so the toolbar
-                        // surfaces contention at a glance; the accent otherwise.
-                        Label("File Locks", systemImage: store.sessionsWaitingForAccess.isEmpty
-                            ? "lock.doc" : "lock.doc.fill")
-                            .foregroundStyle(store.sessionsWaitingForAccess.isEmpty
-                                ? Color.primary : palette.attention)
+                        // Orange only on a genuine deadlock — a wait-for cycle the queue
+                        // can't clear itself, worth surfacing at a glance. Ordinary queuing
+                        // resolves on its own, so it stays the neutral accent.
+                        let deadlocked = !store.deadlockedSessions.isEmpty
+                        Label("File Locks", systemImage: deadlocked ? "lock.doc.fill" : "lock.doc")
+                            .foregroundStyle(deadlocked ? palette.attention : Color.primary)
                     }
-                    .help("See which sessions hold file locks and which are waiting for one")
+                    .help(store.deadlockedSessions.isEmpty
+                        ? "See which sessions hold file locks and which are waiting for one"
+                        : "Deadlock detected: sessions are waiting on each other's locks — open to release one")
                 }
             }
         } detail: {

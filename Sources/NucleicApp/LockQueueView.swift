@@ -17,6 +17,9 @@ struct LockQueueView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if !store.deadlockedSessions.isEmpty {
+                deadlockBanner
+            }
             Divider()
             content
             Divider()
@@ -76,6 +79,23 @@ struct LockQueueView: View {
             }
         }
         .padding(16)
+    }
+
+    /// Shown only when the lock manager finds a wait-for cycle: sessions queued on each other's
+    /// held locks that the queue can never clear on its own. Releasing any one holder breaks it.
+    private var deadlockBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(palette.attention)
+            let n = store.deadlockedSessions.count
+            Text("Deadlock: \(n) session\(n == 1 ? "" : "s") are waiting on each other's locks. "
+                + "Release one holder below to break the cycle.")
+                .font(.caption)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.attention.opacity(0.12))
     }
 
     @ViewBuilder

@@ -286,6 +286,49 @@ public actor LockManager {
     /// Every session currently holding at least one lock (for the host's release-reconcile poll).
     public func sessionsHoldingLocks() -> [SessionID] { Array(heldBySession.keys) }
 
+    // MARK: Deadlock detection (LOCKING §8)
+
+    /// Sessions caught in a wait-for cycle — a genuine deadlock that the queue can never clear on
+    /// its own. Because a queued session keeps the locks it already holds while waiting for its
+    /// delta ("hold edited, queue for delta", LOCKING §4.2), two sessions that each hold a file the
+    /// other is queued for will wait on each other forever: A holds X and wants Y, B holds Y and
+    /// wants X. Neither releases until granted, neither is granted until the other releases. Only an
+    /// outside release (the manual button, a merge, a reap) breaks it — so the UI flags it.
+    ///
+    /// Builds the wait-for graph (waiter → every *other* session whose held lock overlaps the
+    /// waiter's delta, same domain) and returns every session lying on a directed cycle. A waiter
+    /// holding no locks can point into a cycle but never be on one, so it's correctly excluded.
+    public func deadlockedSessions() -> Set<SessionID> {
+        var edges: [SessionID: Set<SessionID>] = [:]
+        for (domain, q) in queues {
+            for w in q {
+                for (key, holder) in holderOf
+                where key.domain == domain && holder != w.session
+                    && w.delta.contains(where: { ConflictDetector.pathsOverlap(key.path, $0) }) {
+                    edges[w.session, default: []].insert(holder)
+                }
+            }
+        }
+        return Self.sessionsOnCycle(edges)
+    }
+
+    /// Every node that lies on at least one directed cycle of `edges`. A node is on a cycle iff it
+    /// can reach itself by following edges. Graphs here are tiny (a handful of contending
+    /// sessions), so a per-node reachability walk is plenty.
+    private static func sessionsOnCycle(_ edges: [SessionID: Set<SessionID>]) -> Set<SessionID> {
+        var onCycle = Set<SessionID>()
+        for start in edges.keys {
+            var stack = Array(edges[start] ?? [])
+            var visited = Set<SessionID>()
+            while let node = stack.popLast() {
+                if node == start { onCycle.insert(start); break }
+                guard visited.insert(node).inserted else { continue }
+                stack.append(contentsOf: edges[node] ?? [])
+            }
+        }
+        return onCycle
+    }
+
     // MARK: Helpers
 
     /// True when every path in `paths` is free in `domain` for `session`: no *other* session

@@ -397,6 +397,10 @@ public final class AppStore: ConflictArbiter {
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
+    /// Sessions caught in a wait-for cycle the queue can't clear on its own — a genuine deadlock
+    /// (LOCKING §8). Non-empty drives the toolbar's File Locks button to its orange alarm state.
+    /// Recomputed alongside `sessionsWaitingForAccess`.
+    public private(set) var deadlockedSessions: Set<SessionID> = []
 
     public init(
         database: any SessionMetadataStore,
@@ -1432,10 +1436,14 @@ public final class AppStore: ConflictArbiter {
         guard !candidateFiles.isEmpty else { return .noConflict }  // nothing predicted to lock yet
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
-        if willWait { sessionsWaitingForAccess.insert(sessionID) }
+        if willWait {
+            sessionsWaitingForAccess.insert(sessionID)
+            deadlockedSessions = await lockManager.deadlockedSessions()
+        }
         startLockReconcileIfNeeded()
         let outcome = await lockManager.acquire(sessionID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
+        deadlockedSessions = await lockManager.deadlockedSessions()
         switch outcome {
         case .granted: return .proceed
         case .cancelled: return .cancelled
@@ -1487,6 +1495,7 @@ public final class AppStore: ConflictArbiter {
         }
         let raw = await lockManager.rawState()
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
+        deadlockedSessions = await lockManager.deadlockedSessions()
         if raw.holds.isEmpty && raw.waits.isEmpty {
             lockReconcileTask = nil
             return true
