@@ -291,7 +291,20 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         // model is off/unavailable.
         let fallback = HeuristicSummary.families(calls).map { HeuristicSummary.line(for: $0, relativeTo: worktreeRoot) }
         let verb = HeuristicSummary.families(calls).first?.verb ?? ""
-        let instructions = """
+        // A Grep family ("Searched for …") gets a search-tailored prompt: distill what the
+        // agent was *looking for* across its patterns into one natural line, naming the
+        // concept rather than re-listing raw regex. The other families keep the generic
+        // list-merge below.
+        let isSearch = !calls.isEmpty && calls.allSatisfy { $0.name == "Grep" }
+        let instructions = isSearch ? """
+            You summarize a run of code searches a coding agent just made, for a glanceable \
+            collapsed view. Each line below is one regex pattern it searched for. Distill what \
+            the agent was looking for into ONE short line beginning with "Searched for" — name \
+            the concept, not the raw regex. Several related patterns (auth, login, session, \
+            token) become "Searched for authentication and session handling"; a few unrelated \
+            ones stay a short list. Under ~12 words. No preamble, bullets, code fences, \
+            backticks, or regex syntax — just the line.
+            """ : """
             You summarize a run of \(verb.lowercased()) tool calls a coding agent just made, for \
             a glanceable collapsed view. Merge the redundant calls into ONE line — three file \
             reads become "Read auth.swift, store.swift, view.swift", not three lines. State the \
@@ -301,7 +314,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             """
         // Ground the model in the agent's own actions rather than letting it invent work.
         let prompt = calls.compactMap { HeuristicSummary.actionDescription($0) }.joined(separator: "\n")
-        guard let raw = await generate(priority: .background, label: "Tool summary", instructions: instructions, prompt: prompt) else {
+        guard let raw = await generate(priority: .background, label: isSearch ? "Search summary" : "Tool summary", instructions: instructions, prompt: prompt) else {
             return fallback
         }
         let lines = raw.split(whereSeparator: \.isNewline)
