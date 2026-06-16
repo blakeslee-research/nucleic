@@ -309,6 +309,88 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Cumulative tokens (input + output) across every completed turn in the open
+    /// session — a rough running tally of total token spend. `nil` until a turn
+    /// reports usage. Summed from `turnCompleted` only (not `runFinished`, which would
+    /// double-count the same turns).
+    private var sessionTokens: Int? {
+        var total = 0
+        var sawAny = false
+        for event in store.openTranscript {
+            if case .turnCompleted(let turn) = event.kind, let usage = turn.usage {
+                total += (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+                sawAny = true
+            }
+        }
+        return sawAny ? total : nil
+    }
+
+    /// Start instant of the current/most-recent turn — the last user message in the
+    /// transcript, falling back to the session's last-message timestamp. Anchors the
+    /// live elapsed timer while the agent works.
+    private var currentTurnStart: Date? {
+        let fromTranscript = store.openTranscript.last { event in
+            if case .userText = event.kind { return true }
+            return false
+        }?.at
+        return fromTranscript ?? session?.lastUserMessageAt
+    }
+
+    /// Wall-clock duration of the most recent finished run, in milliseconds. Shown as a
+    /// static elapsed time once the agent is idle.
+    private var lastRunDurationMs: Int? {
+        store.openTranscript.reversed().lazy.compactMap { event -> Int? in
+            if case .runFinished(let run) = event.kind { return run.durationMs }
+            return nil
+        }.first
+    }
+
+    /// Compact token count, e.g. `1.2k` / `3.4M`.
+    private func formatTokens(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
+        return "\(n)"
+    }
+
+    /// `m:ss` (or `h:mm:ss` past an hour) for an elapsed-seconds value.
+    private func formatDuration(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// Running token tally next to the status word.
+    @ViewBuilder private var tokenCounter: some View {
+        if let tokens = sessionTokens {
+            Text("\(formatTokens(tokens)) tok")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .help("Total tokens (input + output) used this session")
+        }
+    }
+
+    /// Elapsed-time readout next to the status word: ticks live while the agent works,
+    /// then settles on the last run's total duration once it's idle.
+    @ViewBuilder private var turnTimer: some View {
+        if isBusy, let start = currentTurnStart {
+            TimelineView(.periodic(from: Date(), by: 1)) { context in
+                Label(
+                    formatDuration(Int(context.date.timeIntervalSince(start))),
+                    systemImage: "clock")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .help("Elapsed time for the running turn")
+            }
+        } else if let ms = lastRunDurationMs {
+            Label(formatDuration(ms / 1000), systemImage: "clock")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .help("Duration of the last completed run")
+        }
+    }
+
     private func shipStatusLabel(_ status: ShipStatus) -> (String, String)? {
         switch status {
         case .queued: return ("Queued to ship", "clock")
@@ -335,6 +417,8 @@ struct SessionDetailView: View {
                             .frame(width: 7, height: 7)
                         Text(s.status.label(disposition: s.lastTurnDisposition))
                             .font(.caption).foregroundStyle(.secondary)
+                        tokenCounter
+                        turnTimer
                         if let diff = s.diffStat, diff.filesChanged > 0 {
                             Text("· \(diff.filesChanged) files +\(diff.added) −\(diff.removed)")
                                 .font(.caption.monospaced()).foregroundStyle(.secondary)
