@@ -14,7 +14,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .recents: "Recents"
+        case .recents: "Chat"
         case .intelligence: "Intelligence"
         case .locks: "File Locks"
         }
@@ -22,7 +22,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .recents: "clock"
+        case .recents: "message"
         case .intelligence: "sparkles"
         case .locks: "lock.doc"
         }
@@ -77,11 +77,11 @@ struct SidebarModeSwitcher: View {
             .frame(maxWidth: selected ? .infinity : nil)
             .padding(.vertical, 6)
             .padding(.horizontal, selected ? 10 : 9)
-            .foregroundStyle(selected ? Color.white : tint(m))
+            .foregroundStyle(selected ? .primary : tint(m))
             .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(palette.accent)
+                        .fill(Color.primary.opacity(0.12))
                         .matchedGeometryEffect(id: "switcherPill", in: pill)
                 }
             }
@@ -102,17 +102,17 @@ struct SidebarModeSwitcher: View {
             .shadow(color: glowing ? .white.opacity(selected ? 0.0 : 0.7) : .clear, radius: 2)
             .symbolEffect(.pulse, isActive: glowing)
             .animation(.easeInOut(duration: 0.35), value: glowing)
-            .overlay(alignment: .topTrailing) { badge(m, selected: selected) }
+            .overlay(alignment: .topTrailing) { badge(m) }
     }
 
     @ViewBuilder
-    private func badge(_ m: SidebarMode, selected: Bool) -> some View {
+    private func badge(_ m: SidebarMode) -> some View {
         if m == .intelligence, afmWaiting > 0 {
             Text("\(afmWaiting)")
                 .font(.system(size: 8, weight: .bold).monospacedDigit())
-                .foregroundStyle(selected ? palette.accent : Color.white)
+                .foregroundStyle(Color(nsColor: .windowBackgroundColor))
                 .padding(.horizontal, 3).padding(.vertical, 0.5)
-                .background(selected ? Color.white : palette.accent, in: .capsule)
+                .background(Color.primary.opacity(0.85), in: .capsule)
                 .offset(x: 7, y: -6)
                 .transition(.scale.combined(with: .opacity))
         }
