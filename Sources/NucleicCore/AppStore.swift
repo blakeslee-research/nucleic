@@ -1302,7 +1302,7 @@ public final class AppStore: ConflictArbiter {
             let target = await shipTargetLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
-                icon: "checkmark.seal")
+                icon: "checkmark.seal", autoshipShipped: true)
             await lockManager.releaseAll(update.sessionID)
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.

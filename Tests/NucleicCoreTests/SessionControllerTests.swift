@@ -204,9 +204,10 @@ struct SessionControllerTests {
         await waitForStatus(controller, .awaitingInput)
         #expect(await controller.snapshot.session.lastEventWasAutoship == false)
 
-        // The merge queue logs an autoship note — now the newest event in the session.
+        // The merge queue logs a *successful* autoship note — now the newest event.
         await controller.note(
-            "\(NoteEvent.autoshipPrefix) merged into dev · abc1234", icon: "checkmark.seal")
+            "\(NoteEvent.autoshipPrefix) merged into dev · abc1234",
+            icon: "checkmark.seal", autoshipShipped: true)
         #expect(await controller.snapshot.session.lastEventWasAutoship == true)
 
         // A later user message means autoship is no longer the most recent thing.
@@ -216,6 +217,35 @@ struct SessionControllerTests {
             try? await Task.sleep(for: .milliseconds(10))
             elapsed += 10
         }
+        #expect(await controller.snapshot.session.lastEventWasAutoship == false)
+
+        await controller.shutdown()
+    }
+
+    @Test func onlySuccessfulAutoshipLightsShippedMarker() async throws {
+        // The sidebar's shipped-package marker must reflect the *most recent* autoship's
+        // outcome. A failed/conflict autoship note shares the `Autoship:` prefix but is
+        // not a ship — even when it follows an earlier success, it must leave the marker
+        // dark (regression: any autoship note used to light it).
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "do the work"))
+        await waitForStatus(controller, .awaitingInput)
+
+        // An earlier autoship succeeded — marker lit.
+        await controller.note(
+            "\(NoteEvent.autoshipPrefix) merged into dev · abc1234",
+            icon: "checkmark.seal", autoshipShipped: true)
+        #expect(await controller.snapshot.session.lastEventWasAutoship == true)
+
+        // The most recent autoship failed — newest event, but not a success, so the
+        // marker goes dark rather than carrying over the earlier ship.
+        await controller.note(
+            "\(NoteEvent.autoshipPrefix) merge conflict in a.swift — branch left intact, "
+                + "autoship turned off.",
+            icon: "exclamationmark.triangle")
         #expect(await controller.snapshot.session.lastEventWasAutoship == false)
 
         await controller.shutdown()

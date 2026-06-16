@@ -530,12 +530,12 @@ struct SessionRow: View {
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
                     if !summary.autoShipFailed && summary.lastEventWasAutoship {
-                        // Autoship was the most recent thing to happen here (e.g. the
-                        // branch shipped) and nothing's happened since — a glanceable
-                        // marker, sat directly beside the Auto bolt. Cleared once a new
-                        // turn lands. White on the selection highlight so it stays
-                        // legible. Suppressed when autoship failed (the warning below
-                        // takes precedence).
+                        // The most recent autoship here *succeeded* (the branch shipped)
+                        // and nothing's happened since — a glanceable marker, sat directly
+                        // beside the Auto bolt. Cleared once a new turn lands, or by a
+                        // later failed/conflict autoship (which never lights this). White
+                        // on the selection highlight so it stays legible. Suppressed when
+                        // autoship failed (the warning below takes precedence).
                         Image(systemName: "shippingbox.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                             .accessibilityLabel("Autoship ran")

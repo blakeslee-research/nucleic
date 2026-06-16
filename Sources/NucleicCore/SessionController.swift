@@ -697,8 +697,8 @@ public actor SessionController {
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
     /// git action from the header). Appears in the chat as a muted note and is
     /// persisted/broadcast like any other event; never changes lifecycle state.
-    public func note(_ text: String, icon: String? = nil) async {
-        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon))))
+    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false) async {
+        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped))))
     }
 
     public func discard(force: Bool) async throws {
@@ -731,11 +731,13 @@ public actor SessionController {
         session.lastSeq = canonical.seq
         session.updatedAt = now()
 
-        // Track whether autoship is the most recent thing to happen here: true while the
-        // newest event is a merge-queue note, cleared the moment anything else lands
-        // (a fresh user message, agent turn, etc.). Drives the sidebar's autoship icon.
+        // Track whether the most recent thing to happen here was a *successful* autoship
+        // merge: true only when the newest event is the merge-queue's success note, and
+        // cleared by anything else — a later turn, a user message, or even a subsequent
+        // failed/conflict autoship note (the marker reflects the latest outcome, not just
+        // that autoship ran). Drives the sidebar's shipped-package icon.
         if case .note(let note) = canonical.kind {
-            session.lastEventWasAutoship = note.isAutoship
+            session.lastEventWasAutoship = note.autoshipShipped
         } else {
             session.lastEventWasAutoship = false
         }

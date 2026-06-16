@@ -90,10 +90,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// local user hasn't opened yet — drives the sidebar's "unread" dot. Set when a
     /// turn finishes while the chat isn't the open one; cleared when the user opens it.
     public var unseenCompletion: Bool
-    /// Whether the most recent thing to happen in this session was autoship activity
-    /// (a merge-queue note). Set/cleared by the event pipeline as transcript events
-    /// arrive; drives the sidebar's autoship icon. A later user message or agent turn
-    /// clears it. See `NoteEvent.isAutoship`.
+    /// Whether the most recent thing to happen in this session was a *successful*
+    /// autoship merge (the merge-queue's "merged" note). Set/cleared by the event
+    /// pipeline as transcript events arrive; drives the sidebar's shipped-package icon.
+    /// A later user message, agent turn, or even a subsequent failed/conflict autoship
+    /// note clears it — the marker tracks the latest outcome, not merely that autoship
+    /// ran. See `NoteEvent.autoshipShipped`.
     public var lastEventWasAutoship: Bool
     /// Whether autoship disabled itself on a failure (merge conflict or merge error)
     /// and the user hasn't yet seen the failure — drives a distinct "autoship needs
