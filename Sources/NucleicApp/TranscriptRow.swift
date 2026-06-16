@@ -447,6 +447,10 @@ private struct ToolGroupRow: View {
                     ToolCallRow(call: entry.call, result: entry.result,
                                 finished: entry.finished, worktreeRoot: worktreeRoot, inGroup: true)
                 }
+                // A footer collapse control so a long, scrolled-through block can be folded
+                // back without hunting for the header at the top.
+                Divider().overlay(palette.accent.opacity(0.14))
+                collapseFooter
             }
         }
         .background(palette.accent.opacity(0.06))
@@ -513,6 +517,24 @@ private struct ToolGroupRow: View {
                 .foregroundStyle(.tertiary)
                 .rotationEffect(.degrees(blockExpanded ? 90 : 0))
         }
+    }
+
+    private var collapseFooter: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { blockExpanded = false }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.up")
+                    .font(.caption2.weight(.semibold))
+                Text("Collapse")
+                    .font(.caption.weight(.medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(palette.accent)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     private var seeMore: some View {
