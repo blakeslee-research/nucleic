@@ -206,7 +206,17 @@ struct TranscriptRow: View {
         case .turnCompleted:
             label("circle.dotted", "Turn completed", .secondary)
         case .runFinished(let finished):
-            label("flag.checkered", "Run \(finished.outcome.rawValue)", palette.success)
+            switch finished.outcome {
+            case .interrupted:
+                // A deliberate manual stop, not a failure: stop-sign octagon in amber.
+                label("octagon", "Run stopped", palette.attention)
+            case .errored:
+                label("exclamationmark.triangle", "Run errored", palette.danger)
+            case .completed:
+                label("flag.checkered", "Run completed", palette.success)
+            case .maxTurns:
+                label("flag.checkered", "Run maxTurns", palette.success)
+            }
         case .error(let error):
             label("exclamationmark.triangle", error.message, palette.danger)
         case .note(let note):
