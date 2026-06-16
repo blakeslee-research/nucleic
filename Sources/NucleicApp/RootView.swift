@@ -488,26 +488,28 @@ struct SessionRow: View {
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
+                    if !summary.autoShipFailed && summary.lastEventWasAutoship {
+                        // Autoship was the most recent thing to happen here (e.g. the
+                        // branch shipped) and nothing's happened since — a glanceable
+                        // marker, sat directly beside the Auto bolt. Cleared once a new
+                        // turn lands. White on the selection highlight so it stays
+                        // legible. Suppressed when autoship failed (the warning below
+                        // takes precedence).
+                        Image(systemName: "shippingbox.fill").font(.system(size: 8))
+                            .foregroundStyle(isSelected ? Color.white : palette.accent)
+                            .accessibilityLabel("Autoship ran")
+                    }
                 }
             }
             Spacer()
             if summary.autoShipFailed {
                 // Autoship aborted on a conflict/error and turned itself off — a sticky
                 // "needs attention" marker that persists until the user re-enables
-                // autoship. Takes precedence over the shipped marker below (a failure
-                // note is itself the latest autoship event, but the warning is what
-                // matters here).
+                // autoship. Takes precedence over the shipped marker (shown beside the
+                // Auto bolt above), which is suppressed while this warning is up.
                 Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
                     .foregroundStyle(palette.attention)
                     .accessibilityLabel("Autoship failed — turned off")
-            } else if summary.lastEventWasAutoship {
-                // Autoship was the most recent thing to happen here (e.g. the branch
-                // shipped) and nothing's happened since — a glanceable marker that this
-                // chat reached the merge queue. Cleared once a new turn lands. White on
-                // the selection highlight so it stays legible.
-                Image(systemName: "shippingbox.fill").font(.caption2)
-                    .foregroundStyle(isSelected ? Color.white : palette.accent)
-                    .accessibilityLabel("Autoship ran")
             }
             if summary.pendingApprovalCount > 0 {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)
