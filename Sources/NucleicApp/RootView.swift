@@ -179,17 +179,25 @@ struct RootView: View {
                 ToolbarItem {
                     Button { showingAFMQueue = true } label: {
                         // The on-device model is a single shared resource; this is the
-                        // glanceable "is it busy" light. Sparkles tint to the accent and
-                        // pulse while a generation runs; a waiting count rides alongside
-                        // when soft-AI work is backed up behind it. Idle → quiet primary.
+                        // glanceable "is it busy" light. The symbol stays the default
+                        // label color — tinting it strobed teal↔white as the queue drained
+                        // and refilled on every poll. Activity instead reads as a soft
+                        // light-colored glow that fades in while work is running or queued,
+                        // plus a gentle pulse; a waiting count rides alongside when soft-AI
+                        // work is backed up behind the running generation.
                         HStack(spacing: 3) {
                             Label("Apple Intelligence", systemImage: "sparkles")
-                                .foregroundStyle(afmActivity.isBusy ? palette.accent : Color.primary)
-                                .symbolEffect(.pulse, isActive: afmActivity.isBusy)
+                                .foregroundStyle(.primary)
+                                .shadow(color: afmActivity.hasActivity ? glowColor.opacity(0.9) : .clear,
+                                        radius: 5)
+                                .shadow(color: afmActivity.hasActivity ? glowColor.opacity(0.7) : .clear,
+                                        radius: 2)
+                                .symbolEffect(.pulse, isActive: afmActivity.hasActivity)
+                                .animation(.easeInOut(duration: 0.35), value: afmActivity.hasActivity)
                             if afmActivity.waiting > 0 {
                                 Text("\(afmActivity.waiting)")
                                     .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(palette.accent)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -320,6 +328,12 @@ struct RootView: View {
                 #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
         }
     }
+
+    /// A pale, luminous glow for the active Apple Intelligence indicator — light enough
+    /// to read as a soft bloom around the default-colored symbol rather than recoloring
+    /// it. White blooms cleanly around the white symbol in the app's default dark
+    /// appearance; the pulse carries the signal in light mode where a light glow is faint.
+    private var glowColor: Color { .white }
 
     /// Tooltip for the Apple Intelligence toolbar button: a one-line read of the queue's
     /// live state (idle, running, and/or how much soft-AI work is waiting).
