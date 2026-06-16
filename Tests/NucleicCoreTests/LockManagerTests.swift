@@ -1,0 +1,172 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+private let dev = LockDomain("dev")
+private func sid(_ s: String) -> SessionID { SessionID(rawValue: s) }
+
+/// Poll `cond` until true or the timeout — for asserting that a backgrounded `acquire` has
+/// parked in the queue before we trigger the release that should grant it.
+private func waitUntil(_ cond: @Sendable @escaping () async -> Bool, _ timeoutMs: Int = 2000) async {
+    var elapsed = 0
+    while elapsed < timeoutMs {
+        if await cond() { return }
+        try? await Task.sleep(for: .milliseconds(5))
+        elapsed += 5
+    }
+}
+
+/// Records which sessions the update-on-grant hook was invoked for.
+private actor GrantRecorder {
+    var ids: [String] = []
+    func add(_ s: String) { ids.append(s) }
+    func snapshot() -> [String] { ids }
+}
+
+@Suite("LockManager — dedicated file locks", .serialized)
+struct LockManagerTests {
+    @Test func disjointFilesBothGrantImmediately() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x.swift"]) == .granted)
+        #expect(await lm.acquire(sid("b"), domain: dev, files: ["y.swift"]) == .granted)
+        #expect(await lm.heldPaths(sid("a")) == ["x.swift"])
+        #expect(await lm.heldPaths(sid("b")) == ["y.swift"])
+    }
+
+    @Test func sameFileBlocksThenGrantsOnRelease() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        let asker = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        #expect(await lm.heldPaths(sid("b")).isEmpty)        // holds nothing while blocked
+        await lm.release(sid("a"), paths: ["x"])
+        #expect(await asker.value == .granted)
+        #expect(await lm.heldPaths(sid("b")) == ["x"])
+    }
+
+    /// A fresh session needing {a, b} where b is held holds **neither** while queued — so it
+    /// never blocks another session from the free file `a`.
+    @Test func freshAcquisitionIsAllOrNothing() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["b.swift"]) == .granted)
+        let asker = Task { await lm.acquire(sid("b"), domain: dev, files: ["a.swift", "b.swift"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        #expect(await lm.heldPaths(sid("b")).isEmpty)        // not even the free a.swift
+        // Another session still takes the free a.swift — the queued one isn't holding it.
+        #expect(await lm.acquire(sid("c"), domain: dev, files: ["a.swift"]) == .granted)
+        await lm.release(sid("a"), paths: ["b.swift"])
+        await lm.release(sid("c"), paths: ["a.swift"])
+        #expect(await asker.value == .granted)
+        #expect(await lm.heldPaths(sid("b")) == ["a.swift", "b.swift"])
+    }
+
+    /// Mid-work expansion keeps already-held files and queues only for the new set, never
+    /// holding a *new* file while blocked.
+    @Test func midWorkHoldsEditedAndQueuesForDelta() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["shared"]) == .granted)
+        #expect(await lm.acquire(sid("b"), domain: dev, files: ["owned"]) == .granted)
+        let expand = Task { await lm.acquire(sid("b"), domain: dev, files: ["shared"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        #expect(await lm.heldPaths(sid("b")) == ["owned"])   // keeps what it had, no new file
+        await lm.release(sid("a"), paths: ["shared"])
+        #expect(await expand.value == .granted)
+        #expect(await lm.heldPaths(sid("b")) == ["owned", "shared"])
+    }
+
+    /// Readiness, not queue position, gates a grant: a queued waiter whose file frees is granted
+    /// even though an earlier waiter ahead of it is still blocked.
+    @Test func readyQueuedWaiterIsGrantedAheadOfBlockedHead() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["x", "y"]) == .granted)
+        let w1 = Task { await lm.acquire(sid("first"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("first")) }
+        let w2 = Task { await lm.acquire(sid("second"), domain: dev, files: ["y"]) }
+        await waitUntil { await lm.isWaiting(sid("second")) }
+        await lm.release(sid("holder"), paths: ["y"])         // free only the second's file
+        #expect(await w2.value == .granted)
+        #expect(await lm.isWaiting(sid("first")))             // head still waits for x
+        await lm.release(sid("holder"), paths: ["x"])
+        #expect(await w1.value == .granted)
+    }
+
+    @Test func releaseAllCancelsAWaitingSession() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        let asker = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        await lm.releaseAll(sid("b"))                          // b terminated while waiting
+        #expect(await asker.value == .cancelled)
+        #expect(await lm.isWaiting(sid("b")) == false)
+    }
+
+    @Test func reapsDeadWaiter() async {
+        let lm = LockManager()
+        await lm.setReapCheck { $0 == sid("gone") }
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        let asker = Task { await lm.acquire(sid("gone"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("gone")) }
+        await lm.poll(dev)                                     // a poll reaps the dead waiter
+        #expect(await asker.value == .cancelled)
+    }
+
+    @Test func directoryLockBlocksFileUnderItButNotSiblings() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["src/"]) == .granted)
+        let asker = Task { await lm.acquire(sid("b"), domain: dev, files: ["src/auth/Login.swift"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        #expect(await lm.acquire(sid("c"), domain: dev, files: ["src2/Other.swift"]) == .granted)
+        await lm.release(sid("a"), paths: ["src/"])
+        #expect(await asker.value == .granted)
+    }
+
+    @Test func differentDomainsDoNotContend() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: LockDomain("dev"), files: ["x"]) == .granted)
+        #expect(await lm.acquire(sid("b"), domain: LockDomain("main"), files: ["x"]) == .granted)
+        #expect(await lm.state(in: LockDomain("dev")).holders.count == 1)
+        #expect(await lm.state(in: LockDomain("main")).holders.count == 1)
+    }
+
+    @Test func snapshotReportsHoldersAndWaiters() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["f.swift"]) == .granted)
+        let asker = Task { await lm.acquire(sid("waiter"), domain: dev, files: ["f.swift"]) }
+        await waitUntil { await lm.isWaiting(sid("waiter")) }
+        let state = await lm.state(in: dev)
+        #expect(state.holders == [.init(session: sid("holder"), paths: ["f.swift"])])
+        #expect(state.waiters == [.init(session: sid("waiter"), delta: ["f.swift"])])
+        await lm.releaseAll(sid("holder"))
+        #expect(await asker.value == .granted)
+    }
+
+    /// Update-on-grant runs when a *queued* waiter is granted (so it refreshes its worktree from
+    /// the parent), but not for an immediate, uncontended acquire.
+    @Test func updateOnGrantRunsForGrantedWaiterNotImmediate() async {
+        let lm = LockManager()
+        let recorder = GrantRecorder()
+        await lm.setUpdateOnGrant { sid in await recorder.add(sid.rawValue); return .clean }
+
+        _ = await lm.acquire(sid("a"), domain: dev, files: ["x"])   // immediate — no update-on-grant
+        #expect(await recorder.snapshot() == [])
+
+        let w = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        await lm.release(sid("a"), paths: ["x"])
+        #expect(await w.value == .granted)
+        #expect(await recorder.snapshot() == ["b"])               // ran for the granted waiter
+    }
+
+    /// An update-on-grant conflict keeps the lock and surfaces `.updateConflict` to the caller.
+    @Test func updateConflictKeepsLockAndSignalsCaller() async {
+        let lm = LockManager()
+        await lm.setUpdateOnGrant { _ in .conflicted(["x"]) }
+        _ = await lm.acquire(sid("a"), domain: dev, files: ["x"])
+        let w = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        await lm.release(sid("a"), paths: ["x"])
+        #expect(await w.value == .updateConflict(["x"]))
+        #expect(await lm.heldPaths(sid("b")) == ["x"])            // lock kept despite the conflict
+    }
+}
