@@ -238,10 +238,16 @@ struct SessionDetailView: View {
                 }
             }
         } label: {
-            Text("Model: \(ModelCatalog.displayName(effectiveModel))")
-                + (ModelCatalog.contextBadge(for: effectiveModel).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
+            (Text("Model: \(ModelCatalog.displayName(effectiveModel))")
+                + (ModelCatalog.contextBadge(for: effectiveModel).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
         }
         .menuStyle(.button)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
         .help("Model for the next turn")
     }
@@ -255,8 +261,14 @@ struct SessionDetailView: View {
             }
         } label: {
             Text("Effort: \(effectiveEffort)")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
         }
         .menuStyle(.button)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
         .help("Reasoning effort for the next turn")
     }
