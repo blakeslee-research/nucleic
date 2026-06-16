@@ -193,11 +193,18 @@ struct HomeView: View {
             }
             HStack(spacing: 8) {
                 autoToggle
-                shipToggle
+                // Shipping implies Auto, so the Ship toggle is only meaningful when Auto
+                // is on. It slides out from behind the Auto button when Auto is enabled
+                // and tucks back under it when Auto is turned off.
+                if effectiveAuto {
+                    shipToggle
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 Spacer()
                 modelMenu
                 effortMenu
             }
+            .animation(.easeInOut(duration: 0.25), value: effectiveAuto)
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
         }
