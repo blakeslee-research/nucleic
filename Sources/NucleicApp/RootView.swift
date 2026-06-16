@@ -56,6 +56,9 @@ struct RootView: View {
                 // until they clip. Rendering the header as a top-level row and the
                 // sessions as its siblings keeps them flush to the column edge.
                 ForEach(store.projects) { project in
+                    // While the project's repo is relocating, lock the whole block: its
+                    // sessions gray out and stop responding to taps/swipes.
+                    let isMoving = store.moveProgress(of: project.id) != nil
                     projectHeader(project)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
@@ -66,6 +69,8 @@ struct RootView: View {
                     }
                     ForEach(sessions) { summary in
                         sessionRow(summary)
+                            .opacity(isMoving ? 0.45 : 1)
+                            .disabled(isMoving)
                     }
                     let archived = store.archivedSummaries(for: project.id)
                     if !archived.isEmpty {
@@ -75,7 +80,8 @@ struct RootView: View {
                             .listRowSeparator(.hidden)
                         if expandedArchive.contains(project.id) {
                             ForEach(archived) { summary in
-                                sessionRow(summary).opacity(0.7)
+                                sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
+                                    .disabled(isMoving)
                                     .transition(.move(edge: .top).combined(with: .opacity))
                             }
                         }
@@ -294,53 +300,79 @@ struct RootView: View {
 
     @ViewBuilder
     private func projectHeader(_ project: Project) -> some View {
-        HStack {
-            Button {
-                store.openProject(project.id)
-            } label: {
-                HStack(spacing: 4) {
-                    Text(project.name)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .textCase(nil)
-                    if project.sandbox?.enabled == true {
-                        Image(systemName: "shield.lefthalf.filled")
+        // While a project's repo is relocating it's locked: its open/new-chat buttons are
+        // disabled and the name dims, with a progress bar + "Moving…" indicator below.
+        let move = store.moveProgress(of: project.id)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Button {
+                    store.openProject(project.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(project.name)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(move == nil ? .primary : .secondary)
+                            .textCase(nil)
+                        if project.sandbox?.enabled == true {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.accent)
+                                .help("\(project.name) runs sessions in a sandbox container")
+                        }
+                        Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.accent)
-                            .help("\(project.name) runs sessions in a sandbox container")
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 0)
                     }
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 0)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Open \(project.name)'s overview")
-            .contextMenu {
-                Button("Rename…") {
-                    renameProjectDraft = project.name
-                    renamingProject = project
+                .buttonStyle(.plain)
+                .disabled(move != nil)
+                .help(move == nil ? "Open \(project.name)'s overview" : "\(project.name) is moving…")
+                .contextMenu {
+                    Button("Rename…") {
+                        renameProjectDraft = project.name
+                        renamingProject = project
+                    }
+                    Divider()
+                    Button("Delete Project…", role: .destructive) {
+                        deletingProject = project
+                    }
                 }
-                Divider()
-                Button("Delete Project…", role: .destructive) {
-                    deletingProject = project
+                Button {
+                    Task { await store.newSession(in: project) }
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.title2)
+                        .foregroundStyle(.primary.opacity(0.85))
                 }
+                .buttonStyle(.plain)
+                .disabled(move != nil)
+                .padding(.trailing, 6)
+                .help("New chat in \(project.name)")
             }
-            Button {
-                Task { await store.newSession(in: project) }
-            } label: {
-                Image(systemName: "plus.circle")
-                    .font(.title2)
-                    .foregroundStyle(.primary.opacity(0.85))
+            if let move {
+                VStack(alignment: .leading, spacing: 2) {
+                    ProgressView(value: move.fraction)
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                    HStack(spacing: 4) {
+                        Text("Moving…")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                        Text(move.phase)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.trailing, 6)
+                .transition(.opacity)
             }
-            .buttonStyle(.plain)
-            .padding(.trailing, 6)
-            .help("New chat in \(project.name)")
         }
         .padding(.top, 6)
         .padding(.bottom, 6)
+        .animation(.easeInOut(duration: 0.25), value: move)
     }
 
     @ViewBuilder

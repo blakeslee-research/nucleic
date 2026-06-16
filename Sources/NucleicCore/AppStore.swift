@@ -20,6 +20,20 @@ public struct DashboardStats: Sendable, Equatable {
     public static let empty = DashboardStats()
 }
 
+/// The live state of a project's in-flight safe-move: a 0...1 completion `fraction`
+/// and a short human `phase` label ("Copying files…"). Surfaced in the sidebar as a
+/// progress bar + "Moving…" indicator under the project name, and used to lock the
+/// project out of interaction while its tree is being relocated.
+public struct MoveProgress: Sendable, Equatable {
+    public var fraction: Double
+    public var phase: String
+
+    public init(fraction: Double, phase: String) {
+        self.fraction = fraction
+        self.phase = phase
+    }
+}
+
 /// A compact, `Sendable` view of a session for the sidebar / dashboard list.
 public struct SessionSummary: Sendable, Identifiable, Equatable {
     public let id: SessionID
@@ -185,9 +199,26 @@ public final class AppStore: ConflictArbiter {
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
 
-    /// A safe-move (relocate a project's repo to a new path) is in flight — drives the
-    /// move sheet's spinner and guards against re-entrancy. See `moveProject`.
-    public private(set) var moving = false
+    /// Progress for any in-flight safe-move (relocate a project's repo to a new path),
+    /// keyed by project. The move runs in the background so the rest of Nucleic stays
+    /// usable; only the moving project is locked. Drives the sidebar's per-project
+    /// "Moving…" lock + progress bar, and guards against re-entrancy. See `moveProject`.
+    public private(set) var moves: [ProjectID: MoveProgress] = [:]
+
+    /// True while any project is being moved. Kept for callers that only need to know a
+    /// move is in flight (e.g. tests waiting for completion).
+    public var moving: Bool { !moves.isEmpty }
+
+    /// Progress for the in-flight move of `id`, or nil if it isn't moving — the sidebar
+    /// reads this to gray the project out and draw its progress bar.
+    public func moveProgress(of id: ProjectID) -> MoveProgress? { moves[id] }
+
+    /// Record a phase + completion for the in-flight move of `id` (no-op once the move
+    /// has finished and been cleared, so late async callbacks can't resurrect it).
+    private func reportMove(_ id: ProjectID, _ fraction: Double, _ phase: String) {
+        guard moves[id] != nil else { return }
+        moves[id] = MoveProgress(fraction: fraction, phase: phase)
+    }
 
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
@@ -564,7 +595,7 @@ public final class AppStore: ConflictArbiter {
     ///
     /// The new repo folder keeps the source's folder name: `destParent/<repoFolderName>`.
     public func moveProject(_ id: ProjectID, toParent destParent: URL) async {
-        guard !moving, let project = projectsByID[id] else { return }
+        guard moves[id] == nil, let project = projectsByID[id] else { return }
         let relocator = ProjectRelocator()
         let oldRoot = GitWorktreeManager.canonical(project.rootPath)
         let folderName = (oldRoot as NSString).lastPathComponent
@@ -588,11 +619,12 @@ public final class AppStore: ConflictArbiter {
             return
         }
 
-        moving = true
-        defer { moving = false }
+        moves[id] = MoveProgress(fraction: 0, phase: "Preparing…")
+        defer { moves[id] = nil }
 
         // 1. Stop the project's live sessions (leave their worktrees on disk — they move
         //    with the tree). Capture the real linked worktrees from the still-valid source.
+        reportMove(id, 0.05, "Pausing chats…")
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
         await stopSessions(sessions)
         let oldWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
@@ -601,21 +633,31 @@ public final class AppStore: ConflictArbiter {
         }
 
         // 2. Make the iCloud source safe to copy (download placeholders, drop conflicts).
-        await relocator.prepareICloud(at: oldRoot)
+        //    Materializing placeholders is the long pole on an iCloud tree, so thread its
+        //    completion through to the progress bar (occupies the 0.10–0.45 band).
+        reportMove(id, 0.10, "Downloading from iCloud…")
+        await relocator.prepareICloud(at: oldRoot) { [weak self] frac in
+            Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
+        }
 
-        // 3. Copy the tree, then repair + verify the relocated repo.
+        // 3. Copy the tree, then repair + verify the relocated repo. The copy is a large
+        //    synchronous FileManager operation — run it off the main actor so the rest of
+        //    Nucleic stays responsive while the project is locked.
+        reportMove(id, 0.45, "Copying files…")
         do {
-            try relocator.copyTree(from: oldRoot, to: newRoot)
+            try await Task.detached { try relocator.copyTree(from: oldRoot, to: newRoot) }.value
+            reportMove(id, 0.75, "Repairing git worktrees…")
             try await relocator.repairGit(newRoot: newRoot, worktreePaths: newWorktrees)
             try await relocator.verify(newRoot: newRoot, worktreePaths: newWorktrees)
         } catch {
-            try? relocator.remove(newRoot)  // clean up the partial copy
+            try? await Task.detached { try relocator.remove(newRoot) }.value  // clean up the partial copy
             await loadSessions()            // rebuild controllers at the untouched source
             lastError = "Move failed; the original was left untouched. \(error)"
             return
         }
 
         // 4. Rewrite the stored paths (source still intact, so a save failure is recoverable).
+        reportMove(id, 0.85, "Updating Nucleic…")
         var moved = project
         moved.rootPath = newRoot
         if let base = moved.worktreeBase {
@@ -624,7 +666,7 @@ public final class AppStore: ConflictArbiter {
         do {
             try await database.saveProject(moved)
         } catch {
-            try? relocator.remove(newRoot)
+            try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
             lastError = "Move failed saving the project; the original was left untouched. \(error)"
             return
@@ -644,13 +686,15 @@ public final class AppStore: ConflictArbiter {
         migrateNativeTranscripts(sessions: sessions, oldRoot: oldRoot, newRoot: newRoot)
 
         // 6. Reload from the rewritten DB and rebuild controllers at the new location.
+        reportMove(id, 0.92, "Finishing up…")
         await loadProjects()
         await loadSessions()
 
         // 7. The new copy is live — remove the iCloud source. If this fails the move still
         //    succeeded (Nucleic points at the new copy); just tell the user to clean up.
+        reportMove(id, 0.97, "Cleaning up the original…")
         do {
-            try relocator.remove(oldRoot)
+            try await Task.detached { try relocator.remove(oldRoot) }.value
         } catch {
             lastError = "Moved to \(newRoot), but the original at \(oldRoot) couldn't be "
                 + "removed: \(error.localizedDescription). Delete it manually."
