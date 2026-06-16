@@ -884,7 +884,8 @@ struct ApprovalBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08))
+        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
     }
 
     private func respond(_ decision: Decision) {
@@ -956,7 +957,8 @@ struct AskUserQuestionBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08))
+        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
     }
 
     /// The question for the active step, or `nil` if the index is somehow out of range.
