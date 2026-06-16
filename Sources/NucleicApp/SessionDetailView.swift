@@ -569,6 +569,13 @@ struct SessionDetailView: View {
     /// A live, human label for what the agent is doing right now, derived from the
     /// most recent transcript event.
     private var progressText: String {
+        // Blocked on a human, not the agent: the spinner is a "waiting on you" cue.
+        // AskUserQuestion collects answers; every other gate is an approval decision.
+        if let approval = store.openApprovals.first {
+            return approval.toolName == AskUserQuestion.toolName
+                ? "Waiting for answers…"
+                : "Waiting for approval…"
+        }
         for event in store.openTranscript.reversed() {
             switch event.kind {
             case .toolCallStarted(let call), .toolCallCompleted(let call):
@@ -834,13 +841,42 @@ private struct JumpToBottomButton: View {
 struct WorkingIndicator: View {
     let text: String
 
+    /// The label minus a single trailing ellipsis ("Waiting for answers…" → "Waiting
+    /// for answers"); the dots are rendered separately so they can animate.
+    private var base: String {
+        text.hasSuffix("…") ? String(text.dropLast()) : text
+    }
+    private var hasEllipsis: Bool { text.hasSuffix("…") }
+
     var body: some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small).tint(.secondary)
-            Text(text).font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 0) {
+                Text(base)
+                if hasEllipsis { AnimatedEllipsis() }
+            }
+            .font(.callout).foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
         .transition(.opacity)
+    }
+}
+
+/// A three-dot ellipsis that cycles ·, ·· , ··· — a "still waiting" pulse. All three
+/// dots are always laid out (only their opacity changes) so the label never reflows.
+/// Driven by `TimelineView` (pure SwiftUI) so there's no Combine timer to manage.
+private struct AnimatedEllipsis: View {
+    private static let step = 0.4
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: Self.step)) { context in
+            let phase = Int(context.date.timeIntervalSinceReferenceDate / Self.step) % 4
+            HStack(spacing: 0) {
+                ForEach(0..<3, id: \.self) { index in
+                    Text(".").opacity(index < phase ? 1 : 0.2)
+                }
+            }
+        }
     }
 }
 
