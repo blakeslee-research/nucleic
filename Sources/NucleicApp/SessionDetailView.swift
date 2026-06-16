@@ -631,12 +631,17 @@ struct SessionDetailView: View {
                 QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
+            // A follow-up the user submitted while the agent is still working, held to send
+            // the instant the current turn finishes. Shows the queued text with a cancel ✕.
+            if let queued = session?.queuedMessage, !queued.isEmpty {
+                queuedMessageBar(queued)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 // Conversational sessions can always be resumed by sending — even
                 // after an interrupt or an errored turn — so the composer stays
-                // usable whenever a session is open. (Sending is still gated on
-                // `!isBusy` in `send()`, and the send button is swapped for Stop
-                // while a turn runs.)
+                // usable whenever a session is open. While a turn runs, sending
+                // *queues* the message (see `send()`); the trailing button shows Stop
+                // when the box is empty and a send/queue arrow once the user types.
                 ChatInputField(
                     text: $draft, placeholder: "Message the agent…",
                     submitMode: submitMode, isEnabled: session != nil,
@@ -644,7 +649,7 @@ struct SessionDetailView: View {
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                if isBusy {
+                if isBusy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
                     }
@@ -657,7 +662,9 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .frame(width: sendButtonWidth)
-                    .help(submitMode.detail)
+                    .help(isBusy
+                        ? "Queue this message — it sends when the agent finishes its turn"
+                        : submitMode.detail)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -678,9 +685,43 @@ struct SessionDetailView: View {
         .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
     }
 
+    /// The "message queued" pill shown above the composer while a follow-up waits for the
+    /// current turn to finish. Tapping ✕ cancels it and drops the text back in the composer.
+    private func queuedMessageBar(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock")
+                .foregroundStyle(.secondary)
+            Text(text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button {
+                Task {
+                    if let restored = await store.cancelOpenQueuedMessage() {
+                        // Refill the composer for editing, unless the user already typed more.
+                        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = restored }
+                    }
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Cancel the queued message")
+        }
+        .font(.callout)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.5), in: .capsule)
+        .help("This message will send automatically when the agent finishes its current turn.")
+        .padding(.trailing, sendButtonWidth + 8)
+    }
+
     private func send() {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isBusy else { return }
+        guard !trimmed.isEmpty else { return }
+        // While the agent is busy this queues the message (the controller holds it and sends
+        // it the moment the current turn finishes); otherwise it sends immediately.
         draft = ""
         // Sending is a deliberate "show me what happens next" — jump to the bottom even
         // if the user had scrolled up to read history.

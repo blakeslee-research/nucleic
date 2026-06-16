@@ -265,32 +265,55 @@ public actor SessionController {
     /// also carries the message), so context is retained across turns.
     public func sendInput(_ input: AgentInput) async throws {
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
-        if let text = input.plainText, !text.isEmpty {
-            await ingest(synthetic(.userText(makeUserChunk(text))))
-        }
 
         if conversational {
             // A turn is still in flight (or wrapping up). The backend emits the turn's
             // terminal `runFinished` — which flips us to `awaitingInput` and re-enables the
-            // composer — *before* its event stream actually closes and `runTask` clears.
-            // A follow-up sent in that window must NOT be dropped: queue it (coalescing if
-            // several arrive) and keep the session `running` so it's started the moment the
-            // current run finishes (see `finishRun`).
+            // composer — *before* its event stream actually closes and `runTask` clears. A
+            // follow-up sent while a turn runs must NOT be dropped: queue it (coalescing if
+            // several arrive) and keep the session `running` so it starts the instant the
+            // current run finishes (see `finishRun`). The queued text is deliberately NOT
+            // injected into the transcript yet — it's held as `session.queuedMessage` and
+            // injected only when it actually sends, so a queued message never interleaves
+            // with the in-flight turn's streaming output.
             if runTask != nil {
                 pendingInput = pendingInput.map { AgentInput(parts: $0.parts + input.parts) } ?? input
+                session.queuedMessage = pendingInput?.plainText
                 session.status = .running
                 session.updatedAt = now()
                 return
+            }
+            if let text = input.plainText, !text.isEmpty {
+                await ingest(synthetic(.userText(makeUserChunk(text))))
             }
             startConversationalTurn(input)
             return
         }
 
+        if let text = input.plainText, !text.isEmpty {
+            await ingest(synthetic(.userText(makeUserChunk(text))))
+        }
         try await backend.send(input)
         if !session.status.isTerminal {
             session.status = .running
             session.updatedAt = now()
         }
+    }
+
+    /// Drop a queued (not-yet-sent) follow-up, returning its text so the UI can refill the
+    /// composer for editing. Returns `nil` if nothing is queued. If the queued message was
+    /// only holding the session `running` past a finished turn (the run already closed),
+    /// settle back to `awaitingInput`; if a turn is genuinely still in flight, leave the
+    /// status alone — the agent is still working.
+    public func cancelQueuedInput() -> String? {
+        guard let pending = pendingInput else { return nil }
+        pendingInput = nil
+        session.queuedMessage = nil
+        if runTask == nil, !session.status.isTerminal {
+            session.status = .awaitingInput
+        }
+        session.updatedAt = now()
+        return pending.plainText
     }
 
     /// Start one conversational turn carrying `input`: resume the backend's native session
@@ -746,10 +769,18 @@ public actor SessionController {
             // erroring out is discarded rather than resurrecting a dead session.)
             if let pending = pendingInput, !session.status.isTerminal {
                 pendingInput = nil
+                session.queuedMessage = nil
+                // The queued message wasn't injected when it arrived (so it wouldn't
+                // interleave with the just-finished turn). Inject it now, as the turn it
+                // actually drives begins.
+                if let text = pending.plainText, !text.isEmpty {
+                    await ingest(synthetic(.userText(makeUserChunk(text))))
+                }
                 startConversationalTurn(pending)
                 return
             }
             pendingInput = nil
+            session.queuedMessage = nil
             // A turn ended; the session stays alive for the next message. Keep
             // subscribers attached. Status was set to awaitingInput/error by the
             // turn's runFinished; if the stream died without one, settle to awaiting.

@@ -523,6 +523,69 @@ struct SessionControllerTests {
         }
     }
 
+    private func userTexts(_ controller: SessionController) async -> [String] {
+        await controller.transcriptSoFar().compactMap { e -> String? in
+            if case .userText(let c) = e.kind { return c.text } else { return nil }
+        }
+    }
+
+    @Test func queuedFollowUpIsHeldOutOfTranscriptUntilItSends() async throws {
+        // A follow-up sent while a turn is still in flight is held — surfaced via
+        // `session.queuedMessage` for the composer's "queued" indicator — but kept OUT of
+        // the transcript until it actually sends, so it never interleaves with the in-flight
+        // turn's streaming output.
+        let backend = GatedTurnBackend()
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .awaitingInput)  // turn 1 done, stream held open
+
+        try await controller.sendInput(AgentInput(text: "q2"))
+        var snap = await controller.snapshot
+        #expect(snap.session.status == .running)
+        #expect(snap.session.queuedMessage == "q2")
+        #expect(await self.userTexts(controller) == ["q1"])  // q2 not in transcript yet
+
+        // A second follow-up coalesces into the held one.
+        try await controller.sendInput(AgentInput(text: "q3"))
+        #expect(await controller.snapshot.session.queuedMessage == "q2\nq3")
+
+        // Release turn 1 → the queued message is injected and runs; the indicator clears.
+        backend.release(turn: 1)
+        await waitFor { await self.assistantTexts(controller).contains("answer 2") }
+        snap = await controller.snapshot
+        #expect(snap.session.queuedMessage == nil)
+        #expect(await self.userTexts(controller) == ["q1", "q2\nq3"])
+        backend.release(turn: 2)
+
+        await controller.shutdown()
+    }
+
+    @Test func cancelQueuedInputRemovesItAndReturnsTheText() async throws {
+        let backend = GatedTurnBackend()
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .awaitingInput)
+        try await controller.sendInput(AgentInput(text: "draft"))
+        #expect(await controller.snapshot.session.queuedMessage == "draft")
+
+        // Cancel hands the text back (so the composer can refill it) and clears the queue.
+        let restored = await controller.cancelQueuedInput()
+        #expect(restored == "draft")
+        #expect(await controller.snapshot.session.queuedMessage == nil)
+
+        // Releasing the held turn settles to awaitingInput with nothing queued to run, and
+        // the cancelled draft never reached the transcript.
+        backend.release(turn: 1)
+        await waitForStatus(controller, .awaitingInput)
+        #expect(await self.userTexts(controller) == ["q1"])
+
+        await controller.shutdown()
+    }
+
     private func waitFor(timeoutMs: Int = 3000, _ predicate: @Sendable () async -> Bool) async {
         var elapsed = 0
         while await predicate() == false && elapsed < timeoutMs {

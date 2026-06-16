@@ -1772,9 +1772,30 @@ public final class AppStore: ConflictArbiter {
         do {
             try await controller.sendInput(AgentInput(text: text))
             maybeNameSession(sessionID, firstMessage: text)  // first send names the session
+            // A message queued mid-turn produces no event, so the event observer won't
+            // refresh the open snapshot — pull it directly so the "queued" indicator appears
+            // right away. (When the send started a turn instead, the snapshot still reflects
+            // it; the observer's later refreshes stay consistent.)
+            if sessionID == openSessionID {
+                let snapshot = await controller.snapshot
+                openSession = snapshot.session
+                broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+            }
         } catch {
             lastError = "Send failed: \(error)"
         }
+    }
+
+    /// Cancel the open chat's queued (not-yet-sent) follow-up, returning its text so the
+    /// composer can refill it for editing. Returns `nil` if nothing was queued.
+    @discardableResult
+    public func cancelOpenQueuedMessage() async -> String? {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
+        let text = await controller.cancelQueuedInput()
+        let snapshot = await controller.snapshot
+        if sessionID == openSessionID { openSession = snapshot.session }
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        return text
     }
 
     /// Revert the open chat to just before the user message at `seq`: wipe the transcript
@@ -2436,6 +2457,7 @@ public final class AppStore: ConflictArbiter {
             pendingApprovalCount: pendingApprovals,
             favorite: session.favorite,
             archived: session.archived,
+            queuedMessage: session.queuedMessage,
             updatedAt: session.updatedAt)
     }
 }
@@ -2598,6 +2620,11 @@ extension AppStore: SyncHostBridge {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         try await controller.sendInput(input)
+        // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
+        // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
+        let snapshot = await controller.snapshot
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        if id == openSessionID { openSession = snapshot.session }
     }
 
     public func interrupt(_ id: SessionID) async throws {

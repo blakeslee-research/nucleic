@@ -130,13 +130,18 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public let pendingApprovalCount: Int
     public let favorite: Bool
     public let archived: Bool
+    /// A follow-up the user submitted while the agent was mid-turn, held to send the moment
+    /// the current turn finishes. `nil` = nothing queued. (Optional so older hosts/clients
+    /// that omit the key decode it as "no queued message".)
+    public let queuedMessage: String?
     public let updatedAt: Date
 
     public init(
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
         status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
         lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
-        favorite: Bool = false, archived: Bool = false, updatedAt: Date
+        favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
+        updatedAt: Date
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
@@ -151,6 +156,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.pendingApprovalCount = pendingApprovalCount
         self.favorite = favorite
         self.archived = archived
+        self.queuedMessage = queuedMessage
         self.updatedAt = updatedAt
     }
 }

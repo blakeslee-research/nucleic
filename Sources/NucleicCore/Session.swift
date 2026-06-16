@@ -95,6 +95,11 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// sidebar. `nil` until the Intelligence provider classifies the turn; cleared
     /// when a new turn starts. See `TurnDisposition`.
     public var lastTurnDisposition: TurnDisposition?
+    /// A follow-up message the user submitted while a turn was still in flight, held by the
+    /// `SessionController` to send the instant the current turn finishes. `nil` = nothing
+    /// queued. Purely transient live state — never persisted (no `SessionRow` column), so it
+    /// resets to `nil` on reload. Drives the composer's "queued" indicator.
+    public var queuedMessage: String?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -125,6 +130,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         autoShipFailed: Bool = false,
         summary: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
+        queuedMessage: String? = nil,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -154,6 +160,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.autoShipFailed = autoShipFailed
         self.summary = summary
         self.lastTurnDisposition = lastTurnDisposition
+        self.queuedMessage = queuedMessage
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
