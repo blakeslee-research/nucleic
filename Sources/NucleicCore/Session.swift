@@ -84,16 +84,28 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// merge queue. Implies `auto` (an agent can't ship if every tool call blocks on a
     /// human). On a merge conflict the queue aborts and clears this flag.
     public var autoShip: Bool
+    /// Per-session override for the branch autoship merges this session's work into.
+    /// `nil` → inherit the project's `resolvedAutoShipBranch` (which itself defaults to the
+    /// project root repo's default branch). See `shipDestination(in:)`.
+    public var shipBranch: String?
     public var favorite: Bool
     public var archived: Bool
+    /// When this session was archived, or nil while it's active. Set the moment a chat is
+    /// archived and cleared on unarchive. Drives the archived-worktree cleanup sweep, which
+    /// reclaims the worktree checkout once a chat has stayed archived past the configured
+    /// interval — using a dedicated stamp rather than `updatedAt` (which bumps on unrelated
+    /// activity) so the "archived for longer than X" test is exact.
+    public var archivedAt: Date?
     /// The chat reached a completed state (see `SessionSummary.isCompleted`) that the
     /// local user hasn't opened yet — drives the sidebar's "unread" dot. Set when a
     /// turn finishes while the chat isn't the open one; cleared when the user opens it.
     public var unseenCompletion: Bool
-    /// Whether the most recent thing to happen in this session was autoship activity
-    /// (a merge-queue note). Set/cleared by the event pipeline as transcript events
-    /// arrive; drives the sidebar's autoship icon. A later user message or agent turn
-    /// clears it. See `NoteEvent.isAutoship`.
+    /// Whether the most recent thing to happen in this session was a *successful*
+    /// autoship merge (the merge-queue's "merged" note). Set/cleared by the event
+    /// pipeline as transcript events arrive; drives the sidebar's shipped-package icon.
+    /// A later user message, agent turn, or even a subsequent failed/conflict autoship
+    /// note clears it — the marker tracks the latest outcome, not merely that autoship
+    /// ran. See `NoteEvent.autoshipShipped`.
     public var lastEventWasAutoship: Bool
     /// Whether autoship disabled itself on a failure (merge conflict or merge error)
     /// and the user hasn't yet seen the failure — drives a distinct "autoship needs
@@ -113,6 +125,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// queued. Purely transient live state — never persisted (no `SessionRow` column), so it
     /// resets to `nil` on reload. Drives the composer's "queued" indicator.
     public var queuedMessage: String?
+    /// When the local user last submitted a message in this chat. Drives the sidebar's
+    /// session ordering (most-recently-messaged first), distinct from `updatedAt`, which
+    /// bumps on *any* activity (agent output, diff refresh, autoship notes). `nil` for a
+    /// chat that's never received a user message (and for sessions created before this
+    /// was tracked — they fall back to `updatedAt` when sorting).
+    public var lastUserMessageAt: Date?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -139,14 +157,17 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         behind: Int? = nil,
         auto: Bool = false,
         autoShip: Bool = false,
+        shipBranch: String? = nil,
         favorite: Bool = false,
         archived: Bool = false,
+        archivedAt: Date? = nil,
         unseenCompletion: Bool = false,
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
         summary: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
         queuedMessage: String? = nil,
+        lastUserMessageAt: Date? = nil,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -172,15 +193,34 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.behind = behind
         self.auto = auto
         self.autoShip = autoShip
+        self.shipBranch = shipBranch
         self.favorite = favorite
         self.archived = archived
+        self.archivedAt = archivedAt
         self.unseenCompletion = unseenCompletion
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed
         self.summary = summary
         self.lastTurnDisposition = lastTurnDisposition
         self.queuedMessage = queuedMessage
+        self.lastUserMessageAt = lastUserMessageAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+}
+
+extension Session {
+    /// The branch this session's work autoship-merges (and manually integrates) into. Resolves
+    /// the per-session override (`shipBranch`) first, then the project-wide `autoShipBranch`,
+    /// then the legacy default — the branch this session forked from (`parentRef`), falling back
+    /// to the project's `defaultBranch`. Both overrides default to nil, so out of the box this is
+    /// the project root repo's default branch (and, for a nested child, its parent branch).
+    public func shipDestination(in project: Project) -> GitRef {
+        if let override = shipBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return GitRef(override)
+        }
+        if let projectBranch = project.autoShipBranch { return projectBranch }
+        return parentRef.map { GitRef($0) } ?? project.defaultBranch
     }
 }

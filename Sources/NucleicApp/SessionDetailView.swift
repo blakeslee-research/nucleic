@@ -13,6 +13,9 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
+    /// Branch names for the open session's project, populated for the autoship
+    /// destination picker (`shipDestinationMenu`).
+    @State private var shipBranches: [String] = []
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
     /// Live scroll-position tracking for the transcript, both measured in the scroll
@@ -278,7 +281,7 @@ struct SessionDetailView: View {
         return Button {
             Task { await store.setOpenSessionAutoShip(!on) }
         } label: {
-            Label("Ship", systemImage: on ? "shippingbox.fill" : "shippingbox")
+            Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
                 .foregroundStyle(on ? palette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
@@ -286,6 +289,50 @@ struct SessionDetailView: View {
         .help(on
             ? "Autoship on: when the agent finishes, squash-merge this branch into \(targetBranch) via the merge queue (keeps Auto on)."
             : "Autoship off: finished work waits for a manual merge.")
+    }
+
+    /// Destination-branch picker for the open session's autoship, shown beside the Merge
+    /// toggle while autoship is on. Lets the user redirect this chat's merge to any branch,
+    /// or fall back to the project default (the project root repo). The currently selected
+    /// destination is shown in the label; picking "Project default" clears the override.
+    private var shipDestinationMenu: some View {
+        let project = session.flatMap { store.project($0.projectID) }
+        let inherited = project?.resolvedAutoShipBranch.value ?? "main"
+        let override = session?.shipBranch
+        let current = (override?.isEmpty == false) ? override! : inherited
+        return Menu {
+            Button {
+                Task { await store.setOpenSessionShipBranch(nil) }
+            } label: {
+                if override?.isEmpty != false {
+                    Label("Project default (\(inherited))", systemImage: "checkmark")
+                } else {
+                    Text("Project default (\(inherited))")
+                }
+            }
+            if !shipBranches.isEmpty { Divider() }
+            ForEach(shipBranches, id: \.self) { name in
+                Button {
+                    Task { await store.setOpenSessionShipBranch(name) }
+                } label: {
+                    if name == override {
+                        Label(name, systemImage: "checkmark")
+                    } else {
+                        Text(name)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.merge")
+                Text(current)
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+        }
+        .menuStyle(.button)
+        .fixedSize()
+        .help("Destination branch autoship merges this chat into. Defaults to the project's "
+            + "autoship branch (the project root repo).")
     }
 
     /// Live autoship status for the open session (from the merge queue), as a header pill.
@@ -309,6 +356,88 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Cumulative tokens (input + output) across every completed turn in the open
+    /// session — a rough running tally of total token spend. `nil` until a turn
+    /// reports usage. Summed from `turnCompleted` only (not `runFinished`, which would
+    /// double-count the same turns).
+    private var sessionTokens: Int? {
+        var total = 0
+        var sawAny = false
+        for event in store.openTranscript {
+            if case .turnCompleted(let turn) = event.kind, let usage = turn.usage {
+                total += (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+                sawAny = true
+            }
+        }
+        return sawAny ? total : nil
+    }
+
+    /// Start instant of the current/most-recent turn — the last user message in the
+    /// transcript, falling back to the session's last-message timestamp. Anchors the
+    /// live elapsed timer while the agent works.
+    private var currentTurnStart: Date? {
+        let fromTranscript = store.openTranscript.last { event in
+            if case .userText = event.kind { return true }
+            return false
+        }?.at
+        return fromTranscript ?? session?.lastUserMessageAt
+    }
+
+    /// Wall-clock duration of the most recent finished run, in milliseconds. Shown as a
+    /// static elapsed time once the agent is idle.
+    private var lastRunDurationMs: Int? {
+        store.openTranscript.reversed().lazy.compactMap { event -> Int? in
+            if case .runFinished(let run) = event.kind { return run.durationMs }
+            return nil
+        }.first
+    }
+
+    /// Compact token count, e.g. `1.2k` / `3.4M`.
+    private func formatTokens(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
+        return "\(n)"
+    }
+
+    /// `m:ss` (or `h:mm:ss` past an hour) for an elapsed-seconds value.
+    private func formatDuration(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// Running token tally next to the status word.
+    @ViewBuilder private var tokenCounter: some View {
+        if let tokens = sessionTokens {
+            Text("\(formatTokens(tokens)) tok")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .help("Total tokens (input + output) used this session")
+        }
+    }
+
+    /// Elapsed-time readout next to the status word: ticks live while the agent works,
+    /// then settles on the last run's total duration once it's idle.
+    @ViewBuilder private var turnTimer: some View {
+        if isBusy, let start = currentTurnStart {
+            TimelineView(.periodic(from: Date(), by: 1)) { context in
+                Label(
+                    formatDuration(Int(context.date.timeIntervalSince(start))),
+                    systemImage: "clock")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .help("Elapsed time for the running turn")
+            }
+        } else if let ms = lastRunDurationMs {
+            Label(formatDuration(ms / 1000), systemImage: "clock")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .help("Duration of the last completed run")
+        }
+    }
+
     private func shipStatusLabel(_ status: ShipStatus) -> (String, String)? {
         switch status {
         case .queued: return ("Queued to ship", "clock")
@@ -321,8 +450,18 @@ struct SessionDetailView: View {
     }
 
     private var targetBranch: String {
-        guard let projectID = session?.projectID, let project = store.project(projectID) else { return "main" }
-        return project.defaultBranch.value
+        guard let session, let project = store.project(session.projectID) else { return "main" }
+        return session.shipDestination(in: project).value
+    }
+
+    /// Refresh the branch list backing the autoship destination picker for the open
+    /// session's project.
+    private func loadShipBranches() async {
+        guard let session, let project = store.project(session.projectID) else {
+            shipBranches = []
+            return
+        }
+        shipBranches = await store.branches(in: project)
     }
 
     private var header: some View {
@@ -335,6 +474,8 @@ struct SessionDetailView: View {
                             .frame(width: 7, height: 7)
                         Text(s.status.label(disposition: s.lastTurnDisposition))
                             .font(.caption).foregroundStyle(.secondary)
+                        tokenCounter
+                        turnTimer
                         if let diff = s.diffStat, diff.filesChanged > 0 {
                             Text("· \(diff.filesChanged) files +\(diff.added) −\(diff.removed)")
                                 .font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -541,6 +682,14 @@ struct SessionDetailView: View {
             // transcript already in place, so there's no 0→N change to animate.)
             .onChange(of: store.openTranscript.count) { _, _ in if isScrolledToBottom { scrollToEnd(proxy) } }
             .onChange(of: isBusy) { _, busy in if busy && isScrolledToBottom { scrollToEnd(proxy) } }
+            // An approval / question pane appearing (or swapping) shrinks the transcript
+            // viewport from the bottom; without this the last messages stay scrolled up
+            // behind the pane. Re-follow the bottom so the content that prompted the gate
+            // is visible above it — but only when the user is already parked there, so
+            // scrolling up to read history isn't yanked back down.
+            .onChange(of: store.openApprovals.first?.id) { _, id in
+                if id != nil && isScrolledToBottom { scrollToEnd(proxy) }
+            }
             // An explicit jump — the down arrow or sending a message — always wins.
             .onChange(of: scrollToBottomRequest) { _, _ in scrollToEnd(proxy) }
             // Floating down arrow above the chat bar, shown only while scrolled up; tap
@@ -700,11 +849,18 @@ struct SessionDetailView: View {
                     shipToggle
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
+                // The destination picker only matters once autoship is actually on.
+                if session?.autoShip ?? false {
+                    shipDestinationMenu
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 Spacer()
                 modelMenu
                 effortMenu
             }
             .animation(.easeInOut(duration: 0.25), value: session?.auto)
+            .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
+            .task(id: session?.projectID) { await loadShipBranches() }
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
             // The mode/model controls go inert (and dim) alongside the field in an
@@ -918,23 +1074,49 @@ struct ApprovalBar: View {
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
 
+    /// The full, untruncated content being granted (full command / path / URL / input).
+    /// `request.title` is only a one-line summary capped at 80 chars; the user must be
+    /// able to read everything before allowing, so the detail body is shown verbatim.
+    private var detail: String {
+        RiskClassifier.detail(toolName: request.toolName, input: request.input)
+    }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
         // share one row with the buttons.
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title2)
-                VStack(alignment: .leading, spacing: 1) {
+                Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(request.title)
-                        .font(.subheadline).bold()
+                        .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     Text("\(request.toolName) · \(request.risk.rawValue)")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
+            }
+            // Full, untruncated content in a scrollable monospaced block — long
+            // commands/paths/inputs scroll instead of being clipped, so the user can
+            // always see exactly what they are granting. Shown only when it adds detail
+            // beyond the title (e.g. the title is just the bare tool name, or the
+            // content was truncated into the title); a short command the title already
+            // shows in full needs no echo.
+            if !detail.isEmpty, !request.title.contains(detail) {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(detail)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: 220, alignment: .leading)
+                .background(palette.attention.opacity(0.06), in: .rect(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.attention.opacity(0.15), lineWidth: 1))
             }
             HStack(spacing: 8) {
                 Spacer()
@@ -992,13 +1174,13 @@ struct AskUserQuestionBar: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if questions.count > 1 {
                         Text("Question \(step + 1) of \(questions.count)")
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     if let header = question.header, !header.isEmpty {
                         Text(header.uppercased())
-                            .font(.caption2).bold().foregroundStyle(.secondary)
+                            .font(.caption).bold().foregroundStyle(.secondary)
                     }
-                    Text(question.question).font(.subheadline).bold()
+                    Text(question.question).font(.title3).bold()
                     ForEach(question.options) { option in
                         optionRow(question, label: option.label, description: option.description)
                     }
@@ -1052,10 +1234,10 @@ struct AskUserQuestionBar: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: symbol(multiSelect: question.multiSelect, on: isOn))
                     .foregroundStyle(isOn ? palette.attention : .secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(label).font(.callout)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label).font(.body)
                     if let description, !description.isEmpty {
-                        Text(description).font(.caption).foregroundStyle(.secondary)
+                        Text(description).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()

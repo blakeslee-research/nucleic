@@ -136,3 +136,58 @@ enum AutoArchivePolicy: Int, CaseIterable, Identifiable {
         return AutoArchivePolicy(rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
     }
 }
+
+
+/// How long a chat may stay *archived* before Nucleic reclaims its worktree checkout to free
+/// disk. The branch — and any uncommitted work, committed as a WIP commit first — is kept, so
+/// unarchiving the chat re-creates the worktree exactly. Persisted as the raw seconds value;
+/// `.never` (0) turns cleanup off. Like `AutoArchivePolicy`, the `AppStore` only ever sees the
+/// resolved `interval`, keeping the core unaware of the UI's specific choices.
+enum ArchivedWorktreeCleanupPolicy: Int, CaseIterable, Identifiable {
+    case never = 0
+    case afterHour = 3600
+    case afterDay = 86_400
+    case after3Days = 259_200
+    case afterWeek = 604_800
+    case afterMonth = 2_592_000
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: "Never"
+        case .afterHour: "After 1 hour"
+        case .afterDay: "After 1 day"
+        case .after3Days: "After 3 days"
+        case .afterWeek: "After 1 week"
+        case .afterMonth: "After 1 month"
+        }
+    }
+
+    /// The bare duration phrase used in explanatory copy ("an hour", "a month").
+    var durationPhrase: String {
+        switch self {
+        case .never: ""
+        case .afterHour: "an hour"
+        case .afterDay: "a day"
+        case .after3Days: "3 days"
+        case .afterWeek: "a week"
+        case .afterMonth: "a month"
+        }
+    }
+
+    /// Threshold in seconds the `AppStore` sweeps against, or nil to disable.
+    var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
+
+    static let storageKey = "nucleic.archivedWorktreeCleanupPolicy"
+    /// Out of the box, an archived chat's worktree is reclaimed after a day; the user can
+    /// shorten it, lengthen it, or pick "Never" in Settings.
+    static let fallback = ArchivedWorktreeCleanupPolicy.afterDay
+
+    static var stored: ArchivedWorktreeCleanupPolicy {
+        // No stored key yet → the default behavior; `.never` is a real stored 0.
+        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
+        return ArchivedWorktreeCleanupPolicy(
+            rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+}

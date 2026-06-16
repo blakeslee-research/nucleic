@@ -142,6 +142,8 @@ public protocol WorktreeManaging: Sendable {
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
+    func reclaim(_ worktree: Worktree, in project: Project) async throws
+    func restore(_ worktree: Worktree, in project: Project) async throws
 }
 
 // MARK: - Implementation
@@ -580,6 +582,58 @@ public actor GitWorktreeManager: WorktreeManaging {
         if !del.ok && !force {
             throw GitError.commandFailed(
                 command: "git branch -d \(worktree.branch)", status: del.status, stderr: del.stderr)
+        }
+    }
+
+    // MARK: reclaim / restore
+
+    /// Reclaim the disk a worktree occupies **while keeping its branch**, so an archived
+    /// session that's been idle past the cleanup interval stops holding a full checkout but
+    /// can be re-created on demand (see `AppStore.sweepArchivedWorktrees` / `restore`).
+    ///
+    /// Unlike `discard` (which deletes the branch and is irreversible), this preserves
+    /// everything: any uncommitted/untracked work is committed to the branch as a WIP commit
+    /// first — so removing the checkout can't lose it — then `git worktree remove` deletes
+    /// only the working-tree directory. The branch and its history stay, and `restore`
+    /// re-checks-it-out at the same path with the identical tree.
+    public func reclaim(_ worktree: Worktree, in project: Project) async throws {
+        let root = project.rootPath
+        // Already gone (e.g. user deleted it manually) — just prune git's stale registration
+        // so a later `restore` isn't blocked, and leave the branch be.
+        guard FileManager.default.fileExists(atPath: worktree.path) else {
+            _ = try? await git.run(["worktree", "prune"], in: root)
+            return
+        }
+        // Commit any WIP onto the branch so the removal is non-destructive. A clean tree
+        // commits nothing; `finalize(.auto)` stages everything (tracked + untracked) first.
+        try await finalize(worktree, commit: .auto(message: "WIP (archived worktree cleanup)"))
+        var rm = try await git.run(["worktree", "remove", worktree.path], in: root)
+        if !rm.ok {
+            // WIP is committed, so only ignored files (build artifacts) can still block the
+            // plain remove — force past them; nothing the user authored is at risk.
+            rm = try await git.run(["worktree", "remove", "--force", worktree.path], in: root)
+        }
+        if !rm.ok { _ = try? await git.run(["worktree", "prune"], in: root) }
+    }
+
+    /// Re-create a worktree previously reclaimed by `reclaim`: check its (preserved) branch
+    /// back out at the original path. The branch — including any WIP commit `reclaim` made —
+    /// is intact, so the working tree returns exactly as it was. A no-op if the checkout is
+    /// already present.
+    public func restore(_ worktree: Worktree, in project: Project) async throws {
+        guard !FileManager.default.fileExists(atPath: worktree.path) else { return }
+        let root = project.rootPath
+        // Clear any stale "<path> is a missing but registered worktree" record left behind so
+        // `worktree add` doesn't refuse the path.
+        _ = try? await git.run(["worktree", "prune"], in: root)
+        try FileManager.default.createDirectory(
+            atPath: (worktree.path as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+        let add = try await git.run(["worktree", "add", worktree.path, worktree.branch], in: root)
+        guard add.ok else {
+            throw GitError.commandFailed(
+                command: "git worktree add \(worktree.path) \(worktree.branch)",
+                status: add.status, stderr: add.stderr)
         }
     }
 

@@ -141,6 +141,18 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(sql: "ALTER TABLE session ADD COLUMN root_ref TEXT;")
             try db.execute(sql: "ALTER TABLE session ADD COLUMN parent_session_id TEXT;")
         }
+        migrator.registerMigration("v15-last-user-message") { db in
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN last_user_message_at DATETIME;")
+        }
+        migrator.registerMigration("v16-archived-at") { db in
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN archived_at DATETIME;")
+        }
+        migrator.registerMigration("v17-autoship-branch") { db in
+            // Per-project autoship destination override; NULL → the project's default branch.
+            try db.execute(sql: "ALTER TABLE project ADD COLUMN auto_ship_branch TEXT;")
+            // Per-session autoship destination override; NULL → inherit the project's.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN ship_branch TEXT;")
+        }
         return migrator
     }
 
@@ -264,6 +276,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var name: String
     var root_path: String
     var default_branch: String
+    var auto_ship_branch: String?
     var default_backend: String?
     var worktree_base: String?
     var setup_script: String?
@@ -276,6 +289,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
         name = p.name
         root_path = p.rootPath
         default_branch = p.defaultBranch.value
+        auto_ship_branch = p.autoShipBranch?.value
         default_backend = p.defaultBackend?.rawValue
         worktree_base = p.worktreeBase
         setup_script = p.setupScript
@@ -292,6 +306,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             name: name,
             rootPath: root_path,
             defaultBranch: GitRef(default_branch),
+            autoShipBranch: auto_ship_branch.map { GitRef($0) },
             defaultBackend: default_backend.flatMap(BackendID.init(rawValue:)),
             worktreeBase: worktree_base,
             setupScript: setup_script,
@@ -329,13 +344,16 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var behind: Int?
     var auto: Bool
     var auto_ship: Bool
+    var ship_branch: String?
     var favorite: Bool
     var archived: Bool
+    var archived_at: Date?
     var unseen_completion: Bool
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
     var summary: String?
     var last_turn_disposition: String?
+    var last_user_message_at: Date?
     var created_at: Date
     var updated_at: Date
 
@@ -364,13 +382,16 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         behind = s.behind
         auto = s.auto
         auto_ship = s.autoShip
+        ship_branch = s.shipBranch
         favorite = s.favorite
         archived = s.archived
+        archived_at = s.archivedAt
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
         summary = s.summary
         last_turn_disposition = s.lastTurnDisposition?.rawValue
+        last_user_message_at = s.lastUserMessageAt
         created_at = s.createdAt
         updated_at = s.updatedAt
     }
@@ -402,13 +423,16 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             behind: behind,
             auto: auto,
             autoShip: auto_ship,
+            shipBranch: ship_branch,
             favorite: favorite,
             archived: archived,
+            archivedAt: archived_at,
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,
             summary: summary,
             lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),
+            lastUserMessageAt: last_user_message_at,
             createdAt: created_at,
             updatedAt: updated_at)
     }

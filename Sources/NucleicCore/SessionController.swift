@@ -210,6 +210,7 @@ public actor SessionController {
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
+        if prompt.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
         let run = RunSpec(
             sessionID: session.id,
             worktree: worktreePath,
@@ -265,6 +266,7 @@ public actor SessionController {
     /// also carries the message), so context is retained across turns.
     public func sendInput(_ input: AgentInput) async throws {
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
+        if input.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
 
         if conversational {
             // A turn is still in flight (or wrapping up). The backend emits the turn's
@@ -572,6 +574,16 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Set (or clear) this session's autoship destination override. `nil` (or an empty/
+    /// whitespace string) clears it, so the session inherits the project's autoship branch
+    /// (which itself defaults to the project root repo's default branch).
+    public func setShipBranch(_ branch: String?) async {
+        let cleaned = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        session.shipBranch = (cleaned?.isEmpty ?? true) ? nil : cleaned
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
     /// Record that autoship aborted on a failure (merge conflict or merge error): turn
     /// autoship off and set the sticky failure marker that drives the sidebar's
     /// "autoship needs attention" icon. Distinct from a clean user toggle-off, which
@@ -614,6 +626,9 @@ public actor SessionController {
 
     public func setArchived(_ archived: Bool) async {
         session.archived = archived
+        // Stamp when archiving (preserving an existing stamp if already archived), clear on
+        // unarchive. The cleanup sweep measures "archived for longer than X" against this.
+        session.archivedAt = archived ? (session.archivedAt ?? now()) : nil
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -672,8 +687,26 @@ public actor SessionController {
         return try await worktreeManager.unmergedFiles(of: worktree, into: parentTarget(project))
     }
 
-    /// Finalize (commit) then land the session's branch into the project default
-    /// branch. The hub the macOS "Integrate" flow calls (UX_MACOS).
+    /// The branch this session merges into when it ships — the resolved ship destination
+    /// (`Session.shipDestination`): the per-session override, then the project's autoship
+    /// branch, else the legacy default (`parentRef` / project default branch). Distinct from
+    /// `parentTarget`, which stays anchored to the fork base for locking/update-on-grant.
+    private func shipTarget(_ project: Project) -> GitRef {
+        session.shipDestination(in: project)
+    }
+
+    /// Repo-relative files this session has changed that aren't yet merged into its **ship
+    /// destination** — the footprint autoship checks to decide whether there's anything to
+    /// ship (and which empties once the work lands there). Equals `unmergedFiles` when the
+    /// ship destination matches the fork base (the default), and diverges only when the user
+    /// points autoship at a different branch. Returns `[]` for a worktree-less session.
+    public func shippableFiles() async throws -> [String] {
+        guard let worktreeManager, let worktree, let project else { return [] }
+        return try await worktreeManager.unmergedFiles(of: worktree, into: shipTarget(project))
+    }
+
+    /// Finalize (commit) then land the session's branch into its ship destination. The hub
+    /// the macOS "Integrate" flow and autoship both call (UX_MACOS).
     public func integrate(
         strategy: IntegrationStrategy, commit: CommitOption? = nil
     ) async throws -> IntegrationResult {
@@ -682,7 +715,7 @@ public actor SessionController {
         let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
         try await manager.finalize(worktree, commit: commitOption)
         return try await manager.integrate(
-            worktree, in: project, into: parentTarget(project), strategy: strategy, message: nil)
+            worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil)
     }
 
     /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
@@ -697,8 +730,8 @@ public actor SessionController {
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
     /// git action from the header). Appears in the chat as a muted note and is
     /// persisted/broadcast like any other event; never changes lifecycle state.
-    public func note(_ text: String, icon: String? = nil) async {
-        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon))))
+    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false) async {
+        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped))))
     }
 
     public func discard(force: Bool) async throws {
@@ -731,11 +764,13 @@ public actor SessionController {
         session.lastSeq = canonical.seq
         session.updatedAt = now()
 
-        // Track whether autoship is the most recent thing to happen here: true while the
-        // newest event is a merge-queue note, cleared the moment anything else lands
-        // (a fresh user message, agent turn, etc.). Drives the sidebar's autoship icon.
+        // Track whether the most recent thing to happen here was a *successful* autoship
+        // merge: true only when the newest event is the merge-queue's success note, and
+        // cleared by anything else — a later turn, a user message, or even a subsequent
+        // failed/conflict autoship note (the marker reflects the latest outcome, not just
+        // that autoship ran). Drives the sidebar's shipped-package icon.
         if case .note(let note) = canonical.kind {
-            session.lastEventWasAutoship = note.isAutoship
+            session.lastEventWasAutoship = note.autoshipShipped
         } else {
             session.lastEventWasAutoship = false
         }

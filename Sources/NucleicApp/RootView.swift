@@ -161,14 +161,16 @@ struct RootView: View {
                 }
                 ToolbarItem {
                     Button { showingLockQueue = true } label: {
-                        // Amber while agents are queued for access, so the toolbar
-                        // surfaces contention at a glance; the accent otherwise.
-                        Label("File Locks", systemImage: store.sessionsWaitingForAccess.isEmpty
-                            ? "lock.doc" : "lock.doc.fill")
-                            .foregroundStyle(store.sessionsWaitingForAccess.isEmpty
-                                ? Color.primary : palette.attention)
+                        // Orange only on a genuine deadlock — a wait-for cycle the queue
+                        // can't clear itself, worth surfacing at a glance. Ordinary queuing
+                        // resolves on its own, so it stays the neutral accent.
+                        let deadlocked = !store.deadlockedSessions.isEmpty
+                        Label("File Locks", systemImage: deadlocked ? "lock.doc.fill" : "lock.doc")
+                            .foregroundStyle(deadlocked ? palette.attention : Color.primary)
                     }
-                    .help("See which sessions hold file locks and which are waiting for one")
+                    .help(store.deadlockedSessions.isEmpty
+                        ? "See which sessions hold file locks and which are waiting for one"
+                        : "Deadlock detected: sessions are waiting on each other's locks — open to release one")
                 }
             }
         } detail: {
@@ -441,6 +443,7 @@ struct RootView: View {
         // a `.listRowBackground` is anchored to the cell and would stay fixed
         // while `.swipeActions` slides only the row content.
         SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
+                   isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
                    projectName: projectName)
             .contentShape(Rectangle())
             .onTapGesture { store.openSessionID = summary.id }
@@ -495,6 +498,10 @@ struct SessionRow: View {
     @Environment(\.appPalette) private var palette
     let summary: SessionSummary
     var isSelected: Bool = false
+    /// Blocked in the `LockManager` queue — the status dot becomes an hourglass so the
+    /// sidebar reads "waiting" at a glance, matching the open session's "Waiting for
+    /// access" label.
+    var isWaitingForLock: Bool = false
     /// When set (e.g. in the cross-project "Recents" section), the project name is
     /// shown as subtext below the title so a session reads in context away from its
     /// project header.
@@ -502,8 +509,16 @@ struct SessionRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(palette.status(summary.status, disposition: summary.disposition))
-                .frame(width: 8, height: 8)
+            if isWaitingForLock {
+                Image(systemName: "hourglass")
+                    .font(.system(size: 9))
+                    .foregroundStyle(palette.attention)
+                    .frame(width: 8, height: 8)
+                    .accessibilityLabel("Waiting for file access")
+            } else {
+                Circle().fill(palette.status(summary.status, disposition: summary.disposition))
+                    .frame(width: 8, height: 8)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     if summary.favorite {
@@ -530,12 +545,12 @@ struct SessionRow: View {
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
                     if !summary.autoShipFailed && summary.lastEventWasAutoship {
-                        // Autoship was the most recent thing to happen here (e.g. the
-                        // branch shipped) and nothing's happened since — a glanceable
-                        // marker, sat directly beside the Auto bolt. Cleared once a new
-                        // turn lands. White on the selection highlight so it stays
-                        // legible. Suppressed when autoship failed (the warning below
-                        // takes precedence).
+                        // The most recent autoship here *succeeded* (the branch shipped)
+                        // and nothing's happened since — a glanceable marker, sat directly
+                        // beside the Auto bolt. Cleared once a new turn lands, or by a
+                        // later failed/conflict autoship (which never lights this). White
+                        // on the selection highlight so it stays legible. Suppressed when
+                        // autoship failed (the warning below takes precedence).
                         Image(systemName: "shippingbox.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                             .accessibilityLabel("Autoship ran")

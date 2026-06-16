@@ -350,10 +350,23 @@ public actor ClaudeCodeBackend: AgentBackend {
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
-                    if case .runFinished = decoded.kind {
+                    var kind = decoded.kind
+                    if case .runFinished(let finished) = kind {
                         sawRunFinished = true
+                        // A SIGINT (manual Stop) makes the CLI emit an `is_error`
+                        // result, which the decoder maps to `.errored`. That's a
+                        // deliberate stop, not a failure — remap it so the session
+                        // settles as interrupted ("Run stopped"), not errored.
+                        if interruptRequested, finished.outcome == .errored {
+                            kind = .runFinished(
+                                RunFinished(
+                                    outcome: .interrupted,
+                                    finalText: finished.finalText,
+                                    totalUsage: finished.totalUsage,
+                                    durationMs: finished.durationMs))
+                        }
                     }
-                    emit(decoded.kind, nativeType: decoded.nativeType)
+                    emit(kind, nativeType: decoded.nativeType)
                 }
             }
 

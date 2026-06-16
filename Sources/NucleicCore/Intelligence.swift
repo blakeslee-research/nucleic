@@ -26,16 +26,24 @@ public protocol IntelligenceProviding: Sendable {
     /// floats to the top) and assign each a level for the inbox's colored badges. Has
     /// a heuristic default; the model-backed provider overrides it.
     func triageTodos(_ items: [TriageInput]) async -> [TriageItem]
-    /// A few glanceable lines summarizing a run of consecutive tool calls, with
-    /// redundant actions merged (three reads → one "Read a, b, c"; the purpose stated
-    /// when a bare list would be ambiguous). Drives the collapsed tool-call block. Has
-    /// a heuristic default; the model-backed provider overrides it.
-    ///
-    /// `scope` selects which families the model rewrites (Bash only, or every family);
-    /// Read families are NEVER model-summarized — they always get the deterministic
-    /// "Read x, y, z" merge. `worktreeRoot`, when given, makes file paths render
-    /// relative to the project's working directory rather than as bare basenames.
-    func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String]
+    /// Map step of the Bash summary: a one-line, purpose-first gist of a SINGLE shell
+    /// command for the collapsed tool-call block — "Ran the test suite" for `swift test`,
+    /// never the raw command echoed back. The per-command gists accumulate into the
+    /// block's running list (`AppStore`), which `mergeBashSummaries` then condenses. Has a
+    /// heuristic default (the command itself); the model-backed provider rephrases it.
+    func summarizeBashCommand(_ command: String) async -> String
+    /// Reduce step of the Bash summary: merge a block's per-command gists (from
+    /// `summarizeBashCommand`) into ONE shorter line. Called additively — re-run as the
+    /// block grows — so a long run of commands reads as a single "Built and tested the
+    /// app" rather than a command log. Has a heuristic default ("Ran a, b, c"); the
+    /// model-backed provider condenses the list.
+    func mergeBashSummaries(_ summaries: [String]) async -> String
+    /// A non-Read, non-Bash family's merged line(s) when summarization runs over "all tool
+    /// calls" — three Greps fold into one "Searched for …". Bash takes the map/reduce path
+    /// above; Read is never model-summarized (always the deterministic "Read x, y, z"
+    /// merge). `worktreeRoot`, when given, makes file paths render relative to the project's
+    /// working directory. Has a heuristic default; the model-backed provider rewrites it.
+    func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String]
 }
 
 /// Which tool-call families the AI rewrites in the collapsed block. Read families are
@@ -74,10 +82,21 @@ extension IntelligenceProviding {
         HeuristicTriage.triage(items)
     }
 
-    /// Default: dependency-free merged action lines (see `summarizeTodos` for why this
-    /// is both a requirement and an extension default).
-    public func summarizeToolGroup(_ calls: [ToolCall], scope: ToolSummaryScope, worktreeRoot: String?) async -> [String] {
-        HeuristicSummary.toolGroupLines(calls, relativeTo: worktreeRoot)
+    /// Default: the command itself is its own "gist" — `mergeBashSummaries` then lists
+    /// these under the "Ran" verb (see `summarizeTodos` for why this is both a requirement
+    /// and an extension default).
+    public func summarizeBashCommand(_ command: String) async -> String { command }
+
+    /// Default: the deterministic "Ran a, b, c" merge of the per-command gists (deduped,
+    /// capped) — the model-free fallback for the reduce step.
+    public func mergeBashSummaries(_ summaries: [String]) async -> String {
+        HeuristicSummary.joinBashSummaries(summaries)
+    }
+
+    /// Default: the deterministic per-family merge ("Searched for x, y") — the model-free
+    /// fallback for a non-Bash eligible family.
+    public func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String] {
+        HeuristicSummary.families(calls).map { HeuristicSummary.line(for: $0, relativeTo: worktreeRoot) }
     }
 }
 
@@ -206,7 +225,7 @@ public enum HeuristicSummary {
         case "NotebookEdit": return path("notebook_path").map { "edited \($0)" }
         case "Bash": return path("command").map { "ran `\($0.prefix(80))`" }
         case "Grep": return path("pattern").map { "searched for “\(naturalizeSearchPattern($0))”" }
-        case "Glob": return path("pattern").map { "listed \($0)" }
+        case "Glob": return path("pattern").map { "listed \(naturalizeGlobPattern($0))" }
         case "WebFetch": return path("url").map { "fetched \($0)" }
         case "WebSearch": return path("query").map { "web-searched “\($0)”" }
         case "Task": return "ran a subagent"
@@ -320,7 +339,7 @@ public enum HeuristicSummary {
         case "NotebookEdit":                       return arg("notebook_path").map { displayPath($0, relativeTo: root) }
         case "Bash":                               return arg("command").map(clip)
         case "Grep":                               return arg("pattern").map { naturalizeSearchPattern(relativizePaths($0, relativeTo: root), limit: 40) }
-        case "Glob":                               return arg("pattern").map(clip)
+        case "Glob":                               return arg("pattern").map { naturalizeGlobPattern(relativizePaths($0, relativeTo: root), limit: 40) }
         case "WebFetch":                           return arg("url").map(clip)
         case "WebSearch":                          return arg("query").map(clip)
         default:                                   return nil
@@ -387,6 +406,100 @@ public enum HeuristicSummary {
         return kept.joined(separator: ", ") + ", …"
     }
 
+    /// A glob extension token mapped to its human language/format name, so a "Listed
+    /// *.swift" headline reads "Listed all Swift files". Extensions absent here fall back
+    /// to the bare lowercased token ("proto" → "proto files"), which still reads naturally.
+    private static let globExtensionNames: [String: String] = [
+        "swift": "Swift",
+        "ts": "TypeScript", "tsx": "TypeScript", "mts": "TypeScript", "cts": "TypeScript",
+        "js": "JavaScript", "jsx": "JavaScript", "mjs": "JavaScript", "cjs": "JavaScript",
+        "py": "Python", "rb": "Ruby", "go": "Go", "rs": "Rust", "php": "PHP",
+        "java": "Java", "kt": "Kotlin", "kts": "Kotlin", "cs": "C#",
+        "c": "C", "h": "C header", "hpp": "C++ header", "hh": "C++ header",
+        "cpp": "C++", "cc": "C++", "cxx": "C++", "m": "Objective-C", "mm": "Objective-C++",
+        "sh": "shell", "bash": "shell", "md": "Markdown", "markdown": "Markdown",
+        "json": "JSON", "yaml": "YAML", "yml": "YAML", "toml": "TOML", "xml": "XML",
+        "html": "HTML", "htm": "HTML", "css": "CSS", "scss": "Sass", "sass": "Sass",
+        "sql": "SQL", "proto": "Protocol Buffer",
+    ]
+
+    /// Renders a glob pattern as a natural-language noun phrase so a "Listed" headline reads
+    /// in plain language: `**/*.swift` → "all Swift files", `*.ts` → "TypeScript files",
+    /// `Sources/**/*.py` → "all Python files in Sources", `**/*` → "all files". A recursive
+    /// `**` segment reads as "all"; a trailing `*.ext` maps a known extension to its language
+    /// name (unknown extensions keep the bare token); a `*.{a,b}` brace list naturalizes each
+    /// extension and joins them ("all JavaScript or JSON files").
+    ///
+    /// Anything that doesn't fit this shape — a non-trivial filename glob like `test_*.py`, a
+    /// glob other than `**` in the directory prefix, or no parseable `*` — returns the pattern
+    /// clipped raw, so the caller still shows something faithful rather than a wrong guess.
+    /// `limit` bounds the rendered width.
+    static func naturalizeGlobPattern(_ pattern: String, limit: Int = .max) -> String {
+        func raw() -> String { String(pattern.prefix(limit)) }
+        let trimmed = pattern.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return raw() }
+
+        // Split into the directory prefix and the final segment (the filename glob).
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard let file = segments.last else { return raw() }
+
+        // The directory prefix may only contain plain names and `**` (recursion). Any other
+        // glob there ("src-*/") is too complex to phrase cleanly, so fall back to raw.
+        var recursive = false
+        var plainDirs: [String] = []
+        for seg in segments.dropLast() {
+            if seg == "**" { recursive = true; continue }
+            if seg.isEmpty { continue }
+            if seg.contains(where: { "*?{[".contains($0) }) { return raw() }
+            plainDirs.append(seg)
+        }
+
+        // A bare trailing `**` recurses over everything; otherwise parse the filename glob.
+        let noun: String
+        if file == "**" {
+            recursive = true
+            noun = "files"
+        } else if let parsed = globFileNoun(file) {
+            noun = parsed
+        } else {
+            return raw()
+        }
+
+        let prefix = recursive ? "all " : ""
+        let suffix = plainDirs.isEmpty ? "" : " in \(plainDirs.joined(separator: "/"))"
+        return String("\(prefix)\(noun)\(suffix)".prefix(limit))
+    }
+
+    /// The noun phrase for a glob's final segment: `*` → "files", `*.swift` → "Swift files",
+    /// `*.{ts,tsx}` → "TypeScript files". Returns nil for any other shape (a literal name, a
+    /// compound glob like `test_*.py`, a dotted `*.d.ts`) so the caller falls back to the raw
+    /// pattern rather than mis-describing it.
+    private static func globFileNoun(_ file: String) -> String? {
+        if file == "*" { return "files" }
+        guard file.hasPrefix("*.") else { return nil }
+        let extPart = String(file.dropFirst(2))
+
+        // Either a single extension token or a `{a,b,c}` brace list of them.
+        let tokens: [String]
+        if extPart.hasPrefix("{") && extPart.hasSuffix("}") {
+            tokens = extPart.dropFirst().dropLast().split(separator: ",").map(String.init)
+        } else {
+            tokens = [extPart]
+        }
+        // Every token must be a plain alphanumeric extension — anything else (a nested glob,
+        // the second dot in `*.d.ts`) isn't a clean "<lang> files" phrase.
+        guard !tokens.isEmpty,
+              tokens.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber } })
+        else { return nil }
+
+        var names: [String] = []
+        for token in tokens {
+            let name = globExtensionNames[token.lowercased()] ?? token.lowercased()
+            if !names.contains(name) { names.append(name) }
+        }
+        return "\(orList(names)) files"
+    }
+
     /// Splits a regex pattern on its *top-level* `|` alternations only. Pipes that aren't
     /// separators are kept inside their segment: escaped (`\|`), inside a group (`(a|b)`),
     /// or inside a character class (`[a|b]`). A pattern with no top-level `|` comes back as
@@ -438,6 +551,21 @@ public enum HeuristicSummary {
         return items.prefix(4).joined(separator: ", ") + more
     }
 
+    /// The deterministic merge of a Bash block's per-command gists into one "Ran a, b, c"
+    /// line — deduped (order-preserving) and capped at four with "+N more". The model-free
+    /// reduce step (`mergeBashSummaries`), and the live placeholder before the model's
+    /// condensed line lands.
+    public static func joinBashSummaries(_ summaries: [String]) -> String {
+        var seen = Set<String>(); var unique: [String] = []
+        for summary in summaries {
+            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            unique.append(trimmed)
+        }
+        guard !unique.isEmpty else { return "Ran" }
+        return "Ran " + clipList(unique)
+    }
+
     /// Ensures a glanceable summary line reads as a finished sentence: appends a period
     /// unless the line already closes with terminal punctuation (`.`, `!`, `?`, or an
     /// ellipsis). Applied at display time so the deterministic merge and a model-written
@@ -448,10 +576,28 @@ public enum HeuristicSummary {
         return ".!?…".contains(last) ? trimmed : trimmed + "."
     }
 
+    /// Splits a deterministic file-family summary line into its leading verb and the
+    /// file-path body that follows ("Read a, b from src/" → ("Read", "a, b from src/"),
+    /// "Read, Edited src/x.swift" → ("Read, Edited", "src/x.swift")), so the transcript
+    /// can render the path portion in the same monospaced style the per-call rows use.
+    /// Returns nil for lines that don't lead with a file verb — Ran/Searched/Fetched and
+    /// any model-rewritten prose, whose body isn't a path to set apart.
+    public static func filePathBody(of line: String) -> (verb: String, path: String)? {
+        // Longest prefixes first so the "Read, Edited"/"Read, Wrote" folds win over "Read".
+        for verb in ["Read, Edited", "Read, Wrote", "Read", "Wrote", "Edited"]
+        where line.hasPrefix(verb + " ") {
+            let path = String(line.dropFirst(verb.count + 1))
+            return path.isEmpty ? nil : (verb, path)
+        }
+        return nil
+    }
+
     /// Renders a run of relative file paths, factoring out a shared directory: a run of
     /// consecutive paths in the same directory collapses to "a, b, c from dir/" (directory
     /// shown once); a lone path in its own directory stays inline ("dir/a"); files at the
-    /// worktree root list bare. Capped at four files, with "+N more" for the rest.
+    /// worktree root list bare. Distinct path groups are separated by "; " so a trailing
+    /// "from dir/" can't blur into the next group ("a, b from dir/; c, d from dir2/").
+    /// Capped at four files, with "+N more" for the rest.
     private static func mergeFilePaths(_ paths: [String]) -> String {
         let shown = Array(paths.prefix(4))
         let more = paths.count > 4 ? " +\(paths.count - 4) more" : ""
@@ -470,7 +616,7 @@ public enum HeuristicSummary {
             if group.files.count == 1 { return "\(group.dir)/\(group.files[0])" }
             return "\(group.files.joined(separator: ", ")) from \(group.dir)/"
         }
-        return parts.joined(separator: ", ") + more
+        return parts.joined(separator: "; ") + more
     }
 
     /// Merges a run of consecutive tool calls into a few glanceable action lines,

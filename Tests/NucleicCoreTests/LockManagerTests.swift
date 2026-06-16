@@ -158,6 +158,49 @@ struct LockManagerTests {
         #expect(await recorder.snapshot() == ["b"])               // ran for the granted waiter
     }
 
+    /// No cycle ⇒ no deadlock: one holder, one ordinary waiter behind it is not a deadlock (the
+    /// holder isn't itself waiting, so it will eventually release).
+    @Test func ordinaryQueueingIsNotADeadlock() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        let asker = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        #expect(await lm.deadlockedSessions().isEmpty)
+        await lm.releaseAll(sid("a"))
+        #expect(await asker.value == .granted)
+    }
+
+    /// Two sessions each holding a file the other is queued for is a true deadlock: A holds x and
+    /// waits for y, B holds y and waits for x. Both sessions are flagged.
+    @Test func mutualHoldAndWaitIsDeadlock() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        #expect(await lm.acquire(sid("b"), domain: dev, files: ["y"]) == .granted)
+        let wa = Task { await lm.acquire(sid("a"), domain: dev, files: ["x", "y"]) }
+        let wb = Task { await lm.acquire(sid("b"), domain: dev, files: ["x", "y"]) }
+        await waitUntil { await lm.deadlockedSessions().count == 2 }
+        #expect(await lm.deadlockedSessions() == [sid("a"), sid("b")])
+        // Releasing one holder breaks the cycle and lets the other proceed.
+        await lm.releaseAll(sid("a"))
+        #expect(await wb.value == .granted)
+        wa.cancel()
+    }
+
+    /// A fresh waiter holding nothing can point *into* a deadlock cycle without being on it — it's
+    /// excluded from the flagged set.
+    @Test func freshWaiterIntoCycleIsNotFlagged() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        #expect(await lm.acquire(sid("b"), domain: dev, files: ["y"]) == .granted)
+        let wa = Task { await lm.acquire(sid("a"), domain: dev, files: ["x", "y"]) }
+        let wb = Task { await lm.acquire(sid("b"), domain: dev, files: ["x", "y"]) }
+        let wc = Task { await lm.acquire(sid("c"), domain: dev, files: ["x"]) }  // holds nothing
+        await waitUntil { await lm.state(in: dev).waiters.count == 3 }
+        #expect(await lm.deadlockedSessions() == [sid("a"), sid("b")])         // c excluded
+        wa.cancel(); wb.cancel(); wc.cancel()
+        await lm.releaseAll(sid("a")); await lm.releaseAll(sid("b")); await lm.releaseAll(sid("c"))
+    }
+
     /// An update-on-grant conflict keeps the lock and surfaces `.updateConflict` to the caller.
     @Test func updateConflictKeepsLockAndSignalsCaller() async {
         let lm = LockManager()
@@ -169,4 +212,44 @@ struct LockManagerTests {
         #expect(await w.value == .updateConflict(["x"]))
         #expect(await lm.heldPaths(sid("b")) == ["x"])            // lock kept despite the conflict
     }
+
+    // MARK: Reconcile-loop liveness (LOCKING §4.4)
+
+    /// `isIdle()` is the authoritative liveness gate for the host's release-reconcile loop: true
+    /// only when nothing is held and nobody waits. A held lock or a queued waiter keeps it false,
+    /// so the loop can never stop while a lock still needs watching for its landing.
+    @Test func isIdleTracksHoldersAndWaiters() async {
+        let lm = LockManager()
+        #expect(await lm.isIdle())                                          // empty → idle
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        #expect(await !lm.isIdle())                                         // a holder → busy
+        let waiter = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("b")) }
+        #expect(await !lm.isIdle())                                         // holder + waiter → busy
+        await lm.release(sid("a"), paths: ["x"])                            // grants the waiter
+        #expect(await waiter.value == .granted)
+        #expect(await !lm.isIdle())                                         // b now holds x → busy
+        await lm.release(sid("b"), paths: ["x"])
+        #expect(await lm.isIdle())                                          // fully drained → idle
+    }
+
+    /// A grant yields on the reconcile-signal stream, so a loop parked while idle wakes the instant
+    /// a lock is acquired (rather than relying on a poll tick). `.bufferingNewest(1)` means the
+    /// wake survives even when raised before the consumer is awaiting.
+    @Test func reconcileSignalWakesOnGrant() async {
+        let lm = LockManager()
+        let stream = await lm.reconcileSignals()
+        let counter = SignalCounter()
+        let consumer = Task { for await _ in stream { await counter.bump() } }
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        await waitUntil { await counter.count >= 1 }
+        #expect(await counter.count >= 1)
+        consumer.cancel()
+    }
+}
+
+/// Counts wake-ups observed on a `reconcileSignals()` stream, for `reconcileSignalWakesOnGrant`.
+private actor SignalCounter {
+    private(set) var count = 0
+    func bump() { count += 1 }
 }

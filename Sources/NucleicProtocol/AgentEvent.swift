@@ -270,10 +270,36 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     public let text: String
     /// Optional SF Symbol for the row's leading glyph (defaults to a git-branch icon).
     public let icon: String?
+    /// Whether this note records a *successful* autoship merge — as opposed to an
+    /// in-progress, conflict, or failure note (which all share `autoshipPrefix`).
+    /// Only a success lights the sidebar's shipped-package marker, which must track
+    /// the most recent autoship's *outcome*, not merely that autoship ran. `false`
+    /// for every non-autoship note.
+    public let autoshipShipped: Bool
 
-    public init(text: String, icon: String? = nil) {
+    public init(text: String, icon: String? = nil, autoshipShipped: Bool = false) {
         self.text = text
         self.icon = icon
+        self.autoshipShipped = autoshipShipped
+    }
+
+    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.text = try c.decode(String.self, forKey: .text)
+        self.icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        // Tolerate notes persisted before this field existed: they predate the
+        // success marker and default to "not a successful ship".
+        self.autoshipShipped = try c.decodeIfPresent(Bool.self, forKey: .autoshipShipped) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(text, forKey: .text)
+        try c.encodeIfPresent(icon, forKey: .icon)
+        // Keep transcript lines lean — only emit the flag on the rare success note.
+        if autoshipShipped { try c.encode(autoshipShipped, forKey: .autoshipShipped) }
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).
@@ -281,8 +307,8 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// happen in a session without coupling to each outcome's exact wording.
     public static let autoshipPrefix = "Autoship:"
 
-    /// Whether this note records autoship activity — the signal behind the sidebar's
-    /// autoship icon.
+    /// Whether this note records autoship activity of any outcome. Use
+    /// `autoshipShipped` to single out a *successful* merge.
     public var isAutoship: Bool { text.hasPrefix(Self.autoshipPrefix) }
 }
 

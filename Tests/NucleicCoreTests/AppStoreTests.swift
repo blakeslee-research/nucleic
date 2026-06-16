@@ -17,6 +17,18 @@ private final class CountingIntelligence: IntelligenceProviding, @unchecked Send
     func sessionName(fromFirstMessage message: String) async -> String? { nil }
 }
 
+/// Exercises the Bash map→reduce path: each command is gisted (map), then the gist list is
+/// merged into one line (reduce). The distinctive shapes let a test prove the per-command
+/// gists flow through the merge as a list rather than the raw commands being re-summarized.
+private struct MapReduceIntelligence: IntelligenceProviding {
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func summarizeBashCommand(_ command: String) async -> String { "gist(\(command))" }
+    func mergeBashSummaries(_ summaries: [String]) async -> String {
+        "MERGED[" + summaries.joined(separator: " | ") + "]"
+    }
+}
+
 @MainActor
 // Serialized: every test here drives an @MainActor AppStore and polls async state via
 // `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
@@ -24,14 +36,17 @@ private final class CountingIntelligence: IntelligenceProviding, @unchecked Send
 // the timing-based assertions.
 @Suite("AppStore — object-graph root", .serialized)
 struct AppStoreTests {
-    private func makeStore(repo: GitTestRepo) -> AppStore {
+    private func makeStore(
+        repo: GitTestRepo,
+        now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+    ) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
-        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let worktrees = GitWorktreeManager(now: now)
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
             .appendingPathComponent("transcripts"))
         return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            now: now
         ) { session in
             // A scripted agent that writes a file into its worktree, then finishes.
             let wtPath = session.worktreePath ?? ""
@@ -50,6 +65,16 @@ struct AppStoreTests {
     private func waitFor(_ condition: @escaping () -> Bool, timeoutMs: Int = 3000) async {
         var elapsed = 0
         while !condition() && elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+    }
+
+    /// Async analogue of `waitFor`, for conditions that must hop to an actor (e.g. the
+    /// `lockQueueSnapshot()` accessor) and so can't run in `waitFor`'s synchronous closure.
+    private func waitForAsync(_ condition: @escaping () async -> Bool, timeoutMs: Int = 3000) async {
+        var elapsed = 0
+        while await !condition() && elapsed < timeoutMs {
             try? await Task.sleep(for: .milliseconds(10))
             elapsed += 10
         }
@@ -96,6 +121,63 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(
             atPath: (repo.root as NSString)
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
+    }
+
+    @Test func archivedWorktreeCleanupReclaimsPastThresholdThenRestoresOnUnarchive() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        store.archivedWorktreeCleanupInterval = 86_400  // one day
+        await store.setSessionArchived(sessionID, true)
+
+        // Just archived (archivedAt == now): under the threshold, so the worktree stays.
+        await store.sweepArchivedWorktrees()
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        // Two days later it's past the threshold — the checkout is reclaimed, the branch kept.
+        clock.set(t0.addingTimeInterval(2 * 86_400))
+        await store.sweepArchivedWorktrees()
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+        let branch = try await repo.run(["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"])
+        #expect(branch.ok)
+
+        // Unarchiving re-creates the worktree, with the agent's (WIP-committed) file restored.
+        await store.setSessionArchived(sessionID, false)
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+        #expect(FileManager.default.fileExists(
+            atPath: (wtPath as NSString).appendingPathComponent("made.txt")))
+    }
+
+    @Test func archivedWorktreeCleanupDisabledByNeverSetting() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "keep me", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/keep-me")
+        store.archivedWorktreeCleanupInterval = nil  // "Never"
+        await store.setSessionArchived(sessionID, true)
+        await store.sweepArchivedWorktrees()
+
+        #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
     }
 
     /// Builds a store whose scripted agent emits one finished tool call per `(id, name,
@@ -151,7 +233,9 @@ struct AppStoreTests {
         // summary is cached — the block renders the deterministic heuristic merge directly.
         let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
         #expect(group.calls.count == 3)
-        #expect(store.toolGroupSummary(group.signature) == nil)
+        #expect(store.bashBlockLine("t1") == nil)  // not a Bash block
+        let familySignature = TranscriptProjection.toolGroupSignature(group.calls)
+        #expect(store.toolFamilyLines(familySignature) == nil)  // Read is never AI-summarized
         #expect(HeuristicSummary.toolGroupLines(group.calls) == ["Read A.swift, B.swift, C.swift"])
     }
 
@@ -164,12 +248,44 @@ struct AppStoreTests {
         ], repo: repo)
         try await openSettled(store, repo: repo, title: "builds")
 
-        // A Bash run IS AI-eligible, so the store caches a merged summary (HeuristicIntelligence
-        // backs it here, producing the deterministic line).
+        // A Bash run IS AI-eligible: each command is gisted (map) and the block's gist list
+        // is merged into one live line (reduce), keyed by the block's stable id (the first
+        // call's). HeuristicIntelligence backs it here, producing the deterministic line.
         let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
         #expect(group.calls.count == 2)
-        let lines = try #require(store.toolGroupSummary(group.signature))
-        #expect(lines == ["Ran swift build, swift test"])
+        let line = try #require(store.bashBlockLine("t1"))
+        #expect(line == "Ran swift build, swift test")
+    }
+
+    @Test func bashBlockLineIsTheReduceOverPerCommandGists() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = storeEmitting([
+            ("t1", "Bash", ["command": .string("swift build")]),
+            ("t2", "Bash", ["command": .string("swift test")]),
+        ], repo: repo)
+        store.intelligence = MapReduceIntelligence()
+        try await openSettled(store, repo: repo, title: "builds")
+
+        // The block's line is the reduce over the per-command gists (map), in order — proving
+        // the additive list-of-summaries is what gets merged, not the raw commands.
+        #expect(store.bashBlockLine("t1") == "MERGED[gist(swift build) | gist(swift test)]")
+    }
+
+    @Test func bashBlockLineGrowsAdditivelyAsCommandsLand() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = storeEmitting([
+            ("t1", "Bash", ["command": .string("git add -A")]),
+            ("t2", "Bash", ["command": .string("git commit -m x")]),
+            ("t3", "Bash", ["command": .string("git push")]),
+        ], repo: repo)
+        store.intelligence = MapReduceIntelligence()
+        try await openSettled(store, repo: repo, title: "ship")
+
+        // Every command that landed is folded into the one block line, in run order.
+        #expect(store.bashBlockLine("t1")
+            == "MERGED[gist(git add -A) | gist(git commit -m x) | gist(git push)]")
     }
 
     @Test func openingAChatFromAPriorRunSkipsAISummaryOfItsHistory() async throws {
@@ -207,8 +323,8 @@ struct AppStoreTests {
             sessionID = try await store.createSession(in: project, title: "builds", prompt: "go")
             store.openSessionID = sessionID
             await store.awaitOpenSessionSettled()
-            let group = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
-            #expect(store.toolGroupSummary(group.signature) != nil)  // live activity → summarized
+            _ = try #require(TranscriptProjection.toolGroups(store.openTranscript).first)
+            #expect(store.bashBlockLine("t1") != nil)  // live activity → summarized
         }
 
         // Second launch: a fresh store over the same DB + transcripts. The chat is now
@@ -223,7 +339,7 @@ struct AppStoreTests {
         await waitFor { !store2.openTranscript.isEmpty }
         let group = try #require(TranscriptProjection.toolGroups(store2.openTranscript).first)
         #expect(group.calls.count == 2)
-        #expect(store2.toolGroupSummary(group.signature) == nil)  // history → heuristic only
+        #expect(store2.bashBlockLine("t1") == nil)  // history → heuristic only
     }
 
     @Test func todoDispatchSpawnsAndOpensSession() async throws {
@@ -669,6 +785,42 @@ struct AppStoreTests {
         #expect(await arbitration.value == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
+    }
+
+    /// Liveness regression (LOCKING §4.4): the release-reconcile driver must keep detecting
+    /// landings across the lock system going fully idle. A lone holder (no waiter forcing the loop
+    /// alive) acquires, its work lands by an agent-style merge, and the driver releases it with an
+    /// empty queue — then, *after* the driver has parked idle, a second session repeats the cycle
+    /// and is released too. The previous self-stopping loop decided to stop from a stale snapshot
+    /// and could terminate holding a lock no one was watching for its landing, stranding it until a
+    /// mediated merge or manual release; this proves the driver re-wakes on the next acquire.
+    @Test func detectedReleaseSurvivesTheLockSystemGoingIdle() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // One full acquire → land → detected-release cycle for a lone holder (no contention).
+        func landAndExpectRelease(_ title: String) async throws {
+            let s = try await store.createSession(in: project, title: title, prompt: "go")
+            await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+            #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]) == .proceed)
+            // It holds made.txt and nobody is queued behind it.
+            await waitForAsync { await store.lockQueueSnapshot().files.contains { $0.path == "made.txt" } }
+            // made.txt stops differing from the parent (its work "landed", agent-merge style).
+            store.openSessionID = s
+            await waitFor { store.openSession?.id == s }
+            let worktree = try #require(store.openSession?.worktreePath)
+            try FileManager.default.removeItem(
+                atPath: (worktree as NSString).appendingPathComponent("made.txt"))
+            // The driver detects the landing and releases — with an empty queue — then parks idle.
+            await waitForAsync { await store.lockQueueSnapshot().files.isEmpty }
+            #expect(await store.lockQueueSnapshot().files.isEmpty)
+        }
+
+        try await landAndExpectRelease("first")   // round 1: driver starts, releases, parks idle
+        try await landAndExpectRelease("second")  // round 2 (post-idle): driver must re-wake & release
     }
 
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that

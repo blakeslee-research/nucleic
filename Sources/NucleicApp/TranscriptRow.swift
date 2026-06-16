@@ -50,8 +50,7 @@ struct TranscriptRow: View {
         case .thinking(_, let text, _):
             thinkingRow(text).modifier(NonResponsePadding())
         case .tool(_, let call, let result, let finished):
-            ToolCallRow(call: call, result: result, finished: finished,
-                        worktreeRoot: store.openSession?.worktreePath).modifier(NonResponsePadding())
+            toolRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
         case .toolGroup(_, let signature, let calls):
             // The block supplies the single rounded container + padding; its inner
             // rows render chrome-less so they read as one contiguous card.
@@ -59,6 +58,35 @@ struct TranscriptRow: View {
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
         }
+    }
+
+    // MARK: - Tool row
+
+    /// A completed `AskUserQuestion` renders as a pretty Q&A card (the question plus the
+    /// option the user picked) rather than the opaque "AskUserQuestion {…}" tool card;
+    /// every other tool — and an as-yet-unanswered question — stays the normal collapsible
+    /// `ToolCallRow`.
+    @ViewBuilder
+    private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool) -> some View {
+        if let card = answeredQuestionCard(call: call, result: result) {
+            card
+        } else {
+            ToolCallRow(call: call, result: result, finished: finished,
+                        worktreeRoot: store.openSession?.worktreePath)
+        }
+    }
+
+    /// The pretty card for a *completed* AskUserQuestion whose result records the user's
+    /// choices, or nil when this isn't that (wrong tool, still pending, errored, or an
+    /// unexpected result shape) — in which case the row falls back to a normal tool card.
+    private func answeredQuestionCard(call: ToolCall, result: ToolResult?) -> AskUserQuestionResultCard? {
+        guard call.name == AskUserQuestion.toolName,
+              let result, !result.isError,
+              let questions = AskUserQuestion.questions(from: call.input)
+        else { return nil }
+        let answers = AskUserQuestion.answers(in: Self.resultText(result.content), for: questions)
+        guard !answers.isEmpty else { return nil }
+        return AskUserQuestionResultCard(questions: questions, answers: answers)
     }
 
     // MARK: - Thinking
@@ -178,7 +206,17 @@ struct TranscriptRow: View {
         case .turnCompleted:
             label("circle.dotted", "Turn completed", .secondary)
         case .runFinished(let finished):
-            label("flag.checkered", "Run \(finished.outcome.rawValue)", palette.success)
+            switch finished.outcome {
+            case .interrupted:
+                // A deliberate manual stop, not a failure: stop-sign octagon in amber.
+                label("octagon", "Run stopped", palette.attention)
+            case .errored:
+                label("exclamationmark.triangle", "Run errored", palette.danger)
+            case .completed:
+                label("flag.checkered", "Run completed", palette.success)
+            case .maxTurns:
+                label("flag.checkered", "Run maxTurns", palette.success)
+            }
         case .error(let error):
             label("exclamationmark.triangle", error.message, palette.danger)
         case .note(let note):
@@ -441,6 +479,98 @@ private struct ToolCallRow: View {
     }
 }
 
+/// Pretty rendering of a *completed* `AskUserQuestion` tool call. Once the user has
+/// answered, the raw "AskUserQuestion {…}" card reads as opaque JSON; instead we show each
+/// question with the option the user chose (and that option's description when the answer
+/// matches a known label — free-text "Other" answers won't, so they show none). The answers
+/// are recovered from the persisted tool result (`AskUserQuestion.answers(in:for:)`), so the
+/// card survives transcript replay across app restarts. Mirrors `AskUserQuestionBar`'s look —
+/// the question prompt set quiet, the chosen answer emphasized — so the answered card reads as
+/// the settled form of the picker the user filled in.
+private struct AskUserQuestionResultCard: View {
+    @Environment(\.appPalette) private var palette
+    let questions: [AskUserQuestion.Question]
+    /// Chosen option labels keyed by question text (more than one for a multi-select).
+    let answers: [String: [String]]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.bubble")
+                    .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
+                Text("You answered")
+                    .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                Spacer(minLength: 0)
+            }
+            ForEach(Array(questions.enumerated()), id: \.offset) { index, question in
+                if index > 0 { Divider().overlay(palette.accent.opacity(0.12)) }
+                questionRow(question)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.accent.opacity(0.06))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func questionRow(_ question: AskUserQuestion.Question) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let header = question.header, !header.isEmpty {
+                Text(header.uppercased())
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            Text(question.question)
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let chosen = answers[question.question], !chosen.isEmpty {
+                ForEach(Array(chosen.enumerated()), id: \.offset) { _, label in
+                    answerRow(label, description: description(of: label, in: question))
+                }
+            } else {
+                // An answered card only shows for questions that parsed an answer; this is the
+                // honest fallback if one question in a multi-question ask somehow didn't.
+                Text("No answer recorded")
+                    .font(.callout).italic().foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func answerRow(_ label: String, description: String?) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption).foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if let description, !description.isEmpty {
+                    Text(description)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// The chosen option's description, when the answer matches a known option label.
+    private func description(of label: String, in question: AskUserQuestion.Question) -> String? {
+        question.options.first { $0.label == label }?.description
+    }
+}
+
+/// One line in a tool-call block's collapsed headline: a finished line — the deterministic
+/// merge for a non-summarized family, or the model's rewrite once it lands — or a placeholder
+/// shown while a summarized family's AI line is still being generated, so the heuristic never
+/// flashes in for a call that's about to be rewritten.
+private enum SummaryLine: Equatable {
+    case ready(String)
+    case pending(verb: String)
+}
+
 /// A run of consecutive tool calls rendered as ONE contiguous rounded card. Same-tool
 /// calls are always folded into one line ("Read a, b from dir/"), whatever the AI toggle;
 /// with "Summarize tool calls with AI" on, eligible lines are rephrased by the on-device
@@ -451,9 +581,16 @@ private struct ToolGroupRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
+    private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     let signature: Int
     let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
     @State private var blockExpanded = false
+
+    /// Which families the AI rewrites — mirrors the store's scope so the view knows which
+    /// lines are summarized (and thus shown as a loading placeholder until their AI line
+    /// lands) versus a plain deterministic merge shown straight away.
+    private var scope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
 
     /// A collapsed block shows at most this many summary lines before a "See more".
     private static let collapsedLineLimit = 5
@@ -461,15 +598,38 @@ private struct ToolGroupRow: View {
     private var allFinished: Bool { calls.allSatisfy(\.finished) }
     private var worktreeRoot: String? { store.openSession?.worktreePath }
 
-    /// The block's merged headline: same-tool calls folded into one line each. The merge
-    /// happens regardless of the toggle — it only decides whether the on-device model gets
-    /// to rephrase the lines. With AI on, the model-rewritten lines once cached; otherwise
-    /// (and as the live placeholder) the deterministic heuristic merge.
-    private var summaryLines: [String] {
-        if summarizeToolCalls, let cached = store.toolGroupSummary(signature), !cached.isEmpty {
-            return cached
+    /// The block's headline lines. With AI off, the deterministic heuristic merge of the
+    /// whole run (read-then-edit folds included). With AI on, one entry per tool family in
+    /// run order: a non-summarized family (Read, or anything outside the scope) shows its
+    /// plain merge straight away, while a summarized family (Bash always; others under the
+    /// "all" scope) shows its model line once it lands — and a loading placeholder until
+    /// then, so the heuristic never flashes in for a call that's about to be rewritten.
+    private var displayLines: [SummaryLine] {
+        let rawCalls = calls.map(\.call)
+        guard summarizeToolCalls else {
+            return HeuristicSummary.toolGroupLines(rawCalls, relativeTo: worktreeRoot).map { .ready($0) }
         }
-        return HeuristicSummary.toolGroupLines(calls.map(\.call), relativeTo: worktreeRoot)
+        var out: [SummaryLine] = []
+        for family in HeuristicSummary.families(rawCalls) {
+            if !family.aiEligible(scope: scope) {
+                out.append(.ready(HeuristicSummary.line(for: family, relativeTo: worktreeRoot)))
+            } else if family.isBash {
+                // Bash's live line is keyed by the block's stable id (its first call's id).
+                if let first = family.calls.first, let line = store.bashBlockLine(first.toolCallID) {
+                    out.append(.ready(line))
+                } else {
+                    out.append(.pending(verb: family.verb))
+                }
+            } else {
+                let familySignature = TranscriptProjection.toolGroupSignature(family.calls)
+                if let lines = store.toolFamilyLines(familySignature), !lines.isEmpty {
+                    out.append(contentsOf: lines.map { SummaryLine.ready($0) })
+                } else {
+                    out.append(.pending(verb: family.verb))
+                }
+            }
+        }
+        return out
     }
 
     /// When the block *leads* with a sub-agent spawn (`Task`/`Agent`), the short
@@ -487,14 +647,17 @@ private struct ToolGroupRow: View {
     /// Summary lines beneath the headline. When an agent-purpose headline is shown it
     /// replaces the generic sub-agent line, so drop that from the body to avoid a
     /// redundant "Ran a subagent" right under the purpose.
-    private var bodyLines: [String] {
-        guard agentPurpose != nil else { return summaryLines }
-        return summaryLines.filter { $0 != HeuristicSummary.subagentVerb }
+    private var bodyLines: [SummaryLine] {
+        guard agentPurpose != nil else { return displayLines }
+        return displayLines.filter { line in
+            if case .ready(let text) = line, text == HeuristicSummary.subagentVerb { return false }
+            return true
+        }
     }
 
     /// Lines actually shown: all of them when expanded, else capped to the collapsed
     /// limit, with the remainder reached via "See more".
-    private var displayedLines: [String] {
+    private var displayedLines: [SummaryLine] {
         let lines = bodyLines
         guard !blockExpanded, lines.count > Self.collapsedLineLimit else { return lines }
         return Array(lines.prefix(Self.collapsedLineLimit))
@@ -547,28 +710,57 @@ private struct ToolGroupRow: View {
                 }
             }
             ForEach(Array(displayedLines.enumerated()), id: \.offset) { index, line in
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
-                    Image(systemName: Self.icon(for: line))
-                        .font(.caption)
-                        .foregroundStyle(palette.accent)
-                        .frame(width: 16)
-                    Text(HeuristicSummary.terminated(line))
-                        .font(.callout)
-                        .foregroundStyle(AppTheme.primaryText)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 6)
-                    // Pin the count + chevron to the headline: the purpose row carries them
-                    // when present, otherwise the first summary line does.
-                    if agentPurpose == nil, index == 0 { trailingControls }
-                }
+                summaryLineRow(line, index: index)
             }
             if !blockExpanded, hiddenLineCount > 0 { seeMore }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         // Cross-fade the headline when the heuristic lines are replaced by the AFM summary.
         .animation(.easeInOut(duration: 0.2), value: displayedLines)
+    }
+
+    /// One headline row: a finished line (glyph + prose) or, for a summarized family whose
+    /// AI line hasn't landed yet, a subtle loading placeholder (glyph + shimmer bar + spinner)
+    /// so the heuristic never flashes in first. The count + chevron pin to the first row.
+    @ViewBuilder
+    private func summaryLineRow(_ line: SummaryLine, index: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            switch line {
+            case .ready(let text):
+                Image(systemName: Self.icon(for: text))
+                    .font(.caption)
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 16)
+                Text(Self.styledLine(text))
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.primaryText)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .pending(let verb):
+                Image(systemName: Self.icon(for: verb))
+                    .font(.caption)
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 16)
+                pendingPlaceholder
+            }
+            Spacer(minLength: 6)
+            // Pin the count + chevron to the headline: the purpose row carries them
+            // when present, otherwise the first summary line does.
+            if agentPurpose == nil, index == 0 { trailingControls }
+        }
+    }
+
+    /// The loading stand-in for a summarized line whose AI text is still being generated:
+    /// a muted bar (where the prose will land) plus a small spinner.
+    private var pendingPlaceholder: some View {
+        HStack(spacing: 7) {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(.tertiary)
+                .frame(width: 150, height: 10)
+                .opacity(0.45)
+            ProgressView().controlSize(.small).scaleEffect(0.6)
+        }
     }
 
     private var trailingControls: some View {
@@ -615,6 +807,23 @@ private struct ToolGroupRow: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, 25)  // align with the text column, past the icon gutter
+    }
+
+    /// A merged headline as styled text. For a file-family line (Read/Edited/Wrote …) the
+    /// path portion is set in the same monospaced, secondary style the per-call rows give
+    /// "Read <path>", so the path stands apart from the verb at a glance. Lines without a
+    /// file path — Ran/Searched/Fetched and any AI-rewritten prose — render plain.
+    private static func styledLine(_ line: String) -> AttributedString {
+        let terminated = HeuristicSummary.terminated(line)
+        guard let (verb, path) = HeuristicSummary.filePathBody(of: terminated) else {
+            return AttributedString(terminated)
+        }
+        var result = AttributedString(verb + " ")
+        var pathRun = AttributedString(path)
+        pathRun.font = .system(.caption, design: .monospaced)
+        pathRun.foregroundColor = .secondary
+        result.append(pathRun)
+        return result
     }
 
     /// A per-line glyph from the line's leading verb (Read / Edited / Ran / Searched …),

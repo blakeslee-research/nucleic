@@ -61,6 +61,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var autoShipFailed: Bool
     public var createdAt: Date
     public var updatedAt: Date
+    /// When the user last sent a message here; drives the sidebar's ordering. Falls
+    /// back to `createdAt` when sorting if the chat has never received one (or predates
+    /// the tracking). See `Session.lastUserMessageAt`.
+    public var lastUserMessageAt: Date?
 
     public init(_ session: Session, pendingApprovalCount: Int) {
         self.id = session.id
@@ -78,6 +82,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.autoShipFailed = session.autoShipFailed
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
+        self.lastUserMessageAt = session.lastUserMessageAt
     }
 
     /// Whether the chat's work is *done* and nothing is required from the user — a
@@ -142,18 +147,39 @@ public final class AppStore: ConflictArbiter {
     /// Content fingerprint per group so a group is only re-summarized when its ideas
     /// actually change (avoids a model call on every unrelated mutation).
     private var todoSummarySignatures: [String: Int] = [:]
-    /// AFM-merged summary lines per coalesced tool-call group in the open transcript,
-    /// keyed by the group's content signature (see `TranscriptProjection.toolGroupSignature`).
-    /// Filled asynchronously; the transcript's tool-group blocks read it as it lands.
-    private var toolGroupSummaries: [Int: [String]] = [:]
-    /// Signatures with an AFM summary task in flight. `regenerateToolGroupSummaries` runs
-    /// on every controller event, but a settled group's summary lands asynchronously —
-    /// until it does, `toolGroupSummaries[signature]` stays nil. Without this guard each
-    /// subsequent event spawns ANOTHER task for the same signature; the on-device model is
-    /// non-deterministic, so the rival tasks write different lines and the headline visibly
-    /// flashes between them before settling on the last writer. A signature is summarized
-    /// exactly once: skipped while in flight, cleared when the task finishes.
-    private var toolGroupSummariesInFlight: Set<Int> = []
+    // The collapsed tool-call block's AI headline is built family-by-family. Bash takes a
+    // map→reduce path: each command is gisted once (`bashCallSummaries`), and the block's
+    // running list of gists is condensed into one live line (`bashBlockLines`), re-merged
+    // additively as the block grows. Every other eligible family (Grep/Glob/… under the
+    // "all" scope) is merged once it settles (`familySummaryLines`). The view composes
+    // these per-family, showing a loading placeholder for an eligible family until its
+    // line lands — so the deterministic heuristic never flashes in for a summarized call.
+
+    /// Per-command Bash gist (the map step), keyed by the single call's content signature
+    /// (`TranscriptProjection.toolGroupSignature([call])`) so each distinct command is
+    /// summarized exactly once and reused as the block grows. Filled asynchronously.
+    private var bashCallSummaries: [Int: String] = [:]
+    /// Single-call signatures with a map task in flight (don't re-summarize the same command).
+    private var bashCallSummariesInFlight: Set<Int> = []
+    /// The merged Bash line per block (the reduce step), keyed by the block's STABLE id —
+    /// the first Bash call's `toolCallID`, which doesn't change as the run appends — so the
+    /// line updates in place (no flicker) as the block grows. Filled asynchronously; the
+    /// transcript's Bash block reads it as it lands.
+    private var bashBlockLines: [String: String] = [:]
+    /// The signature of the per-command gist list that produced `bashBlockLines[id]`, so a
+    /// re-merge fires exactly when the block's gists actually change (a new command lands)
+    /// and not on every unrelated transcript mutation.
+    private var bashBlockInputs: [String: Int] = [:]
+    /// Block ids with a map/reduce task in flight. Without this guard each event spawns a
+    /// rival task; the on-device model is non-deterministic, so rivals write different lines
+    /// and the headline visibly flashes. A block is worked exactly once per gist-list change.
+    private var bashBlocksInFlight: Set<String> = []
+    /// AFM-merged lines per non-Bash eligible family (Grep/Glob/… under the "all tool calls"
+    /// scope), keyed by the family's content signature. Filled asynchronously once the
+    /// family settles. Read families are never here — they always get the heuristic merge.
+    private var familySummaryLines: [Int: [String]] = [:]
+    /// Family signatures with a summary task in flight (summarize each settled family once).
+    private var familyLinesInFlight: Set<Int> = []
     /// Tool-group signatures already present when the open chat was loaded from a PRIOR
     /// app run — its pre-existing history. These are never AI-summarized: opening an old
     /// chat must not fire a burst of on-device model calls over its whole transcript.
@@ -177,7 +203,7 @@ public final class AppStore: ConflictArbiter {
             openApprovals = []
             openSession = nil
             openSummary = ""
-            toolGroupSummaries = [:]  // the previous session's tool-group summaries don't apply
+            clearToolGroupSummaries()  // the previous session's tool-group summaries don't apply
             historicalToolGroupSignatures = []  // recomputed for the newly-opened chat in reloadOpen
             summaryToken += 1  // invalidate any in-flight summary for the previous session
             intelligenceWorkSeq += 1
@@ -275,6 +301,13 @@ public final class AppStore: ConflictArbiter {
     /// archive anything on its own; the app sets the real threshold at launch.
     public var autoArchiveIdleInterval: TimeInterval?
 
+    /// How long a chat may stay archived before its worktree checkout is reclaimed to free
+    /// disk (set by the app from Settings), in seconds. The branch is kept and any WIP is
+    /// committed first, so unarchiving the chat re-creates the worktree exactly. `nil` — the
+    /// "Never" choice — disables cleanup. Left `nil` by default so an unconfigured store
+    /// (tests, headless) never deletes anything; the app sets the real threshold at launch.
+    public var archivedWorktreeCleanupInterval: TimeInterval?
+
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
     /// plainly, so the AFM summary work for tool-call groups is skipped entirely.
@@ -290,7 +323,7 @@ public final class AppStore: ConflictArbiter {
     public var toolSummaryScope: ToolSummaryScope = .bashOnly {
         didSet {
             guard toolSummaryScope != oldValue else { return }
-            toolGroupSummaries = [:]
+            clearToolGroupSummaries()
             regenerateToolGroupSummaries()
         }
     }
@@ -371,6 +404,10 @@ public final class AppStore: ConflictArbiter {
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
+    /// Sessions caught in a wait-for cycle the queue can't clear on its own — a genuine deadlock
+    /// (LOCKING §8). Non-empty drives the toolbar's File Locks button to its orange alarm state.
+    /// Recomputed alongside `sessionsWaitingForAccess`.
+    public private(set) var deadlockedSessions: Set<SessionID> = []
 
     public init(
         database: any SessionMetadataStore,
@@ -1278,7 +1315,7 @@ public final class AppStore: ConflictArbiter {
     /// the footprint can't be computed, so fall back to the coarser diff-vs-base count rather
     /// than silently dropping a real ship.
     private func hasShippableChanges(_ controller: SessionController, _ session: Session) async -> Bool {
-        if let footprint = try? await controller.unmergedFiles() { return !footprint.isEmpty }
+        if let footprint = try? await controller.shippableFiles() { return !footprint.isEmpty }
         return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
@@ -1302,7 +1339,7 @@ public final class AppStore: ConflictArbiter {
             let target = await shipTargetLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
-                icon: "checkmark.seal")
+                icon: "checkmark.seal", autoshipShipped: true)
             await lockManager.releaseAll(update.sessionID)
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
@@ -1338,7 +1375,7 @@ public final class AppStore: ConflictArbiter {
         guard let session = await controllers[sessionID]?.snapshot.session,
               let project = projectsByID[session.projectID]
         else { return "the default branch" }
-        return session.parentRef ?? project.defaultBranch.value
+        return session.shipDestination(in: project).value
     }
 
     /// Human label for an autoship error, naming the responsible chat and its branch
@@ -1406,10 +1443,14 @@ public final class AppStore: ConflictArbiter {
         guard !candidateFiles.isEmpty else { return .noConflict }  // nothing predicted to lock yet
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
-        if willWait { sessionsWaitingForAccess.insert(sessionID) }
+        if willWait {
+            sessionsWaitingForAccess.insert(sessionID)
+            deadlockedSessions = await lockManager.deadlockedSessions()
+        }
         startLockReconcileIfNeeded()
         let outcome = await lockManager.acquire(sessionID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
+        deadlockedSessions = await lockManager.deadlockedSessions()
         switch outcome {
         case .granted: return .proceed
         case .cancelled: return .cancelled
@@ -1425,16 +1466,33 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Start the loop that releases locks once their files land in the parent and grants waiters,
-    /// if it isn't already running. Self-stops when no lock is held and nobody waits.
+    /// Start the release-reconcile driver if it isn't already running (LOCKING §4.4). The driver
+    /// is **persistent**: once started it lives until the store is torn down (the signal stream
+    /// finishing), parking with zero work while idle and polling only while locks are held.
+    ///
+    /// This replaces the old self-stopping loop, whose stop decision read a `rawState` snapshot
+    /// taken *before* a later `await`, so a lock acquired during that await could be missed and the
+    /// loop would stop *holding a lock no longer watched* — that lock then never got the detected
+    /// (agent/user-merge) release and leaked until a mediated merge or manual release. Liveness now
+    /// keys off the LockManager's authoritative `isIdle()`, so the driver cannot stop while a lock
+    /// is held; `reconcileSignals()` (coalesced) wakes it the instant a new lock is acquired.
     private func startLockReconcileIfNeeded() {
         guard lockReconcileTask == nil else { return }
-        let interval = lockReconcileInterval
         lockReconcileTask = Task { [weak self] in
-            while true {
-                try? await Task.sleep(for: interval)
-                guard let self else { return }
-                if await self.reconcileLocks() { return }
+            guard let self else { return }
+            var signals = await self.lockManager.reconcileSignals().makeAsyncIterator()
+            while !Task.isCancelled {
+                // Drain on the backstop cadence until the table is idle. Runs immediately on
+                // start, so a lock already held when the driver (re)starts is covered even though
+                // the grant that signaled it predated this subscription.
+                while await !self.lockManager.isIdle() {
+                    try? await Task.sleep(for: self.lockReconcileInterval)
+                    if Task.isCancelled { return }
+                    await self.reconcileLocks()
+                }
+                // Idle — park until the next acquire signals activity. A signal raised between the
+                // `isIdle()` check above and here is buffered (newest-1), so it is never lost.
+                if await signals.next() == nil { return }
             }
         }
     }
@@ -1442,8 +1500,9 @@ public final class AppStore: ConflictArbiter {
     /// One reconcile pass (LOCKING §4.4): for each holder, release files now landed in its parent
     /// (detected the same way for any merger — autoship, the agent's own `git merge`, or the
     /// user — by reusing `unmergedFiles`), and release everything for a terminal/archived holder.
-    /// Refreshes the "waiting" indicator. Returns true when no lock is held and no one waits.
-    private func reconcileLocks() async -> Bool {
+    /// Refreshes the "waiting"/deadlock indicators. Liveness is owned by the driver (`isIdle`), so
+    /// this no longer decides when to stop — it just does the work.
+    private func reconcileLocks() async {
         for sid in await lockManager.sessionsHoldingLocks() {
             guard let controller = controllers[sid] else { await lockManager.releaseAll(sid); continue }
             let session = await controller.snapshot.session
@@ -1461,11 +1520,7 @@ public final class AppStore: ConflictArbiter {
         }
         let raw = await lockManager.rawState()
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
-        if raw.holds.isEmpty && raw.waits.isEmpty {
-            lockReconcileTask = nil
-            return true
-        }
-        return false
+        deadlockedSessions = await lockManager.deadlockedSessions()
     }
 
     /// Retired: contention is handled automatically by the `LockManager` queue now (LOCKING
@@ -1609,12 +1664,18 @@ public final class AppStore: ConflictArbiter {
         activityByDay = activity
     }
 
-    /// Non-archived chats for a project, favorites first, then newest-created
-    /// first so the list stays stable as sessions see activity.
+    /// Non-archived chats for a project, favorites first, then by most recent user
+    /// message (newest first) so the chats you're actively talking to rise to the top.
+    /// Chats that have never received a user message fall back to their creation time.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
             .filter { $0.projectID == projectID && !$0.archived }
-            .sorted { ($0.favorite ? 0 : 1, $1.createdAt) < ($1.favorite ? 0 : 1, $0.createdAt) }
+            .sorted {
+                let lhs = ($0.favorite ? 0 : 1, $0.lastUserMessageAt ?? $0.createdAt)
+                let rhs = ($1.favorite ? 0 : 1, $1.lastUserMessageAt ?? $1.createdAt)
+                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }   // favorites pinned on top
+                return lhs.1 > rhs.1                          // then newest message first
+            }
     }
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
@@ -1825,6 +1886,12 @@ public final class AppStore: ConflictArbiter {
         await mutateOpenSession { await $0.setAutoShip(autoShip) }
     }
 
+    /// Set the autoship destination branch for the open session. `nil` clears the override so
+    /// the session inherits the project's autoship branch (the project root repo by default).
+    public func setOpenSessionShipBranch(_ branch: String?) async {
+        await mutateOpenSession { await $0.setShipBranch(branch) }
+    }
+
     public func setSessionFavorite(_ id: SessionID, _ favorite: Bool) async {
         await mutateSession(id) { await $0.setFavorite(favorite) }
     }
@@ -1837,7 +1904,29 @@ public final class AppStore: ConflictArbiter {
             if let name = await containerManager?.teardown(id, waitForActive: false) {
                 reportSandboxCleanupFailures([name])
             }
+        } else {
+            // Unarchiving: if the cleanup sweep reclaimed this chat's worktree while it was
+            // archived, re-create it from the preserved branch so the chat is workable again.
+            await restoreReclaimedWorktree(id)
         }
+    }
+
+    /// Re-create a worktree the cleanup sweep reclaimed, when its chat is unarchived. A no-op
+    /// unless the checkout is actually missing (so a normally-archived chat that never hit the
+    /// cleanup interval reopens untouched). Because `restore` reuses the same path, branch, and
+    /// `baseSHA`, the session's stored worktree fields and its controller's worktree stay valid
+    /// — nothing else needs updating.
+    private func restoreReclaimedWorktree(_ id: SessionID) async {
+        guard let controller = controllers[id] else { return }
+        let session = await controller.snapshot.session
+        guard let path = session.worktreePath, let branch = session.branch,
+              let baseSHA = session.baseSHA, let project = project(session.projectID),
+              !FileManager.default.fileExists(atPath: path)
+        else { return }
+        let worktree = Worktree(
+            sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
+        do { try await worktrees.restore(worktree, in: project) }
+        catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
     }
 
     /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
@@ -1961,6 +2050,10 @@ public final class AppStore: ConflictArbiter {
         autoArchiveTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.sweepAutoArchive()
+                // Reclaiming worktrees of long-archived chats rides the same loop: its
+                // threshold is far coarser (an hour at the shortest), so a minute's
+                // granularity is plenty and avoids a second timer.
+                await self?.sweepArchivedWorktrees()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -1981,6 +2074,32 @@ public final class AppStore: ConflictArbiter {
         }
         for summary in stale {
             await setSessionArchived(summary.id, true)
+        }
+    }
+
+    /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every chat that
+    /// has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk a
+    /// full checkout occupies. The branch (and any uncommitted work, committed as WIP first)
+    /// is kept, so unarchiving the chat re-creates the worktree exactly — see
+    /// `setSessionArchived(_:false)`. Worktree-less chats (no `baseSHA` — they ran in the main
+    /// checkout) have nothing to remove and are skipped, as is anything whose directory is
+    /// already gone. Each reclaim is best-effort; a transient git failure is retried next pass.
+    func sweepArchivedWorktrees() async {
+        guard let interval = archivedWorktreeCleanupInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        for (id, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
+                  let path = session.worktreePath, let branch = session.branch,
+                  let baseSHA = session.baseSHA,
+                  FileManager.default.fileExists(atPath: path),
+                  let project = project(session.projectID)
+            else { continue }
+            let worktree = Worktree(
+                sessionID: id, path: path, branch: branch, baseSHA: baseSHA,
+                createdAt: session.createdAt)
+            do { try await worktrees.reclaim(worktree, in: project) }
+            catch { /* best-effort — leave it for the next sweep */ }
         }
     }
 
@@ -2153,58 +2272,180 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// AFM-merged summary lines for a coalesced tool-call group, or nil while one is
-    /// pending (the transcript block shows its heuristic placeholder until then). Keyed
-    /// by the group's content signature (`TranscriptProjection.toolGroupSignature`).
-    public func toolGroupSummary(_ signature: Int) -> [String]? { toolGroupSummaries[signature] }
+    /// The live merged Bash line for a block, keyed by the block's stable id (its first
+    /// Bash call's `toolCallID`), or nil while the first merge is pending — the view shows a
+    /// loading placeholder until then. Updates in place as the block grows.
+    public func bashBlockLine(_ blockID: String) -> String? { bashBlockLines[blockID] }
 
-    /// Summarize each *finished* tool-call group of the open transcript that hasn't been
-    /// summarized yet, dropping summaries for groups no longer present. Mirrors
-    /// `regenerateTodoSummaries`: content-addressed by signature, so a settled group is
-    /// summarized exactly once and a still-streaming group is left to its heuristic
-    /// placeholder until it stabilizes. Each summary lands off the main run loop.
+    /// The AFM-merged lines for a non-Bash eligible family (keyed by its content signature),
+    /// or nil while pending — the view shows a loading placeholder until then.
+    public func toolFamilyLines(_ signature: Int) -> [String]? { familySummaryLines[signature] }
+
+    /// Drops every cached tool-call summary (and in-flight bookkeeping). Used when the open
+    /// session changes, the scope changes, or summarization is turned off.
+    private func clearToolGroupSummaries() {
+        bashCallSummaries = [:]; bashCallSummariesInFlight = []
+        bashBlockLines = [:]; bashBlockInputs = [:]; bashBlocksInFlight = []
+        familySummaryLines = [:]; familyLinesInFlight = []
+    }
+
+    /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are
+    /// summarized live (map each new command, re-merge the running gist list) so the
+    /// collapsed line tracks the block as it grows; every other eligible family is merged
+    /// once it settles. Content-addressed throughout, so each command/family is summarized
+    /// exactly once and stale entries are dropped. All model work lands off the main run loop.
     private func regenerateToolGroupSummaries() {
-        // Off → the transcript renders calls individually, so there are no group
-        // summaries to show; skip the AFM work and clear any stale cache.
+        // Off → the transcript renders the deterministic merge directly; skip the AFM work
+        // and clear any stale cache.
         guard summarizeToolCalls else {
-            if !toolGroupSummaries.isEmpty { toolGroupSummaries = [:] }
+            if !bashBlockLines.isEmpty || !familySummaryLines.isEmpty || !bashCallSummaries.isEmpty {
+                clearToolGroupSummaries()
+            }
             return
         }
         let groups = TranscriptProjection.toolGroups(openTranscript)
-        let live = Set(groups.map(\.signature))
-        toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
-        toolGroupSummariesInFlight = toolGroupSummariesInFlight.intersection(live)  // GC stale in-flight
-
-        let intelligence = self.intelligence
         let scope = toolSummaryScope
         let root = openSession?.worktreePath
-        for group in groups where group.allFinished {
-            let signature = group.signature
-            if historicalToolGroupSignatures.contains(signature) { continue }  // pre-open history → heuristic only
-            if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
-            if toolGroupSummariesInFlight.contains(signature) { continue }  // a task is already on it — don't race
-            // Nothing for the model to rewrite (e.g. an all-Read run, or no Bash under
-            // Bash-only scope) → leave it to the identical heuristic placeholder.
-            let families = HeuristicSummary.families(group.calls)
-            guard families.contains(where: { $0.aiEligible(scope: scope) }) else { continue }
-            let calls = group.calls
-            intelligenceWorkSeq += 1
-            toolGroupSummariesInFlight.insert(signature)
-            toolGroupTask = Task {
-                defer { self.toolGroupSummariesInFlight.remove(signature) }
-                let lines = await intelligence.summarizeToolGroup(calls, scope: scope, worktreeRoot: root)
-                // Only apply if a live group still wants this exact signature.
-                guard self.currentToolGroupSignatures().contains(signature) else { return }
-                self.toolGroupSummaries[signature] = lines
+
+        // Collect the live keys (per-command, per-block, per-family) to GC stale caches.
+        var liveCallSigs = Set<Int>(), liveBlockIDs = Set<String>(), liveFamilySigs = Set<Int>()
+        for group in groups {
+            for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
+                if family.isBash {
+                    if let first = family.calls.first { liveBlockIDs.insert(first.toolCallID) }
+                    for call in family.calls { liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call])) }
+                } else {
+                    liveFamilySigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
+                }
+            }
+        }
+        bashCallSummaries = bashCallSummaries.filter { liveCallSigs.contains($0.key) }
+        bashCallSummariesInFlight = bashCallSummariesInFlight.intersection(liveCallSigs)
+        bashBlockLines = bashBlockLines.filter { liveBlockIDs.contains($0.key) }
+        bashBlockInputs = bashBlockInputs.filter { liveBlockIDs.contains($0.key) }
+        bashBlocksInFlight = bashBlocksInFlight.intersection(liveBlockIDs)
+        familySummaryLines = familySummaryLines.filter { liveFamilySigs.contains($0.key) }
+        familyLinesInFlight = familyLinesInFlight.intersection(liveFamilySigs)
+
+        let intelligence = self.intelligence
+        for group in groups {
+            // Pre-open history (a chat carried over from a previous run) → heuristic only;
+            // opening it must not fire a burst of model calls over its whole transcript.
+            if historicalToolGroupSignatures.contains(group.signature) { continue }
+            for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
+                if family.isBash {
+                    scheduleBashBlock(family, root: root, intelligence: intelligence)
+                } else if group.allFinished {
+                    scheduleToolFamily(family, root: root, intelligence: intelligence)
+                }
             }
         }
     }
 
-    /// Signatures of the open transcript's tool-call groups right now — the staleness
-    /// guard for an in-flight summary (the open session, and thus its groups, may have
-    /// changed while the model was running).
-    private func currentToolGroupSignatures() -> Set<Int> {
-        Set(TranscriptProjection.toolGroups(openTranscript).map(\.signature))
+    /// Map+reduce one Bash block: gist each not-yet-summarized command, then condense the
+    /// block's running gist list into its one live line. Re-runs additively whenever the
+    /// gist list changes (a new command landed), guarded so a block is worked once per change.
+    private func scheduleBashBlock(_ family: HeuristicSummary.ToolFamily,
+                                   root: String?, intelligence: any IntelligenceProviding) {
+        guard let blockID = family.calls.first?.toolCallID else { return }
+        if bashBlocksInFlight.contains(blockID) { return }
+        // The gists already cached for this block's commands; if every command is gisted and
+        // the line was built from this exact list, there's nothing to do.
+        let callSigs = family.calls.map { TranscriptProjection.toolGroupSignature([$0]) }
+        let cachedGists = callSigs.compactMap { bashCallSummaries[$0] }
+        if cachedGists.count == family.calls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
+            return
+        }
+        let calls = family.calls
+        intelligenceWorkSeq += 1
+        bashBlocksInFlight.insert(blockID)
+        toolGroupTask = Task {
+            // Map: gist each command (cached ones are reused), in run order.
+            var gists: [String] = []
+            for call in calls {
+                let sig = TranscriptProjection.toolGroupSignature([call])
+                if let cached = self.bashCallSummaries[sig] { gists.append(cached); continue }
+                let command = call.input["command"]?.stringValue ?? ""
+                let relativized = HeuristicSummary.relativizePaths(command, relativeTo: root)
+                let gist = await intelligence.summarizeBashCommand(relativized)
+                guard self.currentBashBlockIDs().contains(blockID) else {  // block went away
+                    self.bashBlocksInFlight.remove(blockID); return
+                }
+                self.bashCallSummaries[sig] = gist
+                gists.append(gist)
+            }
+            // Reduce: condense the running gist list into the block's one live line.
+            let line = await intelligence.mergeBashSummaries(gists)
+            guard self.currentBashBlockIDs().contains(blockID) else {
+                self.bashBlocksInFlight.remove(blockID); return
+            }
+            self.bashBlockLines[blockID] = line
+            self.bashBlockInputs[blockID] = self.hashStrings(gists)
+            // Clear in-flight BEFORE re-checking so a command that landed while we were
+            // working gets picked up now (a fresh task), rather than waiting for the next
+            // transcript event. Converges: the input-signature guard makes this a no-op once
+            // the gist list is stable.
+            self.bashBlocksInFlight.remove(blockID)
+            self.regenerateToolGroupSummaries()
+        }
+    }
+
+    /// Merge one settled non-Bash family (Grep/Glob/… under the "all" scope) into its line(s),
+    /// once, keyed by content signature.
+    private func scheduleToolFamily(_ family: HeuristicSummary.ToolFamily,
+                                    root: String?, intelligence: any IntelligenceProviding) {
+        let signature = TranscriptProjection.toolGroupSignature(family.calls)
+        if familySummaryLines[signature] != nil { return }  // already summarized this exact family
+        if familyLinesInFlight.contains(signature) { return }  // a task is already on it — don't race
+        let calls = family.calls
+        intelligenceWorkSeq += 1
+        familyLinesInFlight.insert(signature)
+        toolGroupTask = Task {
+            defer { self.familyLinesInFlight.remove(signature) }
+            let lines = await intelligence.summarizeToolFamily(calls, worktreeRoot: root)
+            guard self.currentFamilySignatures().contains(signature) else { return }
+            self.familySummaryLines[signature] = lines
+        }
+    }
+
+    /// Stable ids of the open transcript's live Bash blocks right now — the staleness guard
+    /// for an in-flight map/reduce (the open session may have changed while the model ran).
+    private func currentBashBlockIDs() -> Set<String> {
+        guard summarizeToolCalls else { return [] }
+        let scope = toolSummaryScope
+        var ids = Set<String>()
+        for group in TranscriptProjection.toolGroups(openTranscript)
+        where !historicalToolGroupSignatures.contains(group.signature) {
+            for family in HeuristicSummary.families(group.calls)
+            where family.isBash && family.aiEligible(scope: scope) {
+                if let first = family.calls.first { ids.insert(first.toolCallID) }
+            }
+        }
+        return ids
+    }
+
+    /// Content signatures of the open transcript's live non-Bash eligible families right now
+    /// — the staleness guard for an in-flight family summary.
+    private func currentFamilySignatures() -> Set<Int> {
+        guard summarizeToolCalls else { return [] }
+        let scope = toolSummaryScope
+        var sigs = Set<Int>()
+        for group in TranscriptProjection.toolGroups(openTranscript)
+        where !historicalToolGroupSignatures.contains(group.signature) {
+            for family in HeuristicSummary.families(group.calls)
+            where !family.isBash && family.aiEligible(scope: scope) {
+                sigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
+            }
+        }
+        return sigs
+    }
+
+    /// A stable hash of an ordered list of strings (the block's gist list), so a re-merge
+    /// fires exactly when the list changes.
+    private func hashStrings(_ strings: [String]) -> Int {
+        var hasher = Hasher()
+        for string in strings { hasher.combine(string) }
+        return hasher.finalize()
     }
 
     private func regenerateSummary() {
@@ -2281,7 +2522,7 @@ public final class AppStore: ConflictArbiter {
         guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,
-            target: session.parentRef.map { GitRef($0) } ?? project.defaultBranch, strategy: .squash))
+            target: session.shipDestination(in: project), strategy: .squash))
     }
 
     /// A session classified `.completed` has finished its work, so free its sandbox

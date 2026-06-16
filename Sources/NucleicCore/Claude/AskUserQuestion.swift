@@ -65,4 +65,64 @@ public enum AskUserQuestion {
         object["answers"] = .object(answers)
         return .object(object)
     }
+
+    /// Recover the user's recorded choices from the tool *result* the CLI emits once the
+    /// questions are answered. The streamed/persisted `tool_use` input carries only the
+    /// questions — the selections we fold into `updatedInput` never reappear there — so the
+    /// answer for each question lives in the result text, which has the shape:
+    ///
+    ///     Your questions have been answered: "<question>"="<answer>", "<q2>"="<a2>". You can now continue…
+    ///
+    /// For each known question we read the answer between the `="…"` quotes that follow its
+    /// exact text (matching the literal text, so punctuation inside a question doesn't trip a
+    /// pattern). A `multiSelect` answer is several labels the CLI joins with a bare comma and
+    /// no space (`"A,B"`), so it's split back into the picked labels — matched against the
+    /// question's known options, so a label that itself contains a comma stays intact.
+    /// Questions with no match — or an empty answer — are omitted, so an empty map means "no
+    /// answers found" (still pending, or an unexpected result shape).
+    public static func answers(in resultText: String, for questions: [Question]) -> [String: [String]] {
+        var out: [String: [String]] = [:]
+        for question in questions {
+            guard let raw = answer(in: resultText, question: question.question), !raw.isEmpty
+            else { continue }
+            out[question.question] = selectedLabels(from: raw, options: question.options.map(\.label))
+        }
+        return out
+    }
+
+    /// The answer recorded for `question` in `resultText`, or nil when absent: locate
+    /// `"<question>"="` and read up to the next `"`.
+    private static func answer(in resultText: String, question: String) -> String? {
+        guard let opened = resultText.range(of: "\"\(question)\"=\"") else { return nil }
+        let rest = resultText[opened.upperBound...]
+        guard let close = rest.firstIndex(of: "\"") else { return nil }
+        return String(rest[..<close])
+    }
+
+    /// Split a recorded answer back into the individual option labels the user picked. The CLI
+    /// joins a multi-select answer with a bare comma (`"A,B"`, occasionally `"A, B"`), so we
+    /// peel off known option labels left-to-right — preferring the longest match, and tolerating
+    /// an optional space after the comma — which keeps a label that itself contains a comma
+    /// whole. Anything that doesn't decompose cleanly (a free-text "Other", or an unexpected
+    /// shape) is returned verbatim as a single answer rather than chopped at the wrong commas.
+    static func selectedLabels(from raw: String, options: [String]) -> [String] {
+        if options.contains(raw) { return [raw] }  // exact single pick (incl. a label with commas)
+        var remaining = Substring(raw)
+        var picked: [String] = []
+        while !remaining.isEmpty {
+            let match = options
+                .filter { remaining.hasPrefix($0) }
+                .filter { label in  // the label must end at a comma or the string's end
+                    let after = remaining.index(remaining.startIndex, offsetBy: label.count)
+                    return after == remaining.endIndex || remaining[after] == ","
+                }
+                .max { $0.count < $1.count }
+            guard let match else { return [raw] }  // can't decompose cleanly — keep verbatim
+            picked.append(match)
+            remaining = remaining.dropFirst(match.count)
+            if remaining.first == "," { remaining = remaining.dropFirst() }
+            while remaining.first == " " { remaining = remaining.dropFirst() }
+        }
+        return picked
+    }
 }

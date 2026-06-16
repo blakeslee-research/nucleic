@@ -193,11 +193,18 @@ struct HomeView: View {
             }
             HStack(spacing: 8) {
                 autoToggle
-                shipToggle
+                // Shipping implies Auto, so the Ship toggle is only meaningful when Auto
+                // is on. It slides out from behind the Auto button when Auto is enabled
+                // and tucks back under it when Auto is turned off.
+                if effectiveAuto {
+                    shipToggle
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 Spacer()
                 modelMenu
                 effortMenu
             }
+            .animation(.easeInOut(duration: 0.25), value: effectiveAuto)
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
         }
@@ -284,13 +291,13 @@ struct HomeView: View {
         Button {
             shipOverride = !effectiveShip
         } label: {
-            Label("Ship", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
+            Label("Merge", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
                 .foregroundStyle(effectiveShip ? palette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
         .help(effectiveShip
-            ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the base branch via the merge queue (keeps Auto on)."
+            ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the destination branch via the merge queue (keeps Auto on)."
             : "Autoship off: finished work waits for a manual merge.")
     }
 

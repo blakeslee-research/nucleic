@@ -85,4 +85,29 @@ public enum RiskClassifier {
         }
         return toolName
     }
+
+    /// The full, **untruncated** content of what an approval grants, for the detail
+    /// body of the approval UI. Unlike `title` (a one-line summary capped at 80 chars
+    /// for compact contexts), this never truncates — the user must be able to see
+    /// exactly what they are allowing before they allow it. Falls back to the
+    /// pretty-printed input so nothing about an unrecognized tool is hidden.
+    public static func detail(toolName: String, input: JSONValue) -> String {
+        switch toolName {
+        case "Bash":
+            if let command = input["command"]?.stringValue { return command }
+        case "Edit", "MultiEdit", "Write":
+            if let path = input["file_path"]?.stringValue { return path }
+        case "NotebookEdit":
+            if let path = input["notebook_path"]?.stringValue { return path }
+        case "WebFetch":
+            if let url = input["url"]?.stringValue { return url }
+        case "WebSearch":
+            if let query = input["query"]?.stringValue { return query }
+        default:
+            break
+        }
+        if case .object(let o) = input, o.isEmpty { return "" }
+        if case .null = input { return "" }
+        return input.prettyString()
+    }
 }

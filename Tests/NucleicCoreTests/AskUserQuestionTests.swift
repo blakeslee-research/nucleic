@@ -67,4 +67,57 @@ import Testing
         #expect(updated["answers"]?["How should I format the output?"] == .string(""))
         #expect(updated["answers"]?["Which sections should I include?"] == .array([]))
     }
+
+    /// The selections we fold into `updatedInput` never reappear in the persisted `tool_use`
+    /// input — they come back only in the result text the CLI emits. Recover them from there
+    /// so a scrolled-back transcript can render what the user picked. The format is a flat
+    /// `"<question>"="<answer>"` list; matching the exact question text tolerates the em-dashes
+    /// and quotes the CLI echoes verbatim.
+    @Test func parsesAnswersFromResultText() {
+        let questions = AskUserQuestion.questions(from: input) ?? []
+        // A multi-select answer comes back as labels joined by a bare comma, no space.
+        let result =
+            "Your questions have been answered: "
+            + "\"How should I format the output?\"=\"Detailed\", "
+            + "\"Which sections should I include?\"=\"Intro,Conclusion\". "
+            + "You can now continue with these answers in mind."
+
+        let answers = AskUserQuestion.answers(in: result, for: questions)
+        #expect(answers["How should I format the output?"] == ["Detailed"])
+        // Split back into the individual picked options rather than rendered "Intro,Conclusion".
+        #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
+    }
+
+    @Test func unmatchedOrPendingQuestionsAreOmitted() {
+        let questions = AskUserQuestion.questions(from: input) ?? []
+        // A result that only answered the first question, plus a pre-answer placeholder.
+        let partial =
+            "Your questions have been answered: \"How should I format the output?\"=\"Summary\"."
+        let answers = AskUserQuestion.answers(in: partial, for: questions)
+        #expect(answers["How should I format the output?"] == ["Summary"])
+        #expect(answers["Which sections should I include?"] == nil)
+
+        #expect(AskUserQuestion.answers(in: "", for: questions).isEmpty)
+    }
+
+    @Test func splitsMultiSelectAndKeepsCommaBearingLabelsAndOtherWhole() {
+        // Bare-comma join (the real format) and the occasional comma-space both decompose.
+        #expect(
+            AskUserQuestion.selectedLabels(from: "Intro,Conclusion", options: ["Intro", "Conclusion"])
+                == ["Intro", "Conclusion"])
+        #expect(
+            AskUserQuestion.selectedLabels(from: "Intro, Conclusion", options: ["Intro", "Conclusion"])
+                == ["Intro", "Conclusion"])
+        // A label that itself contains a comma is matched whole, not chopped at its comma.
+        #expect(
+            AskUserQuestion.selectedLabels(
+                from: "Both (mediated, git poll),Intro",
+                options: ["Both (mediated, git poll)", "Intro"])
+                == ["Both (mediated, git poll)", "Intro"])
+        // A single pick is one answer; free-text that matches no option stays verbatim.
+        #expect(AskUserQuestion.selectedLabels(from: "Summary", options: ["Summary"]) == ["Summary"])
+        #expect(
+            AskUserQuestion.selectedLabels(from: "my, own thoughts", options: ["Intro"])
+                == ["my, own thoughts"])
+    }
 }

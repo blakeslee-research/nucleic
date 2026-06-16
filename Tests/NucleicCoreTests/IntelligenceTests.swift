@@ -42,7 +42,7 @@ struct IntelligenceTests {
         ]
         let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
         // In-tree paths drop the worktree prefix; an out-of-tree path falls back to basename.
-        #expect(lines == ["Read Sources/A.swift, Sources/sub/B.swift, C.swift"])
+        #expect(lines == ["Read Sources/A.swift; Sources/sub/B.swift; C.swift"])
     }
 
     @Test func toolGroupLinesFactorOutSharedDirectory() {
@@ -93,6 +93,24 @@ struct IntelligenceTests {
         #expect(HeuristicSummary.terminated("") == "")
     }
 
+    @Test func filePathBodySplitsFileFamilyLines() {
+        // File-family lines split into verb + path so the path can be styled apart.
+        #expect(HeuristicSummary.filePathBody(of: "Read A.swift")?.verb == "Read")
+        #expect(HeuristicSummary.filePathBody(of: "Read A.swift")?.path == "A.swift")
+        #expect(HeuristicSummary.filePathBody(of: "Read a, b from src/")?.path == "a, b from src/")
+        #expect(HeuristicSummary.filePathBody(of: "Wrote x.swift")?.verb == "Wrote")
+        #expect(HeuristicSummary.filePathBody(of: "Edited a.swift, b.swift from src/")?.verb == "Edited")
+        // The "Read, Edited"/"Read, Wrote" folds win over the bare "Read" prefix.
+        #expect(HeuristicSummary.filePathBody(of: "Read, Edited src/a.swift")?.verb == "Read, Edited")
+        #expect(HeuristicSummary.filePathBody(of: "Read, Edited src/a.swift")?.path == "src/a.swift")
+        #expect(HeuristicSummary.filePathBody(of: "Read, Wrote x.swift")?.verb == "Read, Wrote")
+        // Non-file lines have no path to set apart.
+        #expect(HeuristicSummary.filePathBody(of: "Ran the test suite") == nil)
+        #expect(HeuristicSummary.filePathBody(of: "Searched for needle") == nil)
+        // A bare verb with no body isn't a path line.
+        #expect(HeuristicSummary.filePathBody(of: "Read") == nil)
+    }
+
     @Test func topLevelAlternativesIgnoresGroupsClassesAndEscapes() {
         // Only depth-0, unescaped, out-of-class pipes split.
         #expect(HeuristicSummary.topLevelAlternatives("a|b|c") == ["a", "b", "c"])
@@ -137,6 +155,40 @@ struct IntelligenceTests {
         #expect(line.hasPrefix("Searched for "))
         #expect(!line.contains(", ,"))
         #expect(!line.contains(",,"))
+    }
+
+    @Test func naturalizeGlobPatternReadsAsPlainEnglish() {
+        // A recursive `**` reads as "all"; a trailing `*.ext` becomes the language name.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.swift") == "all Swift files")
+        #expect(HeuristicSummary.naturalizeGlobPattern("*.ts") == "TypeScript files")
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*") == "all files")
+        #expect(HeuristicSummary.naturalizeGlobPattern("**") == "all files")
+        // A non-glob directory prefix is named; the `**` still reads as "all".
+        #expect(HeuristicSummary.naturalizeGlobPattern("Sources/**/*.py") == "all Python files in Sources")
+        #expect(HeuristicSummary.naturalizeGlobPattern("src/*.js") == "JavaScript files in src")
+    }
+
+    @Test func naturalizeGlobPatternHandlesBraceListsAndUnknownExtensions() {
+        // A brace list naturalizes each extension and dedupes to one name when they agree.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.{ts,tsx}") == "all TypeScript files")
+        // Distinct languages join with an Oxford "or".
+        #expect(HeuristicSummary.naturalizeGlobPattern("*.{js,json}") == "JavaScript or JSON files")
+        // An unmapped extension keeps its bare (lowercased) token rather than guessing.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.GRAPHQL") == "all graphql files")
+    }
+
+    @Test func naturalizeGlobPatternFallsBackOnUnparseableShapes() {
+        // A compound filename glob, a dotted double extension, or a glob in the directory
+        // prefix can't be phrased cleanly — the raw pattern comes back untouched.
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/test_*.py") == "**/test_*.py")
+        #expect(HeuristicSummary.naturalizeGlobPattern("**/*.d.ts") == "**/*.d.ts")
+        #expect(HeuristicSummary.naturalizeGlobPattern("src-*/*.js") == "src-*/*.js")
+    }
+
+    @Test func globHeadlineReadsListedAllSwiftFiles() {
+        // The end-to-end headline a "Listed **/*.swift" tool call produces.
+        let calls = [ToolCall(toolCallID: "1", name: "Glob", input: ["pattern": "**/*.swift"])]
+        #expect(HeuristicSummary.toolGroupLines(calls) == ["Listed all Swift files"])
     }
 
     @Test func toolGroupLinesFoldAdjacentReadThenEditOfSameFile() {

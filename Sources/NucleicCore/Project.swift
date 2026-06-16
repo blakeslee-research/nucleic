@@ -79,6 +79,10 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     public var name: String
     public var rootPath: String
     public var defaultBranch: GitRef
+    /// The branch autoship merges this project's sessions into. `nil` → the project root
+    /// repo's `defaultBranch` (the default). A per-session override (`Session.shipBranch`)
+    /// takes precedence over this. See `resolvedAutoShipBranch`.
+    public var autoShipBranch: GitRef?
     public var defaultBackend: BackendID?
     /// Override for where session worktrees are created. `nil` → the default
     /// sibling dir on the same volume (WORKTREE_MANAGER §2).
@@ -94,6 +98,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         name: String,
         rootPath: String,
         defaultBranch: GitRef,
+        autoShipBranch: GitRef? = nil,
         defaultBackend: BackendID? = .claudeCode,
         worktreeBase: String? = nil,
         setupScript: String? = nil,
@@ -105,6 +110,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.name = name
         self.rootPath = rootPath
         self.defaultBranch = defaultBranch
+        self.autoShipBranch = autoShipBranch
         self.defaultBackend = defaultBackend
         self.worktreeBase = worktreeBase
         self.setupScript = setupScript
@@ -112,6 +118,10 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.sandbox = sandbox
         self.createdAt = createdAt
     }
+
+    /// The branch autoship merges this project's sessions into, resolved: the configured
+    /// `autoShipBranch` if set, else the project root repo's `defaultBranch`.
+    public var resolvedAutoShipBranch: GitRef { autoShipBranch ?? defaultBranch }
 
     /// Whether this repo lives under Nucleic's control directory (`~/.nucleic/control/`) —
     /// a repo Nucleic clones and manages itself, kept out of iCloud and away from manual
