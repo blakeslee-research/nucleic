@@ -88,6 +88,42 @@ final class AFMRequestQueueTests: XCTestCase {
         let seen = await order.values
         XCTAssertEqual(seen, ["1", "2", "3"])
     }
+
+    /// The inspector snapshot reports the running request and the waiting backlog in
+    /// release order (priority first, ties FIFO), carrying each request's label.
+    func testSnapshotReportsRunningAndWaitingInReleaseOrder() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        let blockerRunning = expectation(description: "blocker holds the slot")
+        let gate = Gate()
+        let blocker = Task {
+            await queue.run(priority: .completion, label: "blocker") {
+                await blockerRunning.fulfill_()
+                await gate.wait()
+            }
+        }
+        await fulfillment(of: [blockerRunning], timeout: 2)
+
+        // Queue three behind the blocker, in deliberately "wrong" arrival order.
+        async let a: Void = queue.run(priority: .background, label: "bg") {}
+        async let b: Void = queue.run(priority: .interactive, label: "ui") {}
+        async let c: Void = queue.run(priority: .completion, label: "done") {}
+        try? await Task.sleep(for: .milliseconds(50))
+
+        let snap = await queue.snapshot()
+        XCTAssertEqual(snap.running.map(\.label), ["blocker"])
+        // Waiting list is ordered as it will be released: interactive, then completion,
+        // then background — not arrival order.
+        XCTAssertEqual(snap.waiting.map(\.label), ["ui", "done", "bg"])
+        XCTAssertEqual(snap.waiting.map(\.priority), [.interactive, .completion, .background])
+
+        await gate.open()
+        _ = await (a, b, c)
+        await blocker.value
+
+        // Everything drained — the snapshot is empty again.
+        let drained = await queue.snapshot()
+        XCTAssertTrue(drained.isEmpty)
+    }
 }
 
 /// Records the order operations run in.

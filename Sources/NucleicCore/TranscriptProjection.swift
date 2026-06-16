@@ -134,6 +134,25 @@ public enum TranscriptProjection {
         }
     }
 
+    /// Every unit the AI summarizer considers: each coalesced `.toolGroup` AND each lone
+    /// `.tool`. A single tool call summarizes exactly like a one-call group would — a lone
+    /// call renders in its own card purely for display, not because its headline is produced
+    /// differently — so Bash summarization must reach lone calls too, not just runs of ≥2.
+    /// A lone call's signature is `toolGroupSignature([call])`, matching what the view and
+    /// the per-block cache derive for it.
+    public static func summarizableUnits(_ events: [AgentEvent]) -> [(signature: Int, calls: [ToolCall], allFinished: Bool)] {
+        coalesceToolRuns(flatItems(events)).compactMap { item in
+            switch item {
+            case .toolGroup(_, let signature, let calls):
+                return (signature, calls.map(\.call), calls.allSatisfy(\.finished))
+            case .tool(_, let call, _, let finished):
+                return (toolGroupSignature([call]), [call], finished)
+            default:
+                return nil
+            }
+        }
+    }
+
     private static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
         var items: [TranscriptItem] = []
         var indexByKey: [String: Int] = [:]

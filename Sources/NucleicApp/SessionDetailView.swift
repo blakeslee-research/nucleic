@@ -14,7 +14,7 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
     /// Branch names for the open session's project, populated for the autoship
-    /// destination picker (`shipDestinationMenu`).
+    /// destination picker inside `shipControl`.
     @State private var shipBranches: [String] = []
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
@@ -238,10 +238,16 @@ struct SessionDetailView: View {
                 }
             }
         } label: {
-            Text("Model: \(ModelCatalog.displayName(effectiveModel))")
-                + (ModelCatalog.contextBadge(for: effectiveModel).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
+            (Text("Model: \(ModelCatalog.displayName(effectiveModel))")
+                + (ModelCatalog.contextBadge(for: effectiveModel).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
         }
         .menuStyle(.button)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
         .help("Model for the next turn")
     }
@@ -255,8 +261,14 @@ struct SessionDetailView: View {
             }
         } label: {
             Text("Effort: \(effectiveEffort)")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
         }
         .menuStyle(.button)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
         .help("Reasoning effort for the next turn")
     }
@@ -268,39 +280,60 @@ struct SessionDetailView: View {
         } label: {
             Label("Auto", systemImage: on ? "bolt.fill" : "bolt.slash")
                 .foregroundStyle(on ? palette.accent : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
         .help(on
             ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
             : "Manual approvals: every gated tool asks first.")
     }
 
-    private var shipToggle: some View {
+    /// Combined Merge toggle + destination picker, rendered as one bordered unit so the
+    /// "Merge" action and the branch it ships into read as a single control. The left half
+    /// toggles autoship; once autoship is on, a divider and the destination menu slide out
+    /// within the same border. The destination defaults to the project's autoship branch
+    /// (the project root repo) and can be redirected to any branch; "Project default"
+    /// clears the override.
+    private var shipControl: some View {
         let on = session?.autoShip ?? false
-        return Button {
-            Task { await store.setOpenSessionAutoShip(!on) }
-        } label: {
-            Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
-                .foregroundStyle(on ? palette.accent : Color.secondary)
-        }
-        .buttonStyle(.bordered)
-        .fixedSize()
-        .help(on
-            ? "Autoship on: when the agent finishes, squash-merge this branch into \(targetBranch) via the merge queue (keeps Auto on)."
-            : "Autoship off: finished work waits for a manual merge.")
-    }
-
-    /// Destination-branch picker for the open session's autoship, shown beside the Merge
-    /// toggle while autoship is on. Lets the user redirect this chat's merge to any branch,
-    /// or fall back to the project default (the project root repo). The currently selected
-    /// destination is shown in the label; picking "Project default" clears the override.
-    private var shipDestinationMenu: some View {
         let project = session.flatMap { store.project($0.projectID) }
         let inherited = project?.resolvedAutoShipBranch.value ?? "main"
         let override = session?.shipBranch
         let current = (override?.isEmpty == false) ? override! : inherited
-        return Menu {
+        return HStack(spacing: 0) {
+            Button {
+                Task { await store.setOpenSessionAutoShip(!on) }
+            } label: {
+                Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
+                    .foregroundStyle(on ? palette.accent : Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(on
+                ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
+                : "Autoship off: finished work waits for a manual merge.")
+
+            if on {
+                Divider().frame(height: 16)
+                shipDestinationMenu(inherited: inherited, override: override, current: current)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .fixedSize()
+    }
+
+    /// Destination-branch menu nested inside `shipControl`'s shared border.
+    private func shipDestinationMenu(inherited: String, override: String?, current: String) -> some View {
+        Menu {
             Button {
                 Task { await store.setOpenSessionShipBranch(nil) }
             } label: {
@@ -328,9 +361,12 @@ struct SessionDetailView: View {
                 Text(current)
                 Image(systemName: "chevron.down").font(.caption2)
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
         .menuStyle(.button)
-        .fixedSize()
+        .buttonStyle(.plain)
         .help("Destination branch autoship merges this chat into. Defaults to the project's "
             + "autoship branch (the project root repo).")
     }
@@ -842,16 +878,11 @@ struct SessionDetailView: View {
             }
             HStack(spacing: 8) {
                 autoToggle
-                // Shipping implies Auto, so the Ship toggle is only meaningful when Auto
+                // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
                 // and tucks back under it when Auto is turned off.
                 if session?.auto ?? false {
-                    shipToggle
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                }
-                // The destination picker only matters once autoship is actually on.
-                if session?.autoShip ?? false {
-                    shipDestinationMenu
+                    shipControl
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
                 Spacer()
@@ -1099,24 +1130,13 @@ struct ApprovalBar: View {
                 }
                 Spacer(minLength: 0)
             }
-            // Full, untruncated content in a scrollable monospaced block — long
-            // commands/paths/inputs scroll instead of being clipped, so the user can
-            // always see exactly what they are granting. Shown only when it adds detail
-            // beyond the title (e.g. the title is just the bare tool name, or the
-            // content was truncated into the title); a short command the title already
-            // shows in full needs no echo.
+            // Full, untruncated content in a monospaced block — the command wraps and
+            // the box fits its content, only scrolling vertically once the content is
+            // genuinely tall, so the user can always see exactly what they are granting
+            // without a giant half-empty box. Shown only when it adds detail beyond the
+            // title (a short command the title already shows in full needs no echo).
             if !detail.isEmpty, !request.title.contains(detail) {
-                ScrollView([.horizontal, .vertical]) {
-                    Text(detail)
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .padding(8)
-                }
-                .frame(maxWidth: .infinity, maxHeight: 220, alignment: .leading)
-                .background(palette.attention.opacity(0.06), in: .rect(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.attention.opacity(0.15), lineWidth: 1))
+                ApprovalDetailBox(text: detail)
             }
             HStack(spacing: 8) {
                 Spacer()
@@ -1142,6 +1162,44 @@ struct ApprovalBar: View {
     private func respond(_ decision: Decision) {
         let id = request.id
         Task { await store.respondToOpenApproval(id, decision) }
+    }
+}
+
+/// The full content of an approval, wrapped and selectable. The box sizes to its
+/// content — a short command sits in a snug box — and only begins scrolling once the
+/// content exceeds `maxHeight`, so a large paste stays bounded instead of pushing the
+/// Allow/Deny buttons off-screen. The text wraps; it never scrolls horizontally.
+private struct ApprovalDetailBox: View {
+    @Environment(\.appPalette) private var palette
+    let text: String
+    private let maxHeight: CGFloat = 220
+    @State private var contentHeight: CGFloat = 0
+
+    var body: some View {
+        ScrollView(.vertical) {
+            Text(text)
+                .font(.callout.monospaced())
+                .textSelection(.enabled)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(GeometryReader { geo in
+                    Color.clear.preference(key: ApprovalDetailHeightKey.self, value: geo.size.height)
+                })
+        }
+        // Until the first measurement lands, show the content at full height so it
+        // never flashes as a zero-height sliver.
+        .frame(height: contentHeight == 0 ? nil : min(contentHeight, maxHeight))
+        .onPreferenceChange(ApprovalDetailHeightKey.self) { contentHeight = $0 }
+        .background(palette.attention.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.attention.opacity(0.15), lineWidth: 1))
+    }
+}
+
+private struct ApprovalDetailHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
