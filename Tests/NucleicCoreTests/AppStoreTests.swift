@@ -351,13 +351,19 @@ struct AppStoreTests {
         let store2 = AppStore(
             database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
             now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        // A distinguishable AI backend: had history been AI-summarized, the line would be
+        // "MERGED[…]" rather than the deterministic heuristic.
+        store2.intelligence = MapReduceIntelligence()
         await store2.loadProjects()
         await store2.loadSessions()
         store2.openSessionID = sessionID
         await waitFor { !store2.openTranscript.isEmpty }
         let group = try #require(TranscriptProjection.toolGroups(store2.openTranscript).first)
         #expect(group.calls.count == 2)
-        #expect(store2.bashBlockLine("t1") == nil)  // history → heuristic only
+        // History fires no AI work, but it IS seeded with its heuristic line up front, so the
+        // view shows a finished line immediately instead of a placeholder that would otherwise
+        // spin forever waiting on an AI summary that's never generated.
+        #expect(store2.bashBlockLine("t1") == "Ran swift build, swift test")
     }
 
     @Test func todoDispatchSpawnsAndOpensSession() async throws {

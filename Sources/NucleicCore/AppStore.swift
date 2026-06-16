@@ -2242,6 +2242,10 @@ public final class AppStore: ConflictArbiter {
                 : Set(TranscriptProjection.summarizableUnits(events).map(\.signature))
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
+            // History is never AFM-summarized, so give its eligible families their final
+            // heuristic line up front — otherwise the view's loading placeholder would spin
+            // forever waiting on an AI line that's never generated.
+            seedHistoricalToolGroupLines(events, root: snapshot.session.worktreePath)
             regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
             // Show the cached summary immediately; only regenerate if we've never
             // produced one for this chat (otherwise it refreshes on each turn end).
@@ -2304,6 +2308,29 @@ public final class AppStore: ConflictArbiter {
         bashCallSummaries = [:]; bashCallSummariesInFlight = []
         bashBlockLines = [:]; bashBlockInputs = [:]; bashBlocksInFlight = []
         familySummaryLines = [:]; familyLinesInFlight = []
+    }
+
+    /// Seed the deterministic heuristic line for every tool group baselined as history at
+    /// open. The engine deliberately never AFM-summarizes a carried-over chat's pre-existing
+    /// groups (see `historicalToolGroupSignatures`) — so without this, the view's loading
+    /// placeholder for an eligible Bash/family line would spin forever, waiting on an AI line
+    /// that is never generated. Seeding gives those lines their final value immediately (no
+    /// model work — it's purely local). If a resumed chat later grows a group, its signature
+    /// leaves the historical set and it summarizes normally, upgrading the seeded line.
+    private func seedHistoricalToolGroupLines(_ events: [AgentEvent], root: String?) {
+        guard summarizeToolCalls else { return }  // off → the view renders heuristics directly
+        let scope = toolSummaryScope
+        for unit in TranscriptProjection.summarizableUnits(events)
+        where historicalToolGroupSignatures.contains(unit.signature) {
+            for family in HeuristicSummary.families(unit.calls) where family.aiEligible(scope: scope) {
+                let line = HeuristicSummary.line(for: family, relativeTo: root)
+                if family.isBash {
+                    if let first = family.calls.first { bashBlockLines[first.toolCallID] = line }
+                } else {
+                    familySummaryLines[TranscriptProjection.toolGroupSignature(family.calls)] = [line]
+                }
+            }
+        }
     }
 
     /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are
