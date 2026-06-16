@@ -45,12 +45,15 @@ struct GRDBMetadataStoreTests {
         #expect(loaded?.effort == "high")  // v2 migration column
 
         #expect(loaded?.lastTurnDisposition == nil)  // v8 migration column, default null
+        #expect(loaded?.archivedAt == nil)  // v16 migration column, default null
 
-        // Upsert: change status + lastSeq + diffstat + disposition.
+        // Upsert: change status + lastSeq + diffstat + disposition + archive stamp.
         session.status = .finished
         session.lastSeq = 42
         session.diffStat = DiffStat(filesChanged: 3, added: 20, removed: 5)
         session.lastTurnDisposition = .completed
+        session.archived = true
+        session.archivedAt = now.addingTimeInterval(3600)
         try await store.saveSession(session)
 
         let reloaded = try await store.loadSession(id: session.id)
@@ -58,6 +61,7 @@ struct GRDBMetadataStoreTests {
         #expect(reloaded?.lastSeq == 42)
         #expect(reloaded?.diffStat == DiffStat(filesChanged: 3, added: 20, removed: 5))
         #expect(reloaded?.lastTurnDisposition == .completed)  // v8 round-trip
+        #expect(reloaded?.archivedAt == now.addingTimeInterval(3600))  // v16 round-trip
         // Still a single row.
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }

@@ -460,6 +460,64 @@ struct WorktreeManagerTests {
         #expect(!branch.ok)  // branch gone
     }
 
+    // MARK: reclaim / restore
+
+    @Test func reclaimRemovesCheckoutButKeepsBranchAndCommitsWIP() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "reclaim")
+        // Uncommitted work the cleanup must preserve, not lose.
+        try repo.write("wip.txt", "in progress\n", in: wt.path)
+        let tipBefore = try await repo.revParse("refs/heads/\(wt.branch)")
+
+        try await manager.reclaim(wt, in: project)
+
+        // The checkout is gone (disk reclaimed) but the branch survives…
+        #expect(!FileManager.default.fileExists(atPath: wt.path))
+        let branch = try await repo.run(["rev-parse", "--verify", "--quiet", "refs/heads/\(wt.branch)"])
+        #expect(branch.ok)
+        // …with the WIP committed onto it (a new tip beyond what create left).
+        let tipAfter = try await repo.revParse("refs/heads/\(wt.branch)")
+        #expect(tipAfter != tipBefore)
+    }
+
+    @Test func restoreReCreatesCheckoutWithPreservedWork() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "round-trip")
+        try repo.write("wip.txt", "in progress\n", in: wt.path)
+
+        try await manager.reclaim(wt, in: project)
+        #expect(!FileManager.default.fileExists(atPath: wt.path))
+        // Restore re-checks-out the same branch at the same path; the WIP returns intact.
+        try await manager.restore(wt, in: project)
+
+        #expect(FileManager.default.fileExists(atPath: wt.path))
+        #expect(repo.read("wip.txt", in: wt.path) == "in progress\n")
+        let onBranch = try await repo.run(
+            ["symbolic-ref", "--quiet", "--short", "HEAD"], in: wt.path)
+        #expect(onBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == wt.branch)
+    }
+
+    @Test func reclaimOnAlreadyCleanWorktreeAddsNoCommit() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "clean")
+        let tipBefore = try await repo.revParse("refs/heads/\(wt.branch)")
+
+        try await manager.reclaim(wt, in: project)
+
+        #expect(!FileManager.default.fileExists(atPath: wt.path))
+        let tipAfter = try await repo.revParse("refs/heads/\(wt.branch)")
+        #expect(tipAfter == tipBefore)  // nothing to commit → branch tip unchanged
+    }
+
     // MARK: reconcile
 
     @Test func reconcileDetectsOrphansBothWays() async throws {

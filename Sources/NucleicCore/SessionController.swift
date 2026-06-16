@@ -616,6 +616,9 @@ public actor SessionController {
 
     public func setArchived(_ archived: Bool) async {
         session.archived = archived
+        // Stamp when archiving (preserving an existing stamp if already archived), clear on
+        // unarchive. The cleanup sweep measures "archived for longer than X" against this.
+        session.archivedAt = archived ? (session.archivedAt ?? now()) : nil
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

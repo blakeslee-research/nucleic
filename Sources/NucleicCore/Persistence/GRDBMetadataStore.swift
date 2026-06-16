@@ -144,6 +144,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         migrator.registerMigration("v15-last-user-message") { db in
             try db.execute(sql: "ALTER TABLE session ADD COLUMN last_user_message_at DATETIME;")
         }
+        migrator.registerMigration("v16-archived-at") { db in
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN archived_at DATETIME;")
+        }
         return migrator
     }
 
@@ -334,6 +337,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var auto_ship: Bool
     var favorite: Bool
     var archived: Bool
+    var archived_at: Date?
     var unseen_completion: Bool
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
@@ -370,6 +374,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         auto_ship = s.autoShip
         favorite = s.favorite
         archived = s.archived
+        archived_at = s.archivedAt
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
@@ -409,6 +414,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             autoShip: auto_ship,
             favorite: favorite,
             archived: archived,
+            archivedAt: archived_at,
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,

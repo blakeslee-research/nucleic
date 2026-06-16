@@ -50,6 +50,7 @@ struct NucleicApp: App {
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
+            store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")

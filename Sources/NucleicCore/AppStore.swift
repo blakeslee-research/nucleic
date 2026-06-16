@@ -301,6 +301,13 @@ public final class AppStore: ConflictArbiter {
     /// archive anything on its own; the app sets the real threshold at launch.
     public var autoArchiveIdleInterval: TimeInterval?
 
+    /// How long a chat may stay archived before its worktree checkout is reclaimed to free
+    /// disk (set by the app from Settings), in seconds. The branch is kept and any WIP is
+    /// committed first, so unarchiving the chat re-creates the worktree exactly. `nil` — the
+    /// "Never" choice — disables cleanup. Left `nil` by default so an unconfigured store
+    /// (tests, headless) never deletes anything; the app sets the real threshold at launch.
+    public var archivedWorktreeCleanupInterval: TimeInterval?
+
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
     /// plainly, so the AFM summary work for tool-call groups is skipped entirely.
@@ -1878,7 +1885,29 @@ public final class AppStore: ConflictArbiter {
             if let name = await containerManager?.teardown(id, waitForActive: false) {
                 reportSandboxCleanupFailures([name])
             }
+        } else {
+            // Unarchiving: if the cleanup sweep reclaimed this chat's worktree while it was
+            // archived, re-create it from the preserved branch so the chat is workable again.
+            await restoreReclaimedWorktree(id)
         }
+    }
+
+    /// Re-create a worktree the cleanup sweep reclaimed, when its chat is unarchived. A no-op
+    /// unless the checkout is actually missing (so a normally-archived chat that never hit the
+    /// cleanup interval reopens untouched). Because `restore` reuses the same path, branch, and
+    /// `baseSHA`, the session's stored worktree fields and its controller's worktree stay valid
+    /// — nothing else needs updating.
+    private func restoreReclaimedWorktree(_ id: SessionID) async {
+        guard let controller = controllers[id] else { return }
+        let session = await controller.snapshot.session
+        guard let path = session.worktreePath, let branch = session.branch,
+              let baseSHA = session.baseSHA, let project = project(session.projectID),
+              !FileManager.default.fileExists(atPath: path)
+        else { return }
+        let worktree = Worktree(
+            sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
+        do { try await worktrees.restore(worktree, in: project) }
+        catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
     }
 
     /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
@@ -2002,6 +2031,10 @@ public final class AppStore: ConflictArbiter {
         autoArchiveTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.sweepAutoArchive()
+                // Reclaiming worktrees of long-archived chats rides the same loop: its
+                // threshold is far coarser (an hour at the shortest), so a minute's
+                // granularity is plenty and avoids a second timer.
+                await self?.sweepArchivedWorktrees()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -2022,6 +2055,32 @@ public final class AppStore: ConflictArbiter {
         }
         for summary in stale {
             await setSessionArchived(summary.id, true)
+        }
+    }
+
+    /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every chat that
+    /// has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk a
+    /// full checkout occupies. The branch (and any uncommitted work, committed as WIP first)
+    /// is kept, so unarchiving the chat re-creates the worktree exactly — see
+    /// `setSessionArchived(_:false)`. Worktree-less chats (no `baseSHA` — they ran in the main
+    /// checkout) have nothing to remove and are skipped, as is anything whose directory is
+    /// already gone. Each reclaim is best-effort; a transient git failure is retried next pass.
+    func sweepArchivedWorktrees() async {
+        guard let interval = archivedWorktreeCleanupInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        for (id, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
+                  let path = session.worktreePath, let branch = session.branch,
+                  let baseSHA = session.baseSHA,
+                  FileManager.default.fileExists(atPath: path),
+                  let project = project(session.projectID)
+            else { continue }
+            let worktree = Worktree(
+                sessionID: id, path: path, branch: branch, baseSHA: baseSHA,
+                createdAt: session.createdAt)
+            do { try await worktrees.reclaim(worktree, in: project) }
+            catch { /* best-effort — leave it for the next sweep */ }
         }
     }
 

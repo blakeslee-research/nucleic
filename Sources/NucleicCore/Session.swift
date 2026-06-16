@@ -86,6 +86,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var autoShip: Bool
     public var favorite: Bool
     public var archived: Bool
+    /// When this session was archived, or nil while it's active. Set the moment a chat is
+    /// archived and cleared on unarchive. Drives the archived-worktree cleanup sweep, which
+    /// reclaims the worktree checkout once a chat has stayed archived past the configured
+    /// interval — using a dedicated stamp rather than `updatedAt` (which bumps on unrelated
+    /// activity) so the "archived for longer than X" test is exact.
+    public var archivedAt: Date?
     /// The chat reached a completed state (see `SessionSummary.isCompleted`) that the
     /// local user hasn't opened yet — drives the sidebar's "unread" dot. Set when a
     /// turn finishes while the chat isn't the open one; cleared when the user opens it.
@@ -149,6 +155,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         autoShip: Bool = false,
         favorite: Bool = false,
         archived: Bool = false,
+        archivedAt: Date? = nil,
         unseenCompletion: Bool = false,
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
@@ -183,6 +190,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.autoShip = autoShip
         self.favorite = favorite
         self.archived = archived
+        self.archivedAt = archivedAt
         self.unseenCompletion = unseenCompletion
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed

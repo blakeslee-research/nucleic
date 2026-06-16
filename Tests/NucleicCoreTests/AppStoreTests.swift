@@ -36,14 +36,17 @@ private struct MapReduceIntelligence: IntelligenceProviding {
 // the timing-based assertions.
 @Suite("AppStore — object-graph root", .serialized)
 struct AppStoreTests {
-    private func makeStore(repo: GitTestRepo) -> AppStore {
+    private func makeStore(
+        repo: GitTestRepo,
+        now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+    ) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
-        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let worktrees = GitWorktreeManager(now: now)
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
             .appendingPathComponent("transcripts"))
         return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            now: now
         ) { session in
             // A scripted agent that writes a file into its worktree, then finishes.
             let wtPath = session.worktreePath ?? ""
@@ -108,6 +111,63 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(
             atPath: (repo.root as NSString)
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
+    }
+
+    @Test func archivedWorktreeCleanupReclaimsPastThresholdThenRestoresOnUnarchive() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        store.archivedWorktreeCleanupInterval = 86_400  // one day
+        await store.setSessionArchived(sessionID, true)
+
+        // Just archived (archivedAt == now): under the threshold, so the worktree stays.
+        await store.sweepArchivedWorktrees()
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        // Two days later it's past the threshold — the checkout is reclaimed, the branch kept.
+        clock.set(t0.addingTimeInterval(2 * 86_400))
+        await store.sweepArchivedWorktrees()
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+        let branch = try await repo.run(["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"])
+        #expect(branch.ok)
+
+        // Unarchiving re-creates the worktree, with the agent's (WIP-committed) file restored.
+        await store.setSessionArchived(sessionID, false)
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+        #expect(FileManager.default.fileExists(
+            atPath: (wtPath as NSString).appendingPathComponent("made.txt")))
+    }
+
+    @Test func archivedWorktreeCleanupDisabledByNeverSetting() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "keep me", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/keep-me")
+        store.archivedWorktreeCleanupInterval = nil  // "Never"
+        await store.setSessionArchived(sessionID, true)
+        await store.sweepArchivedWorktrees()
+
+        #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
     }
 
     /// Builds a store whose scripted agent emits one finished tool call per `(id, name,
