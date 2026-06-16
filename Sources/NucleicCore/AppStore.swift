@@ -228,6 +228,10 @@ public final class AppStore: ConflictArbiter {
         moves[id] = MoveProgress(fraction: fraction, phase: phase)
     }
 
+    /// A clone-and-register (Add Project from a git URL) is in flight — drives the add
+    /// sheet's spinner and guards against re-entrancy. See `addClonedProject`.
+    public private(set) var cloning = false
+
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
@@ -495,6 +499,74 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Clone a remote git repository and register the result as a project. When
+    /// `nucleicControl` is true the repo is cloned under `~/.nucleic/control/<name>` (kept
+    /// out of iCloud and away from manual edits) and `destinationParent` is ignored;
+    /// otherwise it's cloned into `destinationParent/<name>`. The folder name comes from the
+    /// git URL; the project's default branch is detected from what the clone checks out.
+    /// On any clone/registration failure no project is added and a partial checkout is
+    /// cleaned up.
+    @discardableResult
+    public func addClonedProject(
+        name: String, gitURL: String, nucleicControl: Bool, destinationParent: String?
+    ) async -> Project? {
+        guard !cloning else { return nil }
+        let url = gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { lastError = "Enter a git URL to clone."; return nil }
+
+        let cloner = ProjectCloner()
+        let folder = ProjectCloner.repoFolderName(fromGitURL: url)
+
+        // Resolve where the clone lands.
+        let destination: String
+        if nucleicControl {
+            destination = ProjectCloner.uniqueDestination(parent: ProjectCloner.controlBase, folder: folder)
+        } else {
+            guard let parent = destinationParent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !parent.isEmpty else {
+                lastError = "Choose a folder to clone into, or enable Nucleic Control."
+                return nil
+            }
+            destination = (parent as NSString).appendingPathComponent(folder)
+            if FileManager.default.fileExists(atPath: destination) {
+                lastError = "Can't clone: “\(destination)” already exists."
+                return nil
+            }
+        }
+
+        // Don't register the same working copy twice.
+        let canonical = GitWorktreeManager.canonical(destination)
+        if let existing = projects.first(where: { GitWorktreeManager.canonical($0.rootPath) == canonical }) {
+            lastError = "“\(existing.name)” already uses that location."
+            return nil
+        }
+
+        cloning = true
+        defer { cloning = false }
+
+        do {
+            try await cloner.clone(from: url, into: destination)
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Clone failed: \(error)"
+            return nil
+        }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectName = trimmedName.isEmpty ? folder : trimmedName
+        let branch = await cloner.detectDefaultBranch(at: destination)
+        let project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+            return project
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Add project failed: \(error)"
+            return nil
+        }
+    }
+
     /// Persist edits to a project's configuration (e.g. sandbox settings) and refresh the
     /// in-memory list. Sandbox changes take effect on the next turn started in the project.
     public func updateProject(_ project: Project) async {
@@ -592,6 +664,22 @@ public final class AppStore: ConflictArbiter {
         } catch {
             lastError = "Delete project failed: \(error)"
         }
+    }
+
+    /// Convert an existing project into a Nucleic-Control repo by safe-moving its tree into
+    /// `~/.nucleic/control/` — out of iCloud / the user's folders and into Nucleic's managed
+    /// area. A thin wrapper over `moveProject`: it ensures the control base exists and
+    /// targets it as the destination parent, reusing the full stop → copy → repair → verify
+    /// → rewrite → delete-source machinery. No-op if the repo is already controlled.
+    public func convertProjectToControl(_ id: ProjectID) async {
+        guard let project = projectsByID[id] else { return }
+        if project.isNucleicControlled {
+            lastError = "“\(project.name)” is already a Nucleic Control repo."
+            return
+        }
+        try? FileManager.default.createDirectory(
+            atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
+        await moveProject(id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase))
     }
 
     /// Safe-move: relocate a project's repository tree to a new parent directory (e.g.
