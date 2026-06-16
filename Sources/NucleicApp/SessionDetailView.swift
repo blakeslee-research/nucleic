@@ -541,6 +541,14 @@ struct SessionDetailView: View {
             // transcript already in place, so there's no 0→N change to animate.)
             .onChange(of: store.openTranscript.count) { _, _ in if isScrolledToBottom { scrollToEnd(proxy) } }
             .onChange(of: isBusy) { _, busy in if busy && isScrolledToBottom { scrollToEnd(proxy) } }
+            // An approval / question pane appearing (or swapping) shrinks the transcript
+            // viewport from the bottom; without this the last messages stay scrolled up
+            // behind the pane. Re-follow the bottom so the content that prompted the gate
+            // is visible above it — but only when the user is already parked there, so
+            // scrolling up to read history isn't yanked back down.
+            .onChange(of: store.openApprovals.first?.id) { _, id in
+                if id != nil && isScrolledToBottom { scrollToEnd(proxy) }
+            }
             // An explicit jump — the down arrow or sending a message — always wins.
             .onChange(of: scrollToBottomRequest) { _, _ in scrollToEnd(proxy) }
             // Floating down arrow above the chat bar, shown only while scrolled up; tap
@@ -924,15 +932,15 @@ struct ApprovalBar: View {
         // share one row with the buttons.
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title2)
-                VStack(alignment: .leading, spacing: 1) {
+                Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(request.title)
-                        .font(.subheadline).bold()
+                        .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     Text("\(request.toolName) · \(request.risk.rawValue)")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
@@ -992,13 +1000,13 @@ struct AskUserQuestionBar: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if questions.count > 1 {
                         Text("Question \(step + 1) of \(questions.count)")
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     if let header = question.header, !header.isEmpty {
                         Text(header.uppercased())
-                            .font(.caption2).bold().foregroundStyle(.secondary)
+                            .font(.caption).bold().foregroundStyle(.secondary)
                     }
-                    Text(question.question).font(.subheadline).bold()
+                    Text(question.question).font(.title3).bold()
                     ForEach(question.options) { option in
                         optionRow(question, label: option.label, description: option.description)
                     }
@@ -1052,10 +1060,10 @@ struct AskUserQuestionBar: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: symbol(multiSelect: question.multiSelect, on: isOn))
                     .foregroundStyle(isOn ? palette.attention : .secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(label).font(.callout)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label).font(.body)
                     if let description, !description.isEmpty {
-                        Text(description).font(.caption).foregroundStyle(.secondary)
+                        Text(description).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
