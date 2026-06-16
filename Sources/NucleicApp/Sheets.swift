@@ -2,35 +2,96 @@ import SwiftUI
 import AppKit
 import NucleicCore
 
-/// Register a git repository as a project.
+/// Register a git repository as a project. Two modes, keyed off the Git URL field:
+/// empty → register a repo already on disk (pick its path); filled → clone the URL. The
+/// "Nucleic Control" toggle (clone-only) forces the clone under `~/.nucleic/control/`,
+/// disabling the path picker.
 struct AddProjectSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
     @State private var path = ""
+    @State private var gitURL = ""
     @State private var defaultBranch = "main"
+    @State private var nucleicControl = false
+
+    /// A git URL was entered → we clone instead of registering an on-disk path.
+    private var cloneMode: Bool {
+        !gitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Control only applies to clones; it's force-off (and disabled) without a URL.
+    private var controlActive: Bool { cloneMode && nucleicControl }
+
+    /// Preview of where a controlled clone lands, so the user sees the managed location.
+    private var controlDestination: String {
+        let folder = ProjectCloner.repoFolderName(fromGitURL: gitURL)
+        return (ProjectCloner.controlBase as NSString).appendingPathComponent(folder)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Add Project").font(.title2).bold()
-            HStack {
-                TextField("Repository path", text: $path)
-                Button("Choose…") { chooseFolder() }
+
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Git URL to clone (optional)", text: $gitURL)
+                Text("Leave blank to register a repo already on disk. With a URL, Nucleic "
+                    + "clones it for you.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            TextField("Name", text: $name)
-            TextField("Default branch", text: $defaultBranch)
+
+            Toggle(isOn: $nucleicControl) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Nucleic Control")
+                    Text("Clone into ~/.nucleic/control/ — managed by Nucleic and kept out of "
+                        + "iCloud, so it isn't edited or synced behind your back.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!cloneMode)
+
+            if controlActive {
+                Text("Destination: \(controlDestination)")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            } else {
+                HStack {
+                    TextField(cloneMode ? "Clone into folder" : "Repository path", text: $path)
+                    Button("Choose…") { chooseFolder() }
+                }
+            }
+
+            TextField("Name (optional when cloning)", text: $name)
+            if !cloneMode {
+                TextField("Default branch", text: $defaultBranch)
+            }
+
             HStack {
+                if store.cloning {
+                    ProgressView().controlSize(.small)
+                    Text("Cloning…").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Add") { Task { await add() } }
+                Button("Cancel") { dismiss() }.disabled(store.cloning)
+                Button(cloneMode ? "Clone" : "Add") { Task { await add() } }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(name.isEmpty || path.isEmpty || defaultBranch.isEmpty)
+                    .disabled(!canSubmit)
             }
         }
         .padding(20)
         .frame(width: 460)
+    }
+
+    private var canSubmit: Bool {
+        if store.cloning { return false }
+        if cloneMode {
+            // Name is derived from the URL when blank; a destination is only needed when
+            // not under Nucleic Control.
+            return controlActive || !path.isEmpty
+        }
+        return !name.isEmpty && !path.isEmpty && !defaultBranch.isEmpty
     }
 
     private func chooseFolder() {
@@ -40,12 +101,18 @@ struct AddProjectSheet: View {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             path = url.path
-            if name.isEmpty { name = url.lastPathComponent }
+            if name.isEmpty && !cloneMode { name = url.lastPathComponent }
         }
     }
 
     private func add() async {
-        _ = await store.addProject(name: name, rootPath: path, defaultBranch: GitRef(defaultBranch))
+        if cloneMode {
+            _ = await store.addClonedProject(
+                name: name, gitURL: gitURL, nucleicControl: nucleicControl,
+                destinationParent: controlActive ? nil : path)
+        } else {
+            _ = await store.addProject(name: name, rootPath: path, defaultBranch: GitRef(defaultBranch))
+        }
         dismiss()
     }
 }
@@ -138,7 +205,15 @@ struct ProjectSettingsSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Repository location")
+                        HStack(spacing: 6) {
+                            Text("Repository location")
+                            if project.isNucleicControlled {
+                                Label("Nucleic Control", systemImage: "lock.shield")
+                                    .font(.caption2).labelStyle(.titleAndIcon)
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(AppTheme.hairline, in: .capsule)
+                            }
+                        }
                         Text(project.rootPath)
                             .font(.caption).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
@@ -146,9 +221,12 @@ struct ProjectSettingsSheet: View {
                     Spacer()
                     Button("Move…") { showMove = true }
                 }
-                Text("Relocate this repo to a new folder — e.g. out of iCloud. Live chats "
-                    + "pause and resume automatically; the original is removed only after the "
-                    + "move is verified.")
+                Text(project.isNucleicControlled
+                    ? "This repo is managed by Nucleic under ~/.nucleic/control/ — outside "
+                        + "iCloud and your own folders. Move it out to hand control back."
+                    : "Relocate this repo to a new folder — e.g. out of iCloud, or into "
+                        + "Nucleic Control. Live chats pause and resume automatically; the "
+                        + "original is removed only after the move is verified.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(14)
@@ -196,10 +274,21 @@ struct MoveProjectSheet: View {
     let project: Project
 
     @State private var destParent = ""
+    /// Move into `~/.nucleic/control/` instead of a chosen folder — converts the repo to a
+    /// Nucleic-Control repo via the same safe-move machinery.
+    @State private var convertToControl = false
 
     private var folderName: String { (project.rootPath as NSString).lastPathComponent }
+    private var alreadyControlled: Bool { project.isNucleicControlled }
+    private var controlResolvedPath: String {
+        (ProjectCloner.controlBase as NSString).appendingPathComponent(folderName)
+    }
     private var resolvedPath: String {
-        destParent.isEmpty ? "" : (destParent as NSString).appendingPathComponent(folderName)
+        if convertToControl { return controlResolvedPath }
+        return destParent.isEmpty ? "" : (destParent as NSString).appendingPathComponent(folderName)
+    }
+    private var canMove: Bool {
+        !store.moving && (convertToControl || !destParent.isEmpty)
     }
 
     var body: some View {
@@ -209,9 +298,21 @@ struct MoveProjectSheet: View {
                 + "worktrees, updates Nucleic, then removes the original. Any running "
                 + "chats are paused and become resumable.")
                 .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                TextField("Destination folder", text: $destParent)
-                Button("Choose…") { chooseFolder() }
+            if !alreadyControlled {
+                Toggle(isOn: $convertToControl) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Convert to Nucleic Control")
+                        Text("Move into ~/.nucleic/control/ — managed by Nucleic and kept out "
+                            + "of iCloud, so it isn't edited or synced behind your back.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if !convertToControl {
+                HStack {
+                    TextField("Destination folder", text: $destParent)
+                    Button("Choose…") { chooseFolder() }
+                }
             }
             if !resolvedPath.isEmpty {
                 Text("New location: \(resolvedPath)")
@@ -225,7 +326,7 @@ struct MoveProjectSheet: View {
                 Button("Move") { Task { await move() } }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(destParent.isEmpty || store.moving)
+                    .disabled(!canMove)
             }
         }
         .padding(20)
@@ -242,7 +343,11 @@ struct MoveProjectSheet: View {
     }
 
     private func move() async {
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+        if convertToControl {
+            await store.convertProjectToControl(project.id)
+        } else {
+            await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+        }
         dismiss()
     }
 }
