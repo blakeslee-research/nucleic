@@ -126,6 +126,45 @@ final class AFMRequestQueueTests: XCTestCase {
         let drained = await queue.snapshot()
         XCTAssertTrue(drained.isEmpty)
     }
+
+    /// Finished requests land in the snapshot's history, most-recent first, with their run
+    /// duration recorded — and history doesn't count toward `isEmpty` (it's a record of
+    /// past work, not live activity).
+    func testCompletedRequestsAppearInHistoryMostRecentFirst() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+
+        // Run three to completion, in order, so history captures all three.
+        await queue.run(priority: .background, label: "first") {}
+        await queue.run(priority: .interactive, label: "second") {}
+        await queue.run(priority: .completion, label: "third") {}
+
+        let snap = await queue.snapshot()
+        // No live work, but history is populated, so the snapshot still isn't "empty".
+        XCTAssertTrue(snap.running.isEmpty)
+        XCTAssertTrue(snap.waiting.isEmpty)
+        XCTAssertTrue(snap.isEmpty, "isEmpty tracks only live work, not history")
+        // Most-recent first.
+        XCTAssertEqual(snap.history.map(\.label), ["third", "second", "first"])
+        // Each history entry carries a finish time and a non-negative run duration.
+        for request in snap.history {
+            XCTAssertNotNil(request.finishedAt)
+            XCTAssertNotNil(request.ranFor)
+        }
+    }
+
+    /// History is bounded: a long-running app can't grow it without limit. With a cap of 50,
+    /// running 60 requests keeps only the 50 most recent.
+    func testHistoryIsBounded() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        for i in 0..<60 {
+            await queue.run(priority: .background, label: "req-\(i)") {}
+        }
+        let snap = await queue.snapshot()
+        XCTAssertEqual(snap.history.count, 50)
+        // The most recent run is first; the oldest 10 have been dropped.
+        XCTAssertEqual(snap.history.first?.label, "req-59")
+        XCTAssertEqual(snap.history.last?.label, "req-10")
+    }
 }
 
 /// Records the order operations run in.

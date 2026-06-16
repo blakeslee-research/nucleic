@@ -68,6 +68,9 @@ public actor AFMRequestQueue {
         /// When it was handed a slot and began generating; nil while still waiting. Drives
         /// the "running for…" / "waiting…" timers in the inspector.
         var startedAt: Date?
+        /// When the request finished and gave its slot back; nil while running or waiting.
+        /// Set only on entries moved into ``historyEntries``.
+        var finishedAt: Date?
     }
     /// Requests currently holding a slot — executing, or just handed one and about to
     /// start. A queued (still-waiting) request is NOT here; it's in `waiters`.
@@ -80,6 +83,12 @@ public actor AFMRequestQueue {
         let resume: @Sendable (Bool) -> Void
     }
     private var waiters: [Waiter] = []
+
+    /// A bounded, most-recent-last log of requests that have finished, so the inspector can
+    /// show what the model just worked on (the queue moves fast and rows vanish the instant
+    /// they complete). Capped so a long-running app can't grow this without bound.
+    private var historyEntries: [Entry] = []
+    private let maxHistory = 50
 
     /// `maxConcurrent` defaults to 1: the on-device model effectively serializes on the
     /// Neural Engine anyway, so one in-flight request at a time is the honest cap.
@@ -146,7 +155,14 @@ public actor AFMRequestQueue {
     /// the slot go idle if none wait). Removing then re-adding keeps the running count at
     /// `maxConcurrent` when a waiter is promoted, and drops it by one when none is.
     private func release(_ seq: UInt64) {
-        runningEntries.removeAll { $0.seq == seq }
+        if let index = runningEntries.firstIndex(where: { $0.seq == seq }) {
+            var finished = runningEntries.remove(at: index)
+            finished.finishedAt = Date()
+            historyEntries.append(finished)
+            if historyEntries.count > maxHistory {
+                historyEntries.removeFirst(historyEntries.count - maxHistory)
+            }
+        }
         guard let index = nextWaiterIndex() else { return }
         let waiter = waiters.remove(at: index)
         var promoted = waiter.entry  // promote the waiter into the freed slot…
@@ -179,11 +195,16 @@ public actor AFMRequestQueue {
     public struct Snapshot: Sendable {
         public var running: [Request]
         public var waiting: [Request]
+        /// Recently finished requests, most-recent first. Surfaced as a grayed-out history
+        /// so the user can see what the model just did; doesn't count toward ``isEmpty``,
+        /// which tracks only live (running or waiting) work.
+        public var history: [Request]
         public var isEmpty: Bool { running.isEmpty && waiting.isEmpty }
 
-        public init(running: [Request], waiting: [Request]) {
+        public init(running: [Request], waiting: [Request], history: [Request] = []) {
             self.running = running
             self.waiting = waiting
+            self.history = history
         }
     }
 
@@ -197,15 +218,18 @@ public actor AFMRequestQueue {
         public let detail: String
         public let enqueuedAt: Date
         public let startedAt: Date?
+        /// When the request finished; non-nil only for history rows.
+        public let finishedAt: Date?
 
         public init(id: UInt64, priority: Priority, label: String, detail: String,
-                    enqueuedAt: Date, startedAt: Date?) {
+                    enqueuedAt: Date, startedAt: Date?, finishedAt: Date? = nil) {
             self.id = id
             self.priority = priority
             self.label = label
             self.detail = detail
             self.enqueuedAt = enqueuedAt
             self.startedAt = startedAt
+            self.finishedAt = finishedAt
         }
 
         /// Seconds since the request entered the queue.
@@ -215,20 +239,28 @@ public actor AFMRequestQueue {
         public func runningFor(now: Date) -> TimeInterval? {
             startedAt.map { max(0, now.timeIntervalSince($0)) }
         }
+
+        /// How long the request ran end to end, or nil if it never started or hasn't
+        /// finished. Drives the "ran for…" line on history rows.
+        public var ranFor: TimeInterval? {
+            guard let startedAt, let finishedAt else { return nil }
+            return max(0, finishedAt.timeIntervalSince(startedAt))
+        }
     }
 
     /// A snapshot of the queue right now — running requests in start order, waiting ones
-    /// in the order they'll be released.
+    /// in the order they'll be released, and recently finished ones most-recent first.
     public func snapshot() -> Snapshot {
         func request(_ e: Entry) -> Request {
             Request(id: e.seq, priority: e.priority, label: e.label, detail: e.detail,
-                    enqueuedAt: e.enqueuedAt, startedAt: e.startedAt)
+                    enqueuedAt: e.enqueuedAt, startedAt: e.startedAt, finishedAt: e.finishedAt)
         }
         let running = runningEntries.map(request)
         let ordered = waiters.map(\.entry).sorted {
             $0.priority != $1.priority ? $0.priority > $1.priority : $0.seq < $1.seq
         }
         let waiting = ordered.map(request)
-        return Snapshot(running: running, waiting: waiting)
+        let history = historyEntries.reversed().map(request)  // most-recent first
+        return Snapshot(running: running, waiting: waiting, history: history)
     }
 }
