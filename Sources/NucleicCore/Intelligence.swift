@@ -10,6 +10,12 @@ public protocol IntelligenceProviding: Sendable {
     /// A concise title derived from the session's first user message, or nil to
     /// keep the existing (e.g. randomly generated) name.
     func sessionName(fromFirstMessage message: String) async -> String?
+    /// A concise title re-derived once the session has actually run, from the opening
+    /// request plus a `digest` of what the agent did — used to upgrade a name that the
+    /// first message alone got wrong (a vague "continue", pasted error text, etc.).
+    /// Returns nil to keep the current name. Has a heuristic default (keep the name);
+    /// the model-backed provider overrides it.
+    func sessionName(fromFirstMessage message: String, context digest: String) async -> String?
     /// A one-line gist of a cluster of captured to-do ideas (the home to-do groups).
     /// Has a heuristic default; the model-backed provider overrides it.
     func summarizeTodos(_ items: [String]) async -> String
@@ -62,6 +68,13 @@ extension IntelligenceProviding {
     /// override is dynamically dispatched.
     public func summarizeTodos(_ items: [String]) async -> String {
         HeuristicSummary.todoGist(items)
+    }
+
+    /// Default: keep the current name — without a model there's no better signal than
+    /// the first-message name already chosen (see `summarizeTodos` for why this is both
+    /// a requirement and an extension default).
+    public func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {
+        nil
     }
 
     /// Default: a dependency-free single-line clip (see `summarizeTodos` for why this
@@ -150,22 +163,59 @@ public enum HeuristicTitle {
             word.prefix(1).uppercased() + word.dropFirst()
         }.joined(separator: " ")
         let trimmed = cased.trimmingCharacters(in: CharacterSet(charactersIn: " .?!,:;\"'`"))
-        return trimmed.isEmpty ? "New chat" : String(trimmed.prefix(48))
+        return trimmed.isEmpty ? "New chat" : clip(trimmed)
     }
 
-    /// Whether a model-produced string is plausibly a title (vs. a refusal/answer).
+    /// Truncate to `max` characters without splitting a word — drops the trailing
+    /// partial word ("Fix The Authentication Middlewar" → "Fix The Authentication")
+    /// rather than leaving a mangled fragment. Hard-cuts a single over-long word.
+    public static func clip(_ raw: String, max: Int = 48) -> String {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        guard s.count > max else { return s }
+        let hard = String(s.prefix(max))
+        if let lastSpace = hard.lastIndex(of: " ") {
+            let onWordBoundary = hard[..<lastSpace].trimmingCharacters(in: .whitespaces)
+            if !onWordBoundary.isEmpty { return String(onWordBoundary) }
+        }
+        return hard.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Whether a model-produced string is plausibly a title (vs. a refusal/answer/gibberish).
     public static func looksLikeTitle(_ candidate: String) -> Bool {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 60 else { return false }
         if trimmed.contains("\n") { return false }
         let words = trimmed.split(separator: " ")
         if words.count > 9 { return false }
+        // Small models sometimes loop a token ("Login Login Button Button"); a run of
+        // two identical adjacent words is the tell-tale, so reject it.
+        let lowerWords = words.map { $0.lowercased() }
+        if lowerWords.count >= 2 {
+            for i in 1..<lowerWords.count where lowerWords[i] == lowerWords[i - 1] { return false }
+        }
         let lowered = trimmed.lowercased()
         let badMarkers = [
             "not applicable", "cannot", "can't", "i'm sorry", "sorry", "as an ai",
             "i can", "unable", "n/a", "gpt", "language model", "apple",
+            "title:", "request:",
         ]
         return !badMarkers.contains { lowered.contains($0) }
+    }
+
+    /// Whether a first message is too thin to name a session well — a one-liner, or a
+    /// bare go-ahead like "continue" / "ok do it" that says nothing about the work. Such
+    /// names are re-derived from the agent's actual actions once the first turn runs.
+    public static func isWeakFirstMessage(_ message: String) -> Bool {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" || $0.isNewline })
+        if words.count < 4 { return true }
+        let lowered = trimmed.lowercased()
+        let vagueOpeners = [
+            "continue", "go ahead", "do it", "go for it", "keep going", "carry on",
+            "ok", "okay", "yes", "yep", "sure", "please proceed", "proceed",
+            "fix this", "fix it", "help me", "do the thing",
+        ]
+        return vagueOpeners.contains { lowered == $0 || lowered.hasPrefix("\($0) ") }
     }
 }
 

@@ -263,6 +263,12 @@ public final class AppStore: ConflictArbiter {
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
+    /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
+    /// the opening message and the provisional title we assigned, plus the sessions whose
+    /// rename pass has already run so it fires at most once.
+    private var firstMessages: [SessionID: String] = [:]
+    private var autoTitles: [SessionID: String] = [:]
+    private var renamedSessions: Set<SessionID> = []
 
     /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
@@ -2177,6 +2183,9 @@ public final class AppStore: ConflictArbiter {
         // session, not just the open one) whether the agent is actually waiting on the
         // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
         if case .runFinished = event.kind { classifyDisposition(sessionID, controller) }
+        // A finished turn is the first point where the agent's actions can sharpen a
+        // weak first-message title; attempt the one-time post-run rename.
+        if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
         // A finished run (or a fresh turn) flips whether the chat is completed; refresh the
@@ -2592,6 +2601,7 @@ public final class AppStore: ConflictArbiter {
     private func maybeNameSession(_ id: SessionID, firstMessage: String) {
         guard !namedSessions.contains(id) else { return }
         namedSessions.insert(id)
+        firstMessages[id] = firstMessage
         let intelligence = self.intelligence
         Task {
             guard let controller = self.controllers[id] else { return }
@@ -2602,6 +2612,41 @@ public final class AppStore: ConflictArbiter {
             let name = generated.flatMap { $0.isEmpty ? nil : $0 }
                 ?? HeuristicTitle.fromMessage(firstMessage)
             await controller.rename(name)
+            // Remember the provisional title so the post-run rename can tell it apart
+            // from one the user has since edited.
+            self.autoTitles[id] = name
+            let snapshot = await controller.snapshot
+            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+            if id == self.openSessionID { self.openSession = snapshot.session }
+        }
+    }
+
+    /// Once the first turn has run, re-derive the title from what the agent actually did
+    /// — the cure for a name the first message alone got wrong (a vague "continue",
+    /// pasted error text). Runs at most once per session, only while the title is still
+    /// the provisional one we set, and only when that provisional name was weak: a thin
+    /// opening message or a heuristic fallback the model declined to name. A good
+    /// model-chosen name is left untouched, so re-naming upgrades the misses without
+    /// churning the hits.
+    private func maybeRenameSession(_ id: SessionID, _ controller: SessionController) {
+        guard !renamedSessions.contains(id), namedSessions.contains(id),
+              let firstMessage = firstMessages[id], let autoTitle = autoTitles[id]
+        else { return }
+        let wasHeuristic = autoTitle == HeuristicTitle.fromMessage(firstMessage)
+        guard wasHeuristic || HeuristicTitle.isWeakFirstMessage(firstMessage) else { return }
+        renamedSessions.insert(id)
+        let intelligence = self.intelligence
+        Task {
+            // The user may have edited the title since; if so, leave it alone.
+            guard await controller.snapshot.session.title == autoTitle else { return }
+            let digest = HeuristicSummary.sessionDigest(await controller.transcriptSoFar())
+            guard let better = await intelligence.sessionName(fromFirstMessage: firstMessage, context: digest),
+                  !better.isEmpty, better != autoTitle
+            else { return }
+            // Re-check the title didn't change while the model ran.
+            guard await controller.snapshot.session.title == autoTitle else { return }
+            await controller.rename(better)
+            self.autoTitles[id] = better
             let snapshot = await controller.snapshot
             self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
             if id == self.openSessionID { self.openSession = snapshot.session }
