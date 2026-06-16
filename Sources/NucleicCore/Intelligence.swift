@@ -319,7 +319,7 @@ public enum HeuristicSummary {
         case "Read", "Write", "Edit", "MultiEdit": return arg("file_path").map { displayPath($0, relativeTo: root) }
         case "NotebookEdit":                       return arg("notebook_path").map { displayPath($0, relativeTo: root) }
         case "Bash":                               return arg("command").map(clip)
-        case "Grep":                               return arg("pattern").map { clip(naturalizeSearchPattern($0)) }
+        case "Grep":                               return arg("pattern").map { naturalizeSearchPattern(relativizePaths($0, relativeTo: root), limit: 40) }
         case "Glob":                               return arg("pattern").map(clip)
         case "WebFetch":                           return arg("url").map(clip)
         case "WebSearch":                          return arg("query").map(clip)
@@ -368,10 +368,23 @@ public enum HeuristicSummary {
     /// natural list ("auth|login|session" → "auth, login, or session") so the headline
     /// isn't a wall of raw pipes. A pattern with a single top-level term is returned
     /// unchanged — only `|` that actually separate alternatives are rewritten.
-    static func naturalizeSearchPattern(_ pattern: String) -> String {
+    ///
+    /// `limit` bounds the rendered width: the list is clipped on a *whole-term* boundary
+    /// (with a trailing "…") rather than mid-term. Clipping the expanded comma list mid-term
+    /// would strand a dangling "," that turns into doubled commas once `clipList` joins
+    /// several pattern labels into one headline. A single-term pattern is clipped raw.
+    static func naturalizeSearchPattern(_ pattern: String, limit: Int = .max) -> String {
         let parts = topLevelAlternatives(pattern).filter { !$0.isEmpty }
-        guard parts.count > 1 else { return pattern }
-        return orList(parts)
+        guard parts.count > 1 else { return String(pattern.prefix(limit)) }
+        // Keep whole alternatives until adding the next would exceed the budget.
+        var kept: [String] = []
+        for part in parts {
+            if orList(kept + [part]).count > limit { break }
+            kept.append(part)
+        }
+        if kept.count == parts.count { return orList(parts) }
+        guard !kept.isEmpty else { return String(parts[0].prefix(limit)) }
+        return kept.joined(separator: ", ") + ", …"
     }
 
     /// Splits a regex pattern on its *top-level* `|` alternations only. Pipes that aren't

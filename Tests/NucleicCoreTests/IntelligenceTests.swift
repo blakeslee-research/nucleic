@@ -94,6 +94,37 @@ struct IntelligenceTests {
         #expect(HeuristicSummary.naturalizeSearchPattern("|a|b") == "a or b")
     }
 
+    @Test func naturalizeSearchPatternClipsOnWholeTermBoundary() {
+        // A long alternation, clipped to a width budget, ends on a whole term plus "…" —
+        // never mid-term, which would strand a dangling comma.
+        let clipped = HeuristicSummary.naturalizeSearchPattern(
+            "summary|summarize|description|title|toolSummary|bash.*command", limit: 40)
+        #expect(clipped == "summary, summarize, description, …")
+        #expect(!clipped.contains(", ,"))
+        #expect(!clipped.hasSuffix(", "))
+        // Within budget, the full Oxford-comma list is kept.
+        #expect(HeuristicSummary.naturalizeSearchPattern("auth|login|session", limit: 40)
+            == "auth, login, or session")
+        // No default limit: unchanged behavior for the per-call sentence form.
+        #expect(HeuristicSummary.naturalizeSearchPattern("auth|login|session")
+            == "auth, login, or session")
+    }
+
+    @Test func grepHeadlineNeverStrandsDoubledCommas() {
+        // Several long-alternation Grep calls folded into one headline must not produce the
+        // ",, ," garbage that came from clipping the expanded comma list mid-term.
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Grep",
+                     input: ["pattern": "summary|summarize|description|title|toolSummary"]),
+            ToolCall(toolCallID: "2", name: "Grep",
+                     input: ["pattern": "bash.*command|tool.*call|command.*summary|bash.*"]),
+        ]
+        let line = HeuristicSummary.toolGroupLines(calls).first ?? ""
+        #expect(line.hasPrefix("Searched for "))
+        #expect(!line.contains(", ,"))
+        #expect(!line.contains(",,"))
+    }
+
     @Test func toolGroupLinesFoldAdjacentReadThenEditOfSameFile() {
         let calls = [
             ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/repo/src/a.swift"]),
