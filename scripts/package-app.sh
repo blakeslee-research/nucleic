@@ -42,6 +42,26 @@ esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# iCloud sync drops "conflict copies" beside source files — "Foo 2.swift", "Foo 3.swift"
+# — that are byte-identical to the original. SwiftPM globs the whole Sources/Tests tree,
+# so each copy compiles as a second definition and the build dies with "invalid
+# redeclaration". Sweep them before building. We only touch our own source trees, and
+# only files whose name is "<base> <n>.swift" with an existing "<base>.swift" alongside,
+# so a deliberately-named file is never removed.
+clean_icloud_dupes() {
+  local dupe base removed=0
+  while IFS= read -r -d '' dupe; do
+    base="${dupe% [0-9].swift}.swift"
+    [ -f "$base" ] || continue
+    rm -f "$dupe"
+    echo "  removed iCloud conflict copy: ${dupe#"$ROOT/"}"
+    removed=$((removed + 1))
+  done < <(find "$ROOT/Sources" "$ROOT/Tests" -type f -name '* [0-9].swift' -print0 2>/dev/null)
+  [ "$removed" -gt 0 ] && echo "▸ Cleaned $removed iCloud conflict cop$([ "$removed" -eq 1 ] && echo y || echo ies) before build"
+  return 0
+}
+clean_icloud_dupes
+
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
 NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT"
 BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT" --show-bin-path)"

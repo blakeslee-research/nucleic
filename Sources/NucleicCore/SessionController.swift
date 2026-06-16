@@ -108,6 +108,12 @@ public actor SessionController {
     /// The session's worktree path (live worktree, else the persisted path).
     private var worktreePath: String { session.worktreePath ?? worktree?.path ?? "" }
 
+    /// Whether this session runs on its own isolated worktree branch. Worktree-less
+    /// sessions run directly in the project's main checkout on the chosen branch, so
+    /// there is nothing to merge (and `integrate()` has no git context). Drives whether
+    /// autoship has any branch to land.
+    public var hasWorktree: Bool { worktree != nil }
+
     /// Host build/run opt-in (HOST_EXEC): only when the project's sandbox is enabled AND host
     /// execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
     private var allowsHostExec: Bool {
@@ -546,11 +552,24 @@ public actor SessionController {
     /// Record that autoship aborted on a failure (merge conflict or merge error): turn
     /// autoship off and set the sticky failure marker that drives the sidebar's
     /// "autoship needs attention" icon. Distinct from a clean user toggle-off, which
-    /// leaves the marker untouched. Cleared when the user re-enables autoship.
+    /// leaves the marker untouched. Cleared when the user re-enables autoship or opens
+    /// the chat (and so sees the failure note in the transcript).
     public func markAutoShipFailed() async {
         session.autoShip = false
         session.autoShipFailed = true
         session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Clear the sticky autoship-failure marker because the user opened the chat and so
+    /// saw the failure note in the transcript — the sidebar's "needs attention" icon has
+    /// served its purpose. Like `setUnseenCompletion`, this is a view-state change and
+    /// deliberately does not bump `updatedAt`, so seeing the error must not reorder the
+    /// sidebar. Leaves `autoShip` off (the user must re-enable explicitly). A no-op when
+    /// the marker isn't set.
+    public func clearAutoShipFailed() async {
+        guard session.autoShipFailed else { return }
+        session.autoShipFailed = false
         try? await metadataStore?.saveSession(session)
     }
 

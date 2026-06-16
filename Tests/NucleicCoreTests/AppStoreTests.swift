@@ -55,6 +55,14 @@ struct AppStoreTests {
         }
     }
 
+    /// Autoship transcript notes (e.g. "merging into main…", "merged into main · abc1234")
+    /// in event order — the `Autoship:`-prefixed notes `handleShipUpdate` logs.
+    private func autoshipNotes(_ events: [AgentEvent]) -> [String] {
+        events.compactMap {
+            if case .note(let n) = $0.kind, n.isAutoship { return n.text } else { return nil }
+        }
+    }
+
     @Test func createSessionRunsAndSummarizes() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -964,6 +972,68 @@ struct AppStoreTests {
         await store.deleteSession(id)
         #expect(store.lastError == nil)
         #expect(store.summaries.contains { $0.id == id } == false)
+    }
+
+    @Test func worktreelessSessionDoesNotAutoship() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // Each chat writes a file named after its title (distinct files, no merge collision)
+        // and reports done, so the heuristic classifier lands the turn on `.completed` with a
+        // non-empty footprint — the precondition for autoship to fire.
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            let name = session.title.replacingOccurrences(of: " ", with: "-") + ".txt"
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                try? "by agent\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent(name),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: name, kind: .add)))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        await store.activateConflictArbitration()  // wires the autoship merge queue
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // The session under test runs directly in the main checkout on `main` — there is no
+        // isolated branch to merge (a branch can't merge into itself). Autoship must skip it
+        // entirely: no "merging into…" note, no surfaced failure — even though it has a real
+        // file footprint that would otherwise be shippable.
+        let inPlace = try await store.createSession(
+            in: project, title: "in place", prompt: "go", useWorktree: false, autoShip: true)
+        store.openSessionID = inPlace
+        await store.awaitOpenSessionSettled()
+        // Wait until the turn is classified done (so shipIfCompleted has made its decision),
+        // then give any erroneous enqueue a grace window to surface its `.merging` note.
+        await waitFor({
+            store.summaries.first { $0.id == inPlace }?.disposition == .completed
+        }, timeoutMs: 8000)
+        await waitFor({ self.autoshipNotes(store.openTranscript).isEmpty == false }, timeoutMs: 1000)
+        #expect(autoshipNotes(store.openTranscript).isEmpty)
+        #expect(store.lastError == nil)
+
+        // Sanity: a worktree session with autoship DOES land and logs a merge note — proof
+        // the queue is actually wired in this store, so the skip above is real and not just
+        // an unwired no-op.
+        let landed = try await store.createSession(
+            in: project, title: "landed", prompt: "go", useWorktree: true, autoShip: true)
+        store.openSessionID = landed
+        await store.awaitOpenSessionSettled()
+        await waitFor({
+            self.autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") }
+        }, timeoutMs: 8000)
+        #expect(autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") })
     }
 
     @Test func summaryIsCachedAndNotRegeneratedOnReopen() async throws {

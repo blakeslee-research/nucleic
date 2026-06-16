@@ -83,10 +83,11 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// clears it. See `NoteEvent.isAutoship`.
     public var lastEventWasAutoship: Bool
     /// Whether autoship disabled itself on a failure (merge conflict or merge error)
-    /// and hasn't been re-enabled since — drives a distinct "autoship needs attention"
-    /// sidebar icon. Sticky (unlike `lastEventWasAutoship`): set when the merge queue
-    /// aborts and turns autoship off, cleared when the user re-enables autoship. A
-    /// clean user-initiated toggle-off does *not* set it.
+    /// and the user hasn't yet seen the failure — drives a distinct "autoship needs
+    /// attention" sidebar icon. Sticky (unlike `lastEventWasAutoship`): set when the
+    /// merge queue aborts and turns autoship off, cleared when the user re-enables
+    /// autoship or opens the chat (seeing the failure note in the transcript). A clean
+    /// user-initiated toggle-off does *not* set it.
     public var autoShipFailed: Bool
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?

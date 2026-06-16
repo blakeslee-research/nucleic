@@ -345,7 +345,10 @@ struct WorktreeManagerTests {
         #expect(try await manager.unmergedFiles(of: wt, into: "main") == ["shared.txt"])
     }
 
-    @Test func integrateRejectsDirtyMain() async throws {
+    // A dirty target checkout (the common autoship failure: a stray untracked file, or
+    // uncommitted work, in the shared `dev`/main checkout) must no longer abort the merge.
+    // The integration sets the dirt aside, lands the branch, then restores it untouched.
+    @Test func integrateAutoStashesDirtyTargetAndRestoresIt() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let manager = manager()
@@ -354,11 +357,57 @@ struct WorktreeManagerTests {
         try repo.write("x.txt", "x\n", in: wt.path)
         try await manager.finalize(wt, commit: .auto(message: "x"))
 
-        // Dirty the user's main checkout.
+        // Dirty the user's main checkout two ways: a stray untracked file and an
+        // uncommitted edit to a tracked file.
         try repo.write("scratch.txt", "uncommitted\n")
-        await #expect(throws: GitError.self) {
-            _ = try await manager.integrate(wt, in: project, into: "main", strategy: .merge)
+        try repo.write("README.md", "# test repo\nlocal wip\n")
+
+        // The merge succeeds despite the dirty target.
+        guard case .clean(_, let commit) = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .merge)
+        else {
+            Issue.record("expected clean merge over a dirty target")
+            return
         }
+        #expect(try await repo.revParse("HEAD") == commit)
+        // The branch's work landed…
+        #expect(repo.read("x.txt") == "x\n")
+        // …and the user's set-aside dirt is restored exactly as it was.
+        #expect(repo.read("scratch.txt") == "uncommitted\n")
+        #expect(repo.read("README.md") == "# test repo\nlocal wip\n")
+        // Nothing left languishing in the stash — it was popped back.
+        #expect(try await repo.run(["stash", "list"]).stdout.isEmpty)
+    }
+
+    // When the set-aside dirt collides with what was merged (a stray untracked file sharing
+    // a merged file's name), the merge still lands cleanly and the user's bytes are retained
+    // safely in the stash rather than left as conflict markers in the target tree.
+    @Test func integrateRetainsDirtInStashWhenItCollidesWithMerge() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "collide")
+
+        // The branch adds a new file…
+        try repo.write("collide.txt", "from branch\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "branch adds collide"))
+
+        // …whose name a stray untracked file in the target already occupies.
+        try repo.write("collide.txt", "stray local copy\n")
+
+        guard case .clean = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .squash)
+        else {
+            Issue.record("expected clean merge despite the colliding stray")
+            return
+        }
+        // The merged version wins in the working tree; the target is clean (no markers).
+        #expect(repo.read("collide.txt") == "from branch\n")
+        let status = try await repo.run(["status", "--porcelain"]).stdout
+        #expect(status.isEmpty)
+        // The user's stray bytes are preserved in the stash for manual recovery.
+        #expect(!(try await repo.run(["stash", "list"]).stdout.isEmpty))
     }
 
     @Test func integrateLandsIntoTargetCheckedOutInAnotherWorktree() async throws {

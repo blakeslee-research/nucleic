@@ -205,7 +205,7 @@ public enum HeuristicSummary {
         case "Edit", "MultiEdit": return path("file_path").map { "edited \($0)" }
         case "NotebookEdit": return path("notebook_path").map { "edited \($0)" }
         case "Bash": return path("command").map { "ran `\($0.prefix(80))`" }
-        case "Grep": return path("pattern").map { "searched for “\($0)”" }
+        case "Grep": return path("pattern").map { "searched for “\(naturalizeSearchPattern($0))”" }
         case "Glob": return path("pattern").map { "listed \($0)" }
         case "WebFetch": return path("url").map { "fetched \($0)" }
         case "WebSearch": return path("query").map { "web-searched “\($0)”" }
@@ -264,10 +264,15 @@ public enum HeuristicSummary {
         public var isFileFamily: Bool { key == "read" || key == "write" || key == "edit" }
 
         /// Whether the model should rewrite this family's line. Read families never are
-        /// (they read best as a plain merged list); a lone call has nothing to merge, so
-        /// only families of ≥2 qualify; `scope` then gates Bash-only vs. every family.
+        /// (they read best as a plain merged list). Bash is summarized by PURPOSE rather
+        /// than by merging redundant calls, so even a lone command qualifies — "Ran the
+        /// test suite" beats echoing `swift test` — and it's allowed under both scopes.
+        /// Every other family only benefits from the model when there's more than one
+        /// call to merge, and only the broader "all tool calls" scope opts it in.
         public func aiEligible(scope: ToolSummaryScope) -> Bool {
-            !isRead && calls.count > 1 && (scope == .all || isBash)
+            if isRead { return false }
+            if isBash { return true }
+            return calls.count > 1 && scope == .all
         }
     }
 
@@ -314,7 +319,7 @@ public enum HeuristicSummary {
         case "Read", "Write", "Edit", "MultiEdit": return arg("file_path").map { displayPath($0, relativeTo: root) }
         case "NotebookEdit":                       return arg("notebook_path").map { displayPath($0, relativeTo: root) }
         case "Bash":                               return arg("command").map(clip)
-        case "Grep":                               return arg("pattern").map(clip)
+        case "Grep":                               return arg("pattern").map { clip(naturalizeSearchPattern($0)) }
         case "Glob":                               return arg("pattern").map(clip)
         case "WebFetch":                           return arg("url").map(clip)
         case "WebSearch":                          return arg("query").map(clip)
@@ -357,6 +362,61 @@ public enum HeuristicSummary {
         // Drop a single leading word (the verb, e.g. "Ran") and compare the remainder.
         let afterVerb = line.drop { $0 != " " }.dropFirst()
         return core(String(afterVerb)) == joined
+    }
+
+    /// Renders a Grep pattern for display: a top-level regex alternation reads as a
+    /// natural list ("auth|login|session" → "auth, login, or session") so the headline
+    /// isn't a wall of raw pipes. A pattern with a single top-level term is returned
+    /// unchanged — only `|` that actually separate alternatives are rewritten.
+    static func naturalizeSearchPattern(_ pattern: String) -> String {
+        let parts = topLevelAlternatives(pattern).filter { !$0.isEmpty }
+        guard parts.count > 1 else { return pattern }
+        return orList(parts)
+    }
+
+    /// Splits a regex pattern on its *top-level* `|` alternations only. Pipes that aren't
+    /// separators are kept inside their segment: escaped (`\|`), inside a group (`(a|b)`),
+    /// or inside a character class (`[a|b]`). A pattern with no top-level `|` comes back as
+    /// a single element — this is what keeps a naive `split("|")` from mangling `(foo|bar)`.
+    static func topLevelAlternatives(_ pattern: String) -> [String] {
+        var segments: [String] = []
+        var current = ""
+        var depth = 0          // unescaped `(` nesting outside a character class
+        var inClass = false    // inside an unescaped `[ … ]`
+        var escaped = false    // previous char was a backslash
+        for ch in pattern {
+            if escaped {
+                current.append(ch); escaped = false; continue
+            }
+            switch ch {
+            case "\\":
+                current.append(ch); escaped = true
+            case "[" where !inClass:
+                inClass = true; current.append(ch)
+            case "]" where inClass:
+                inClass = false; current.append(ch)
+            case "(" where !inClass:
+                depth += 1; current.append(ch)
+            case ")" where !inClass && depth > 0:
+                depth -= 1; current.append(ch)
+            case "|" where !inClass && depth == 0:
+                segments.append(current); current = ""
+            default:
+                current.append(ch)
+            }
+        }
+        segments.append(current)
+        return segments
+    }
+
+    /// An Oxford-comma "or" list: "a", "a or b", "a, b, or c".
+    static func orList(_ items: [String]) -> String {
+        switch items.count {
+        case 0: return ""
+        case 1: return items[0]
+        case 2: return "\(items[0]) or \(items[1])"
+        default: return "\(items.dropLast().joined(separator: ", ")), or \(items.last!)"
+        }
     }
 
     /// A plain "a, b, c +N more" list, capped at four items.

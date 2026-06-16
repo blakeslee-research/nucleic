@@ -41,9 +41,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// with nothing since) — drives the sidebar's autoship icon. See
     /// `Session.lastEventWasAutoship`.
     public var lastEventWasAutoship: Bool
-    /// Autoship disabled itself on a failure (conflict/error) and hasn't been
-    /// re-enabled — drives the sidebar's "autoship needs attention" icon. See
-    /// `Session.autoShipFailed`.
+    /// Autoship disabled itself on a failure (conflict/error) and the user hasn't yet
+    /// seen it — drives the sidebar's "autoship needs attention" icon. Cleared on
+    /// re-enable or on opening the chat. See `Session.autoShipFailed`.
     public var autoShipFailed: Bool
     public var createdAt: Date
     public var updatedAt: Date
@@ -1123,7 +1123,7 @@ public final class AppStore: ConflictArbiter {
         guard session.autoShip, !session.archived,
               session.status == .awaitingInput, session.lastTurnDisposition == .completed
         else { return .skipped("session no longer eligible to ship") }
-        guard (session.diffStat?.filesChanged ?? 0) > 0 else { return .skipped("nothing to ship") }
+        guard await hasShippableChanges(controller, session) else { return .skipped("nothing to ship") }
 
         do {
             // Reuses the manual-merge path: finalize (commit the worktree) then merge into
@@ -1138,6 +1138,19 @@ public final class AppStore: ConflictArbiter {
         } catch {
             return .failed("\(error)")
         }
+    }
+
+    /// Whether a session has file changes worth shipping: files this chat contributed that
+    /// aren't already merged into its target (`SessionController.unmergedFiles`). Empty for a
+    /// purely conversational turn (no edits) and for a follow-up turn after the work already
+    /// landed — the footprint is anchored at the target's merge base, so it empties the moment
+    /// the work merges, unlike `diffStat` (vs. the fixed fork base) which stays non-zero and
+    /// would re-ship the same already-merged work on every later turn. On a transient git error
+    /// the footprint can't be computed, so fall back to the coarser diff-vs-base count rather
+    /// than silently dropping a real ship.
+    private func hasShippableChanges(_ controller: SessionController, _ session: Session) async -> Bool {
+        if let footprint = try? await controller.unmergedFiles() { return !footprint.isEmpty }
+        return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
@@ -1178,6 +1191,9 @@ public final class AppStore: ConflictArbiter {
             lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). "
                 + "Branch left intact; autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
+            // If the user already has this chat open, the failure note is right there — no
+            // need for the sidebar icon, so retire it immediately.
+            await clearAutoShipFailedSeen(update.sessionID)
         case .failed(let reason):
             await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
             let who = await shipErrorLabel(update.sessionID)
@@ -1186,6 +1202,7 @@ public final class AppStore: ConflictArbiter {
                 icon: "exclamationmark.triangle")
             lastError = "Autoship for \(who) failed: \(reason). Autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
+            await clearAutoShipFailedSeen(update.sessionID)
         }
     }
 
@@ -1920,6 +1937,9 @@ public final class AppStore: ConflictArbiter {
 
     private func reloadOpen() async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        // Opening a chat means the user sees its autoship failure note (if any), so retire
+        // the sidebar's sticky "autoship failed" icon before we snapshot for display.
+        await clearAutoShipFailedSeen(sessionID)
         let snapshot = await controller.snapshot
         // Opening a chat marks it seen: clear any "completed but unopened" unread dot.
         await reconcileUnseenCompletion(sessionID, snapshot)
@@ -2091,6 +2111,19 @@ public final class AppStore: ConflictArbiter {
         guard session.autoShip, !session.archived,
               let project = projectsByID[session.projectID]
         else { return }
+        // A worktree-less session runs directly in the project's main checkout on the chosen
+        // branch (typically the default branch) — its edits are already on that branch, so
+        // there is no isolated branch to merge (a branch can't merge into itself, and
+        // `integrate()` has no git context). Skip autoship explicitly: enqueuing would emit a
+        // spurious "merging into <default branch>…" note before the integrator could bail. The
+        // footprint guard below already happens to suppress this (a worktree-less session's
+        // `unmergedFiles` is empty), but that is incidental — this states the invariant directly.
+        guard await controller.hasWorktree else { return }
+        // Only ship a turn that actually changed files. A conversational turn (no edits), or a
+        // follow-up after the work already landed, has an empty footprint; enqueuing it would
+        // emit a spurious "merging…" note — the queue emits `.merging` before the integrator
+        // can skip — followed by a no-op merge. Re-checked at merge time in `performShip`.
+        guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,
             target: project.defaultBranch, strategy: .squash))
@@ -2154,6 +2187,22 @@ public final class AppStore: ConflictArbiter {
         let unseen = summary.isCompleted && sessionID != openSessionID
         guard snapshot.session.unseenCompletion != unseen else { return }
         await controller.setUnseenCompletion(unseen)
+        let updated = await controller.snapshot
+        upsertSummary(SessionSummary(updated.session, pendingApprovalCount: updated.pendingApprovals.count))
+        if sessionID == openSessionID { openSession = updated.session }
+    }
+
+    /// Retire a session's sticky "autoship failed" marker once the user has the chat open —
+    /// the failure note is in the transcript, so they've seen it and the sidebar's "needs
+    /// attention" icon has done its job. Only acts on the currently-open chat; a no-op when
+    /// the flag isn't set. Mirrors `reconcileUnseenCompletion`: refreshes the sidebar summary
+    /// and the open session without reordering the sidebar (the controller skips `updatedAt`).
+    private func clearAutoShipFailedSeen(_ sessionID: SessionID) async {
+        guard sessionID == openSessionID,
+              let controller = controllers[sessionID],
+              await controller.snapshot.session.autoShipFailed
+        else { return }
+        await controller.clearAutoShipFailed()
         let updated = await controller.snapshot
         upsertSummary(SessionSummary(updated.session, pendingApprovalCount: updated.pendingApprovals.count))
         if sessionID == openSessionID { openSession = updated.session }
