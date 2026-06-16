@@ -113,6 +113,13 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.createdAt = createdAt
     }
 
+    /// Whether this repo lives under Nucleic's control directory (`~/.nucleic/control/`) —
+    /// a repo Nucleic clones and manages itself, kept out of iCloud and away from manual
+    /// edits. Derived from `rootPath`, so a move into/out of the control dir flips it.
+    public var isNucleicControlled: Bool {
+        ProjectCloner.isControlled(rootPath)
+    }
+
     /// `<repoSlug>` used in the worktree path and branch derivation.
     public var repoSlug: String {
         let last = (rootPath as NSString).lastPathComponent
