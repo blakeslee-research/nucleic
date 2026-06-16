@@ -366,6 +366,10 @@ private struct FullHeightKey: PreferenceKey {
 /// transcript uncluttered — the output is opt-in detail, not baseline reading.
 private struct ToolCallRow: View {
     @Environment(\.appPalette) private var palette
+    @Environment(AppStore.self) private var store
+    @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
+    private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     let call: ToolCall
     let result: ToolResult?
     let finished: Bool
@@ -375,6 +379,28 @@ private struct ToolCallRow: View {
     /// enclosing `ToolGroupRow` supplies the single contiguous container.
     var inGroup: Bool = false
     @State private var expanded = false
+
+    private var scope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
+
+    /// For a lone, AI-eligible call (Bash always; others only under the "all" scope, and
+    /// then only with more than one call to merge — so in practice Bash) the model's rewrite
+    /// once it lands, or a loading placeholder until then — exactly as a one-family group
+    /// card shows. A lone call summarizes identically to a one-call group; it renders in its
+    /// own card only for display. Nil for grouped per-call rows (they keep their literal
+    /// detail), and when summarization is off or the family isn't eligible — those keep the
+    /// existing "ToolName detail" / `searchSummary` look.
+    private var aiSummaryLine: SummaryLine? {
+        guard !inGroup, summarizeToolCalls,
+              let family = HeuristicSummary.families([call]).first,
+              family.aiEligible(scope: scope) else { return nil }
+        if family.isBash {
+            // The block line is keyed by the block's stable id — for a lone call, its own id.
+            return store.bashBlockLine(call.toolCallID).map(SummaryLine.ready) ?? .pending(verb: family.verb)
+        }
+        let signature = TranscriptProjection.toolGroupSignature([call])
+        if let line = store.toolFamilyLines(signature)?.first { return .ready(line) }
+        return .pending(verb: family.verb)
+    }
 
     /// For a lone `Grep` rendered on its own (not inside a group card), the same
     /// "Searched for <pattern>" line the group headline uses — so a standalone search reads
@@ -425,7 +451,20 @@ private struct ToolCallRow: View {
         HStack(spacing: 8) {
             Image(systemName: TranscriptRow.toolIcon(call.name))
                 .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
-            if let searchSummary {
+            if let aiSummaryLine {
+                // An AI-eligible lone call (Bash) reads as its model rewrite once it lands,
+                // matching the group card — with a loading placeholder until then so the
+                // literal "Bash <command>" never flashes in for a line about to be rewritten.
+                switch aiSummaryLine {
+                case .ready(let text):
+                    Text(text)
+                        .font(.callout)
+                        .foregroundStyle(AppTheme.primaryText)
+                        .lineLimit(1).truncationMode(.middle)
+                case .pending:
+                    pendingPlaceholder
+                }
+            } else if let searchSummary {
                 // A standalone search reads as the plain "Searched for …" line rather than
                 // the "Grep <pattern>" tool label, matching the group card's phrasing.
                 Text(searchSummary)
@@ -453,6 +492,21 @@ private struct ToolCallRow: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
+        // Cross-fade the headline when the heuristic placeholder is replaced by the AI line.
+        .animation(.easeInOut(duration: 0.2), value: aiSummaryLine)
+    }
+
+    /// The loading stand-in for a lone summarized line whose AI text is still being
+    /// generated: a muted bar (where the prose will land) plus a small spinner — the same
+    /// look the group card uses, so a lone Bash call reads identically while it summarizes.
+    private var pendingPlaceholder: some View {
+        HStack(spacing: 7) {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(.tertiary)
+                .frame(width: 150, height: 10)
+                .opacity(0.45)
+            ProgressView().controlSize(.small).scaleEffect(0.6)
+        }
     }
 
     @ViewBuilder

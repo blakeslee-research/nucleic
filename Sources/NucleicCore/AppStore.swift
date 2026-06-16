@@ -2239,7 +2239,7 @@ public final class AppStore: ConflictArbiter {
             // so its (live) groups summarize normally.
             historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
                 ? []
-                : Set(TranscriptProjection.toolGroups(events).map(\.signature))
+                : Set(TranscriptProjection.summarizableUnits(events).map(\.signature))
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
             regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
@@ -2320,7 +2320,7 @@ public final class AppStore: ConflictArbiter {
             }
             return
         }
-        let groups = TranscriptProjection.toolGroups(openTranscript)
+        let groups = TranscriptProjection.summarizableUnits(openTranscript)
         let scope = toolSummaryScope
         let root = openSession?.worktreePath
 
@@ -2431,7 +2431,7 @@ public final class AppStore: ConflictArbiter {
         guard summarizeToolCalls else { return [] }
         let scope = toolSummaryScope
         var ids = Set<String>()
-        for group in TranscriptProjection.toolGroups(openTranscript)
+        for group in TranscriptProjection.summarizableUnits(openTranscript)
         where !historicalToolGroupSignatures.contains(group.signature) {
             for family in HeuristicSummary.families(group.calls)
             where family.isBash && family.aiEligible(scope: scope) {
@@ -2447,7 +2447,7 @@ public final class AppStore: ConflictArbiter {
         guard summarizeToolCalls else { return [] }
         let scope = toolSummaryScope
         var sigs = Set<Int>()
-        for group in TranscriptProjection.toolGroups(openTranscript)
+        for group in TranscriptProjection.summarizableUnits(openTranscript)
         where !historicalToolGroupSignatures.contains(group.signature) {
             for family in HeuristicSummary.families(group.calls)
             where !family.isBash && family.aiEligible(scope: scope) {

@@ -257,6 +257,24 @@ struct AppStoreTests {
         #expect(line == "Ran swift build, swift test")
     }
 
+    @Test func loneBashCallGetsACachedSummaryJustLikeAGroup() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        // A single Bash call doesn't coalesce into a group (it stays a lone `.tool`), but it
+        // is summarized exactly as a one-call group would be — keyed by its own id — so the
+        // standalone row shows the model line, not a raw "Bash <command>".
+        let store = storeEmitting([
+            ("t1", "Bash", ["command": .string("swift build")]),
+        ], repo: repo)
+        try await openSettled(store, repo: repo, title: "build")
+
+        // It is NOT a group (no run of ≥2)…
+        #expect(TranscriptProjection.toolGroups(store.openTranscript).isEmpty)
+        // …yet it IS a summarizable unit, and gets a cached line keyed by its id.
+        #expect(TranscriptProjection.summarizableUnits(store.openTranscript).count == 1)
+        #expect(store.bashBlockLine("t1") == "Ran swift build")
+    }
+
     @Test func bashBlockLineIsTheReduceOverPerCommandGists() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
