@@ -823,6 +823,38 @@ struct AppStoreTests {
         try await landAndExpectRelease("second")  // round 2 (post-idle): driver must re-wake & release
     }
 
+    /// The reported leak (LOCKING §4.4): a *completed* chat (awaitingInput + disposition
+    /// `.completed`, so not terminal/archived) kept locks on files it declared via `check_conflict`
+    /// but whose work had already landed — they released only via the background poll or a manual
+    /// click. Completion now releases the landed ones immediately, while in-flight unmerged work
+    /// stays locked until it merges. The poll is disabled here so this exercises *only* the
+    /// completion-release path.
+    @Test func completedChatReleasesLandedLocksButKeepsUnmergedWork() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .seconds(3600)  // isolate completion-release from the poll
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let s = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        // The chat declared two files: made.txt (which the scripted agent actually wrote → differs
+        // from the parent → unmerged) and phantom.txt (never created → matches the parent → landed).
+        #expect(await store.arbitrate(
+            sessionID: s, task: "edit", files: ["made.txt", "phantom.txt"]) == .proceed)
+        await waitForAsync { await store.lockQueueSnapshot().files.count == 2 }
+
+        // Completion releases the landed lock immediately; the unmerged in-flight file is retained
+        // (it will release when it merges — never on a bare commit, LOCKING invariant 4).
+        await store.releaseCompletedSessionLocks(s)
+
+        await waitForAsync { await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"] }
+        let snap = await store.lockQueueSnapshot()
+        #expect(snap.files.map(\.path) == ["made.txt"])                  // unmerged work kept
+        #expect(!snap.files.contains { $0.path == "phantom.txt" })       // landed lock released
+    }
+
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that
     /// edited a file but never merged it still holds it, so a fresh session contends.
     @Test func reconstructLocksRestoresHeldFromGitOnLaunch() async throws {

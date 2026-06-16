@@ -1539,6 +1539,45 @@ public final class AppStore: ConflictArbiter {
         deadlockedSessions = await lockManager.deadlockedSessions()
     }
 
+    /// Event-driven release when a chat finishes its turn (LOCKING §4.4), so a *completed* chat
+    /// doesn't keep a lock until the background poll or an archive sweep clears it. A completed
+    /// chat is `awaitingInput` + disposition `.completed` — **not** terminal/archived — so the
+    /// reconcile loop's lifecycle branch never releases it, and `shipIfCompleted` releases nothing
+    /// when there's nothing to ship (the agent declared files via `check_conflict`, acquiring
+    /// locks, but the work already landed or never changed). Those locks then lingered, blocking
+    /// other agents, until a manual release. Releasing them at the completion event closes that:
+    ///
+    /// - **Worktree-backed:** release the held files that have **landed** (match the parent — the
+    ///   same content check the poll uses). In-flight work pending an autoship merge still differs
+    ///   from the parent, so it stays locked and releases via the merge (`.merged` → `releaseAll`)
+    ///   — preserving "release only on merge-into-parent" for unmerged work.
+    /// - **Worktree-less:** the agent edits the branch directly, so finishing the turn *is* the
+    ///   landing (its `unmergedFiles` is empty by construction, and the poll skips it entirely).
+    ///   Release everything it holds.
+    ///
+    /// Internal (not private) only so `AppStoreTests` can drive it directly — completion is
+    /// classification-driven and awkward to combine with a manual lock acquire in a test.
+    func releaseCompletedSessionLocks(_ sessionID: SessionID) async {
+        guard let controller = controllers[sessionID] else {
+            await lockManager.releaseAll(sessionID); return
+        }
+        let held = await lockManager.heldPaths(sessionID)
+        guard !held.isEmpty else { return }
+        if await controller.hasWorktree {
+            let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
+            let landed = Set(held).subtracting(unmerged)
+            guard !landed.isEmpty else {
+                lockLog.notice("LOCKTRACE completion still-unmerged session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")
+                return
+            }
+            lockLog.notice("LOCKTRACE completion release-landed session=\(sessionID.rawValue, privacy: .public) landed=\(landed.sorted().joined(separator: ","), privacy: .public)")
+            await lockManager.release(sessionID, paths: Array(landed))
+        } else {
+            lockLog.notice("LOCKTRACE completion release-all(worktree-less) session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
+            await lockManager.releaseAll(sessionID)
+        }
+    }
+
     /// Retired: contention is handled automatically by the `LockManager` queue now (LOCKING
     /// §4.6), so there is no interactive prompt to resolve. Kept for UI/remote API
     /// compatibility — `pendingConflict` is always nil, so this is never meaningfully called.
@@ -2504,6 +2543,11 @@ public final class AppStore: ConflictArbiter {
             if disposition == .completed {
                 await self.releaseSandboxIfCompleted(sessionID)
                 await self.shipIfCompleted(sessionID)
+                // Release any locks whose work has already landed now that the chat is done, so a
+                // completed chat never sits on a stale lock waiting for the background poll or an
+                // archive sweep (LOCKING §4.4). Unmerged work pending the autoship enqueued just
+                // above stays locked and releases via its merge.
+                await self.releaseCompletedSessionLocks(sessionID)
             }
         }
     }
