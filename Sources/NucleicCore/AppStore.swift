@@ -1685,6 +1685,17 @@ public final class AppStore: ConflictArbiter {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
+    /// The most-recently-active non-archived chats across every project, newest
+    /// first, capped at `limit`. Powers the sidebar's "Recents" section, which
+    /// shows the session title with its project name as subtext.
+    public func recentSummaries(limit: Int = 8) -> [SessionSummary] {
+        summaries
+            .filter { !$0.archived }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(limit)
+            .map { $0 }
+    }
+
     // MARK: - Session lifecycle
 
     /// Create a randomly-named chat under a project and open it. The session's
