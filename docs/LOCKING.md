@@ -49,7 +49,9 @@ The leak follows from three compounding facts:
 
 | Question | Decision |
 | --- | --- |
-| What defines a session's "parent" (lock domain + release target)? | **Nested worktrees.** Parent = the immediate parent worktree/branch; a parent may be a project branch *or another session's branch*, forming a tree. Locks scope per parent domain. |
+| Lock domain (file mutual-exclusion scope)? | **Per root tree** (resolved 2026-06-15, reversing per-immediate-parent). Mutual exclusion spans every session whose lineage flows to the same top-level project branch (`rootRef`) — parent↔child, siblings, cousins all contend; different top-level branches don't. |
+| Release target / parent pointer? | **Immediate parent.** A session releases when its work lands in its own `parentRef` (a project branch, or a parent session's branch for a nested child). Cascade re-targets `parentRef`; `rootRef` is invariant. |
+| Do worktree-less sessions lock? | **Yes** (resolved 2026-06-15). A session editing a branch checkout directly still acquires/holds locks; for it, "landed in parent" = committed to its branch. |
 | How is release triggered when the agent merges itself? | **Both** — release immediately when Nucleic mediates the merge, *and* a git-ancestry poll backstop that detects agent/user merges, keyed on landed content so dirty residue can't pin a lock. |
 | Mid-work the agent needs a new, contended file. Hold or release? | **Hold edited, queue for delta** — keep locks on files already held, queue only for the new file. All-or-nothing is strict at *initial* acquisition. |
 | On grant, how is the worktree updated, and what on conflict? | **Merge parent in; pause on conflict** — `git merge <parent>` into the session branch; on conflict keep the lock held and surface a paused/conflict state. |
@@ -63,9 +65,11 @@ The leak follows from three compounding facts:
 1. **Locks are authoritative and explicit.** A lock is a record in the `LockManager`, not a
    value derived from a live `git diff`. The diff is used only to *detect* release (§4.4), and
    only over the specific locked files.
-2. **A lock is scoped to a parent domain.** `domain = parentRef`. Two sessions whose parents
-   differ never contend. Siblings (same parent) contend; a parent and its own child do **not**
-   contend (they coordinate by merge, §5).
+2. **A lock is scoped to the root tree.** `domain = rootRef` — the top-level project branch
+   the session's lineage flows to. Every session in that tree (parent, child, sibling, cousin)
+   contends for a file: at most one may hold/edit it at once — if a file is being edited it is
+   locked. Two sessions under *different* top-level branches never contend. A session still
+   *releases* against its own immediate `parentRef` (§4.4).
 3. **All-or-nothing at acquisition.** A session with no locks yet acquires its full requested
    set atomically or nothing — it never holds a subset while blocked. (Mid-work expansion is
    the one bounded exception, §4.2.)
@@ -86,60 +90,83 @@ The leak follows from three compounding facts:
 
 ### 2.1 Lock domains and the worktree tree
 
-A **lock domain** is identified by a parent branch ref. Every session belongs to exactly one
-domain — the domain of the branch it merges into. Nesting makes a session simultaneously a
-*member* of its parent's domain and the *identity* of its own domain (for its children).
+A **lock domain** is identified by a session's **root ref** — the top-level project branch its
+whole lineage flows to. Every session in one tree shares that single domain, so file
+mutual-exclusion spans the entire tree (parent, child, sibling, cousin). A session's *release*
+target is its own immediate `parentRef` (which varies per node); the *lock domain* is the
+shared `rootRef` (invariant under cascade).
 
 ```
-project branch: dev ───────────────────────── DOMAIN "dev"
-   ├── session Q  (parentRef = dev)             member of "dev"
-   └── session P  (parentRef = dev)             member of "dev"
-         └── branch nucleic/P ───────────────── DOMAIN "nucleic/P"
-               ├── child C1 (parentRef = nucleic/P)   member of "nucleic/P"
-               └── child C2 (parentRef = nucleic/P)   member of "nucleic/P"
+project branch: dev ═══════════════════════ LOCK DOMAIN "dev"  (rootRef for the whole tree)
+   ├── session Q   parentRef=dev        rootRef=dev
+   └── session P   parentRef=dev        rootRef=dev
+         └── branch nucleic/P
+               ├── child C1  parentRef=nucleic/P   rootRef=dev
+               └── child C2  parentRef=nucleic/P   rootRef=dev
 
-• Siblings contend:  Q ⇄ P  (domain "dev");  C1 ⇄ C2  (domain "nucleic/P")
-• Cross-domain:      P and C1 do NOT contend — coordinated by C1 merging P in (§4.5), not locks
-• Release:           a member's lock clears when its file lands in the domain's branch
-• Cascade:           P merges into dev & is removed ⇒ C1,C2 re-target "nucleic/P" → "dev" (§5.2)
+• One domain "dev":  Q, P, C1, C2 all contend on a file — only one may edit it at a time
+• Parent/child:      P and C1 DO contend (same tree); holder edits, the other waits (§2.2, §4.5)
+• Release target:    each clears its lock when its file lands in its own parentRef
+                     (P→dev, C1/C2→nucleic/P) — though the lock domain is the shared root "dev"
+• Cascade:           P merges into dev & is removed ⇒ C1,C2 re-target parentRef "nucleic/P"→"dev";
+                     rootRef "dev" never changes (§5.2)
 ```
 
 | Term | Meaning |
 | --- | --- |
-| **Parent ref** | The branch a session merges into / releases against. `dev` for a top-level session, `nucleic/<parent-slug>` for a nested child. |
-| **Lock domain** | The set of locks + the waiter queue keyed by a parent ref. The unit of isolation. |
-| **Member** | A session whose `parentRef` equals the domain's branch. Members contend with each other. |
+| **Parent ref** | The branch a session merges into / **releases against** (also its update-on-grant source). Project branch for a top-level session; parent session's branch for a child. Cascade rewrites it (§5.2). |
+| **Root ref** | The top-level project branch a lineage flows to. The **lock-domain key**. Invariant under cascade. |
+| **Lock domain** | All locks + the waiter queue for one `rootRef`. The unit of isolation: one tree = one domain. |
+| **Member** | Any session in the tree (its `rootRef` matches). **All** members contend on a file. |
 | **Holder** | The session that currently owns a lock on a given `(domain, path)`. |
 | **Waiter** | A session suspended in a domain's queue until it can acquire its delta. |
 | **Delta** | The contended files a mid-work session is still waiting on (it already holds the rest). |
 
-### 2.2 Why siblings contend but parent/child don't
+### 2.2 The whole tree contends; parent/child don't deadlock
 
-Two children of `P` both editing `auth.swift` will collide when each merges into `P` — so
-they coordinate through domain `nucleic/P`'s lock on `auth.swift`. But `P` editing
-`auth.swift` while `C1` also edits it is **not** a lock relationship: `C1` is *built on* `P`
-and reconciles by merging `P` in (§4.5), exactly as it reconciles any other parent advance.
-Modeling that as a lock would deadlock (P can't release until it merges up; C1 can't proceed
-until P releases). Hence: **locks are strictly intra-domain (sibling) coordination.**
+**No two sessions in a tree may edit the same file at once** — if a file is being edited it is
+locked, period. So `P` and its child `C1` both wanting `auth.swift` contend: whoever holds it
+edits, the other waits. This is broader than sibling-only coordination, and it is the explicit
+requirement.
+
+The earlier worry was a parent/child *deadlock* — "P can't release until it merges up; C1
+can't proceed until P releases." It doesn't occur, because the holder's progress never depends
+on the waiter:
+
+- `P` holds `auth.swift` and releases it when `auth.swift` lands in **P's** parent (`dev`) —
+  i.e. when P ships. P's ability to ship never depends on C1.
+- Once P ships, P is removed and C1 **re-targets** to `dev` (§5.2); the lock releases, C1 is
+  granted, updates its worktree (now merging `dev`, which carries P's change), and proceeds.
+
+So the holder always makes independent progress, the waiter is always eventually granted, and
+at no instant are both editing the file. Cross-subtree divergence (cousins editing a file in
+turn from different bases) is still possible and resolves where it belongs — at the merge into
+the shared root — by the existing conflict flow, **not** by allowing simultaneous edits.
 
 ---
 
 ## 3. The parent pointer (data-model change)
 
-### 3.1 `Session` gains two fields
+### 3.1 `Session` gains three fields
 
 `Session` (`Sources/NucleicCore/Session.swift`) currently stores its own `branch` and the
 fork commit `baseSHA`, but **never the parent branch**. Add:
 
 ```swift
-/// The branch this session merges into and releases its locks against — its lock
-/// domain (LOCKING §2). A project branch (e.g. "dev") for a top-level session, or a
-/// parent session's branch ("nucleic/<slug>") for a nested child. nil for a
-/// worktree-less session (it edits the parent checkout directly; LOCKING §3.4).
+/// The branch this session merges into and **releases its locks against** — its release
+/// target + update-on-grant source (LOCKING §4.4–4.5). A project branch (e.g. "dev") for a
+/// top-level session, or a parent session's branch ("nucleic/<slug>") for a nested child.
+/// Cascade rewrites this to the grandparent (§5.2). For a worktree-less session it is the
+/// branch it edits — "landing in the parent" means committing to that branch.
 public var parentRef: String?
 
-/// Set when `parentRef` is another session's branch — the parent session's id. Drives
-/// the dependency tree and cascade (LOCKING §5). nil when the parent is a project branch.
+/// The top-level project branch this session's lineage flows to — its **lock domain**
+/// (LOCKING §2). All sessions sharing a `rootRef` contend on files; different roots don't.
+/// Invariant under cascade (a child re-targets `parentRef`, never `rootRef`).
+public var rootRef: String?
+
+/// Set when `parentRef` is another session's branch — the parent session's id. Drives the
+/// dependency tree and cascade (LOCKING §5). nil when the parent is a project branch.
 public var parentSessionID: SessionID?
 ```
 
@@ -150,16 +177,14 @@ In `AppStore.createSession` the base is already resolved
 session parent:
 
 ```swift
-let parentSessionID = controllers.first { id, _ in
-    // resolvedBase names a live session's branch ⇒ this is a nested child
-    await controllers[id]?.snapshot.session.branch == resolvedBase.value
-}?.key
+let parent = liveSession(whoseBranchIs: resolvedBase.value)   // a live session ⇒ nested child
 let session = Session(
     …,
     branch: worktree?.branch ?? resolvedBase.value,
     baseSHA: worktree?.baseSHA,
-    parentRef: useWorktree ? resolvedBase.value : nil,
-    parentSessionID: parentSessionID,
+    parentRef: resolvedBase.value,                    // release target (worktree-less: its own branch)
+    rootRef:  parent?.rootRef ?? resolvedBase.value,  // inherit the tree's root, else this base IS the root
+    parentSessionID: parent?.id,
     …)
 ```
 
@@ -168,8 +193,8 @@ controller — e.g. a `branch → SessionID` index maintained alongside `control
 
 ### 3.3 Repoint merge / unmerged / autoship targets to the parent
 
-Three call sites are hardcoded to `project.defaultBranch` and must use the session's parent
-(falling back to `defaultBranch` when `parentRef` is nil):
+Three call sites are hardcoded to `project.defaultBranch` and must use the session's
+`parentRef` (falling back to `defaultBranch` only for legacy rows where it's unset):
 
 | Call site | Today | Change |
 | --- | --- | --- |
@@ -178,27 +203,36 @@ Three call sites are hardcoded to `project.defaultBranch` and must use the sessi
 | `AppStore.shipIfCompleted` (autoship enqueue) | `target: project.defaultBranch` | `target: parentRef ?? project.defaultBranch` |
 | `AppStore.shipTargetLabel` (note text) | `project.defaultBranch.value` | `parentRef ?? …` |
 
-This single repoint fixes root-cause #2 (§0.2): release now points at each session's real
-parent, and cross-parent interference disappears because the diff/lock target is the parent,
-not a shared default.
+This repoint fixes the release half of root-cause #2 (§0.2): merge/release now point at each
+session's real `parentRef`, not a shared default. The *lock-domain* half is handled separately —
+mutual exclusion is keyed by `rootRef` (§2, §4), so independent trees don't interfere while
+everything within a tree does.
 
-### 3.4 Worktree-less sessions are out of scope
+### 3.4 Worktree-less sessions participate
 
-A session created with `useWorktree: false` edits the project's main checkout directly (no
-branch isolation). It has no `parentRef` and participates in no lock domain — it *is* a
-checkout, not a borrower. Locks apply only to worktree-backed sessions.
+A session created with `useWorktree: false` edits a branch checkout directly (no isolated
+worktree). It **still acquires and holds locks** — if a file is being edited it must be locked,
+worktree or not. Its `parentRef` and `rootRef` are the branch it edits (e.g. `dev`), so it joins
+that tree's lock domain and contends with every other session there. Because its working copy
+*is* the branch, "landed in the parent" collapses to "committed to the branch": its lock on a
+file releases once that file is committed (the `landed` check, §4.4, naturally sees the working
+tree match `HEAD`). Invariant 4 (release-on-merge-not-commit) governs worktree sessions whose
+branch is distinct from the parent; for a worktree-less session the branch *is* the parent, so a
+commit is the landing.
 
 ### 3.5 Migration `v14-parent-refs`
 
 ```sql
 ALTER TABLE session ADD COLUMN parent_ref TEXT;
+ALTER TABLE session ADD COLUMN root_ref TEXT;
 ALTER TABLE session ADD COLUMN parent_session_id TEXT;
 ```
 
-Backfill is unnecessary for correctness (a nil `parentRef` falls back to `defaultBranch`,
-preserving today's behavior), but a one-time pass may set `parent_ref = <project.default_branch>`
-for existing worktree sessions so the UI shows a parent immediately. `SessionRow` /
-`SessionRow.toSession()` (`Persistence/GRDBMetadataStore.swift`) gain the two columns.
+A one-time backfill sets both refs for existing worktree sessions to `project.default_branch`
+(they were all top-level under one branch), so they immediately share that root's lock domain and
+show a parent. A nil `parentRef`/`rootRef` falls back to `defaultBranch` at read time for safety.
+`SessionRow` / `SessionRow.toSession()` (`Persistence/GRDBMetadataStore.swift`) gain the three
+columns.
 
 ---
 
@@ -210,12 +244,12 @@ decoupled from git/session internals via **injected collaborators** (the same pa
 
 ```swift
 public actor LockManager {
-    /// Resolve a session's lock context (worktree path, branch, current parent domain).
+    /// Resolve a session's lock context (worktree path, parentRef, and rootRef = lock domain).
     var context: (@Sendable (SessionID) async -> LockContext?)?
     /// Update-on-grant: `git merge <parentRef>` into the session's worktree (LOCKING §4.5).
     var updateWorktree: (@Sendable (SessionID) async -> UpdateResult)?
-    /// Release detector: has `path` landed in the session's parent? (LOCKING §4.4)
-    var hasLanded: (@Sendable (_ session: SessionID, _ path: String) async -> Bool)?
+    /// Release detector (batched): which of `paths` have landed in the session's parent? (§4.4)
+    var landed: (@Sendable (_ session: SessionID, _ paths: [String]) async -> Set<String>)?
 }
 
 public struct LockContext: Sendable { let worktree: String; let branch: String; let domain: LockDomain }
@@ -317,11 +351,12 @@ A lock releases when its file's work has **landed in the parent**, by any path:
    instead of `forceReleaseLocks` — **after** `integrate` returns `.clean` (so a lock is never
    released before the merge fully completes). A future Nucleic-initiated manual merge does the
    same.
-2. **Detected (backstop poll).** For each held lock `(D, path)` whose holder is `S`, the poll
-   asks `hasLanded(S, path)`:
+2. **Detected (backstop poll).** For each holder `S`, the poll asks `landed(S, paths)` once over
+   all of S's held paths (batched):
 
    ```
-   hasLanded(S, path)  ≡  `git diff --quiet <S.parentRef> -- <path>`  in S.worktree   # exit 0 ⇒ landed
+   landed(S, paths)  ≡  `git diff --name-only <S.parentRef> -- A B C`  in S.worktree → the
+                        complement (paths it does NOT list) have landed   # one process per holder
    ```
 
    The worktree's content for `path` matches the parent ⇒ the work is reflected upstream ⇒
@@ -333,7 +368,8 @@ A lock releases when its file's work has **landed in the parent**, by any path:
    - **Untracked/dirty residue can't pin it:** only the locked `path` is checked, so a stray
      untracked file elsewhere is irrelevant (root-cause #3, §0.2).
    - A **bare commit** that hasn't merged still differs from the parent ⇒ lock retained
-     (invariant 4).
+     (invariant 4) — *except* a worktree-less session, whose branch **is** the parent, so its
+     commit is the landing and releases the lock (§3.4).
 
    *Active* uncommitted edits to a locked file also still differ from the parent ⇒ the session
    legitimately keeps holding its own in-flight file (this is "active work," not "residue").
@@ -415,11 +451,9 @@ When a parent `P` lands (merges into its own parent `G`) and its worktree is dis
 onParentResolved(P):
     G = (P.parentSessionID, P.parentRef)             # grandparent (may be a project branch)
     for C in children(P):                            # parentSessionID == P
-        oldD = LockDomain(P.branch)
-        newD = LockDomain(G.ref)
-        C.parentRef       = G.ref
+        C.parentRef       = G.ref                    # new release target + update-on-grant source
         C.parentSessionID = G.sessionID              # nil if G is a project branch
-        lockManager.retarget(C, from: oldD, to: newD)   # §5.3
+        lockManager.retarget(C, to: G.ref)           # §5.3 — rootRef (lock domain) is unchanged
         note(C, "parent ‘\(P.title)’ landed — now based on \(G.ref)")
 ```
 
@@ -427,27 +461,24 @@ If `P` was top-level (`G` is a project branch), children re-target to that branc
 collapses toward the root as work lands. Cascade is recursive only in the sense that each level
 re-targets to *its* grandparent when *its* parent lands; a single merge re-targets one level.
 
-### 5.3 Lock migration on re-target
+### 5.3 Re-target only moves the release target
 
-`retarget(C, from: oldD, to: newD)` moves `C`'s state between domains and re-checks contention
-in the new domain:
+Because the lock domain is `rootRef` and **`rootRef` is invariant under cascade** (C's root was
+always the tree's top-level branch, not P's branch), re-target does **not** migrate locks between
+domains — there is nothing to move. It only rewrites C's *release target*:
 
 ```
-retarget(C, oldD, newD):
-    files = heldBySession[C] in oldD
-    move C out of any queue in oldD
-    free, contended = partition(files) by held[(newD, p)].holder ∉ {nil, C}
-    for p in free:       held[(newD,p)] = (C, now)          # carry the lock across
-    drop held[(oldD,*)] for C
-    if contended nonempty:                                  # hold-edited-queue-for-delta (§4.2)
-        enqueue Waiter(C, newD, delta: contended)
-        (C keeps `free`; pauses for the contended delta)
-    poll(newD)
+retarget(C, to: newParentRef):
+    C.parentRef = newParentRef     # release condition + update-on-grant source now point here
+    # held locks stay exactly where they are (same rootRef domain, same queue)
+    poll(C.rootRef)                # newParentRef may already contain C's work ⇒ release/grant now
 ```
 
-Because re-target uses the same hold-edited-queue-for-delta rule, a child that collides with a
-*new* sibling in the grandparent domain keeps its already-edited files and only queues for the
-overlap — never losing work.
+The only observable change: C now releases a lock when its file lands in the **grandparent** (its
+new `parentRef`) rather than the gone parent, and its next update-on-grant merges the grandparent
+in. No file is re-contended and no work is lost, because the domain — and therefore every
+holder/waiter relationship — is unchanged. (This is simpler than the original per-domain sketch
+precisely because per-root-tree keeps the whole subtree in one domain.)
 
 ### 5.4 Orphan handling
 
@@ -470,7 +501,7 @@ alone (git can tell you what's landed, not who was next in line). They persist.
 
 ```sql
 CREATE TABLE file_lock (
-  domain            TEXT NOT NULL,        -- parent branch ref
+  domain            TEXT NOT NULL,        -- root ref = lock domain (LOCKING §2)
   path              TEXT NOT NULL,        -- repo-relative, normalized
   holder_session_id TEXT NOT NULL,
   acquired_at       DATETIME NOT NULL,
@@ -513,7 +544,7 @@ public actor LockManager {
     public func setCollaborators(
         context: @escaping @Sendable (SessionID) async -> LockContext?,
         updateWorktree: @escaping @Sendable (SessionID) async -> UpdateResult,
-        hasLanded: @escaping @Sendable (SessionID, String) async -> Bool)
+        landed: @escaping @Sendable (SessionID, [String]) async -> Set<String>)
 
     // Acquisition (LOCKING §4.2). Suspends until granted or the caller is gone.
     public func acquire(_ session: SessionID, files: [String]) async -> AcquireOutcome
@@ -643,10 +674,9 @@ B–D layer the dedicated system and nesting on top.
 
 ## 12. Considerations / open questions
 
-1. **Poll cost.** `hasLanded` is one `git diff --quiet -- <path>` per held lock per backstop
-   tick. With release now event-driven (a merge calls `poll(D)` directly), the timer can be
-   slow (5–10 s) and batched per worktree (`git diff --quiet <parent> -- A B C`). 🟡 Confirm the
-   batching keeps it negligible at ~dozens of locks.
+1. **Poll cost.** ✅ Resolved: **batch** per holder — one `git diff --name-only <parent> -- A B C`
+   per worktree per tick — and keep the timer a slow backstop (5–10 s) since release is
+   event-driven (`poll(D)` runs on every release). Negligible at dozens of locks.
 2. **Squash + identical content edge.** Content-based release also fires if the parent
    *coincidentally* reaches identical content for a file. That's harmless (the lock isn't
    needed if the parent already matches), but worth noting it's "content landed," not "this
@@ -657,12 +687,14 @@ B–D layer the dedicated system and nesting on top.
 4. **Deep trees / cascade storms.** A tall tree where the root merges could re-target many
    descendants at once. Re-target is O(children) per level and cheap (metadata + a domain
    re-check), but the tree view should debounce. 🟡 Validate at depth > 3.
-5. **Cross-domain same-file awareness.** By design a parent and child editing the same file
-   don't contend (§2.2); the collision surfaces at the child's update-on-grant or final merge.
-   Confirm that's the desired ergonomics vs. an *advisory* (non-blocking) cross-domain hint in
-   the UI. 🟡
+5. **Tree-wide contention.** ✅ Resolved (reverses the earlier carve-out): **no two sessions in a
+   tree ever edit the same file at once** — parent and child contend like any siblings; the lock
+   domain is the whole root tree (§2, §2.2). If a file is being edited it is locked. Cross-subtree
+   divergence (cousins editing a file in turn from different bases) still resolves at the merge
+   into the shared root, never by simultaneous edits.
 6. **Intent-only overlap.** Locks are file-based; the existing intent/task-text overlap
    (`ConflictDetector` with no files) stays a soft advisory prompt, not a hard lock. ✅
-7. **Worktree-less sessions.** Out of the lock model entirely (§3.4); a project that runs
-   agents directly on `dev` gets no arbitration. ✅ Accepted for v0.
+7. **Worktree-less sessions.** ✅ Resolved: they **participate** in locking (§3.4) — a file under
+   edit is always locked, worktree or not. Their `parentRef`/`rootRef` are the branch they edit,
+   so they share that tree's domain; release = commit to the branch.
 ```
