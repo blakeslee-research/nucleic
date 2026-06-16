@@ -177,7 +177,9 @@ struct RootView: View {
                         : "Deadlock detected: sessions are waiting on each other's locks — open to release one")
                 }
                 ToolbarItem {
-                    Button { showingAFMQueue = true } label: {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { showingAFMQueue.toggle() }
+                    } label: {
                         // The on-device model is a single shared resource; this is the
                         // glanceable "is it busy" light. The symbol stays the default
                         // label color — tinting it strobed teal↔white as the queue drained
@@ -255,7 +257,6 @@ struct RootView: View {
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $showingLockQueue) { LockQueueView() }
-            .sheet(isPresented: $showingAFMQueue) { AFMQueueView() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         }
@@ -277,6 +278,23 @@ struct RootView: View {
         .environment(fileSelection)
         .environment(editor)
         .environment(\.appPalette, palette)
+        // The Apple Intelligence queue inspector floats as an always-on-top overlay over
+        // the sidebar rather than a modal sheet, so the rest of the app stays live and
+        // interactive while it's open. Anchored top-leading (over the sidebar) with a
+        // small inset to clear the toolbar; the panel itself is draggable from there.
+        .overlay(alignment: .topLeading) {
+            if showingAFMQueue {
+                // The window content runs under the unified toolbar glass, so offset the
+                // panel down by the top safe-area inset (the toolbar height) to sit just
+                // below the chrome rather than behind it.
+                GeometryReader { geo in
+                    AFMQueuePanel(isPresented: $showingAFMQueue, palette: palette)
+                        .padding(.top, geo.safeAreaInsets.top + 8)
+                        .padding(.leading, 8)
+                }
+                .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
         // App-level: the conflicting agent may not be the foreground session, so the
         // prompt isn't scoped to the open chat. `pendingConflict` is private(set), hence
         // a read-only isPresented binding; the content reads the live head of the queue.

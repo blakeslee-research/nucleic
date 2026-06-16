@@ -60,6 +60,14 @@ public actor AFMRequestQueue {
         let seq: UInt64
         let priority: Priority
         let label: String
+        /// A richer, human-readable view of the actual work — typically a preview of the
+        /// prompt the model is processing — surfaced when a queue row is expanded.
+        let detail: String
+        /// When the request entered the queue.
+        let enqueuedAt: Date
+        /// When it was handed a slot and began generating; nil while still waiting. Drives
+        /// the "running for…" / "waiting…" timers in the inspector.
+        var startedAt: Date?
     }
     /// Requests currently holding a slot — executing, or just handed one and about to
     /// start. A queued (still-waiting) request is NOT here; it's in `waiters`.
@@ -84,9 +92,10 @@ public actor AFMRequestQueue {
     /// never blocks the bookkeeping here — only slot accounting is serialized. `label`
     /// describes the work for the queue inspector (e.g. "Chat name", "Backlog triage").
     public func run<T: Sendable>(
-        priority: Priority, label: String = "", _ operation: @Sendable () async -> T
+        priority: Priority, label: String = "", detail: String = "",
+        _ operation: @Sendable () async -> T
     ) async -> T {
-        let seq = await acquire(priority: priority, label: label)
+        let seq = await acquire(priority: priority, label: label, detail: detail)
         // Only release a slot we were actually handed — a cancelled waiter never held one.
         defer { if let seq { release(seq) } }
         return await operation()
@@ -96,11 +105,14 @@ public actor AFMRequestQueue {
     /// when a slot was granted, `nil` if the task was cancelled while waiting (so the
     /// caller must not release). Cancellation-safe: a waiting request cancelled mid-queue
     /// is pulled out and resumed rather than left to leak its continuation.
-    private func acquire(priority: Priority, label: String) async -> UInt64? {
+    private func acquire(priority: Priority, label: String, detail: String) async -> UInt64? {
         let seq = nextSeq
         nextSeq += 1
-        let entry = Entry(seq: seq, priority: priority, label: label)
+        let now = Date()
+        var entry = Entry(seq: seq, priority: priority, label: label, detail: detail,
+                          enqueuedAt: now, startedAt: nil)
         if runningEntries.count < maxConcurrent {
+            entry.startedAt = now
             runningEntries.append(entry)
             return seq
         }
@@ -137,7 +149,9 @@ public actor AFMRequestQueue {
         runningEntries.removeAll { $0.seq == seq }
         guard let index = nextWaiterIndex() else { return }
         let waiter = waiters.remove(at: index)
-        runningEntries.append(waiter.entry)  // promote the waiter into the freed slot
+        var promoted = waiter.entry  // promote the waiter into the freed slot…
+        promoted.startedAt = Date()  // …and stamp the moment it starts running
+        runningEntries.append(promoted)
         waiter.resume(true)
     }
 
@@ -173,21 +187,48 @@ public actor AFMRequestQueue {
         }
     }
 
-    /// One request in a ``Snapshot``: its priority and the work's description.
+    /// One request in a ``Snapshot``: its priority, the work's short label, a richer
+    /// detail string (the prompt preview, for the expanded inspector), and the timestamps
+    /// that drive its live "running for…" / "waiting…" timers.
     public struct Request: Sendable, Identifiable {
         public let id: UInt64
         public let priority: Priority
         public let label: String
+        public let detail: String
+        public let enqueuedAt: Date
+        public let startedAt: Date?
+
+        public init(id: UInt64, priority: Priority, label: String, detail: String,
+                    enqueuedAt: Date, startedAt: Date?) {
+            self.id = id
+            self.priority = priority
+            self.label = label
+            self.detail = detail
+            self.enqueuedAt = enqueuedAt
+            self.startedAt = startedAt
+        }
+
+        /// Seconds since the request entered the queue.
+        public func queuedFor(now: Date) -> TimeInterval { max(0, now.timeIntervalSince(enqueuedAt)) }
+
+        /// Seconds since it started generating, or nil if it hasn't started yet.
+        public func runningFor(now: Date) -> TimeInterval? {
+            startedAt.map { max(0, now.timeIntervalSince($0)) }
+        }
     }
 
     /// A snapshot of the queue right now — running requests in start order, waiting ones
     /// in the order they'll be released.
     public func snapshot() -> Snapshot {
-        let running = runningEntries.map { Request(id: $0.seq, priority: $0.priority, label: $0.label) }
+        func request(_ e: Entry) -> Request {
+            Request(id: e.seq, priority: e.priority, label: e.label, detail: e.detail,
+                    enqueuedAt: e.enqueuedAt, startedAt: e.startedAt)
+        }
+        let running = runningEntries.map(request)
         let ordered = waiters.map(\.entry).sorted {
             $0.priority != $1.priority ? $0.priority > $1.priority : $0.seq < $1.seq
         }
-        let waiting = ordered.map { Request(id: $0.seq, priority: $0.priority, label: $0.label) }
+        let waiting = ordered.map(request)
         return Snapshot(running: running, waiting: waiting)
     }
 }

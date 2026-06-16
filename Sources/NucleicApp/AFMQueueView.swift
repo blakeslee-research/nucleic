@@ -30,33 +30,48 @@ final class AFMActivityMonitor {
     }
 }
 
-/// Live view of the on-device Apple Foundation Model request queue: which soft-AI
-/// generation is running on the Neural Engine right now, and which are waiting behind
-/// it (in the order they'll be released — highest priority first, ties FIFO). The model
-/// is a single shared device resource, so only one request runs at a time; a burst of
-/// background work queues here. Private Cloud Compute requests run on Apple's servers and
-/// never queue, so they don't appear. Polls while open, since the actor isn't observable.
-struct AFMQueueView: View {
-    @Environment(\.appPalette) private var palette
-    @Environment(\.dismiss) private var dismiss
+/// A floating, non-modal inspector for the on-device Apple Foundation Model request
+/// queue: which soft-AI generation is running on the Neural Engine right now, and which
+/// are waiting behind it (in release order — highest priority first, ties FIFO). The
+/// model is a single shared device resource, so only one request runs at a time; a burst
+/// of background work queues here. Private Cloud Compute requests run on Apple's servers
+/// and never queue, so they don't appear.
+///
+/// Unlike a sheet, this panel doesn't block the rest of the app — it's an always-on-top
+/// overlay anchored over the sidebar that the user can drag aside and leave open while
+/// they keep working. Each row expands to reveal what that slot is actually doing (the
+/// prompt the model is processing) and how long it's been running or waiting. Polls while
+/// open, since the actor isn't observable.
+struct AFMQueuePanel: View {
+    @Binding var isPresented: Bool
+    /// Passed in rather than read from `\.appPalette`: the palette environment is injected
+    /// inside `RootView`'s body and doesn't reliably reach an overlay hosted there.
+    let palette: AppPalette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [])
     @State private var loaded = false
+    /// Which rows are expanded, keyed by request id so the state survives the poll
+    /// rebuilding the `Request` values each tick.
+    @State private var expanded: Set<UInt64> = []
+    /// Drag-to-reposition: `committed` is where the panel rests, `drag` the live delta.
+    @State private var committed: CGSize = .zero
+    @State private var drag: CGSize = .zero
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 0) {
             header
             Divider()
-            content
-            Divider()
-            HStack {
-                Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
+            // between polls (the poll only refreshes the queue contents).
+            TimelineView(.periodic(from: Date(), by: 0.5)) { context in
+                content(now: context.date)
             }
-            .padding(16)
         }
-        .frame(width: 460, height: 460)
+        .frame(width: 340)
+        .background(.regularMaterial, in: .rect(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .shadow(color: .black.opacity(0.30), radius: 18, y: 8)
+        .offset(x: committed.width + drag.width, y: committed.height + drag.height)
         .task { await poll() }
     }
 
@@ -69,22 +84,45 @@ struct AFMQueueView: View {
         }
     }
 
+    // MARK: Header
+
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: "sparkles")
-                .font(.title2).foregroundStyle(palette.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Apple Intelligence Queue").font(.title2).bold()
-                Text("On-device generations running now and waiting for the model.")
-                    .font(.callout).foregroundStyle(.secondary)
+                .font(.title3).foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Apple Intelligence Queue").font(.headline)
+                Text(footerSummary).font(.caption).foregroundStyle(.secondary)
             }
-            Spacer()
+            Spacer(minLength: 8)
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { isPresented = false }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Close")
         }
-        .padding(16)
+        .padding(12)
+        .contentShape(Rectangle())
+        // Drag the header to move the panel out of the way without dismissing it.
+        .gesture(
+            DragGesture()
+                .onChanged { drag = $0.translation }
+                .onEnded { value in
+                    committed.width += value.translation.width
+                    committed.height += value.translation.height
+                    drag = .zero
+                }
+        )
     }
 
+    // MARK: Content
+
     @ViewBuilder
-    private var content: some View {
+    private func content(now: Date) -> some View {
         if !loaded {
             centered { ProgressView() }
         } else if snapshot.isEmpty {
@@ -92,13 +130,12 @@ struct AFMQueueView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
                         .font(.largeTitle).foregroundStyle(.secondary)
-                    Text("Queue is idle")
-                        .font(.headline)
+                    Text("Queue is idle").font(.headline)
                     Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
                         + "the on-device model one at a time. Nothing is running right now.")
                         .font(.caption).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 340)
+                        .frame(maxWidth: 280)
                 }
             }
         } else {
@@ -107,21 +144,36 @@ struct AFMQueueView: View {
                     if !snapshot.running.isEmpty {
                         section("Running") {
                             ForEach(snapshot.running) { request in
-                                RequestRow(request: request, isRunning: true)
+                                row(request, isRunning: true, position: nil, now: now)
                             }
                         }
                     }
                     if !snapshot.waiting.isEmpty {
                         section("Waiting") {
-                            ForEach(snapshot.waiting) { request in
-                                RequestRow(request: request, isRunning: false)
+                            ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
+                                row(request, isRunning: false, position: index + 1, now: now)
                             }
                         }
                     }
                 }
-                .padding(16)
+                .padding(12)
             }
+            .frame(maxHeight: 360)
         }
+    }
+
+    private func row(_ request: AFMRequestQueue.Request, isRunning: Bool,
+                     position: Int?, now: Date) -> some View {
+        AFMRequestRow(
+            request: request, isRunning: isRunning, position: position, now: now,
+            isExpanded: expanded.contains(request.id),
+            palette: palette,
+            onToggle: {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if expanded.contains(request.id) { expanded.remove(request.id) }
+                    else { expanded.insert(request.id) }
+                }
+            })
     }
 
     @ViewBuilder
@@ -135,7 +187,7 @@ struct AFMQueueView: View {
 
     private func centered(@ViewBuilder _ body: () -> some View) -> some View {
         VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 180)
             .padding(16)
     }
 
@@ -148,31 +200,114 @@ struct AFMQueueView: View {
     }
 }
 
-/// One request in the queue: a spinner (running) or hourglass (waiting), the work's
-/// description, and a colored priority badge.
-private struct RequestRow: View {
-    @Environment(\.appPalette) private var palette
+/// One request in the queue, expandable to reveal what that slot is actually doing.
+/// Collapsed: a spinner (running) or hourglass (waiting), the work's short label, and a
+/// priority badge. Expanded: how long it's been running or waiting, what its priority
+/// tier means, and a preview of the prompt the model is processing.
+private struct AFMRequestRow: View {
     let request: AFMRequestQueue.Request
     let isRunning: Bool
+    /// 1-based position in the waiting line (nil for running rows).
+    let position: Int?
+    let now: Date
+    let isExpanded: Bool
+    let palette: AppPalette
+    let onToggle: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            if isRunning {
-                ProgressView().controlSize(.small).frame(width: 16)
-            } else {
-                Image(systemName: "hourglass")
-                    .foregroundStyle(palette.attention).frame(width: 16)
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: onToggle) {
+                HStack(spacing: 10) {
+                    if isRunning {
+                        ProgressView().controlSize(.small).frame(width: 16)
+                    } else {
+                        Image(systemName: "hourglass")
+                            .foregroundStyle(palette.attention).frame(width: 16)
+                    }
+                    Text(request.label.isEmpty ? "AI request" : request.label)
+                        .font(.callout).lineLimit(1)
+                    Spacer(minLength: 8)
+                    PriorityBadge(priority: request.priority)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                .contentShape(Rectangle())
             }
-            Text(request.label.isEmpty ? "AI request" : request.label)
-                .font(.callout)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            PriorityBadge(priority: request.priority)
+            .buttonStyle(.plain)
+
+            if isExpanded { detail }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.surface, in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().padding(.top, 10).padding(.bottom, 2)
+
+            Label(statusText, systemImage: isRunning ? "bolt.fill" : "hourglass")
+                .font(.caption).foregroundStyle(isRunning ? palette.accent : palette.attention)
+
+            Text(priorityExplanation)
+                .font(.caption).foregroundStyle(.secondary)
+
+            Text("Working on")
+                .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.top, 2)
+            ScrollView {
+                Text(detailText)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 120)
+            .padding(8)
+            .background(AppTheme.background, in: .rect(cornerRadius: 6))
+        }
+        .padding(.top, 2)
+    }
+
+    /// "Running for 3s" / "Waiting 5s · position 2" — the live status line.
+    private var statusText: String {
+        if let running = request.runningFor(now: now) {
+            return running < 1 ? "Running" : "Running for \(Self.elapsed(running))"
+        }
+        let queued = request.queuedFor(now: now)
+        let base = queued < 1 ? "Waiting" : "Waiting \(Self.elapsed(queued))"
+        if let position { return "\(base) · position \(position)" }
+        return base
+    }
+
+    private var priorityExplanation: String {
+        switch request.priority {
+        case .interactive:
+            "User-facing work you're waiting on right now — it preempts queued background work."
+        case .completion:
+            "Wrapping up a finished turn — runs ahead of background backlog work."
+        case .background:
+            "Background backlog work you're not actively watching."
+        }
+    }
+
+    /// The prompt the model is processing, clamped so a huge digest can't blow out the
+    /// panel; the box scrolls and the text is selectable for the rest.
+    private var detailText: String {
+        let trimmed = request.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "No prompt detail for this request." }
+        return trimmed.count > 1500 ? String(trimmed.prefix(1500)) + "…" : trimmed
+    }
+
+    /// "just-now"-free elapsed formatting for durations ≥ 1s: "8s", "1m 04s".
+    private static func elapsed(_ t: TimeInterval) -> String {
+        let total = Int(t)
+        if total < 60 { return "\(total)s" }
+        return "\(total / 60)m \(String(format: "%02d", total % 60))s"
     }
 }
 

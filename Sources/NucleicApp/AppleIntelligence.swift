@@ -354,7 +354,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             if #available(macOS 26, *) {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
-                return await AFMRequestQueue.shared.run(priority: priority, label: label) {
+                return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt) {
                     try? await LanguageModelSession(model: model, instructions: instructions)
                         .respond(to: prompt).content
                 }
@@ -384,7 +384,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
-            return await AFMRequestQueue.shared.run(priority: priority, label: label) {
+            return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt) {
                 try? await LanguageModelSession(model: model, instructions: instructions)
                     .respond(to: prompt, generating: TriageRanking.self).content
             }
