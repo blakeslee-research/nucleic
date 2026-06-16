@@ -1,6 +1,35 @@
 import SwiftUI
 import NucleicCore
 
+/// A lightweight, main-actor observable that polls the on-device model queue so the
+/// toolbar can show a glanceable "is the model busy" indicator without every view
+/// having to poll the actor itself. The queue is an actor (not observable), so a small
+/// poll loop is the honest way to track it. Brisk while there's activity — each
+/// generation lasts only a second or two — and lazy once the queue empties, so a quiet
+/// app barely touches the actor.
+@MainActor
+@Observable
+final class AFMActivityMonitor {
+    private(set) var running = 0
+    private(set) var waiting = 0
+
+    /// The on-device model is generating right now.
+    var isBusy: Bool { running > 0 }
+    /// Anything running or queued — drives whether the toolbar indicator lights up.
+    var hasActivity: Bool { running > 0 || waiting > 0 }
+
+    /// Drives the poll loop for as long as the hosting view's `.task` is alive; cancels
+    /// cleanly when that view goes away.
+    func run() async {
+        while !Task.isCancelled {
+            let snapshot = await AFMRequestQueue.shared.snapshot()
+            running = snapshot.running.count
+            waiting = snapshot.waiting.count
+            try? await Task.sleep(for: .milliseconds(hasActivity ? 400 : 1500))
+        }
+    }
+}
+
 /// Live view of the on-device Apple Foundation Model request queue: which soft-AI
 /// generation is running on the Neural Engine right now, and which are waiting behind
 /// it (in the order they'll be released — highest priority first, ties FIFO). The model
