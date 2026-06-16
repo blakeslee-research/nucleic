@@ -30,32 +30,24 @@ final class AFMActivityMonitor {
     }
 }
 
-/// A floating, non-modal inspector for the on-device Apple Foundation Model request
-/// queue: which soft-AI generation is running on the Neural Engine right now, and which
-/// are waiting behind it (in release order — highest priority first, ties FIFO). The
-/// model is a single shared device resource, so only one request runs at a time; a burst
-/// of background work queues here. Private Cloud Compute requests run on Apple's servers
-/// and never queue, so they don't appear.
+/// An inline inspector for the on-device Apple Foundation Model request queue, rendered as
+/// a sidebar mode (see `SidebarMode`): which soft-AI generation is running on the Neural
+/// Engine right now, and which are waiting behind it (in release order — highest priority
+/// first, ties FIFO). The model is a single shared device resource, so only one request
+/// runs at a time; a burst of background work queues here. Private Cloud Compute requests
+/// run on Apple's servers and never queue, so they don't appear.
 ///
-/// Unlike a sheet, this panel doesn't block the rest of the app — it's an always-on-top
-/// overlay anchored over the sidebar that the user can drag aside and leave open while
-/// they keep working. Each row expands to reveal what that slot is actually doing (the
-/// prompt the model is processing) and how long it's been running or waiting. Polls while
-/// open, since the actor isn't observable.
-struct AFMQueuePanel: View {
-    @Binding var isPresented: Bool
-    /// Passed in rather than read from `\.appPalette`: the palette environment is injected
-    /// inside `RootView`'s body and doesn't reliably reach an overlay hosted there.
-    let palette: AppPalette
+/// Each row expands to reveal what that slot is actually doing (the prompt the model is
+/// processing) and how long it's been running or waiting. Polls while shown, since the
+/// actor isn't observable; the loop cancels when the mode switches away.
+struct SidebarIntelligencePanel: View {
+    @Environment(\.appPalette) private var palette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [])
     @State private var loaded = false
     /// Which rows are expanded, keyed by request id so the state survives the poll
     /// rebuilding the `Request` values each tick.
     @State private var expanded: Set<UInt64> = []
-    /// Drag-to-reposition: `committed` is where the panel rests, `drag` the live delta.
-    @State private var committed: CGSize = .zero
-    @State private var drag: CGSize = .zero
 
     var body: some View {
         VStack(spacing: 0) {
@@ -67,11 +59,7 @@ struct AFMQueuePanel: View {
                 content(now: context.date)
             }
         }
-        .frame(width: 340)
-        .background(.regularMaterial, in: .rect(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(AppTheme.hairline, lineWidth: 1))
-        .shadow(color: .black.opacity(0.30), radius: 18, y: 8)
-        .offset(x: committed.width + drag.width, y: committed.height + drag.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task { await poll() }
     }
 
@@ -87,36 +75,13 @@ struct AFMQueuePanel: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "sparkles")
-                .font(.title3).foregroundStyle(palette.accent)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Apple Intelligence Queue").font(.headline)
-                Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-            }
+                .font(.caption).foregroundStyle(palette.accent)
+            Text(footerSummary).font(.caption).foregroundStyle(.secondary)
             Spacer(minLength: 8)
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { isPresented = false }
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Close")
         }
-        .padding(12)
-        .contentShape(Rectangle())
-        // Drag the header to move the panel out of the way without dismissing it.
-        .gesture(
-            DragGesture()
-                .onChanged { drag = $0.translation }
-                .onEnded { value in
-                    committed.width += value.translation.width
-                    committed.height += value.translation.height
-                    drag = .zero
-                }
-        )
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     // MARK: Content
@@ -158,7 +123,6 @@ struct AFMQueuePanel: View {
                 }
                 .padding(12)
             }
-            .frame(maxHeight: 360)
         }
     }
 
@@ -288,6 +252,8 @@ private struct AFMRequestRow: View {
         switch request.priority {
         case .interactive:
             "User-facing work you're waiting on right now — it preempts queued background work."
+        case .bashSummary:
+            "Summarizing command output for a running turn — runs ahead of background backlog work."
         case .completion:
             "Wrapping up a finished turn — runs ahead of background backlog work."
         case .background:
