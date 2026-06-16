@@ -848,7 +848,7 @@ private struct ToolGroupRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 12).padding(.vertical, 4)
     }
 
     private var seeMore: some View {
