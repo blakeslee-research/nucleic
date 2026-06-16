@@ -700,6 +700,39 @@ struct AppStoreTests {
         _ = await arbitration.value
     }
 
+    /// Cascade (LOCKING §5.2): deleting a parent session re-targets its children to the
+    /// grandparent (the parent's own parent); the lock domain `rootRef` is unchanged.
+    @Test func cascadeRetargetsChildrenToGrandparentOnParentDelete() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let db = try GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let backend: @Sendable (Session) -> any AgentBackend = { _ in
+            ScriptedBackend { e, _ in e.emit(.runFinished(RunFinished(outcome: .completed))) }
+        }
+        let store = AppStore(
+            database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: backend)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let parent = try await store.createSession(in: project, title: "parent")
+        let parentBranch = try #require(await db.loadSession(id: parent)?.branch)
+        let child = try await store.createSession(in: project, title: "child", base: GitRef(parentBranch))
+        let before = try #require(await db.loadSession(id: child))
+        #expect(before.parentSessionID == parent)
+        #expect(before.parentRef == parentBranch)
+        #expect(before.rootRef == "main")
+
+        // Delete the parent → the child re-targets to the grandparent (parent was top-level off "main").
+        await store.deleteSession(parent)
+        let after = try #require(await db.loadSession(id: child))
+        #expect(after.parentRef == "main")        // grandparent ref
+        #expect(after.parentSessionID == nil)     // grandparent is a project branch, no session
+        #expect(after.rootRef == "main")          // lock domain unchanged
+    }
+
     @Test func rejectsDuplicateProject() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

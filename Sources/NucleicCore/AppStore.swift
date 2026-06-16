@@ -1808,9 +1808,28 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
+    /// parent to the grandparent (the removed parent's own parent). `rootRef` — and thus the lock
+    /// domain — is unchanged, so no locks move; the child releases against and updates from the
+    /// grandparent from now on, and the reconcile loop re-checks it.
+    private func cascadeChildren(of parentID: SessionID) async {
+        guard let parent = await controllers[parentID]?.snapshot.session else { return }
+        let grandRef = parent.parentRef
+        let grandSessionID = parent.parentSessionID
+        for (sid, controller) in controllers where sid != parentID {
+            let child = await controller.snapshot.session
+            guard child.parentSessionID == parentID else { continue }
+            await mutateSession(sid) { await $0.setParent(ref: grandRef, sessionID: grandSessionID) }
+            await controller.note(
+                "Parent “\(parent.title)” was removed — now based on \(grandRef ?? "the project default").",
+                icon: "arrow.triangle.branch")
+        }
+    }
+
     /// Delete a chat (any row, not just the open one): stop it, remove its worktree +
     /// branch + records.
     public func deleteSession(_ id: SessionID) async {
+        await cascadeChildren(of: id)  // re-target nested children before this parent goes away
         if let controller = controllers[id] {
             do { try await controller.discard(force: true) }
             catch { lastError = "Delete failed: \(error)" }

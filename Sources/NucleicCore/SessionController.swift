@@ -595,6 +595,15 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Re-target this session's parent (LOCKING §5.2 cascade) — the release target +
+    /// update-on-grant source. `rootRef` (the lock domain) is unchanged.
+    func setParent(ref: String?, sessionID: SessionID?) async {
+        session.parentRef = ref
+        session.parentSessionID = sessionID
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
     public func shutdown() async {
         runTask?.cancel()
         await backend.shutdown()
