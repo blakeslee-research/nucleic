@@ -436,57 +436,99 @@ public actor GitWorktreeManager: WorktreeManaging {
         let targetCheckout = Self.parseWorktreeBranches(listing)[target.value]
         let mergeDir = targetCheckout ?? root
 
-        // Precondition: the merge tree is clean (don't clobber the user's work).
-        let mergeStatus = try await git.checked(["status", "--porcelain"], in: mergeDir)
-        guard mergeStatus.isEmpty else { throw GitError.dirtyTree(path: mergeDir) }
-        // When a worktree already holds `target`, mergeDir is on target by construction;
-        // only when falling back to root do we need to switch it onto target (safe — clean).
-        if targetCheckout == nil {
-            let currentBranch = try await git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], in: mergeDir)
-            let onTarget = currentBranch.ok
-                && currentBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
-            if !onTarget {
-                try await git.checked(["checkout", target.value], in: mergeDir)
+        // Precondition: the merge must run on a *clean* target tree, or it could clobber
+        // uncommitted work there. A dirty target checkout used to abort the integration
+        // outright (`GitError.dirtyTree`) — and since the target is shared, a single stray
+        // untracked file in the root `dev` checkout blocked autoship for *every* session at
+        // once. Instead of failing, set the dirt aside in a stash, merge on the now-clean
+        // tree, then restore it. A stash is fully recoverable, so nothing the user had is
+        // ever lost (WORKTREE_MANAGER §6.2).
+        let stashedDirt = try await stashDirt(in: mergeDir, label: target.value)
+
+        // Restore the set-aside dirt — or, if it collides with what we merged, retain it
+        // safely in the stash. Called on exactly one exit path per run (clean merge, conflict,
+        // or thrown error) so the target tree never silently loses the user's local changes.
+        func restoreDirt() async {
+            guard stashedDirt else { return }
+            let pop = try? await git.run(["stash", "pop"], in: mergeDir)
+            if pop?.ok != true {
+                // The set-aside changes overlap what we just merged (e.g. a stray untracked
+                // file sharing a merged file's name). A conflicted pop would leave markers in
+                // the target; reset to the clean merged tip and keep the changes safe in the
+                // stash (recover with `git stash list` / `git stash pop`) instead.
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: mergeDir)
             }
         }
 
-        func conflicted(in cwd: String, abort: [String]) async throws -> IntegrationResult {
-            let conflicts = try await conflictedPaths(in: cwd)
-            _ = try? await git.run(abort, in: cwd)
-            return .conflicted(conflicts.map(ConflictedPath.init))
-        }
-
-        switch strategy {
-        case .merge:
-            let merge = try await git.run(["merge", "--no-ff", "-m", commitMessage, worktree.branch], in: mergeDir)
-            if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
-
-        case .squash:
-            let merge = try await git.run(["merge", "--squash", worktree.branch], in: mergeDir)
-            // `--squash` sets no MERGE_HEAD, so `git merge --abort` can't undo a conflicted
-            // squash — it leaves conflict markers in the target checkout. Reset hard to HEAD
-            // instead (the true inverse), so a conflict never dirties the target tree.
-            if !merge.ok { return try await conflicted(in: mergeDir, abort: ["reset", "--hard", "HEAD"]) }
-            // --squash stages without committing; commit unless the branch was a no-op.
-            let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
-            if staged.status != 0 {
-                try await git.checked(["commit", "-m", commitMessage], in: mergeDir)
+        do {
+            // When a worktree already holds `target`, mergeDir is on target by construction;
+            // only when falling back to root do we need to switch it onto target (safe — clean).
+            if targetCheckout == nil {
+                let currentBranch = try await git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], in: mergeDir)
+                let onTarget = currentBranch.ok
+                    && currentBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
+                if !onTarget {
+                    try await git.checked(["checkout", target.value], in: mergeDir)
+                }
             }
 
-        case .rebase:
-            // Replay the session branch onto target (linear history), then
-            // fast-forward the (clean, checked-out) target to it.
-            let rebase = try await git.run(["rebase", target.value], in: worktree.path)
-            if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
-            let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: mergeDir)
-            guard ff.ok else {
-                throw GitError.commandFailed(
-                    command: "git merge --ff-only \(worktree.branch)", status: ff.status, stderr: ff.stderr)
+            func conflicted(in cwd: String, abort: [String]) async throws -> IntegrationResult {
+                let conflicts = try await conflictedPaths(in: cwd)
+                _ = try? await git.run(abort, in: cwd)
+                await restoreDirt()
+                return .conflicted(conflicts.map(ConflictedPath.init))
             }
-        }
 
-        let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
-        return .clean(mergedInto: target, commit: head)
+            switch strategy {
+            case .merge:
+                let merge = try await git.run(["merge", "--no-ff", "-m", commitMessage, worktree.branch], in: mergeDir)
+                if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
+
+            case .squash:
+                let merge = try await git.run(["merge", "--squash", worktree.branch], in: mergeDir)
+                // `--squash` sets no MERGE_HEAD, so `git merge --abort` can't undo a conflicted
+                // squash — it leaves conflict markers in the target checkout. Reset hard to HEAD
+                // instead (the true inverse), so a conflict never dirties the target tree.
+                if !merge.ok { return try await conflicted(in: mergeDir, abort: ["reset", "--hard", "HEAD"]) }
+                // --squash stages without committing; commit unless the branch was a no-op.
+                let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
+                if staged.status != 0 {
+                    try await git.checked(["commit", "-m", commitMessage], in: mergeDir)
+                }
+
+            case .rebase:
+                // Replay the session branch onto target (linear history), then
+                // fast-forward the (clean, checked-out) target to it.
+                let rebase = try await git.run(["rebase", target.value], in: worktree.path)
+                if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
+                let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: mergeDir)
+                guard ff.ok else {
+                    throw GitError.commandFailed(
+                        command: "git merge --ff-only \(worktree.branch)", status: ff.status, stderr: ff.stderr)
+                }
+            }
+
+            let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
+            await restoreDirt()
+            return .clean(mergedInto: target, commit: head)
+        } catch {
+            await restoreDirt()
+            throw error
+        }
+    }
+
+    /// Sets aside any uncommitted changes (tracked edits *and* untracked files) in `cwd`
+    /// so an integration can run on a clean tree, returning whether anything was stashed.
+    /// The stash carries a descriptive label so a retained (un-poppable) stash is easy to
+    /// find with `git stash list`.
+    private func stashDirt(in cwd: String, label: String) async throws -> Bool {
+        let status = try await git.checked(["status", "--porcelain"], in: cwd)
+        guard !status.isEmpty else { return false }
+        try await git.checked(
+            ["stash", "push", "--include-untracked",
+             "-m", "nucleic-autoship: set aside \(label) changes before merge"],
+            in: cwd)
+        return true
     }
 
     // MARK: PR
