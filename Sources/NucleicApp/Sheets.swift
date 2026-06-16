@@ -198,8 +198,11 @@ struct MoveProjectSheet: View {
     @State private var destParent = ""
 
     private var folderName: String { (project.rootPath as NSString).lastPathComponent }
+    /// The typed destination with a leading `~` expanded to the home directory;
+    /// `URL(fileURLWithPath:)` does not do this for us.
+    private var expandedParent: String { (destParent as NSString).expandingTildeInPath }
     private var resolvedPath: String {
-        destParent.isEmpty ? "" : (destParent as NSString).appendingPathComponent(folderName)
+        destParent.isEmpty ? "" : (expandedParent as NSString).appendingPathComponent(folderName)
     }
 
     var body: some View {
@@ -242,7 +245,7 @@ struct MoveProjectSheet: View {
     }
 
     private func move() async {
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+        await store.moveProject(project.id, toParent: URL(fileURLWithPath: expandedParent))
         dismiss()
     }
 }
