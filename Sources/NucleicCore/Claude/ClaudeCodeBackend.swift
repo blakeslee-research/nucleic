@@ -65,6 +65,18 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Gated MCP calls (`approve`, `AskUserQuestion`, `check_conflict`, `host_exec`)
+    /// SUSPEND until a human responds — which may be many minutes if they step away.
+    /// The CLI's default MCP tool-call timeout would otherwise abandon the suspended
+    /// call and let the model proceed *without* an answer (observed as questions/approvals
+    /// "timing out"). Pin both MCP timeouts to Node's max delay (~24.8 days, the largest
+    /// `setTimeout` accepts before it wraps) so a call blocked on user input effectively
+    /// never times out. An explicit `RunSpec.extraEnv` still wins.
+    static let mcpTimeoutEnv: [String: String] = [
+        "MCP_TIMEOUT": "2147483647",
+        "MCP_TOOL_TIMEOUT": "2147483647",
+    ]
+
     private let configuration: Configuration
     private let processHost: ProcessHost
     private let approvalServer: MCPApprovalServer
@@ -290,7 +302,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Spawn on the host, or wrap the same `claude` invocation in `container exec`.
             let spec: ProcessSpec
             if let sandbox, let cspec = run.container, let name = activeContainerName {
-                let env = cspec.env.merging(run.extraEnv) { _, new in new }
+                let env = Self.mcpTimeoutEnv
+                    .merging(cspec.env) { _, new in new }
+                    .merging(run.extraEnv) { _, new in new }
                 spec = sandbox.execProcessSpec(
                     name: name, workdir: cspec.workdir, env: env,
                     argv: [configuration.executable] + args)
@@ -299,7 +313,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     executable: configuration.executable,
                     args: args,
                     cwd: run.worktree,
-                    env: run.extraEnv,
+                    env: Self.mcpTimeoutEnv.merging(run.extraEnv) { _, new in new },
                     stdinMode: .pipe)
             }
             let handle = try await processHost.launch(spec)

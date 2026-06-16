@@ -108,15 +108,20 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
 
     func sessionName(fromFirstMessage message: String) async -> String? {
         let instructions = """
-            You generate chat titles. Given a user's request, reply with ONLY a 2–5 word \
-            Title Case label naming the task. No quotes, no punctuation, no explanation, \
-            no sentences. Never answer the request itself.
+            You generate chat titles. Given a user's request, reply with ONLY a 3–6 word \
+            Title Case label naming the task. Name the SPECIFIC thing being acted on — the \
+            concrete file, component, or feature — not a vague category. Prefer "Ship Icon \
+            Adjustment" over "UI Adjustment", "Fix Login Button Tap" over "Fix Bug". No \
+            quotes, no punctuation, no explanation, no sentences. Never answer the request itself.
             """
         // Few-shot the format inline; small on-device models otherwise tend to answer
-        // the request instead of titling it.
+        // the request instead of titling it. The vague→specific pairs steer it off
+        // generic labels like "UI Adjustment".
         let prompt = """
             Request: "Fix the login button not responding"
-            Title: Fix Login Button
+            Title: Fix Login Button Tap
+            Request: "make the toolbar a bit nicer"
+            Title: Toolbar Styling Polish
             Request: "what's in this repo"
             Title: Explore Repository Contents
             Request: "\(message)"

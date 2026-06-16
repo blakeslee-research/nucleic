@@ -226,11 +226,19 @@ private struct UserMessageBubble: View {
     /// Collapsed bubbles show at most this many lines before a "Show more". A message
     /// only counts as "long" (and gets the toggle) once it would overflow this.
     private static let collapsedLineLimit = 12
-    /// A cheap pre-check so most messages never pay for the toggle: only text past this
-    /// many characters or newlines can plausibly exceed `collapsedLineLimit` lines.
+    /// A cheap pre-check so most messages never pay for the measurement probe: only text
+    /// past this many characters or newlines can *plausibly* exceed `collapsedLineLimit`
+    /// lines. This is necessary but not sufficient — a 700-char message can still wrap to
+    /// fewer than 12 lines, so the probe below confirms before showing the toggle.
     private var isLong: Bool {
         text.count > 700 || text.filter(\.isNewline).count >= Self.collapsedLineLimit
     }
+    /// Measured heights of the message clipped to `collapsedLineLimit` vs. unbounded. The
+    /// limit only hides something — and the toggle is only meaningful — when the unbounded
+    /// text is actually taller. Without this the button could appear yet toggle nothing.
+    @State private var collapsedHeight: CGFloat = 0
+    @State private var fullHeight: CGFloat = 0
+    private var isTruncated: Bool { fullHeight > collapsedHeight + 0.5 }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -243,9 +251,10 @@ private struct UserMessageBubble: View {
                     .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
+                    .background { if isLong { truncationProbe } }
                     .frame(alignment: .trailing)
             }
-            if isLong {
+            if isTruncated {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 } label: {
@@ -272,6 +281,45 @@ private struct UserMessageBubble: View {
         .onHover { hovering = $0 }
         .animation(.easeInOut(duration: 0.12), value: hovering)
     }
+
+    /// Hidden copies of the message — one clipped to `collapsedLineLimit`, one unbounded —
+    /// laid out as a background so they share the bubble's text width and wrap identically.
+    /// Their measured heights tell us whether collapsing actually hides any lines.
+    private var truncationProbe: some View {
+        ZStack {
+            probeText(limit: Self.collapsedLineLimit)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: CollapsedHeightKey.self, value: g.size.height)
+                })
+            probeText(limit: nil)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: FullHeightKey.self, value: g.size.height)
+                })
+        }
+        .hidden()
+        .onPreferenceChange(CollapsedHeightKey.self) { collapsedHeight = $0 }
+        .onPreferenceChange(FullHeightKey.self) { fullHeight = $0 }
+    }
+
+    /// A measurement-only copy of the bubble text, matching the visible text's spacing and
+    /// padding so its wrapped height matches what the user sees.
+    private func probeText(limit: Int?) -> some View {
+        Text(text)
+            .lineSpacing(4)
+            .lineLimit(limit)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct CollapsedHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct FullHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 /// A tool call rendered as a self-contained rounded "card". The header (icon,
@@ -289,6 +337,17 @@ private struct ToolCallRow: View {
     /// enclosing `ToolGroupRow` supplies the single contiguous container.
     var inGroup: Bool = false
     @State private var expanded = false
+
+    /// For a lone `Grep` rendered on its own (not inside a group card), the same
+    /// "Searched for <pattern>" line the group headline uses — so a standalone search reads
+    /// in plain language, with a regex alternation naturalized into "a, b, or c", rather
+    /// than the raw "Grep <pattern>" tool label. Nil for other tools and for the raw per-call
+    /// rows under an expanded group, which intentionally keep their literal detail.
+    private var searchSummary: String? {
+        guard !inGroup, call.name == "Grep" else { return nil }
+        return HeuristicSummary.toolGroupLines([call], relativeTo: worktreeRoot)
+            .first.map(HeuristicSummary.terminated)
+    }
 
     /// The output text to reveal, or `nil` when there's nothing worth showing
     /// (no result yet, or an empty non-error result) — in which case the row
@@ -328,12 +387,21 @@ private struct ToolCallRow: View {
         HStack(spacing: 8) {
             Image(systemName: TranscriptRow.toolIcon(call.name))
                 .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
-            Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-            if let detail = TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
-                Text(detail)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
+            if let searchSummary {
+                // A standalone search reads as the plain "Searched for …" line rather than
+                // the "Grep <pattern>" tool label, matching the group card's phrasing.
+                Text(searchSummary)
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.primaryText)
                     .lineLimit(1).truncationMode(.middle)
+            } else {
+                Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                if let detail = TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
+                    Text(detail)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
             }
             Spacer(minLength: 0)
             if !finished {
@@ -447,6 +515,10 @@ private struct ToolGroupRow: View {
                     ToolCallRow(call: entry.call, result: entry.result,
                                 finished: entry.finished, worktreeRoot: worktreeRoot, inGroup: true)
                 }
+                // A footer collapse control so a long, scrolled-through block can be folded
+                // back without hunting for the header at the top.
+                Divider().overlay(palette.accent.opacity(0.14))
+                collapseFooter
             }
         }
         .background(palette.accent.opacity(0.06))
@@ -480,7 +552,7 @@ private struct ToolGroupRow: View {
                         .font(.caption)
                         .foregroundStyle(palette.accent)
                         .frame(width: 16)
-                    Text(line)
+                    Text(HeuristicSummary.terminated(line))
                         .font(.callout)
                         .foregroundStyle(AppTheme.primaryText)
                         .lineLimit(2)
@@ -513,6 +585,24 @@ private struct ToolGroupRow: View {
                 .foregroundStyle(.tertiary)
                 .rotationEffect(.degrees(blockExpanded ? 90 : 0))
         }
+    }
+
+    private var collapseFooter: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { blockExpanded = false }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.up")
+                    .font(.caption2.weight(.semibold))
+                Text("Collapse")
+                    .font(.caption.weight(.medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(palette.accent)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     private var seeMore: some View {

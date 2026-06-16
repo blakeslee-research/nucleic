@@ -33,6 +33,7 @@ This file is the hub and overview. Each layer is over-specified in its own doc:
 | [docs/ADAPTERS.md](docs/ADAPTERS.md) | Adapter internals | Claude in-process MCP approval server, Codex app-server JSON-RPC client, argv/JSON/method names, source-confirmed wire contracts |
 | [docs/SYNC_PROTOCOL.md](docs/SYNC_PROTOCOL.md) | Mac ↔ iPhone | `ClientMsg`/`HostMsg`, `seq`-cursor catch-up, E2EE pairing (`SecureChannel`), first-responder approvals, verbosity throttling |
 | [docs/WORKTREE_MANAGER.md](docs/WORKTREE_MANAGER.md) | Git | Worktree lifecycle, diff plumbing, merge/rebase/squash/PR + conflicts, crash reconciliation |
+| [docs/LOCKING.md](docs/LOCKING.md) | Concurrency | Parent-scoped file locks (dedicated `LockManager`), all-or-nothing acquisition + demotion queue, merge-into-parent release (mediated + git poll), nested worktrees + cascade re-target |
 | [docs/RUNTIME_ARCHITECTURE.md](docs/RUNTIME_ARCHITECTURE.md) | Integration | Object graph, single-writer event pipeline, GRDB schema, approval bridging, Swift 6 concurrency |
 | [docs/UX_MACOS.md](docs/UX_MACOS.md) | macOS UX | Navigation, dashboard, session detail, approval bar, create/approve/integrate flows |
 | [docs/UX_IOS.md](docs/UX_IOS.md) | iPhone UX | Notification-first IA, approval flows, connectivity states, biometric gating |

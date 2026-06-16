@@ -39,19 +39,26 @@ public struct ProjectRelocator: Sendable {
     /// materialize (a plain copy of a `*.icloud` stub would relocate an empty
     /// placeholder, not the file), then drop any unresolved iCloud conflict copies,
     /// keeping the current version. A no-op on a non-ubiquitous tree.
-    public func prepareICloud(at root: String) async {
-        await downloadPlaceholders(at: root)
+    /// `progress` (0...1) reports how much of the initial placeholder backlog has
+    /// materialized, so the caller can drive a progress bar through the long download.
+    public func prepareICloud(at root: String, progress: (@Sendable (Double) -> Void)? = nil) async {
+        await downloadPlaceholders(at: root, progress: progress)
         resolveConflicts(at: root)
     }
 
     /// Force-download iCloud placeholder stubs under `root`, polling until none remain
-    /// (bounded, so a stuck download can't hang the move forever).
-    private func downloadPlaceholders(at root: String) async {
+    /// (bounded, so a stuck download can't hang the move forever). Reports the fraction of
+    /// the initial backlog that has materialized as it goes.
+    private func downloadPlaceholders(at root: String, progress: (@Sendable (Double) -> Void)? = nil) async {
         let fm = FileManager.default
         var attempts = 0
+        var initialCount: Int?
         while attempts < 120 {  // ~60s ceiling
             let pending = Self.placeholderRealURLs(under: root)
-            if pending.isEmpty { return }
+            let total = initialCount ?? pending.count
+            initialCount = total
+            if pending.isEmpty { progress?(1); return }
+            if total > 0 { progress?(Double(total - pending.count) / Double(total)) }
             for url in pending { try? fm.startDownloadingUbiquitousItem(at: url) }
             try? await Task.sleep(nanoseconds: 500_000_000)
             attempts += 1

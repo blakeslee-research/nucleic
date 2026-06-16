@@ -20,6 +20,20 @@ public struct DashboardStats: Sendable, Equatable {
     public static let empty = DashboardStats()
 }
 
+/// The live state of a project's in-flight safe-move: a 0...1 completion `fraction`
+/// and a short human `phase` label ("Copying files…"). Surfaced in the sidebar as a
+/// progress bar + "Moving…" indicator under the project name, and used to lock the
+/// project out of interaction while its tree is being relocated.
+public struct MoveProgress: Sendable, Equatable {
+    public var fraction: Double
+    public var phase: String
+
+    public init(fraction: Double, phase: String) {
+        self.fraction = fraction
+        self.phase = phase
+    }
+}
+
 /// A compact, `Sendable` view of a session for the sidebar / dashboard list.
 public struct SessionSummary: Sendable, Identifiable, Equatable {
     public let id: SessionID
@@ -132,6 +146,14 @@ public final class AppStore: ConflictArbiter {
     /// keyed by the group's content signature (see `TranscriptProjection.toolGroupSignature`).
     /// Filled asynchronously; the transcript's tool-group blocks read it as it lands.
     private var toolGroupSummaries: [Int: [String]] = [:]
+    /// Signatures with an AFM summary task in flight. `regenerateToolGroupSummaries` runs
+    /// on every controller event, but a settled group's summary lands asynchronously —
+    /// until it does, `toolGroupSummaries[signature]` stays nil. Without this guard each
+    /// subsequent event spawns ANOTHER task for the same signature; the on-device model is
+    /// non-deterministic, so the rival tasks write different lines and the headline visibly
+    /// flashes between them before settling on the last writer. A signature is summarized
+    /// exactly once: skipped while in flight, cleared when the task finishes.
+    private var toolGroupSummariesInFlight: Set<Int> = []
     /// Tool-group signatures already present when the open chat was loaded from a PRIOR
     /// app run — its pre-existing history. These are never AI-summarized: opening an old
     /// chat must not fire a burst of on-device model calls over its whole transcript.
@@ -185,9 +207,30 @@ public final class AppStore: ConflictArbiter {
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
 
-    /// A safe-move (relocate a project's repo to a new path) is in flight — drives the
-    /// move sheet's spinner and guards against re-entrancy. See `moveProject`.
-    public private(set) var moving = false
+    /// Progress for any in-flight safe-move (relocate a project's repo to a new path),
+    /// keyed by project. The move runs in the background so the rest of Nucleic stays
+    /// usable; only the moving project is locked. Drives the sidebar's per-project
+    /// "Moving…" lock + progress bar, and guards against re-entrancy. See `moveProject`.
+    public private(set) var moves: [ProjectID: MoveProgress] = [:]
+
+    /// True while any project is being moved. Kept for callers that only need to know a
+    /// move is in flight (e.g. tests waiting for completion).
+    public var moving: Bool { !moves.isEmpty }
+
+    /// Progress for the in-flight move of `id`, or nil if it isn't moving — the sidebar
+    /// reads this to gray the project out and draw its progress bar.
+    public func moveProgress(of id: ProjectID) -> MoveProgress? { moves[id] }
+
+    /// Record a phase + completion for the in-flight move of `id` (no-op once the move
+    /// has finished and been cleared, so late async callbacks can't resurrect it).
+    private func reportMove(_ id: ProjectID, _ fraction: Double, _ phase: String) {
+        guard moves[id] != nil else { return }
+        moves[id] = MoveProgress(fraction: fraction, phase: phase)
+    }
+
+    /// A clone-and-register (Add Project from a git URL) is in flight — drives the add
+    /// sheet's spinner and guards against re-entrancy. See `addClonedProject`.
+    public private(set) var cloning = false
 
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
@@ -276,6 +319,15 @@ public final class AppStore: ConflictArbiter {
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
     private let mergeQueue = MergeQueue()
     private var mergeQueueObserver: Task<Void, Never>?
+    /// The dedicated file-lock system (LOCKING §4): authoritative per-root-tree locks that
+    /// replace the old `unmergedFiles`-derived "lock". Acquired via `arbitrate` on edit, released
+    /// by `reconcileLocks` once work lands in the parent (any merger), plus mediated/lifecycle.
+    private let lockManager = LockManager()
+    /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
+    private var lockReconcileTask: Task<Void, Never>?
+    /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
+    /// (a mediated merge releases immediately). Internal so tests can shorten it.
+    var lockReconcileInterval: Duration = .seconds(3)
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
 
@@ -316,35 +368,9 @@ public final class AppStore: ConflictArbiter {
     public private(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
     public private(set) var pairedDevices: [PairedDevice] = []
-    /// FIFO of unresolved conflict prompts, each paired with the candidate it asked about
-    /// and the suspended `arbitrate` continuation it must resume. The head is mirrored to
-    /// `pendingConflict` for the UI.
-    private var conflictQueue: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
-
-    /// Agents that chose "Wait for Access": each stays blocked on its `arbitrate`
-    /// continuation while `pollWaiters` re-checks its candidate against live work, and is
-    /// resumed with `.proceed` once nothing overlaps anymore (the held files merged). FIFO,
-    /// so two waiters on the same file are granted in order. Drained by `waiterPollTask`.
-    private var conflictWaiters: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
-    /// The running re-check loop for `conflictWaiters`; nil when there are no waiters.
-    private var waiterPollTask: Task<Void, Never>?
-    /// Sessions currently queued for access (mirrors `conflictWaiters`), so the UI can show
-    /// a "waiting" indicator on the blocked chat.
+    /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
+    /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
-    /// Footprints of just-granted waiters, kept for a few poll cycles to bridge the gap
-    /// between granting access and the agent's edits actually showing up in `unmergedFiles`
-    /// — without this a later waiter on the same file could be granted prematurely. Each
-    /// entry counts down `ttl` cycles and is also superseded once the session's real
-    /// footprint appears in `gatherActiveWork`.
-    private var grantedFootprints: [(sessionID: SessionID, work: ActiveWork, ttl: Int)] = []
-    /// Sessions whose conflict footprint the user has force-released. A session normally
-    /// "holds" its unmerged files as an implicit lock that blocks overlapping work (via
-    /// `gatherActiveWork`); if that work stalls without merging, the lock persists and can
-    /// block others indefinitely. Membership here makes `gatherActiveWork` treat the session
-    /// as holding nothing, so queued waiters and future `check_conflict` calls stop seeing it.
-    /// The override auto-clears once the session's footprint genuinely empties (it merged or
-    /// reverted) or the session ends, so later edits re-lock normally.
-    private var forciblyReleased: Set<SessionID> = []
 
     public init(
         database: any SessionMetadataStore,
@@ -406,6 +432,8 @@ public final class AppStore: ConflictArbiter {
         }
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
+        // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
+        await reconstructLocks()
     }
 
     /// The last complete assistant reply in a transcript, or nil if unreadable/empty —
@@ -451,6 +479,74 @@ public final class AppStore: ConflictArbiter {
             await loadProjects()
             return project
         } catch {
+            lastError = "Add project failed: \(error)"
+            return nil
+        }
+    }
+
+    /// Clone a remote git repository and register the result as a project. When
+    /// `nucleicControl` is true the repo is cloned under `~/.nucleic/control/<name>` (kept
+    /// out of iCloud and away from manual edits) and `destinationParent` is ignored;
+    /// otherwise it's cloned into `destinationParent/<name>`. The folder name comes from the
+    /// git URL; the project's default branch is detected from what the clone checks out.
+    /// On any clone/registration failure no project is added and a partial checkout is
+    /// cleaned up.
+    @discardableResult
+    public func addClonedProject(
+        name: String, gitURL: String, nucleicControl: Bool, destinationParent: String?
+    ) async -> Project? {
+        guard !cloning else { return nil }
+        let url = gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { lastError = "Enter a git URL to clone."; return nil }
+
+        let cloner = ProjectCloner()
+        let folder = ProjectCloner.repoFolderName(fromGitURL: url)
+
+        // Resolve where the clone lands.
+        let destination: String
+        if nucleicControl {
+            destination = ProjectCloner.uniqueDestination(parent: ProjectCloner.controlBase, folder: folder)
+        } else {
+            guard let parent = destinationParent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !parent.isEmpty else {
+                lastError = "Choose a folder to clone into, or enable Nucleic Control."
+                return nil
+            }
+            destination = (parent as NSString).appendingPathComponent(folder)
+            if FileManager.default.fileExists(atPath: destination) {
+                lastError = "Can't clone: “\(destination)” already exists."
+                return nil
+            }
+        }
+
+        // Don't register the same working copy twice.
+        let canonical = GitWorktreeManager.canonical(destination)
+        if let existing = projects.first(where: { GitWorktreeManager.canonical($0.rootPath) == canonical }) {
+            lastError = "“\(existing.name)” already uses that location."
+            return nil
+        }
+
+        cloning = true
+        defer { cloning = false }
+
+        do {
+            try await cloner.clone(from: url, into: destination)
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Clone failed: \(error)"
+            return nil
+        }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectName = trimmedName.isEmpty ? folder : trimmedName
+        let branch = await cloner.detectDefaultBranch(at: destination)
+        let project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+            return project
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
             lastError = "Add project failed: \(error)"
             return nil
         }
@@ -555,6 +651,22 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Convert an existing project into a Nucleic-Control repo by safe-moving its tree into
+    /// `~/.nucleic/control/` — out of iCloud / the user's folders and into Nucleic's managed
+    /// area. A thin wrapper over `moveProject`: it ensures the control base exists and
+    /// targets it as the destination parent, reusing the full stop → copy → repair → verify
+    /// → rewrite → delete-source machinery. No-op if the repo is already controlled.
+    public func convertProjectToControl(_ id: ProjectID) async {
+        guard let project = projectsByID[id] else { return }
+        if project.isNucleicControlled {
+            lastError = "“\(project.name)” is already a Nucleic Control repo."
+            return
+        }
+        try? FileManager.default.createDirectory(
+            atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
+        await moveProject(id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase))
+    }
+
     /// Safe-move: relocate a project's repository tree to a new parent directory (e.g.
     /// out of iCloud) without breaking Nucleic's link to it. Stops the project's live
     /// sessions, materializes/cleans iCloud state, copies the tree, repairs git's linked
@@ -564,7 +676,7 @@ public final class AppStore: ConflictArbiter {
     ///
     /// The new repo folder keeps the source's folder name: `destParent/<repoFolderName>`.
     public func moveProject(_ id: ProjectID, toParent destParent: URL) async {
-        guard !moving, let project = projectsByID[id] else { return }
+        guard moves[id] == nil, let project = projectsByID[id] else { return }
         let relocator = ProjectRelocator()
         let oldRoot = GitWorktreeManager.canonical(project.rootPath)
         let folderName = (oldRoot as NSString).lastPathComponent
@@ -588,11 +700,12 @@ public final class AppStore: ConflictArbiter {
             return
         }
 
-        moving = true
-        defer { moving = false }
+        moves[id] = MoveProgress(fraction: 0, phase: "Preparing…")
+        defer { moves[id] = nil }
 
         // 1. Stop the project's live sessions (leave their worktrees on disk — they move
         //    with the tree). Capture the real linked worktrees from the still-valid source.
+        reportMove(id, 0.05, "Pausing chats…")
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
         await stopSessions(sessions)
         let oldWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
@@ -601,21 +714,31 @@ public final class AppStore: ConflictArbiter {
         }
 
         // 2. Make the iCloud source safe to copy (download placeholders, drop conflicts).
-        await relocator.prepareICloud(at: oldRoot)
+        //    Materializing placeholders is the long pole on an iCloud tree, so thread its
+        //    completion through to the progress bar (occupies the 0.10–0.45 band).
+        reportMove(id, 0.10, "Downloading from iCloud…")
+        await relocator.prepareICloud(at: oldRoot) { [weak self] frac in
+            Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
+        }
 
-        // 3. Copy the tree, then repair + verify the relocated repo.
+        // 3. Copy the tree, then repair + verify the relocated repo. The copy is a large
+        //    synchronous FileManager operation — run it off the main actor so the rest of
+        //    Nucleic stays responsive while the project is locked.
+        reportMove(id, 0.45, "Copying files…")
         do {
-            try relocator.copyTree(from: oldRoot, to: newRoot)
+            try await Task.detached { try relocator.copyTree(from: oldRoot, to: newRoot) }.value
+            reportMove(id, 0.75, "Repairing git worktrees…")
             try await relocator.repairGit(newRoot: newRoot, worktreePaths: newWorktrees)
             try await relocator.verify(newRoot: newRoot, worktreePaths: newWorktrees)
         } catch {
-            try? relocator.remove(newRoot)  // clean up the partial copy
+            try? await Task.detached { try relocator.remove(newRoot) }.value  // clean up the partial copy
             await loadSessions()            // rebuild controllers at the untouched source
             lastError = "Move failed; the original was left untouched. \(error)"
             return
         }
 
         // 4. Rewrite the stored paths (source still intact, so a save failure is recoverable).
+        reportMove(id, 0.85, "Updating Nucleic…")
         var moved = project
         moved.rootPath = newRoot
         if let base = moved.worktreeBase {
@@ -624,7 +747,7 @@ public final class AppStore: ConflictArbiter {
         do {
             try await database.saveProject(moved)
         } catch {
-            try? relocator.remove(newRoot)
+            try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
             lastError = "Move failed saving the project; the original was left untouched. \(error)"
             return
@@ -644,13 +767,15 @@ public final class AppStore: ConflictArbiter {
         migrateNativeTranscripts(sessions: sessions, oldRoot: oldRoot, newRoot: newRoot)
 
         // 6. Reload from the rewritten DB and rebuild controllers at the new location.
+        reportMove(id, 0.92, "Finishing up…")
         await loadProjects()
         await loadSessions()
 
         // 7. The new copy is live — remove the iCloud source. If this fails the move still
         //    succeeded (Nucleic points at the new copy); just tell the user to clean up.
+        reportMove(id, 0.97, "Cleaning up the original…")
         do {
-            try relocator.remove(oldRoot)
+            try await Task.detached { try relocator.remove(oldRoot) }.value
         } catch {
             lastError = "Moved to \(newRoot), but the original at \(oldRoot) couldn't be "
                 + "removed: \(error.localizedDescription). Delete it manually."
@@ -1100,6 +1225,10 @@ public final class AppStore: ConflictArbiter {
         await mergeQueue.setIntegrator { [weak self] request in
             await self?.performShip(request) ?? .failed("app store gone")
         }
+        await lockManager.setUpdateOnGrant { [weak self] sid in
+            guard let self else { return .clean }
+            return await self.runUpdateOnGrant(sid)
+        }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -1167,17 +1296,14 @@ public final class AppStore: ConflictArbiter {
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
         case .merged(let commit):
-            // Landed — the worktree branch is merged. Release this session's file locks: a
-            // merged session stays idle (non-terminal, non-archived), so it keeps appearing
-            // as a holder in `gatherActiveWork` until its unmerged-file footprint clears on
-            // the next git recompute. Force-releasing now suppresses the footprint immediately
-            // — any "Wait for Access" agents it was blocking are granted on the next poll — and
-            // self-re-arms once the footprint genuinely empties (which it does post-merge).
+            // Landed — the session's branch merged into its parent. Release its locks now
+            // (mediated release, LOCKING §4.4) so any waiters it was blocking are granted
+            // immediately, rather than waiting for the reconcile poll to detect the merge.
             let target = await shipTargetLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal")
-            await forceReleaseLocks(update.sessionID)
+            await lockManager.releaseAll(update.sessionID)
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
             await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
@@ -1212,7 +1338,7 @@ public final class AppStore: ConflictArbiter {
         guard let session = await controllers[sessionID]?.snapshot.session,
               let project = projectsByID[session.projectID]
         else { return "the default branch" }
-        return project.defaultBranch.value
+        return session.parentRef ?? project.defaultBranch.value
     }
 
     /// Human label for an autoship error, naming the responsible chat and its branch
@@ -1228,57 +1354,124 @@ public final class AppStore: ConflictArbiter {
         return "“\(session.title)”"
     }
 
-    /// `ConflictArbiter`: an agent (in `sessionID`) is about to start `task` touching
-    /// `files`. Compare against every other active session's footprint; if nothing
-    /// overlaps, let it proceed silently. Otherwise surface a prompt and suspend until
-    /// the user answers Defer / Cancel / Override. Fail-open on any gap.
+    /// The lock domain for a session: its root tree (`rootRef`), falling back to its parent then
+    /// the project default. nil only when nothing resolves (then arbitration fails open).
+    private func lockDomain(for session: Session) -> LockDomain? {
+        if let root = session.rootRef { return LockDomain(root) }
+        if let parent = session.parentRef { return LockDomain(parent) }
+        return projectsByID[session.projectID].map { LockDomain($0.defaultBranch.value) }
+    }
+
+    /// Update-on-grant hook for the LockManager (LOCKING §4.5): merge the parent into a just-
+    /// granted session's worktree so it sees the latest before proceeding. `.clean` if gone.
+    private func runUpdateOnGrant(_ id: SessionID) async -> LockUpdateResult {
+        guard let controller = controllers[id] else { return .clean }
+        return await controller.updateFromParent()
+    }
+
+    /// Rebuild the LockManager's held locks at launch (LOCKING §6): every live worktree session
+    /// holds locks on the files it has changed but not yet landed in its parent (its
+    /// `unmergedFiles`, in its root-tree domain). Self-correcting — already-landed work isn't
+    /// reconstructed, so no stale lock survives a restart. Queue order is transient (a restart's
+    /// agents are gone; they re-acquire on their next edit).
+    public func reconstructLocks() async {
+        var locks: [PersistedLock] = []
+        for (sid, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard !session.status.isTerminal, !session.archived,
+                  await controller.hasWorktree, let domain = lockDomain(for: session)
+            else { continue }
+            let files = (try? await controller.unmergedFiles()) ?? []
+            for file in files {
+                let path = ConflictDetector.normalize(file)
+                if !path.isEmpty { locks.append(.init(domain: domain.ref, path: path, holder: sid)) }
+            }
+        }
+        guard !locks.isEmpty else { return }
+        await lockManager.restore(locks)
+        startLockReconcileIfNeeded()  // so reconstructed locks release once their work lands
+    }
+
+    /// `ConflictArbiter` (LOCKING §4.6): the agent in `sessionID` is about to edit `files`.
+    /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
+    /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
+    /// No prompt (automatic). Fail-open on any gap so a coordination miss never blocks an agent.
     public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution {
-        let trimmedTask = task.trimmingCharacters(in: .whitespacesAndNewlines)
-        let callerSession = await controllers[sessionID]?.snapshot.session
-        let candidateFiles = files.map { stripWorktreePrefix($0, callerSession?.worktreePath) }
-        let candidate = ConflictCandidate(task: trimmedTask, files: candidateFiles)
+        guard let controller = controllers[sessionID] else { return .noConflict }
+        let session = await controller.snapshot.session
+        guard let domain = lockDomain(for: session) else { return .noConflict }
+        let candidateFiles = files
+            .map { stripWorktreePrefix($0, session.worktreePath) }
+            .map(ConflictDetector.normalize).filter { !$0.isEmpty }
+        guard !candidateFiles.isEmpty else { return .noConflict }  // nothing predicted to lock yet
 
-        let active = await gatherActiveWork(excluding: sessionID)
-        let matches = ConflictDetector.detect(candidate, against: active)
-        guard !matches.isEmpty else { return .noConflict }
-
-        // Edit interception passes no task text; fall back to the session's title (its
-        // objective) so the prompt and any filed to-do are meaningful.
-        let promptTask = trimmedTask.isEmpty
-            ? (callerSession?.title ?? "this agent's work") : trimmedTask
-        let prompt = ConflictPrompt(
-            id: UUID().uuidString, sessionID: sessionID, projectID: callerSession?.projectID,
-            sessionTitle: callerSession?.title ?? "an agent",
-            task: promptTask, matches: matches)
-        return await withCheckedContinuation { continuation in
-            conflictQueue.append((prompt, candidate, continuation))
-            if pendingConflict == nil { pendingConflict = prompt }
+        let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
+        if willWait { sessionsWaitingForAccess.insert(sessionID) }
+        startLockReconcileIfNeeded()
+        let outcome = await lockManager.acquire(sessionID, domain: domain, files: candidateFiles)
+        sessionsWaitingForAccess.remove(sessionID)
+        switch outcome {
+        case .granted: return .proceed
+        case .cancelled: return .cancelled
+        case .updateConflict(let paths):
+            // The lock was granted but bringing the worktree up to the parent conflicted; the
+            // session keeps its lock and pauses for resolution (LOCKING §4.5). Stop this edit.
+            let list = paths.prefix(3).joined(separator: ", ")
+            await controller.note(
+                "Lock granted, but updating from the parent conflicted in \(list) — "
+                    + "resolve in the worktree and retry.",
+                icon: "exclamationmark.triangle")
+            return .cancelled
         }
     }
 
-    /// Resolve the conflict currently shown to the user, resuming the blocked agent and
-    /// advancing to the next queued prompt (if any). "Wait for Access" is special: instead
-    /// of resuming, it moves the entry to `conflictWaiters` to be granted later by the poll.
-    public func resolveConflict(_ choice: ConflictChoice) async {
-        guard !conflictQueue.isEmpty else { return }
-        let entry = conflictQueue.removeFirst()
-        let (prompt, _, continuation) = entry
-        pendingConflict = conflictQueue.first?.prompt
-        switch choice {
-        case .defer:
-            await addTodo(prompt.task, projectID: prompt.projectID)
-            continuation.resume(returning: .deferred)
-        case .cancel:
-            continuation.resume(returning: .cancelled)
-        case .proceed:
-            continuation.resume(returning: .proceed)
-        case .waitForAccess:
-            // Keep the agent blocked; the poll grants it once the overlapping work merges.
-            conflictWaiters.append(entry)
-            sessionsWaitingForAccess.insert(prompt.sessionID)
-            startWaiterPollIfNeeded()
+    /// Start the loop that releases locks once their files land in the parent and grants waiters,
+    /// if it isn't already running. Self-stops when no lock is held and nobody waits.
+    private func startLockReconcileIfNeeded() {
+        guard lockReconcileTask == nil else { return }
+        let interval = lockReconcileInterval
+        lockReconcileTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: interval)
+                guard let self else { return }
+                if await self.reconcileLocks() { return }
+            }
         }
     }
+
+    /// One reconcile pass (LOCKING §4.4): for each holder, release files now landed in its parent
+    /// (detected the same way for any merger — autoship, the agent's own `git merge`, or the
+    /// user — by reusing `unmergedFiles`), and release everything for a terminal/archived holder.
+    /// Refreshes the "waiting" indicator. Returns true when no lock is held and no one waits.
+    private func reconcileLocks() async -> Bool {
+        for sid in await lockManager.sessionsHoldingLocks() {
+            guard let controller = controllers[sid] else { await lockManager.releaseAll(sid); continue }
+            let session = await controller.snapshot.session
+            if session.status.isTerminal || session.archived {
+                await lockManager.releaseAll(sid); continue
+            }
+            // Worktree-less sessions edit the branch directly; their commit-based release is a
+            // follow-up — for now they release only via lifecycle/mediated/manual paths.
+            guard await controller.hasWorktree else { continue }
+            let held = Set(await lockManager.heldPaths(sid))
+            guard !held.isEmpty else { continue }
+            let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
+            let landed = held.subtracting(unmerged)
+            if !landed.isEmpty { await lockManager.release(sid, paths: Array(landed)) }
+        }
+        let raw = await lockManager.rawState()
+        sessionsWaitingForAccess = Set(raw.waits.map(\.session))
+        if raw.holds.isEmpty && raw.waits.isEmpty {
+            lockReconcileTask = nil
+            return true
+        }
+        return false
+    }
+
+    /// Retired: contention is handled automatically by the `LockManager` queue now (LOCKING
+    /// §4.6), so there is no interactive prompt to resolve. Kept for UI/remote API
+    /// compatibility — `pendingConflict` is always nil, so this is never meaningfully called.
+    public func resolveConflict(_ choice: ConflictChoice) async {}
 
     /// Force-release every file lock a session is holding: clear its conflict footprint so
     /// it stops blocking other agents. A session's unmerged files act as an implicit lock
@@ -1288,13 +1481,13 @@ public final class AppStore: ConflictArbiter {
     /// the footprint genuinely empties or the session ends, then re-arms automatically. Any
     /// queued waiters this was blocking are granted on the next poll cycle (≤ a couple seconds).
     public func forceReleaseLocks(_ sessionID: SessionID) async {
-        forciblyReleased.insert(sessionID)
+        await lockManager.releaseAll(sessionID)
     }
 
     /// Whether `sessionID` is currently force-released (its footprint suppressed), so the UI
     /// can reflect the override.
     public func locksForceReleased(_ sessionID: SessionID) -> Bool {
-        forciblyReleased.contains(sessionID)
+        false  // release is immediate now (LockManager.releaseAll); no persistent override state.
     }
 
     /// Force-release the open session's file locks (UI convenience over `forceReleaseLocks`).
@@ -1309,50 +1502,49 @@ public final class AppStore: ConflictArbiter {
     /// reasons over); waiters come from `conflictWaiters`, re-checked live against the
     /// current holders so the "blocked by" links reflect the present, not prompt time.
     public func lockQueueSnapshot() async -> LockQueueSnapshot {
-        let active = await gatherActiveWork(excluding: nil)
+        let raw = await lockManager.rawState()
 
-        // Index holders by session and by the files they hold (normalized repo paths).
-        var holderByID: [SessionID: LockParticipant] = [:]
+        // Build a participant (title + objective) for every involved session, once.
+        var ids = Set(raw.holds.map(\.session))
+        for w in raw.waits { ids.insert(w.session) }
+        var participants: [SessionID: LockParticipant] = [:]
+        for id in ids {
+            let s = await controllers[id]?.snapshot.session
+            let task = [s?.title, s?.summary]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }.joined(separator: " — ")
+            participants[id] = LockParticipant(sessionID: id, title: s?.title ?? id.rawValue, task: task)
+        }
+
+        // Holders per path.
         var fileHolders: [String: [LockParticipant]] = [:]
         var orderedPaths: [String] = []
-        for work in active {
-            let participant = LockParticipant(
-                sessionID: work.sessionID, title: work.title, task: work.task)
-            holderByID[work.sessionID] = participant
-            for file in work.changedFiles {
-                let path = ConflictDetector.normalize(file)
-                guard !path.isEmpty else { continue }
-                if fileHolders[path] == nil { orderedPaths.append(path) }
-                fileHolders[path, default: []].append(participant)
-            }
+        for hold in raw.holds.sorted(by: { $0.path < $1.path }) {
+            if fileHolders[hold.path] == nil { orderedPaths.append(hold.path) }
+            if let p = participants[hold.session] { fileHolders[hold.path, default: []].append(p) }
         }
 
-        // Map each queued waiter onto the held files it overlaps, and record what it's
-        // blocked by — detected live against the current holders, not prompt-time matches.
+        // Waiters mapped onto the held paths they overlap, plus who blocks them.
         var fileWaiters: [String: [LockParticipant]] = [:]
         var waitingSessions: [WaitingSession] = []
-        for waiter in conflictWaiters {
-            let session = await controllers[waiter.prompt.sessionID]?.snapshot.session
-            let title = session?.title ?? waiter.prompt.sessionTitle
-            let participant = LockParticipant(
-                sessionID: waiter.prompt.sessionID, title: title, task: waiter.candidate.task)
-            let wanted = waiter.candidate.files
-                .map(ConflictDetector.normalize).filter { !$0.isEmpty }
-
-            let matches = ConflictDetector.detect(waiter.candidate, against: active)
-            let blockedBy = matches.compactMap { holderByID[$0.sessionID] }
-
-            for want in wanted {
-                for path in orderedPaths where ConflictDetector.pathsOverlap(want, path) {
-                    fileWaiters[path, default: []].append(participant)
-                }
+        for w in raw.waits {
+            guard let p = participants[w.session] else { continue }
+            for path in orderedPaths
+            where w.delta.contains(where: { ConflictDetector.pathsOverlap($0, path) }) {
+                fileWaiters[path, default: []].append(p)
             }
+            let blockedBy = raw.holds
+                .filter { hold in
+                    hold.domain == w.domain && hold.session != w.session
+                        && w.delta.contains { ConflictDetector.pathsOverlap($0, hold.path) }
+                }
+                .compactMap { participants[$0.session] }
             waitingSessions.append(WaitingSession(
-                sessionID: waiter.prompt.sessionID, title: title, task: waiter.candidate.task,
-                wantedFiles: wanted, blockedBy: blockedBy))
+                sessionID: w.session, title: p.title, task: p.task,
+                wantedFiles: w.delta, blockedBy: dedupedParticipants(blockedBy)))
         }
 
-        let files = orderedPaths.sorted().map { path in
+        let files = orderedPaths.map { path in
             FileLock(
                 path: path,
                 holders: dedupedParticipants(fileHolders[path] ?? []),
@@ -1366,120 +1558,6 @@ public final class AppStore: ConflictArbiter {
     private func dedupedParticipants(_ items: [LockParticipant]) -> [LockParticipant] {
         var seen = Set<SessionID>()
         return items.filter { seen.insert($0.sessionID).inserted }
-    }
-
-    /// Re-check interval for queued "Wait for Access" agents. Two seconds is responsive
-    /// without hammering git, and the implicit lock only changes on merge anyway. Internal
-    /// (not private) so tests can shorten it for deterministic grants.
-    var waiterPollInterval: Duration = .seconds(2)
-
-    /// Start the background loop that grants queued waiters as their conflicts clear, if it
-    /// isn't already running. Inherits the @MainActor context, so it touches state safely.
-    private func startWaiterPollIfNeeded() {
-        guard waiterPollTask == nil else { return }
-        let interval = waiterPollInterval
-        waiterPollTask = Task { [weak self] in
-            while true {
-                try? await Task.sleep(for: interval)
-                guard let self else { return }
-                let finished = await self.pollWaiters()
-                if finished { return }
-            }
-        }
-    }
-
-    /// One re-check pass over `conflictWaiters`. For each waiter (in FIFO order) it rebuilds
-    /// the live footprint of all other work — real active sessions, just-granted footprints,
-    /// and earlier waiters still ahead in line — and re-runs detection. A waiter whose
-    /// candidate no longer overlaps anything is granted (resumed with `.proceed`); a waiter
-    /// whose session has gone away is released with `.cancelled`. Returns true when no
-    /// waiters remain, so the loop can stop.
-    private func pollWaiters() async -> Bool {
-        // Age out granted footprints; they only bridge the grant→edit gap.
-        grantedFootprints = grantedFootprints.compactMap {
-            $0.ttl > 1 ? ($0.sessionID, $0.work, $0.ttl - 1) : nil
-        }
-        guard !conflictWaiters.isEmpty else {
-            waiterPollTask = nil
-            return true
-        }
-
-        var stillWaiting: [(prompt: ConflictPrompt, candidate: ConflictCandidate, continuation: CheckedContinuation<ConflictResolution, Never>)] = []
-        // Footprints of waiters ahead in the FIFO that haven't been granted this pass, so a
-        // later waiter on the same file can't jump the queue.
-        var aheadFootprints: [ActiveWork] = []
-        for waiter in conflictWaiters {
-            let session = await controllers[waiter.prompt.sessionID]?.snapshot.session
-            // The asking session is gone or finished — unblock its call so it doesn't hang.
-            guard let session, !session.status.isTerminal else {
-                sessionsWaitingForAccess.remove(waiter.prompt.sessionID)
-                waiter.continuation.resume(returning: .cancelled)
-                continue
-            }
-
-            var active = await gatherActiveWork(excluding: waiter.prompt.sessionID)
-            active += grantedFootprints.map(\.work)
-            active += aheadFootprints
-            let matches = ConflictDetector.detect(waiter.candidate, against: active)
-
-            let footprint = ActiveWork(
-                sessionID: waiter.prompt.sessionID, title: session.title,
-                task: waiter.candidate.task, changedFiles: waiter.candidate.files)
-            if matches.isEmpty {
-                // Access granted: hand the agent its lock and remember the footprint briefly
-                // so the next waiter on the same file keeps waiting until edits land.
-                grantedFootprints.append((waiter.prompt.sessionID, footprint, 5))
-                sessionsWaitingForAccess.remove(waiter.prompt.sessionID)
-                waiter.continuation.resume(returning: .proceed)
-            } else {
-                aheadFootprints.append(footprint)
-                stillWaiting.append(waiter)
-            }
-        }
-        conflictWaiters = stillWaiting
-
-        // Granted footprints only matter as long as someone is still waiting behind them.
-        if conflictWaiters.isEmpty {
-            grantedFootprints = []
-            waiterPollTask = nil
-            return true
-        }
-        return false
-    }
-
-    /// Snapshot every other non-terminal session's task + changed-file footprint, the
-    /// input the detector reasons over. The footprint is the session's *unmerged* files
-    /// (those it has "borrowed"), so it clears once the work lands in the default branch
-    /// — a session no longer holds files it has already merged. A transient git failure
-    /// yields an empty footprint (intent matching can still fire).
-    private func gatherActiveWork(excluding caller: SessionID?) async -> [ActiveWork] {
-        var result: [ActiveWork] = []
-        for (sid, controller) in controllers where sid != caller {
-            let session = await controller.snapshot.session
-            // A terminal or archived session holds nothing. A finished session has no live
-            // work; archiving is an explicit "put it away" that must release every lock it
-            // held — otherwise its unmerged files block other agents indefinitely, and the
-            // "Release File Locks" button can't reach it (that only acts on the open chat,
-            // and an archived session is never the open one).
-            guard !session.status.isTerminal, !session.archived else {
-                forciblyReleased.remove(sid)  // nothing to hold; drop any override
-                continue
-            }
-            let files = (try? await controller.unmergedFiles()) ?? []
-            if forciblyReleased.contains(sid) {
-                // Force-released: suppress this footprint. Re-arm once the lock genuinely
-                // clears so subsequent edits register normally.
-                if files.isEmpty { forciblyReleased.remove(sid) }
-                continue
-            }
-            let task = [session.title, session.summary]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: " — ")
-            result.append(ActiveWork(
-                sessionID: sid, title: session.title, task: task, changedFiles: files))
-        }
-        return result
     }
 
     /// Reduce an agent-supplied path to repo-relative by dropping its worktree prefix if
@@ -1545,6 +1623,17 @@ public final class AppStore: ConflictArbiter {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
+    /// The most-recently-active non-archived chats across every project, newest
+    /// first, capped at `limit`. Powers the sidebar's "Recents" section, which
+    /// shows the session title with its project name as subtext.
+    public func recentSummaries(limit: Int = 8) -> [SessionSummary] {
+        summaries
+            .filter { !$0.archived }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(limit)
+            .map { $0 }
+    }
+
     // MARK: - Session lifecycle
 
     /// Create a randomly-named chat under a project and open it. The session's
@@ -1560,6 +1649,17 @@ public final class AppStore: ConflictArbiter {
             lastError = "New session failed: \(error)"
             return nil
         }
+    }
+
+    /// The live session whose own branch is `branch`, if any — used at creation to detect a
+    /// nested child (its base is a parent session's branch) and inherit the parent's `rootRef`
+    /// (LOCKING §3.2). Scans controllers; trees are shallow and creation is infrequent.
+    private func liveSession(whoseBranchIs branch: String) async -> Session? {
+        for (_, controller) in controllers {
+            let s = await controller.snapshot.session
+            if s.branch == branch, !s.archived { return s }
+        }
+        return nil
     }
 
     /// Create a worktree, open a transcript, spawn a (conversational) controller, and
@@ -1594,11 +1694,19 @@ public final class AppStore: ConflictArbiter {
         // Ship implies auto: a session that ships must run autonomously.
         let resolvedAutoShip = autoShip ?? defaultAutoShip
         let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip
+        // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
+        // (`parentRef`). If that base is another live session's branch this is a nested child —
+        // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
+        // this base *is* the root of a new tree.
+        let parentSession = await liveSession(whoseBranchIs: resolvedBase.value)
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
             worktreePath: worktreePath, branch: worktree?.branch ?? resolvedBase.value,
             baseSHA: worktree?.baseSHA,
+            parentRef: resolvedBase.value,
+            rootRef: parentSession?.rootRef ?? resolvedBase.value,
+            parentSessionID: parentSession?.id,
             model: model ?? defaultModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
@@ -1632,9 +1740,30 @@ public final class AppStore: ConflictArbiter {
         do {
             try await controller.sendInput(AgentInput(text: text))
             maybeNameSession(sessionID, firstMessage: text)  // first send names the session
+            // A message queued mid-turn produces no event, so the event observer won't
+            // refresh the open snapshot — pull it directly so the "queued" indicator appears
+            // right away. (When the send started a turn instead, the snapshot still reflects
+            // it; the observer's later refreshes stay consistent.)
+            if sessionID == openSessionID {
+                let snapshot = await controller.snapshot
+                openSession = snapshot.session
+                broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+            }
         } catch {
             lastError = "Send failed: \(error)"
         }
+    }
+
+    /// Cancel the open chat's queued (not-yet-sent) follow-up, returning its text so the
+    /// composer can refill it for editing. Returns `nil` if nothing was queued.
+    @discardableResult
+    public func cancelOpenQueuedMessage() async -> String? {
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
+        let text = await controller.cancelQueuedInput()
+        let snapshot = await controller.snapshot
+        if sessionID == openSessionID { openSession = snapshot.session }
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        return text
     }
 
     /// Revert the open chat to just before the user message at `seq`: wipe the transcript
@@ -1711,9 +1840,28 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
+    /// parent to the grandparent (the removed parent's own parent). `rootRef` — and thus the lock
+    /// domain — is unchanged, so no locks move; the child releases against and updates from the
+    /// grandparent from now on, and the reconcile loop re-checks it.
+    private func cascadeChildren(of parentID: SessionID) async {
+        guard let parent = await controllers[parentID]?.snapshot.session else { return }
+        let grandRef = parent.parentRef
+        let grandSessionID = parent.parentSessionID
+        for (sid, controller) in controllers where sid != parentID {
+            let child = await controller.snapshot.session
+            guard child.parentSessionID == parentID else { continue }
+            await mutateSession(sid) { await $0.setParent(ref: grandRef, sessionID: grandSessionID) }
+            await controller.note(
+                "Parent “\(parent.title)” was removed — now based on \(grandRef ?? "the project default").",
+                icon: "arrow.triangle.branch")
+        }
+    }
+
     /// Delete a chat (any row, not just the open one): stop it, remove its worktree +
     /// branch + records.
     public func deleteSession(_ id: SessionID) async {
+        await cascadeChildren(of: id)  // re-target nested children before this parent goes away
         if let controller = controllers[id] {
             do { try await controller.discard(force: true) }
             catch { lastError = "Delete failed: \(error)" }
@@ -1752,8 +1900,11 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func integrateOpenSession(strategy: IntegrationStrategy) async -> IntegrationResult? {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
-        do { return try await controller.integrate(strategy: strategy) }
-        catch { lastError = "Integrate failed: \(error)"; return nil }
+        do {
+            let result = try await controller.integrate(strategy: strategy)
+            if case .clean = result { await lockManager.releaseAll(sessionID) }  // mediated release
+            return result
+        } catch { lastError = "Integrate failed: \(error)"; return nil }
     }
 
     /// Full Markdown export of the open session (metadata, backend/debug fields,
@@ -2022,6 +2173,7 @@ public final class AppStore: ConflictArbiter {
         let groups = TranscriptProjection.toolGroups(openTranscript)
         let live = Set(groups.map(\.signature))
         toolGroupSummaries = toolGroupSummaries.filter { live.contains($0.key) }  // GC stale groups
+        toolGroupSummariesInFlight = toolGroupSummariesInFlight.intersection(live)  // GC stale in-flight
 
         let intelligence = self.intelligence
         let scope = toolSummaryScope
@@ -2030,13 +2182,16 @@ public final class AppStore: ConflictArbiter {
             let signature = group.signature
             if historicalToolGroupSignatures.contains(signature) { continue }  // pre-open history → heuristic only
             if toolGroupSummaries[signature] != nil { continue }  // already summarized this exact run
+            if toolGroupSummariesInFlight.contains(signature) { continue }  // a task is already on it — don't race
             // Nothing for the model to rewrite (e.g. an all-Read run, or no Bash under
             // Bash-only scope) → leave it to the identical heuristic placeholder.
             let families = HeuristicSummary.families(group.calls)
             guard families.contains(where: { $0.aiEligible(scope: scope) }) else { continue }
             let calls = group.calls
             intelligenceWorkSeq += 1
+            toolGroupSummariesInFlight.insert(signature)
             toolGroupTask = Task {
+                defer { self.toolGroupSummariesInFlight.remove(signature) }
                 let lines = await intelligence.summarizeToolGroup(calls, scope: scope, worktreeRoot: root)
                 // Only apply if a live group still wants this exact signature.
                 guard self.currentToolGroupSignatures().contains(signature) else { return }
@@ -2126,7 +2281,7 @@ public final class AppStore: ConflictArbiter {
         guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,
-            target: project.defaultBranch, strategy: .squash))
+            target: session.parentRef.map { GitRef($0) } ?? project.defaultBranch, strategy: .squash))
     }
 
     /// A session classified `.completed` has finished its work, so free its sandbox
@@ -2292,6 +2447,7 @@ public final class AppStore: ConflictArbiter {
             pendingApprovalCount: pendingApprovals,
             favorite: session.favorite,
             archived: session.archived,
+            queuedMessage: session.queuedMessage,
             updatedAt: session.updatedAt)
     }
 }
@@ -2422,8 +2578,10 @@ extension AppStore: SyncHostBridge {
         case .squash: strategy = .squash
         case .rebase: strategy = .rebase
         }
-        do { _ = try await controller.integrate(strategy: strategy) }
-        catch { throw WireError(code: .backpressure, message: "integrate failed: \(error)", sessionID: id) }
+        do {
+            let result = try await controller.integrate(strategy: strategy)
+            if case .clean = result { await lockManager.releaseAll(id) }  // mediated release
+        } catch { throw WireError(code: .backpressure, message: "integrate failed: \(error)", sessionID: id) }
         await pushDashboard()
     }
     public func discard(_ id: SessionID) async throws {
@@ -2454,6 +2612,11 @@ extension AppStore: SyncHostBridge {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         try await controller.sendInput(input)
+        // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
+        // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
+        let snapshot = await controller.snapshot
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        if id == openSessionID { openSession = snapshot.session }
     }
 
     public func interrupt(_ id: SessionID) async throws {

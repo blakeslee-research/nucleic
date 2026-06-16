@@ -15,6 +15,16 @@ struct SessionDetailView: View {
     @State private var summaryExpanded = false
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
+    /// Live scroll-position tracking for the transcript, both measured in the scroll
+    /// view's coordinate space: the bottom spacer's bottom edge and the viewport
+    /// height. When the spacer sits at (within a hair of) the viewport bottom the user
+    /// is "at the bottom" and live output keeps following; once they scroll up,
+    /// following stops and the jump-to-bottom button appears.
+    @State private var transcriptViewportHeight: CGFloat = 0
+    @State private var transcriptBottomEdge: CGFloat = 0
+    /// Bumped to force a scroll to the bottom (e.g. when the user sends a message),
+    /// overriding the at-bottom gate.
+    @State private var scrollToBottomRequest = 0
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
 
@@ -58,6 +68,10 @@ struct SessionDetailView: View {
     }
 
     private var session: Session? { store.openSession }
+
+    /// An archived chat is read-only: the composer is dimmed and inert, its messages
+    /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
+    private var isArchived: Bool { session?.archived ?? false }
 
     // Effective concrete values (never shows "Default"): the session's override, or
     // the app default. Selecting a value sets a concrete override.
@@ -432,6 +446,23 @@ struct SessionDetailView: View {
         }
     }
 
+    /// How close (pts) the bottom spacer must be to the viewport bottom to still count
+    /// as "scrolled to the bottom" — a little slack so sub-pixel rest positions and
+    /// the in-flight growth of a streaming line keep following live output.
+    private let bottomFollowThreshold: CGFloat = 24
+
+    /// Identifies the transcript scroll view's coordinate space, so child frames can be
+    /// measured relative to the visible viewport to detect the scroll position.
+    private static let scrollSpace = "nucleic.transcript-scroll"
+
+    /// True when the transcript is scrolled to (or within a hair of) the bottom, so new
+    /// output should keep following. Defaults to true before the first measurement — a
+    /// freshly opened chat opens anchored at the bottom.
+    private var isScrolledToBottom: Bool {
+        guard transcriptViewportHeight > 0 else { return true }
+        return transcriptBottomEdge <= transcriptViewportHeight + bottomFollowThreshold
+    }
+
     private func scrollableTranscript(reserveCardSpace: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -455,8 +486,9 @@ struct SessionDetailView: View {
                     }
                     ForEach(displayItems) { item in
                         // Revert is a transcript rewrite, so it's only offered while idle —
-                        // never mid-turn (the controller also refuses then).
-                        TranscriptRow(item: item, onRevert: isBusy ? nil : { revertSeq = $0 })
+                        // never mid-turn (the controller also refuses then) and never in an
+                        // archived chat, where messages are read-only until unarchived.
+                        TranscriptRow(item: item, onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 })
                             .id(item.id)
                     }
                     if isBusy {
@@ -469,6 +501,16 @@ struct SessionDetailView: View {
                     Color.clear
                         .frame(height: transcriptBottomPadding)
                         .id(Self.bottomAnchorID)
+                        // Report the spacer's bottom edge in the scroll viewport's
+                        // coordinate space; compared against the viewport height it
+                        // tells us whether the user is parked at the bottom.
+                        .background(
+                            GeometryReader { g in
+                                Color.clear.preference(
+                                    key: TranscriptBottomEdgeKey.self,
+                                    value: g.frame(in: .named(Self.scrollSpace)).maxY)
+                            }
+                        )
                 }
                 .font(.system(size: transcriptFontSize))
                 .frame(maxWidth: contentMaxWidth, alignment: .leading)
@@ -482,11 +524,35 @@ struct SessionDetailView: View {
             // true bottom — an opened chat renders already at the end, no scrolling.
             .defaultScrollAnchor(.bottom)
             .scrollContentBackground(.hidden)
-            // These only follow *live* output appended during an active session. They
-            // never fire on open: this view is created with the transcript already in
-            // place, so there's no 0→N change for the open to animate.
-            .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
-            .onChange(of: isBusy) { _, busy in if busy { scrollToEnd(proxy) } }
+            .coordinateSpace(name: Self.scrollSpace)
+            // Measure the viewport (the scroll view's own bounds) so the bottom-edge
+            // reading above has something to compare against.
+            .background(
+                GeometryReader { g in
+                    Color.clear.preference(
+                        key: TranscriptViewportHeightKey.self, value: g.size.height)
+                }
+            )
+            .onPreferenceChange(TranscriptViewportHeightKey.self) { transcriptViewportHeight = $0 }
+            .onPreferenceChange(TranscriptBottomEdgeKey.self) { transcriptBottomEdge = $0 }
+            // Live output appended during an active session follows the bottom only when
+            // the user is already parked there — scrolling up to read history is never
+            // yanked back down. (Neither fires on open: this view is created with the
+            // transcript already in place, so there's no 0→N change to animate.)
+            .onChange(of: store.openTranscript.count) { _, _ in if isScrolledToBottom { scrollToEnd(proxy) } }
+            .onChange(of: isBusy) { _, busy in if busy && isScrolledToBottom { scrollToEnd(proxy) } }
+            // An explicit jump — the down arrow or sending a message — always wins.
+            .onChange(of: scrollToBottomRequest) { _, _ in scrollToEnd(proxy) }
+            // Floating down arrow above the chat bar, shown only while scrolled up; tap
+            // to jump back to the latest output.
+            .overlay(alignment: .bottom) {
+                if !isScrolledToBottom {
+                    JumpToBottomButton { scrollToEnd(proxy) }
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.15), value: isScrolledToBottom)
         }
     }
 
@@ -508,6 +574,13 @@ struct SessionDetailView: View {
     /// A live, human label for what the agent is doing right now, derived from the
     /// most recent transcript event.
     private var progressText: String {
+        // Blocked on a human, not the agent: the spinner is a "waiting on you" cue.
+        // AskUserQuestion collects answers; every other gate is an approval decision.
+        if let approval = store.openApprovals.first {
+            return approval.toolName == AskUserQuestion.toolName
+                ? "Waiting for answers…"
+                : "Waiting for approval…"
+        }
         for event in store.openTranscript.reversed() {
             switch event.kind {
             case .toolCallStarted(let call), .toolCallCompleted(let call):
@@ -570,20 +643,36 @@ struct SessionDetailView: View {
                 QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
+            // A follow-up the user submitted while the agent is still working, held to send
+            // the instant the current turn finishes. Shows the queued text with a cancel ✕.
+            if let queued = session?.queuedMessage, !queued.isEmpty {
+                queuedMessageBar(queued)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 // Conversational sessions can always be resumed by sending — even
                 // after an interrupt or an errored turn — so the composer stays
-                // usable whenever a session is open. (Sending is still gated on
-                // `!isBusy` in `send()`, and the send button is swapped for Stop
-                // while a turn runs.)
+                // usable whenever a session is open. While a turn runs, sending
+                // *queues* the message (see `send()`); the trailing button shows Stop
+                // when the box is empty and a send/queue arrow once the user types.
                 ChatInputField(
-                    text: $draft, placeholder: "Message the agent…",
-                    submitMode: submitMode, isEnabled: session != nil,
+                    text: $draft,
+                    placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
+                    submitMode: submitMode, isEnabled: session != nil && !isArchived,
                     height: $composerHeight, onSend: send)
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                if isBusy {
+                if isArchived {
+                    // Read-only chat: the send/cmd-return control is replaced by Unarchive,
+                    // the only way to make the composer and messages interactive again.
+                    Button(action: unarchive) {
+                        Text("Unarchive")
+                            .font(.callout.weight(.medium))
+                            .fixedSize()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help("Unarchive this chat to send messages and interact with it")
+                } else if isBusy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
                     }
@@ -596,19 +685,31 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .frame(width: sendButtonWidth)
-                    .help(submitMode.detail)
+                    .help(isBusy
+                        ? "Queue this message — it sends when the agent finishes its turn"
+                        : submitMode.detail)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             HStack(spacing: 8) {
                 autoToggle
-                shipToggle
+                // Shipping implies Auto, so the Ship toggle is only meaningful when Auto
+                // is on. It slides out from behind the Auto button when Auto is enabled
+                // and tucks back under it when Auto is turned off.
+                if session?.auto ?? false {
+                    shipToggle
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 Spacer()
                 modelMenu
                 effortMenu
             }
+            .animation(.easeInOut(duration: 0.25), value: session?.auto)
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
+            // The mode/model controls go inert (and dim) alongside the field in an
+            // archived chat — only Unarchive stays live.
+            .disabled(isArchived)
         }
         .padding(.top, 22)
         .padding(.bottom, 12)
@@ -617,12 +718,56 @@ struct SessionDetailView: View {
         .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
     }
 
+    /// The "message queued" pill shown above the composer while a follow-up waits for the
+    /// current turn to finish. Tapping ✕ cancels it and drops the text back in the composer.
+    private func queuedMessageBar(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock")
+                .foregroundStyle(.secondary)
+            Text(text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button {
+                Task {
+                    if let restored = await store.cancelOpenQueuedMessage() {
+                        // Refill the composer for editing, unless the user already typed more.
+                        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = restored }
+                    }
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Cancel the queued message")
+        }
+        .font(.callout)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.5), in: .capsule)
+        .help("This message will send automatically when the agent finishes its current turn.")
+        .padding(.trailing, sendButtonWidth + 8)
+    }
+
     private func send() {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isBusy else { return }
+        guard !trimmed.isEmpty else { return }
+        // While the agent is busy this queues the message (the controller holds it and sends
+        // it the moment the current turn finishes); otherwise it sends immediately.
         draft = ""
+        // Sending is a deliberate "show me what happens next" — jump to the bottom even
+        // if the user had scrolled up to read history.
+        scrollToBottomRequest += 1
         let text = SingularityPreparation.prepare(trimmed)
         Task { await store.sendToOpenSession(text) }
+    }
+
+    /// Flip the open chat out of the archive, restoring an interactive composer and
+    /// transcript. Wired to the Unarchive button that replaces send while archived.
+    private func unarchive() {
+        guard let id = session?.id else { return }
+        Task { await store.setSessionArchived(id, false) }
     }
 
     /// Menu label for an integration strategy, reused in the chat log line.
@@ -689,18 +834,82 @@ struct SessionDetailView: View {
     }
 }
 
+/// Reports the transcript scroll view's viewport height (its own bounds), so the
+/// bottom spacer's measured position can be compared against it.
+private struct TranscriptViewportHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// Reports the bottom spacer's bottom edge, measured in the scroll view's coordinate
+/// space — near the viewport height when the user is parked at the bottom.
+private struct TranscriptBottomEdgeKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// The floating "jump to the latest" arrow shown above the chat bar while the user
+/// has scrolled up away from the bottom of the transcript.
+private struct JumpToBottomButton: View {
+    @Environment(\.appPalette) private var palette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 30, height: 30)
+                .background(.regularMaterial, in: .circle)
+                .overlay(Circle().strokeBorder(.separator, lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+        }
+        .buttonStyle(.plain)
+        .help("Jump to the latest message")
+    }
+}
+
 /// A live "the agent is working" row shown at the foot of the transcript while a
 /// turn is in flight, so a sent message visibly has somewhere to land.
 struct WorkingIndicator: View {
     let text: String
 
+    /// The label minus a single trailing ellipsis ("Waiting for answers…" → "Waiting
+    /// for answers"); the dots are rendered separately so they can animate.
+    private var base: String {
+        text.hasSuffix("…") ? String(text.dropLast()) : text
+    }
+    private var hasEllipsis: Bool { text.hasSuffix("…") }
+
     var body: some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small).tint(.secondary)
-            Text(text).font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 0) {
+                Text(base)
+                if hasEllipsis { AnimatedEllipsis() }
+            }
+            .font(.callout).foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
         .transition(.opacity)
+    }
+}
+
+/// A three-dot ellipsis that cycles ·, ·· , ··· — a "still waiting" pulse. All three
+/// dots are always laid out (only their opacity changes) so the label never reflows.
+/// Driven by `TimelineView` (pure SwiftUI) so there's no Combine timer to manage.
+private struct AnimatedEllipsis: View {
+    private static let step = 0.4
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: Self.step)) { context in
+            let phase = Int(context.date.timeIntervalSinceReferenceDate / Self.step) % 4
+            HStack(spacing: 0) {
+                ForEach(0..<3, id: \.self) { index in
+                    Text(".").opacity(index < phase ? 1 : 0.2)
+                }
+            }
+        }
     }
 }
 
@@ -744,7 +953,8 @@ struct ApprovalBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08))
+        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
     }
 
     private func respond(_ decision: Decision) {
@@ -816,7 +1026,8 @@ struct AskUserQuestionBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08))
+        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
     }
 
     /// The question for the active step, or `nil` if the index is somehow out of range.

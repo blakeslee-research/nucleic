@@ -265,32 +265,55 @@ public actor SessionController {
     /// also carries the message), so context is retained across turns.
     public func sendInput(_ input: AgentInput) async throws {
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
-        if let text = input.plainText, !text.isEmpty {
-            await ingest(synthetic(.userText(makeUserChunk(text))))
-        }
 
         if conversational {
             // A turn is still in flight (or wrapping up). The backend emits the turn's
             // terminal `runFinished` — which flips us to `awaitingInput` and re-enables the
-            // composer — *before* its event stream actually closes and `runTask` clears.
-            // A follow-up sent in that window must NOT be dropped: queue it (coalescing if
-            // several arrive) and keep the session `running` so it's started the moment the
-            // current run finishes (see `finishRun`).
+            // composer — *before* its event stream actually closes and `runTask` clears. A
+            // follow-up sent while a turn runs must NOT be dropped: queue it (coalescing if
+            // several arrive) and keep the session `running` so it starts the instant the
+            // current run finishes (see `finishRun`). The queued text is deliberately NOT
+            // injected into the transcript yet — it's held as `session.queuedMessage` and
+            // injected only when it actually sends, so a queued message never interleaves
+            // with the in-flight turn's streaming output.
             if runTask != nil {
                 pendingInput = pendingInput.map { AgentInput(parts: $0.parts + input.parts) } ?? input
+                session.queuedMessage = pendingInput?.plainText
                 session.status = .running
                 session.updatedAt = now()
                 return
+            }
+            if let text = input.plainText, !text.isEmpty {
+                await ingest(synthetic(.userText(makeUserChunk(text))))
             }
             startConversationalTurn(input)
             return
         }
 
+        if let text = input.plainText, !text.isEmpty {
+            await ingest(synthetic(.userText(makeUserChunk(text))))
+        }
         try await backend.send(input)
         if !session.status.isTerminal {
             session.status = .running
             session.updatedAt = now()
         }
+    }
+
+    /// Drop a queued (not-yet-sent) follow-up, returning its text so the UI can refill the
+    /// composer for editing. Returns `nil` if nothing is queued. If the queued message was
+    /// only holding the session `running` past a finished turn (the run already closed),
+    /// settle back to `awaitingInput`; if a turn is genuinely still in flight, leave the
+    /// status alone — the agent is still working.
+    public func cancelQueuedInput() -> String? {
+        guard let pending = pendingInput else { return nil }
+        pendingInput = nil
+        session.queuedMessage = nil
+        if runTask == nil, !session.status.isTerminal {
+            session.status = .awaitingInput
+        }
+        session.updatedAt = now()
+        return pending.plainText
     }
 
     /// Start one conversational turn carrying `input`: resume the backend's native session
@@ -595,6 +618,15 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Re-target this session's parent (LOCKING §5.2 cascade) — the release target +
+    /// update-on-grant source. `rootRef` (the lock domain) is unchanged.
+    func setParent(ref: String?, sessionID: SessionID?) async {
+        session.parentRef = ref
+        session.parentSessionID = sessionID
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
     public func shutdown() async {
         runTask?.cancel()
         await backend.shutdown()
@@ -626,12 +658,18 @@ public actor SessionController {
         return try await manager.diff(of: worktree, options)
     }
 
-    /// Repo-relative files this session has changed that aren't yet merged into the
-    /// project's default branch — its `check_conflict` footprint. Empties once the work
-    /// lands (the "lock" is released). Returns `[]` for a worktree-less session.
+    /// The ref this session releases its locks against / merges into — its `parentRef`
+    /// (LOCKING §3.3), falling back to the project default for legacy rows without one.
+    private func parentTarget(_ project: Project) -> GitRef {
+        session.parentRef.map { GitRef($0) } ?? project.defaultBranch
+    }
+
+    /// Repo-relative files this session has changed that aren't yet merged into its parent
+    /// (`parentRef`, LOCKING §3.3; falls back to the project default) — its `check_conflict`
+    /// footprint. Empties once the work lands. Returns `[]` for a worktree-less session.
     public func unmergedFiles() async throws -> [String] {
         guard let worktreeManager, let worktree, let project else { return [] }
-        return try await worktreeManager.unmergedFiles(of: worktree, into: project.defaultBranch)
+        return try await worktreeManager.unmergedFiles(of: worktree, into: parentTarget(project))
     }
 
     /// Finalize (commit) then land the session's branch into the project default
@@ -644,7 +682,16 @@ public actor SessionController {
         let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
         try await manager.finalize(worktree, commit: commitOption)
         return try await manager.integrate(
-            worktree, in: project, into: project.defaultBranch, strategy: strategy, message: nil)
+            worktree, in: project, into: parentTarget(project), strategy: strategy, message: nil)
+    }
+
+    /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
+    /// the latest before proceeding. `.clean` when up to date, merged cleanly, or worktree-less;
+    /// `.conflicted` (lock kept, session paused) on a real merge conflict.
+    func updateFromParent() async -> LockUpdateResult {
+        guard let (manager, worktree) = try? gitContext(), let project else { return .clean }
+        let conflicts = (try? await manager.updateFromParent(worktree, parentRef: parentTarget(project))) ?? []
+        return conflicts.isEmpty ? .clean : .conflicted(conflicts.map(\.path))
     }
 
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
@@ -746,10 +793,18 @@ public actor SessionController {
             // erroring out is discarded rather than resurrecting a dead session.)
             if let pending = pendingInput, !session.status.isTerminal {
                 pendingInput = nil
+                session.queuedMessage = nil
+                // The queued message wasn't injected when it arrived (so it wouldn't
+                // interleave with the just-finished turn). Inject it now, as the turn it
+                // actually drives begins.
+                if let text = pending.plainText, !text.isEmpty {
+                    await ingest(synthetic(.userText(makeUserChunk(text))))
+                }
                 startConversationalTurn(pending)
                 return
             }
             pendingInput = nil
+            session.queuedMessage = nil
             // A turn ended; the session stays alive for the next message. Keep
             // subscribers attached. Status was set to awaitingInput/error by the
             // turn's runFinished; if the stream died without one, settle to awaiting.

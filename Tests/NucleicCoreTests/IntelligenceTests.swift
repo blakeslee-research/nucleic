@@ -79,6 +79,20 @@ struct IntelligenceTests {
             == ["Searched for needle"])
     }
 
+    @Test func terminatedAddsPeriodOnlyWhenMissing() {
+        // A bare summary line gains a period.
+        #expect(HeuristicSummary.terminated("Searched for needle") == "Searched for needle.")
+        #expect(HeuristicSummary.terminated("Read A.swift, B.swift") == "Read A.swift, B.swift.")
+        // A line that already ends in terminal punctuation is left alone — no doubling.
+        #expect(HeuristicSummary.terminated("Ran the test suite.") == "Ran the test suite.")
+        #expect(HeuristicSummary.terminated("Did it work?") == "Did it work?")
+        // A clipped alternation ending in an ellipsis stays as-is (no "….").
+        #expect(HeuristicSummary.terminated("Searched for a, b, …") == "Searched for a, b, …")
+        // Trailing whitespace is trimmed before the period lands.
+        #expect(HeuristicSummary.terminated("Wrote x.swift  ") == "Wrote x.swift.")
+        #expect(HeuristicSummary.terminated("") == "")
+    }
+
     @Test func topLevelAlternativesIgnoresGroupsClassesAndEscapes() {
         // Only depth-0, unescaped, out-of-class pipes split.
         #expect(HeuristicSummary.topLevelAlternatives("a|b|c") == ["a", "b", "c"])
@@ -92,6 +106,37 @@ struct IntelligenceTests {
         // A stray doubled/leading pipe shouldn't leave an empty list item.
         #expect(HeuristicSummary.naturalizeSearchPattern("a||b") == "a or b")
         #expect(HeuristicSummary.naturalizeSearchPattern("|a|b") == "a or b")
+    }
+
+    @Test func naturalizeSearchPatternClipsOnWholeTermBoundary() {
+        // A long alternation, clipped to a width budget, ends on a whole term plus "…" —
+        // never mid-term, which would strand a dangling comma.
+        let clipped = HeuristicSummary.naturalizeSearchPattern(
+            "summary|summarize|description|title|toolSummary|bash.*command", limit: 40)
+        #expect(clipped == "summary, summarize, description, …")
+        #expect(!clipped.contains(", ,"))
+        #expect(!clipped.hasSuffix(", "))
+        // Within budget, the full Oxford-comma list is kept.
+        #expect(HeuristicSummary.naturalizeSearchPattern("auth|login|session", limit: 40)
+            == "auth, login, or session")
+        // No default limit: unchanged behavior for the per-call sentence form.
+        #expect(HeuristicSummary.naturalizeSearchPattern("auth|login|session")
+            == "auth, login, or session")
+    }
+
+    @Test func grepHeadlineNeverStrandsDoubledCommas() {
+        // Several long-alternation Grep calls folded into one headline must not produce the
+        // ",, ," garbage that came from clipping the expanded comma list mid-term.
+        let calls = [
+            ToolCall(toolCallID: "1", name: "Grep",
+                     input: ["pattern": "summary|summarize|description|title|toolSummary"]),
+            ToolCall(toolCallID: "2", name: "Grep",
+                     input: ["pattern": "bash.*command|tool.*call|command.*summary|bash.*"]),
+        ]
+        let line = HeuristicSummary.toolGroupLines(calls).first ?? ""
+        #expect(line.hasPrefix("Searched for "))
+        #expect(!line.contains(", ,"))
+        #expect(!line.contains(",,"))
     }
 
     @Test func toolGroupLinesFoldAdjacentReadThenEditOfSameFile() {

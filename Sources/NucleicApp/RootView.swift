@@ -50,12 +50,28 @@ struct RootView: View {
                 if store.projects.isEmpty {
                     Text("Add a project to begin").foregroundStyle(.secondary)
                 }
+                // "Recents" pins the most-recently-active chats across every project at
+                // the top, each tagged with its project name (see `recentsRow`), so the
+                // user lands back on what they were doing without hunting per-project.
+                let recents = store.recentSummaries()
+                if !recents.isEmpty {
+                    sidebarSectionHeader("Recents")
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    ForEach(recents) { summary in
+                        recentsRow(summary)
+                    }
+                }
                 // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
                 // list style indents everything nested inside a Section (to reserve room
                 // for a section collapse triangle), which pushes session titles right
                 // until they clip. Rendering the header as a top-level row and the
                 // sessions as its siblings keeps them flush to the column edge.
                 ForEach(store.projects) { project in
+                    // While the project's repo is relocating, lock the whole block: its
+                    // sessions gray out and stop responding to taps/swipes.
+                    let isMoving = store.moveProgress(of: project.id) != nil
                     projectHeader(project)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
@@ -66,6 +82,8 @@ struct RootView: View {
                     }
                     ForEach(sessions) { summary in
                         sessionRow(summary)
+                            .opacity(isMoving ? 0.45 : 1)
+                            .disabled(isMoving)
                     }
                     let archived = store.archivedSummaries(for: project.id)
                     if !archived.isEmpty {
@@ -75,7 +93,8 @@ struct RootView: View {
                             .listRowSeparator(.hidden)
                         if expandedArchive.contains(project.id) {
                             ForEach(archived) { summary in
-                                sessionRow(summary).opacity(0.7)
+                                sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
+                                    .disabled(isMoving)
                                     .transition(.move(edge: .top).combined(with: .opacity))
                             }
                         }
@@ -294,53 +313,79 @@ struct RootView: View {
 
     @ViewBuilder
     private func projectHeader(_ project: Project) -> some View {
-        HStack {
-            Button {
-                store.openProject(project.id)
-            } label: {
-                HStack(spacing: 4) {
-                    Text(project.name)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .textCase(nil)
-                    if project.sandbox?.enabled == true {
-                        Image(systemName: "shield.lefthalf.filled")
+        // While a project's repo is relocating it's locked: its open/new-chat buttons are
+        // disabled and the name dims, with a progress bar + "Moving…" indicator below.
+        let move = store.moveProgress(of: project.id)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Button {
+                    store.openProject(project.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(project.name)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(move == nil ? .primary : .secondary)
+                            .textCase(nil)
+                        if project.sandbox?.enabled == true {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.accent)
+                                .help("\(project.name) runs sessions in a sandbox container")
+                        }
+                        Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.accent)
-                            .help("\(project.name) runs sessions in a sandbox container")
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 0)
                     }
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 0)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Open \(project.name)'s overview")
-            .contextMenu {
-                Button("Rename…") {
-                    renameProjectDraft = project.name
-                    renamingProject = project
+                .buttonStyle(.plain)
+                .disabled(move != nil)
+                .help(move == nil ? "Open \(project.name)'s overview" : "\(project.name) is moving…")
+                .contextMenu {
+                    Button("Rename…") {
+                        renameProjectDraft = project.name
+                        renamingProject = project
+                    }
+                    Divider()
+                    Button("Delete Project…", role: .destructive) {
+                        deletingProject = project
+                    }
                 }
-                Divider()
-                Button("Delete Project…", role: .destructive) {
-                    deletingProject = project
+                Button {
+                    Task { await store.newSession(in: project) }
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.title2)
+                        .foregroundStyle(.primary.opacity(0.85))
                 }
+                .buttonStyle(.plain)
+                .disabled(move != nil)
+                .padding(.trailing, 6)
+                .help("New chat in \(project.name)")
             }
-            Button {
-                Task { await store.newSession(in: project) }
-            } label: {
-                Image(systemName: "plus.circle")
-                    .font(.title2)
-                    .foregroundStyle(.primary.opacity(0.85))
+            if let move {
+                VStack(alignment: .leading, spacing: 2) {
+                    ProgressView(value: move.fraction)
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                    HStack(spacing: 4) {
+                        Text("Moving…")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                        Text(move.phase)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.trailing, 6)
+                .transition(.opacity)
             }
-            .buttonStyle(.plain)
-            .padding(.trailing, 6)
-            .help("New chat in \(project.name)")
         }
         .padding(.top, 6)
         .padding(.bottom, 6)
+        .animation(.easeInOut(duration: 0.25), value: move)
     }
 
     @ViewBuilder
@@ -372,12 +417,31 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func sessionRow(_ summary: SessionSummary) -> some View {
+    private func sidebarSectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.title3.weight(.semibold))
+            .foregroundStyle(.primary)
+            .textCase(nil)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 6)
+            .padding(.bottom, 6)
+    }
+
+    /// A Recents-section row: the same `SessionRow` used per-project, but tagged with
+    /// its project name as subtext and carrying its own tap/context/swipe handlers.
+    @ViewBuilder
+    private func recentsRow(_ summary: SessionSummary) -> some View {
+        sessionRow(summary, projectName: store.project(summary.projectID)?.name)
+    }
+
+    @ViewBuilder
+    private func sessionRow(_ summary: SessionSummary, projectName: String? = nil) -> some View {
         // The selection background lives inside SessionRow (not in
         // `.listRowBackground`) so it travels with the content when swiped —
         // a `.listRowBackground` is anchored to the cell and would stay fixed
         // while `.swipeActions` slides only the row content.
-        SessionRow(summary: summary, isSelected: store.openSessionID == summary.id)
+        SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
+                   projectName: projectName)
             .contentShape(Rectangle())
             .onTapGesture { store.openSessionID = summary.id }
             .listRowInsets(EdgeInsets())
@@ -431,6 +495,10 @@ struct SessionRow: View {
     @Environment(\.appPalette) private var palette
     let summary: SessionSummary
     var isSelected: Bool = false
+    /// When set (e.g. in the cross-project "Recents" section), the project name is
+    /// shown as subtext below the title so a session reads in context away from its
+    /// project header.
+    var projectName: String? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -447,6 +515,11 @@ struct SessionRow: View {
                         .fontWeight(summary.unseenCompletion ? .semibold : .regular)
                 }
                 HStack(spacing: 4) {
+                    if let projectName {
+                        Text(projectName)
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                    }
                     Text(summary.status.label(disposition: summary.disposition))
                         .font(.caption2).foregroundStyle(.secondary)
                     if summary.auto {
@@ -456,26 +529,28 @@ struct SessionRow: View {
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
+                    if !summary.autoShipFailed && summary.lastEventWasAutoship {
+                        // Autoship was the most recent thing to happen here (e.g. the
+                        // branch shipped) and nothing's happened since — a glanceable
+                        // marker, sat directly beside the Auto bolt. Cleared once a new
+                        // turn lands. White on the selection highlight so it stays
+                        // legible. Suppressed when autoship failed (the warning below
+                        // takes precedence).
+                        Image(systemName: "shippingbox.fill").font(.system(size: 8))
+                            .foregroundStyle(isSelected ? Color.white : palette.accent)
+                            .accessibilityLabel("Autoship ran")
+                    }
                 }
             }
             Spacer()
             if summary.autoShipFailed {
                 // Autoship aborted on a conflict/error and turned itself off — a sticky
                 // "needs attention" marker that persists until the user re-enables
-                // autoship. Takes precedence over the shipped marker below (a failure
-                // note is itself the latest autoship event, but the warning is what
-                // matters here).
+                // autoship. Takes precedence over the shipped marker (shown beside the
+                // Auto bolt above), which is suppressed while this warning is up.
                 Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
                     .foregroundStyle(palette.attention)
                     .accessibilityLabel("Autoship failed — turned off")
-            } else if summary.lastEventWasAutoship {
-                // Autoship was the most recent thing to happen here (e.g. the branch
-                // shipped) and nothing's happened since — a glanceable marker that this
-                // chat reached the merge queue. Cleared once a new turn lands. White on
-                // the selection highlight so it stays legible.
-                Image(systemName: "shippingbox.fill").font(.caption2)
-                    .foregroundStyle(isSelected ? Color.white : palette.accent)
-                    .accessibilityLabel("Autoship ran")
             }
             if summary.pendingApprovalCount > 0 {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)

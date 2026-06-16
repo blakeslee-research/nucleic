@@ -513,28 +513,24 @@ struct AppStoreTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.waiterPollInterval = .milliseconds(20)  // grant promptly in the test
+        store.lockReconcileInterval = .milliseconds(20)  // detect landed/lifecycle promptly
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
 
-        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
+        // `doer` writes made.txt and acquires its lock; `asker` wants the same file.
         let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
         let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
         await waitFor {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
 
-        // The asker's check_conflict blocks: made.txt overlaps the doer's footprint.
+        // The asker's check_conflict auto-queues: made.txt is held by the doer.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
-        await waitFor { store.pendingConflict != nil }
-        #expect(store.pendingConflict?.sessionID == asker)
-
-        // User queues behind the conflict instead of proceeding/cancelling.
-        await store.resolveConflict(.waitForAccess)
-        #expect(store.pendingConflict == nil)
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
         #expect(store.sessionsWaitingForAccess.contains(asker))
 
-        // The doer merges, releasing its lock on made.txt; the waiter is then granted.
+        // The doer merges into its parent, releasing its lock; the waiter is then granted.
         store.openSessionID = doer
         guard case .clean = await store.integrateOpenSession(strategy: .squash) else {
             Issue.record("expected the doer to integrate cleanly")
@@ -550,26 +546,24 @@ struct AppStoreTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.waiterPollInterval = .milliseconds(20)  // grant promptly in the test
+        store.lockReconcileInterval = .milliseconds(20)
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
 
-        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
+        // `doer` writes made.txt and acquires its lock; `asker` wants the same file.
         let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
         let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
         await waitFor {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
 
-        // The asker's check_conflict blocks on the doer's footprint; user queues behind it.
+        // The asker's check_conflict auto-queues behind the held lock.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
-        await waitFor { store.pendingConflict != nil }
-        await store.resolveConflict(.waitForAccess)
-        #expect(store.sessionsWaitingForAccess.contains(asker))
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
         // The doer's lock persists (no merge). Force-releasing it grants the waiter.
         await store.forceReleaseLocks(doer)
-        #expect(store.locksForceReleased(doer))
 
         #expect(await arbitration.value == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
@@ -580,10 +574,9 @@ struct AppStoreTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.waiterPollInterval = .milliseconds(20)  // grant promptly during cleanup
+        store.lockReconcileInterval = .milliseconds(20)
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
 
-        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
         let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
         let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
         await waitFor {
@@ -591,18 +584,17 @@ struct AppStoreTests {
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
 
-        // Before anyone queues, the doer already holds made.txt as an implicit lock.
+        // The doer acquires made.txt; the snapshot shows it as the holder, no waiters yet.
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
         let held = await store.lockQueueSnapshot()
         let madeHeld = held.files.first { $0.path == "made.txt" }
         #expect(madeHeld?.holders.contains { $0.sessionID == doer } == true)
         #expect(madeHeld?.waiters.isEmpty == true)
         #expect(held.waiters.isEmpty)
 
-        // The asker queues behind the conflict (the lock persists — no merge).
+        // The asker auto-queues behind the held lock.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
-        await waitFor { store.pendingConflict != nil }
-        await store.resolveConflict(.waitForAccess)
-        #expect(store.sessionsWaitingForAccess.contains(asker))
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
         // Now the snapshot shows the doer holding made.txt and the asker waiting on it.
         let queued = await store.lockQueueSnapshot()
@@ -622,29 +614,123 @@ struct AppStoreTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.waiterPollInterval = .milliseconds(20)  // grant promptly in the test
+        store.lockReconcileInterval = .milliseconds(20)  // the reconcile poll releases archived holders
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
 
-        // `doer` writes made.txt and holds it (unmerged); `asker` wants the same file.
         let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
         let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
         await waitFor {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
 
-        // The asker's check_conflict blocks on the doer's footprint; user queues behind it.
+        // The asker's check_conflict auto-queues behind the held lock.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
-        await waitFor { store.pendingConflict != nil }
-        await store.resolveConflict(.waitForAccess)
-        #expect(store.sessionsWaitingForAccess.contains(asker))
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
-        // Archiving the doer must release its lock (no merge needed), granting the waiter.
+        // Archiving the doer releases its lock (via the reconcile poll), granting the waiter.
         await store.setSessionArchived(doer, true)
 
         #expect(await arbitration.value == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
+    }
+
+    /// The headline fix: a lock releases when its file lands in the parent by ANY means — not
+    /// just a Nucleic-mediated merge. Here the doer's change stops differing from the parent (as
+    /// an agent's own `git merge` would), and the reconcile poll detects it and grants the waiter
+    /// without Nucleic performing any merge.
+    @Test func reconcilePollReleasesWhenWorkLandsOutsideNucleic() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == doer }?.status == .awaitingInput
+                && store.summaries.first { $0.id == asker }?.status == .awaitingInput
+        }
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
+
+        // The doer's made.txt stops differing from the parent (its work "landed") — no Nucleic merge.
+        store.openSessionID = doer
+        await waitFor { store.openSession?.id == doer }
+        let worktree = try #require(store.openSession?.worktreePath)
+        try FileManager.default.removeItem(atPath: (worktree as NSString).appendingPathComponent("made.txt"))
+
+        // The reconcile poll detects the file landed and grants the waiter — no mediated merge ran.
+        #expect(await arbitration.value == .proceed)
+        await waitFor { store.sessionsWaitingForAccess.isEmpty }
+        #expect(store.sessionsWaitingForAccess.isEmpty)
+    }
+
+    /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that
+    /// edited a file but never merged it still holds it, so a fresh session contends.
+    @Test func reconstructLocksRestoresHeldFromGitOnLaunch() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // The doer writes made.txt (unmerged) but never went through arbitrate.
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == doer }?.status == .awaitingInput }
+
+        // A launch reconstruction recognizes the doer as holding made.txt (its unmerged file).
+        await store.reconstructLocks()
+        let snap = await store.lockQueueSnapshot()
+        #expect(snap.files.first { $0.path == "made.txt" }?.holders.contains { $0.sessionID == doer } == true)
+
+        // A fresh session now contends and queues behind the reconstructed lock.
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == asker }?.status == .awaitingInput }
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+
+        await store.forceReleaseLocks(doer)  // cleanup the blocked arbitration
+        _ = await arbitration.value
+    }
+
+    /// Cascade (LOCKING §5.2): deleting a parent session re-targets its children to the
+    /// grandparent (the parent's own parent); the lock domain `rootRef` is unchanged.
+    @Test func cascadeRetargetsChildrenToGrandparentOnParentDelete() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let db = try GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let backend: @Sendable (Session) -> any AgentBackend = { _ in
+            ScriptedBackend { e, _ in e.emit(.runFinished(RunFinished(outcome: .completed))) }
+        }
+        let store = AppStore(
+            database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: backend)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let parent = try await store.createSession(in: project, title: "parent")
+        let parentBranch = try #require(await db.loadSession(id: parent)?.branch)
+        let child = try await store.createSession(in: project, title: "child", base: GitRef(parentBranch))
+        let before = try #require(await db.loadSession(id: child))
+        #expect(before.parentSessionID == parent)
+        #expect(before.parentRef == parentBranch)
+        #expect(before.rootRef == "main")
+
+        // Delete the parent → the child re-targets to the grandparent (parent was top-level off "main").
+        await store.deleteSession(parent)
+        let after = try #require(await db.loadSession(id: child))
+        #expect(after.parentRef == "main")        // grandparent ref
+        #expect(after.parentSessionID == nil)     // grandparent is a project branch, no session
+        #expect(after.rootRef == "main")          // lock domain unchanged
     }
 
     @Test func rejectsDuplicateProject() async throws {
@@ -720,6 +806,57 @@ struct AppStoreTests {
 
         await waitFor { store.openSummary == "FAKE SUMMARY" }
         #expect(store.openSummary == "FAKE SUMMARY")
+    }
+
+    /// Phase A (LOCKING §3): a session records its parent (release target) and root (lock
+    /// domain). A top-level chat forks from the default branch, so both are that branch and it
+    /// has no parent session. A nested child (forked from another session's branch) takes that
+    /// branch as its parent, **inherits the tree's root** (not the immediate parent), links to
+    /// the parent session — and all three survive a relaunch (migration v14 columns round-trip).
+    @Test func parentAndRootRefsTrackTheTreeAndPersist() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let backend: @Sendable (Session) -> any AgentBackend = { _ in
+            ScriptedBackend { e, _ in e.emit(.runFinished(RunFinished(outcome: .completed))) }
+        }
+
+        let parentID: SessionID
+        let childID: SessionID
+        let parentBranch: String
+        do {
+            let db = try GRDBMetadataStore(path: dbPath)
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: backend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+            // Top-level: forks from the default branch ⇒ parentRef = rootRef = "main", no parent.
+            parentID = try await store.createSession(in: project, title: "parent")
+            let parent = try #require(await db.loadSession(id: parentID))
+            #expect(parent.parentRef == "main")
+            #expect(parent.rootRef == "main")
+            #expect(parent.parentSessionID == nil)
+            parentBranch = try #require(parent.branch)
+
+            // Nested child: forks from the parent's branch ⇒ parentRef = that branch,
+            // rootRef inherited ("main", NOT the immediate parent), parentSessionID = parent.
+            childID = try await store.createSession(in: project, title: "child", base: GitRef(parentBranch))
+            let child = try #require(await db.loadSession(id: childID))
+            #expect(child.parentRef == parentBranch)
+            #expect(child.rootRef == "main")
+            #expect(child.parentSessionID == parentID)
+        }
+
+        // Relaunch on the same DB: the three columns round-trip (migration v14).
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let reloaded = try #require(await db2.loadSession(id: childID))
+        #expect(reloaded.parentRef == parentBranch)
+        #expect(reloaded.rootRef == "main")
+        #expect(reloaded.parentSessionID == parentID)
     }
 
     @Test func sessionsReloadIntoSidebarAfterRelaunch() async throws {
