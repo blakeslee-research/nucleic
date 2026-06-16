@@ -247,6 +247,28 @@ struct SessionControllerTests {
         #expect(await controller.snapshot.session.autoShipFailed == false)
     }
 
+    @Test func openingChatClearsAutoshipFailureMarkerButLeavesAutoshipOff() async throws {
+        // Opening the chat means the user saw the failure note, so the sticky marker (and
+        // its sidebar icon) clears — but autoship stays off, since clearing the warning is
+        // not the same as opting back in. `clearAutoShipFailed` is a no-op when unset.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        // No-op when there's no failure to clear.
+        await controller.clearAutoShipFailed()
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+
+        await controller.markAutoShipFailed()
+        #expect(await controller.snapshot.session.autoShip == false)
+        #expect(await controller.snapshot.session.autoShipFailed == true)
+
+        // Opening the chat retires the marker without re-enabling autoship.
+        await controller.clearAutoShipFailed()
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+        #expect(await controller.snapshot.session.autoShip == false)
+    }
+
     @Test func conversationalModeResumesPerTurnAndStaysAlive() async throws {
         // Each turn is its own single-shot run that emits a terminal runFinished;
         // in conversational mode that means "awaiting input", and the next message

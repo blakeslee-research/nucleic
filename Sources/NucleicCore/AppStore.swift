@@ -41,9 +41,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// with nothing since) — drives the sidebar's autoship icon. See
     /// `Session.lastEventWasAutoship`.
     public var lastEventWasAutoship: Bool
-    /// Autoship disabled itself on a failure (conflict/error) and hasn't been
-    /// re-enabled — drives the sidebar's "autoship needs attention" icon. See
-    /// `Session.autoShipFailed`.
+    /// Autoship disabled itself on a failure (conflict/error) and the user hasn't yet
+    /// seen it — drives the sidebar's "autoship needs attention" icon. Cleared on
+    /// re-enable or on opening the chat. See `Session.autoShipFailed`.
     public var autoShipFailed: Bool
     public var createdAt: Date
     public var updatedAt: Date
@@ -1178,6 +1178,9 @@ public final class AppStore: ConflictArbiter {
             lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). "
                 + "Branch left intact; autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
+            // If the user already has this chat open, the failure note is right there — no
+            // need for the sidebar icon, so retire it immediately.
+            await clearAutoShipFailedSeen(update.sessionID)
         case .failed(let reason):
             await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
             let who = await shipErrorLabel(update.sessionID)
@@ -1186,6 +1189,7 @@ public final class AppStore: ConflictArbiter {
                 icon: "exclamationmark.triangle")
             lastError = "Autoship for \(who) failed: \(reason). Autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
+            await clearAutoShipFailedSeen(update.sessionID)
         }
     }
 
@@ -1920,6 +1924,9 @@ public final class AppStore: ConflictArbiter {
 
     private func reloadOpen() async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        // Opening a chat means the user sees its autoship failure note (if any), so retire
+        // the sidebar's sticky "autoship failed" icon before we snapshot for display.
+        await clearAutoShipFailedSeen(sessionID)
         let snapshot = await controller.snapshot
         // Opening a chat marks it seen: clear any "completed but unopened" unread dot.
         await reconcileUnseenCompletion(sessionID, snapshot)
@@ -2154,6 +2161,22 @@ public final class AppStore: ConflictArbiter {
         let unseen = summary.isCompleted && sessionID != openSessionID
         guard snapshot.session.unseenCompletion != unseen else { return }
         await controller.setUnseenCompletion(unseen)
+        let updated = await controller.snapshot
+        upsertSummary(SessionSummary(updated.session, pendingApprovalCount: updated.pendingApprovals.count))
+        if sessionID == openSessionID { openSession = updated.session }
+    }
+
+    /// Retire a session's sticky "autoship failed" marker once the user has the chat open —
+    /// the failure note is in the transcript, so they've seen it and the sidebar's "needs
+    /// attention" icon has done its job. Only acts on the currently-open chat; a no-op when
+    /// the flag isn't set. Mirrors `reconcileUnseenCompletion`: refreshes the sidebar summary
+    /// and the open session without reordering the sidebar (the controller skips `updatedAt`).
+    private func clearAutoShipFailedSeen(_ sessionID: SessionID) async {
+        guard sessionID == openSessionID,
+              let controller = controllers[sessionID],
+              await controller.snapshot.session.autoShipFailed
+        else { return }
+        await controller.clearAutoShipFailed()
         let updated = await controller.snapshot
         upsertSummary(SessionSummary(updated.session, pendingApprovalCount: updated.pendingApprovals.count))
         if sessionID == openSessionID { openSession = updated.session }
