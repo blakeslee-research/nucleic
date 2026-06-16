@@ -19,6 +19,33 @@ struct IntelligenceTests {
         #expect(!HeuristicTitle.looksLikeTitle(
             "This is a very long sentence that clearly is not a short title at all really"))
         #expect(!HeuristicTitle.looksLikeTitle("line one\nline two"))
+        // Small-model token looping and leaked few-shot scaffolding are gibberish, not titles.
+        #expect(!HeuristicTitle.looksLikeTitle("Login Login Button Button"))
+        #expect(!HeuristicTitle.looksLikeTitle("Title: Fix Login Button"))
+    }
+
+    @Test func clipTruncatesOnWordBoundary() {
+        // Drops the trailing partial word rather than leaving a mangled fragment.
+        #expect(HeuristicTitle.clip("Fix The Authentication Middleware Layer", max: 30)
+            == "Fix The Authentication")
+        // Short strings pass through untouched.
+        #expect(HeuristicTitle.clip("Toolbar Styling Polish") == "Toolbar Styling Polish")
+        // A single over-long word still has to be hard-cut.
+        #expect(HeuristicTitle.clip("Supercalifragilisticexpialidocious", max: 10) == "Supercalif")
+    }
+
+    @Test func fromMessageKeepsApostrophesAndClipsCleanly() {
+        // The mid-word apostrophe survives (no "Dont"); the 6-word cap stays.
+        #expect(HeuristicTitle.fromMessage("Don't break the login flow on tap please")
+            == "Don't Break The Login Flow On")
+    }
+
+    @Test func weakFirstMessageDetection() {
+        #expect(HeuristicTitle.isWeakFirstMessage("continue"))
+        #expect(HeuristicTitle.isWeakFirstMessage("ok do it"))
+        #expect(HeuristicTitle.isWeakFirstMessage("fix this"))
+        #expect(HeuristicTitle.isWeakFirstMessage("go ahead and proceed"))  // vague opener
+        #expect(!HeuristicTitle.isWeakFirstMessage("Fix the login button not responding"))
     }
 
     @Test func toolGroupLinesMergeRedundantCallsByFamily() {

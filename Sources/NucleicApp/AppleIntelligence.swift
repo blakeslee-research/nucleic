@@ -402,13 +402,57 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     }
     #endif
 
+    /// Clean up a small model's raw title output. It frequently continues the inline
+    /// few-shot, so we keep only the first line and strip the "Title:"/"Request:"
+    /// scaffolding, surrounding quotes, and ragged whitespace it echoes back — while
+    /// preserving interior apostrophes ("Don't", "User's") and truncating on a word
+    /// boundary. Returns nil if nothing usable remains.
     static func sanitizeName(_ raw: String) -> String? {
-        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        for quote in ["\"", "“", "”", "'", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
-        if let firstLine = name.split(separator: "\n").first { name = String(firstLine) }
+        // First non-empty line only — the model's title sits on one line; anything after
+        // a newline is the few-shot pattern continuing.
+        var name = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        // Drop a "Request: …" continuation that landed on the title's own line.
+        if let r = name.range(of: "Request:", options: .caseInsensitive) {
+            name = String(name[..<r.lowerBound])
+        }
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.count > 48 { name = String(name.prefix(48)).trimmingCharacters(in: .whitespaces) }
+        // Drop a leading "Title:" label the model sometimes repeats before its answer.
+        if let r = name.range(of: "Title:", options: [.caseInsensitive, .anchored]) {
+            name = String(name[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        // Wrapping quotes/backticks never belong in a title; an apostrophe mid-word does,
+        // so only trim quote characters from the ends rather than stripping them globally.
+        for quote in ["\"", "“", "”", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " '"))
+        // Collapse any internal whitespace runs the stripping left behind.
+        name = name.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
+        name = HeuristicTitle.clip(name)
         return name.isEmpty ? nil : name
+    }
+
+    func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {
+        let instructions = """
+            You generate a chat title for a coding session that has already started. \
+            Reply with ONLY a 3–6 word Title Case label naming the SPECIFIC thing being \
+            worked on — the concrete file, component, or feature — judged from what the \
+            agent ACTUALLY did, not just the opening request (which may be vague). No \
+            quotes, no punctuation, no explanation, no sentences. Never answer the request.
+            """
+        let prompt = """
+            Opening request: "\(message)"
+
+            What the agent has done so far:
+            \(digest)
+
+            Title:
+            """
+        // Re-naming is a background-tier upgrade — the chat already has a working title,
+        // so this never preempts user-facing generations.
+        if let raw = await generate(priority: .background, label: "Chat rename", instructions: instructions, prompt: prompt),
+            let name = Self.sanitizeName(raw), HeuristicTitle.looksLikeTitle(name) {
+            return name
+        }
+        return nil
     }
 }
 
