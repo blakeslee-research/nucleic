@@ -61,6 +61,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var autoShipFailed: Bool
     public var createdAt: Date
     public var updatedAt: Date
+    /// When the user last sent a message here; drives the sidebar's ordering. Falls
+    /// back to `createdAt` when sorting if the chat has never received one (or predates
+    /// the tracking). See `Session.lastUserMessageAt`.
+    public var lastUserMessageAt: Date?
 
     public init(_ session: Session, pendingApprovalCount: Int) {
         self.id = session.id
@@ -78,6 +82,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.autoShipFailed = session.autoShipFailed
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
+        self.lastUserMessageAt = session.lastUserMessageAt
     }
 
     /// Whether the chat's work is *done* and nothing is required from the user — a
@@ -1609,12 +1614,18 @@ public final class AppStore: ConflictArbiter {
         activityByDay = activity
     }
 
-    /// Non-archived chats for a project, favorites first, then in creation order
-    /// (oldest first) so the list stays stable as sessions see activity.
+    /// Non-archived chats for a project, favorites first, then by most recent user
+    /// message (newest first) so the chats you're actively talking to rise to the top.
+    /// Chats that have never received a user message fall back to their creation time.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
             .filter { $0.projectID == projectID && !$0.archived }
-            .sorted { ($0.favorite ? 0 : 1, $0.createdAt) < ($1.favorite ? 0 : 1, $1.createdAt) }
+            .sorted {
+                let lhs = ($0.favorite ? 0 : 1, $0.lastUserMessageAt ?? $0.createdAt)
+                let rhs = ($1.favorite ? 0 : 1, $1.lastUserMessageAt ?? $1.createdAt)
+                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }   // favorites pinned on top
+                return lhs.1 > rhs.1                          // then newest message first
+            }
     }
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {

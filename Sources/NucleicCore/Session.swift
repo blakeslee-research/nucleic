@@ -115,6 +115,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// queued. Purely transient live state — never persisted (no `SessionRow` column), so it
     /// resets to `nil` on reload. Drives the composer's "queued" indicator.
     public var queuedMessage: String?
+    /// When the local user last submitted a message in this chat. Drives the sidebar's
+    /// session ordering (most-recently-messaged first), distinct from `updatedAt`, which
+    /// bumps on *any* activity (agent output, diff refresh, autoship notes). `nil` for a
+    /// chat that's never received a user message (and for sessions created before this
+    /// was tracked — they fall back to `updatedAt` when sorting).
+    public var lastUserMessageAt: Date?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -149,6 +155,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         summary: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
         queuedMessage: String? = nil,
+        lastUserMessageAt: Date? = nil,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -182,6 +189,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.summary = summary
         self.lastTurnDisposition = lastTurnDisposition
         self.queuedMessage = queuedMessage
+        self.lastUserMessageAt = lastUserMessageAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

@@ -210,6 +210,7 @@ public actor SessionController {
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
+        if prompt.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
         let run = RunSpec(
             sessionID: session.id,
             worktree: worktreePath,
@@ -265,6 +266,7 @@ public actor SessionController {
     /// also carries the message), so context is retained across turns.
     public func sendInput(_ input: AgentInput) async throws {
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
+        if input.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
 
         if conversational {
             // A turn is still in flight (or wrapping up). The backend emits the turn's
