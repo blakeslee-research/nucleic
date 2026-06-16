@@ -15,6 +15,16 @@ struct SessionDetailView: View {
     @State private var summaryExpanded = false
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
+    /// Live scroll-position tracking for the transcript, both measured in the scroll
+    /// view's coordinate space: the bottom spacer's bottom edge and the viewport
+    /// height. When the spacer sits at (within a hair of) the viewport bottom the user
+    /// is "at the bottom" and live output keeps following; once they scroll up,
+    /// following stops and the jump-to-bottom button appears.
+    @State private var transcriptViewportHeight: CGFloat = 0
+    @State private var transcriptBottomEdge: CGFloat = 0
+    /// Bumped to force a scroll to the bottom (e.g. when the user sends a message),
+    /// overriding the at-bottom gate.
+    @State private var scrollToBottomRequest = 0
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
 
@@ -432,6 +442,23 @@ struct SessionDetailView: View {
         }
     }
 
+    /// How close (pts) the bottom spacer must be to the viewport bottom to still count
+    /// as "scrolled to the bottom" — a little slack so sub-pixel rest positions and
+    /// the in-flight growth of a streaming line keep following live output.
+    private let bottomFollowThreshold: CGFloat = 24
+
+    /// Identifies the transcript scroll view's coordinate space, so child frames can be
+    /// measured relative to the visible viewport to detect the scroll position.
+    private static let scrollSpace = "nucleic.transcript-scroll"
+
+    /// True when the transcript is scrolled to (or within a hair of) the bottom, so new
+    /// output should keep following. Defaults to true before the first measurement — a
+    /// freshly opened chat opens anchored at the bottom.
+    private var isScrolledToBottom: Bool {
+        guard transcriptViewportHeight > 0 else { return true }
+        return transcriptBottomEdge <= transcriptViewportHeight + bottomFollowThreshold
+    }
+
     private func scrollableTranscript(reserveCardSpace: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -469,6 +496,16 @@ struct SessionDetailView: View {
                     Color.clear
                         .frame(height: transcriptBottomPadding)
                         .id(Self.bottomAnchorID)
+                        // Report the spacer's bottom edge in the scroll viewport's
+                        // coordinate space; compared against the viewport height it
+                        // tells us whether the user is parked at the bottom.
+                        .background(
+                            GeometryReader { g in
+                                Color.clear.preference(
+                                    key: TranscriptBottomEdgeKey.self,
+                                    value: g.frame(in: .named(Self.scrollSpace)).maxY)
+                            }
+                        )
                 }
                 .font(.system(size: transcriptFontSize))
                 .frame(maxWidth: contentMaxWidth, alignment: .leading)
@@ -482,11 +519,35 @@ struct SessionDetailView: View {
             // true bottom — an opened chat renders already at the end, no scrolling.
             .defaultScrollAnchor(.bottom)
             .scrollContentBackground(.hidden)
-            // These only follow *live* output appended during an active session. They
-            // never fire on open: this view is created with the transcript already in
-            // place, so there's no 0→N change for the open to animate.
-            .onChange(of: store.openTranscript.count) { _, _ in scrollToEnd(proxy) }
-            .onChange(of: isBusy) { _, busy in if busy { scrollToEnd(proxy) } }
+            .coordinateSpace(name: Self.scrollSpace)
+            // Measure the viewport (the scroll view's own bounds) so the bottom-edge
+            // reading above has something to compare against.
+            .background(
+                GeometryReader { g in
+                    Color.clear.preference(
+                        key: TranscriptViewportHeightKey.self, value: g.size.height)
+                }
+            )
+            .onPreferenceChange(TranscriptViewportHeightKey.self) { transcriptViewportHeight = $0 }
+            .onPreferenceChange(TranscriptBottomEdgeKey.self) { transcriptBottomEdge = $0 }
+            // Live output appended during an active session follows the bottom only when
+            // the user is already parked there — scrolling up to read history is never
+            // yanked back down. (Neither fires on open: this view is created with the
+            // transcript already in place, so there's no 0→N change to animate.)
+            .onChange(of: store.openTranscript.count) { _, _ in if isScrolledToBottom { scrollToEnd(proxy) } }
+            .onChange(of: isBusy) { _, busy in if busy && isScrolledToBottom { scrollToEnd(proxy) } }
+            // An explicit jump — the down arrow or sending a message — always wins.
+            .onChange(of: scrollToBottomRequest) { _, _ in scrollToEnd(proxy) }
+            // Floating down arrow above the chat bar, shown only while scrolled up; tap
+            // to jump back to the latest output.
+            .overlay(alignment: .bottom) {
+                if !isScrolledToBottom {
+                    JumpToBottomButton { scrollToEnd(proxy) }
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.15), value: isScrolledToBottom)
         }
     }
 
@@ -621,6 +682,9 @@ struct SessionDetailView: View {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isBusy else { return }
         draft = ""
+        // Sending is a deliberate "show me what happens next" — jump to the bottom even
+        // if the user had scrolled up to read history.
+        scrollToBottomRequest += 1
         let text = SingularityPreparation.prepare(trimmed)
         Task { await store.sendToOpenSession(text) }
     }
@@ -686,6 +750,41 @@ struct SessionDetailView: View {
         } catch {
             store.lastError = "Export failed: \(error)"
         }
+    }
+}
+
+/// Reports the transcript scroll view's viewport height (its own bounds), so the
+/// bottom spacer's measured position can be compared against it.
+private struct TranscriptViewportHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// Reports the bottom spacer's bottom edge, measured in the scroll view's coordinate
+/// space — near the viewport height when the user is parked at the bottom.
+private struct TranscriptBottomEdgeKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// The floating "jump to the latest" arrow shown above the chat bar while the user
+/// has scrolled up away from the bottom of the transcript.
+private struct JumpToBottomButton: View {
+    @Environment(\.appPalette) private var palette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 30, height: 30)
+                .background(.regularMaterial, in: .circle)
+                .overlay(Circle().strokeBorder(.separator, lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+        }
+        .buttonStyle(.plain)
+        .help("Jump to the latest message")
     }
 }
 
