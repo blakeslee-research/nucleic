@@ -480,8 +480,8 @@ private struct ToolCallRow: View {
 private struct AskUserQuestionResultCard: View {
     @Environment(\.appPalette) private var palette
     let questions: [AskUserQuestion.Question]
-    /// Chosen answer text keyed by question text.
-    let answers: [String: String]
+    /// Chosen option labels keyed by question text (more than one for a multi-select).
+    let answers: [String: [String]]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -514,8 +514,10 @@ private struct AskUserQuestionResultCard: View {
             Text(question.question)
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if let chosen = answers[question.question] {
-                answerRow(chosen, description: description(of: chosen, in: question))
+            if let chosen = answers[question.question], !chosen.isEmpty {
+                ForEach(Array(chosen.enumerated()), id: \.offset) { _, label in
+                    answerRow(label, description: description(of: label, in: question))
+                }
             } else {
                 // An answered card only shows for questions that parsed an answer; this is the
                 // honest fallback if one question in a multi-question ask somehow didn't.
