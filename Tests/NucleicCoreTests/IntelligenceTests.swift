@@ -42,7 +42,7 @@ struct IntelligenceTests {
         ]
         let lines = HeuristicSummary.toolGroupLines(calls, relativeTo: "/repo")
         // In-tree paths drop the worktree prefix; an out-of-tree path falls back to basename.
-        #expect(lines == ["Read Sources/A.swift, Sources/sub/B.swift, C.swift"])
+        #expect(lines == ["Read Sources/A.swift; Sources/sub/B.swift; C.swift"])
     }
 
     @Test func toolGroupLinesFactorOutSharedDirectory() {
