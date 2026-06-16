@@ -129,6 +129,16 @@ extension JSONValue {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return try encoder.encode(self)
     }
+
+    /// Indented, multi-line serialization for human display (the approval detail body).
+    /// Unlike `canonicalString` this is wrapped across lines for readability and never
+    /// truncates — the caller is responsible for scrolling, not for clipping.
+    public func prettyString() -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes, .prettyPrinted]
+        guard let data = try? encoder.encode(self) else { return "null" }
+        return String(decoding: data, as: UTF8.self)
+    }
 }
 
 // MARK: - Literals (test/fixture ergonomics)

@@ -48,4 +48,31 @@ import Testing
         #expect(title.count <= 85)
         #expect(title.hasSuffix("…"))
     }
+
+    /// The approval detail body must show the *full* content the user is granting —
+    /// never truncated, even when the title is. This is what lets the user actually see
+    /// what they are approving.
+    @Test func detailIsFullAndUntruncated() {
+        let long = String(repeating: "x", count: 200)
+        let detail = RiskClassifier.detail(toolName: "Bash", input: ["command": .string(long)])
+        #expect(detail == long)
+        #expect(!detail.hasSuffix("…"))
+
+        #expect(
+            RiskClassifier.detail(toolName: "Edit", input: ["file_path": "/src/main.swift"])
+                == "/src/main.swift")
+        #expect(
+            RiskClassifier.detail(toolName: "WebSearch", input: ["query": "swift concurrency"])
+                == "swift concurrency")
+    }
+
+    /// An unrecognized tool falls back to the full pretty-printed input so nothing is hidden.
+    @Test func detailFallsBackToPrettyInput() {
+        let detail = RiskClassifier.detail(
+            toolName: "SomeFutureTool", input: ["alpha": "one", "beta": "two"])
+        #expect(detail.contains("alpha"))
+        #expect(detail.contains("one"))
+        #expect(detail.contains("beta"))
+        #expect(RiskClassifier.detail(toolName: "SomeFutureTool", input: [:]) == "")
+    }
 }

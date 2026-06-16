@@ -1010,6 +1010,13 @@ struct ApprovalBar: View {
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
 
+    /// The full, untruncated content being granted (full command / path / URL / input).
+    /// `request.title` is only a one-line summary capped at 80 chars; the user must be
+    /// able to read everything before allowing, so the detail body is shown verbatim.
+    private var detail: String {
+        RiskClassifier.detail(toolName: request.toolName, input: request.input)
+    }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -1027,6 +1034,25 @@ struct ApprovalBar: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
+            }
+            // Full, untruncated content in a scrollable monospaced block — long
+            // commands/paths/inputs scroll instead of being clipped, so the user can
+            // always see exactly what they are granting. Shown only when it adds detail
+            // beyond the title (e.g. the title is just the bare tool name, or the
+            // content was truncated into the title); a short command the title already
+            // shows in full needs no echo.
+            if !detail.isEmpty, !request.title.contains(detail) {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(detail)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: 220, alignment: .leading)
+                .background(palette.attention.opacity(0.06), in: .rect(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.attention.opacity(0.15), lineWidth: 1))
             }
             HStack(spacing: 8) {
                 Spacer()
