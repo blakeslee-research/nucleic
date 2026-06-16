@@ -84,6 +84,10 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// merge queue. Implies `auto` (an agent can't ship if every tool call blocks on a
     /// human). On a merge conflict the queue aborts and clears this flag.
     public var autoShip: Bool
+    /// Per-session override for the branch autoship merges this session's work into.
+    /// `nil` → inherit the project's `resolvedAutoShipBranch` (which itself defaults to the
+    /// project root repo's default branch). See `shipDestination(in:)`.
+    public var shipBranch: String?
     public var favorite: Bool
     public var archived: Bool
     /// When this session was archived, or nil while it's active. Set the moment a chat is
@@ -153,6 +157,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         behind: Int? = nil,
         auto: Bool = false,
         autoShip: Bool = false,
+        shipBranch: String? = nil,
         favorite: Bool = false,
         archived: Bool = false,
         archivedAt: Date? = nil,
@@ -188,6 +193,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.behind = behind
         self.auto = auto
         self.autoShip = autoShip
+        self.shipBranch = shipBranch
         self.favorite = favorite
         self.archived = archived
         self.archivedAt = archivedAt
@@ -200,5 +206,21 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.lastUserMessageAt = lastUserMessageAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+}
+
+extension Session {
+    /// The branch this session's work autoship-merges (and manually integrates) into. Resolves
+    /// the per-session override (`shipBranch`) first, then the project-wide `autoShipBranch`,
+    /// then the legacy default — the branch this session forked from (`parentRef`), falling back
+    /// to the project's `defaultBranch`. Both overrides default to nil, so out of the box this is
+    /// the project root repo's default branch (and, for a nested child, its parent branch).
+    public func shipDestination(in project: Project) -> GitRef {
+        if let override = shipBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return GitRef(override)
+        }
+        if let projectBranch = project.autoShipBranch { return projectBranch }
+        return parentRef.map { GitRef($0) } ?? project.defaultBranch
     }
 }

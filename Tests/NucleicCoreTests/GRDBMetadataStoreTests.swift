@@ -32,6 +32,58 @@ struct GRDBMetadataStoreTests {
         #expect(loaded == [project])
     }
 
+    @Test func shipDestinationResolutionPrecedence() {
+        var project = makeProject()  // defaultBranch == "main", no autoship override
+        var session = makeSession(projectID: project.id)
+
+        // No overrides, no parentRef → the project root repo's default branch.
+        session.parentRef = nil
+        #expect(session.shipDestination(in: project) == GitRef("main"))
+
+        // A nested child (parentRef set, no overrides) ships into its parent branch.
+        session.parentRef = "nucleic/parent"
+        #expect(session.shipDestination(in: project) == GitRef("nucleic/parent"))
+
+        // A project autoship branch overrides the parentRef fallback.
+        project.autoShipBranch = GitRef("staging")
+        #expect(session.shipDestination(in: project) == GitRef("staging"))
+
+        // A per-session override beats the project setting; blank/whitespace is ignored.
+        session.shipBranch = "  "
+        #expect(session.shipDestination(in: project) == GitRef("staging"))
+        session.shipBranch = "release"
+        #expect(session.shipDestination(in: project) == GitRef("release"))
+    }
+
+    @Test func autoshipDestinationOverridesRoundTrip() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        // Default project: no autoship-branch override → nil (ships to the root repo).
+        let plain = makeProject()
+        try await store.saveProject(plain)
+        #expect(try await store.loadProjects().first?.autoShipBranch == nil)
+
+        // Project with an explicit autoship branch, and a session that overrides it.
+        var project = makeProject()
+        project.autoShipBranch = GitRef("staging")
+        try await store.saveProject(project)
+        #expect(try await store.loadProjects().first(where: { $0.id == project.id })?.autoShipBranch
+            == GitRef("staging"))
+
+        var session = makeSession(projectID: project.id)
+        session.shipBranch = "release"
+        try await store.saveSession(session)
+        let loaded = try await store.loadSession(id: session.id)
+        #expect(loaded?.shipBranch == "release")  // v17 round-trip
+        #expect(loaded?.shipDestination(in: project) == GitRef("release"))  // session override wins
+
+        // Clearing the session override falls back to the project's autoship branch.
+        session.shipBranch = nil
+        try await store.saveSession(session)
+        let reloaded = try await store.loadSession(id: session.id)
+        #expect(reloaded?.shipBranch == nil)
+        #expect(reloaded?.shipDestination(in: project) == GitRef("staging"))
+    }
+
     @Test func sessionUpsertAndLoad() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()

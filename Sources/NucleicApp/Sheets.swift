@@ -127,6 +127,7 @@ struct ProjectSettingsSheet: View {
     let project: Project
 
     @State private var defaultBranch: String
+    @State private var autoShipBranch: String
     @State private var sandboxEnabled: Bool
     @State private var image: String
     @State private var idleMinutes: Int
@@ -136,6 +137,7 @@ struct ProjectSettingsSheet: View {
     init(project: Project) {
         self.project = project
         _defaultBranch = State(initialValue: project.defaultBranch.value)
+        _autoShipBranch = State(initialValue: project.autoShipBranch?.value ?? "")
         let sandbox = project.sandbox ?? ProjectSandbox()
         _sandboxEnabled = State(initialValue: sandbox.enabled)
         _image = State(initialValue: sandbox.image ?? "")
@@ -155,6 +157,17 @@ struct ProjectSettingsSheet: View {
                 }
                 Text("New sessions branch their worktree from this ref unless overridden "
                     + "when starting the session.")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                Divider()
+
+                HStack {
+                    Text("Autoship branch")
+                    TextField(defaultBranchPlaceholder, text: $autoShipBranch)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Text("Where autoship merges finished chats. Leave blank to use the project "
+                    + "root repo (the default branch above). Individual chats can override this.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(14)
@@ -246,12 +259,23 @@ struct ProjectSettingsSheet: View {
         .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
     }
 
+    /// Placeholder for the autoship-branch field: the default branch (resolved live from the
+    /// field above), since a blank autoship branch means "ship to the project root repo".
+    private var defaultBranchPlaceholder: String {
+        let trimmed = defaultBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? project.defaultBranch.value : trimmed
+    }
+
     private func save() async {
         var updated = project
         let branch = defaultBranch.trimmingCharacters(in: .whitespacesAndNewlines)
         if !branch.isEmpty {
             updated.defaultBranch = GitRef(branch)
         }
+        // Blank, or the same as the default branch, means "use the project root repo" — store
+        // nil so the resolution falls back to `defaultBranch` (and nested children to their parent).
+        let ship = autoShipBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.autoShipBranch = (ship.isEmpty || ship == updated.defaultBranch.value) ? nil : GitRef(ship)
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
             enabled: sandboxEnabled,

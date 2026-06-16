@@ -1315,7 +1315,7 @@ public final class AppStore: ConflictArbiter {
     /// the footprint can't be computed, so fall back to the coarser diff-vs-base count rather
     /// than silently dropping a real ship.
     private func hasShippableChanges(_ controller: SessionController, _ session: Session) async -> Bool {
-        if let footprint = try? await controller.unmergedFiles() { return !footprint.isEmpty }
+        if let footprint = try? await controller.shippableFiles() { return !footprint.isEmpty }
         return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
@@ -1375,7 +1375,7 @@ public final class AppStore: ConflictArbiter {
         guard let session = await controllers[sessionID]?.snapshot.session,
               let project = projectsByID[session.projectID]
         else { return "the default branch" }
-        return session.parentRef ?? project.defaultBranch.value
+        return session.shipDestination(in: project).value
     }
 
     /// Human label for an autoship error, naming the responsible chat and its branch
@@ -1871,6 +1871,12 @@ public final class AppStore: ConflictArbiter {
     /// (shipping requires an autonomous run); the controller couples the two.
     public func setOpenSessionAutoShip(_ autoShip: Bool) async {
         await mutateOpenSession { await $0.setAutoShip(autoShip) }
+    }
+
+    /// Set the autoship destination branch for the open session. `nil` clears the override so
+    /// the session inherits the project's autoship branch (the project root repo by default).
+    public func setOpenSessionShipBranch(_ branch: String?) async {
+        await mutateOpenSession { await $0.setShipBranch(branch) }
     }
 
     public func setSessionFavorite(_ id: SessionID, _ favorite: Bool) async {
@@ -2503,7 +2509,7 @@ public final class AppStore: ConflictArbiter {
         guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,
-            target: session.parentRef.map { GitRef($0) } ?? project.defaultBranch, strategy: .squash))
+            target: session.shipDestination(in: project), strategy: .squash))
     }
 
     /// A session classified `.completed` has finished its work, so free its sandbox

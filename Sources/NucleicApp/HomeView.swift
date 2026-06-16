@@ -291,13 +291,13 @@ struct HomeView: View {
         Button {
             shipOverride = !effectiveShip
         } label: {
-            Label("Ship", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
+            Label("Merge", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
                 .foregroundStyle(effectiveShip ? palette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
         .help(effectiveShip
-            ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the base branch via the merge queue (keeps Auto on)."
+            ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the destination branch via the merge queue (keeps Auto on)."
             : "Autoship off: finished work waits for a manual merge.")
     }
 

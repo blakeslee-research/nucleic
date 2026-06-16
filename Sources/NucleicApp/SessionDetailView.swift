@@ -13,6 +13,9 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
+    /// Branch names for the open session's project, populated for the autoship
+    /// destination picker (`shipDestinationMenu`).
+    @State private var shipBranches: [String] = []
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
     /// Live scroll-position tracking for the transcript, both measured in the scroll
@@ -278,7 +281,7 @@ struct SessionDetailView: View {
         return Button {
             Task { await store.setOpenSessionAutoShip(!on) }
         } label: {
-            Label("Ship", systemImage: on ? "shippingbox.fill" : "shippingbox")
+            Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
                 .foregroundStyle(on ? palette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
@@ -286,6 +289,50 @@ struct SessionDetailView: View {
         .help(on
             ? "Autoship on: when the agent finishes, squash-merge this branch into \(targetBranch) via the merge queue (keeps Auto on)."
             : "Autoship off: finished work waits for a manual merge.")
+    }
+
+    /// Destination-branch picker for the open session's autoship, shown beside the Merge
+    /// toggle while autoship is on. Lets the user redirect this chat's merge to any branch,
+    /// or fall back to the project default (the project root repo). The currently selected
+    /// destination is shown in the label; picking "Project default" clears the override.
+    private var shipDestinationMenu: some View {
+        let project = session.flatMap { store.project($0.projectID) }
+        let inherited = project?.resolvedAutoShipBranch.value ?? "main"
+        let override = session?.shipBranch
+        let current = (override?.isEmpty == false) ? override! : inherited
+        return Menu {
+            Button {
+                Task { await store.setOpenSessionShipBranch(nil) }
+            } label: {
+                if override?.isEmpty != false {
+                    Label("Project default (\(inherited))", systemImage: "checkmark")
+                } else {
+                    Text("Project default (\(inherited))")
+                }
+            }
+            if !shipBranches.isEmpty { Divider() }
+            ForEach(shipBranches, id: \.self) { name in
+                Button {
+                    Task { await store.setOpenSessionShipBranch(name) }
+                } label: {
+                    if name == override {
+                        Label(name, systemImage: "checkmark")
+                    } else {
+                        Text(name)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.merge")
+                Text(current)
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+        }
+        .menuStyle(.button)
+        .fixedSize()
+        .help("Destination branch autoship merges this chat into. Defaults to the project's "
+            + "autoship branch (the project root repo).")
     }
 
     /// Live autoship status for the open session (from the merge queue), as a header pill.
@@ -403,8 +450,18 @@ struct SessionDetailView: View {
     }
 
     private var targetBranch: String {
-        guard let projectID = session?.projectID, let project = store.project(projectID) else { return "main" }
-        return project.defaultBranch.value
+        guard let session, let project = store.project(session.projectID) else { return "main" }
+        return session.shipDestination(in: project).value
+    }
+
+    /// Refresh the branch list backing the autoship destination picker for the open
+    /// session's project.
+    private func loadShipBranches() async {
+        guard let session, let project = store.project(session.projectID) else {
+            shipBranches = []
+            return
+        }
+        shipBranches = await store.branches(in: project)
     }
 
     private var header: some View {
@@ -792,11 +849,18 @@ struct SessionDetailView: View {
                     shipToggle
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
+                // The destination picker only matters once autoship is actually on.
+                if session?.autoShip ?? false {
+                    shipDestinationMenu
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 Spacer()
                 modelMenu
                 effortMenu
             }
             .animation(.easeInOut(duration: 0.25), value: session?.auto)
+            .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
+            .task(id: session?.projectID) { await loadShipBranches() }
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
             // The mode/model controls go inert (and dim) alongside the field in an
