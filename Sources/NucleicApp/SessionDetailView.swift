@@ -1035,24 +1035,13 @@ struct ApprovalBar: View {
                 }
                 Spacer(minLength: 0)
             }
-            // Full, untruncated content in a scrollable monospaced block — long
-            // commands/paths/inputs scroll instead of being clipped, so the user can
-            // always see exactly what they are granting. Shown only when it adds detail
-            // beyond the title (e.g. the title is just the bare tool name, or the
-            // content was truncated into the title); a short command the title already
-            // shows in full needs no echo.
+            // Full, untruncated content in a monospaced block — the command wraps and
+            // the box fits its content, only scrolling vertically once the content is
+            // genuinely tall, so the user can always see exactly what they are granting
+            // without a giant half-empty box. Shown only when it adds detail beyond the
+            // title (a short command the title already shows in full needs no echo).
             if !detail.isEmpty, !request.title.contains(detail) {
-                ScrollView([.horizontal, .vertical]) {
-                    Text(detail)
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .padding(8)
-                }
-                .frame(maxWidth: .infinity, maxHeight: 220, alignment: .leading)
-                .background(palette.attention.opacity(0.06), in: .rect(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.attention.opacity(0.15), lineWidth: 1))
+                ApprovalDetailBox(text: detail)
             }
             HStack(spacing: 8) {
                 Spacer()
@@ -1078,6 +1067,44 @@ struct ApprovalBar: View {
     private func respond(_ decision: Decision) {
         let id = request.id
         Task { await store.respondToOpenApproval(id, decision) }
+    }
+}
+
+/// The full content of an approval, wrapped and selectable. The box sizes to its
+/// content — a short command sits in a snug box — and only begins scrolling once the
+/// content exceeds `maxHeight`, so a large paste stays bounded instead of pushing the
+/// Allow/Deny buttons off-screen. The text wraps; it never scrolls horizontally.
+private struct ApprovalDetailBox: View {
+    @Environment(\.appPalette) private var palette
+    let text: String
+    private let maxHeight: CGFloat = 220
+    @State private var contentHeight: CGFloat = 0
+
+    var body: some View {
+        ScrollView(.vertical) {
+            Text(text)
+                .font(.callout.monospaced())
+                .textSelection(.enabled)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(GeometryReader { geo in
+                    Color.clear.preference(key: ApprovalDetailHeightKey.self, value: geo.size.height)
+                })
+        }
+        // Until the first measurement lands, show the content at full height so it
+        // never flashes as a zero-height sliver.
+        .frame(height: contentHeight == 0 ? nil : min(contentHeight, maxHeight))
+        .onPreferenceChange(ApprovalDetailHeightKey.self) { contentHeight = $0 }
+        .background(palette.attention.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.attention.opacity(0.15), lineWidth: 1))
+    }
+}
+
+private struct ApprovalDetailHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
