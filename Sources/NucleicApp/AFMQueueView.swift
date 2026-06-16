@@ -41,6 +41,10 @@ final class AFMActivityMonitor {
 /// processing) and how long it's been running or waiting. Polls while shown, since the
 /// actor isn't observable; the loop cancels when the mode switches away.
 struct SidebarIntelligencePanel: View {
+    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
+    /// (above the project tree): it sizes to its content and scrolls with the list rather
+    /// than owning its own ScrollView / filling the column.
+    var embedded = false
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [])
@@ -59,7 +63,7 @@ struct SidebarIntelligencePanel: View {
                 content(now: context.date)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
     }
 
@@ -94,7 +98,7 @@ struct SidebarIntelligencePanel: View {
             centered {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
-                        .font(.largeTitle).foregroundStyle(.secondary)
+                        .font(embedded ? .title : .largeTitle).foregroundStyle(.secondary)
                     Text("Queue is idle").font(.headline)
                     Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
                         + "the on-device model one at a time. Nothing is running right now.")
@@ -104,25 +108,26 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !snapshot.running.isEmpty {
-                        section("Running") {
-                            ForEach(snapshot.running) { request in
-                                row(request, isRunning: true, position: nil, now: now)
-                            }
-                        }
-                    }
-                    if !snapshot.waiting.isEmpty {
-                        section("Waiting") {
-                            ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
-                                row(request, isRunning: false, position: index + 1, now: now)
-                            }
+            // Embedded in the sidebar List the panel must not own a ScrollView (it scrolls
+            // with the list); standalone it scrolls itself.
+            let rows = VStack(alignment: .leading, spacing: 16) {
+                if !snapshot.running.isEmpty {
+                    section("Running") {
+                        ForEach(snapshot.running) { request in
+                            row(request, isRunning: true, position: nil, now: now)
                         }
                     }
                 }
-                .padding(12)
+                if !snapshot.waiting.isEmpty {
+                    section("Waiting") {
+                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
+                            row(request, isRunning: false, position: index + 1, now: now)
+                        }
+                    }
+                }
             }
+            .padding(12)
+            if embedded { rows } else { ScrollView { rows } }
         }
     }
 
@@ -151,7 +156,7 @@ struct SidebarIntelligencePanel: View {
 
     private func centered(@ViewBuilder _ body: () -> some View) -> some View {
         VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, minHeight: 180)
+            .frame(maxWidth: .infinity, minHeight: embedded ? 120 : 180)
             .padding(16)
     }
 

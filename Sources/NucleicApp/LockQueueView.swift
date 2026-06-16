@@ -7,6 +7,10 @@ import NucleicCore
 /// shown — the holder footprints come from git (unmerged files), so this polls rather than
 /// binding to an observable; the poll loop cancels when the mode switches away.
 struct SidebarLockPanel: View {
+    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
+    /// (above the project tree): it sizes to its content and scrolls with the list rather
+    /// than owning its own ScrollView / filling the column.
+    var embedded = false
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
 
@@ -23,7 +27,7 @@ struct SidebarLockPanel: View {
             Divider()
             content
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
         .confirmationDialog(
             "Release all file locks?",
@@ -107,28 +111,29 @@ struct SidebarLockPanel: View {
                 }
             }
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !snapshot.files.isEmpty {
-                        section("Locked files") {
-                            ForEach(snapshot.files) { lock in
-                                FileLockCard(lock: lock, onOpen: open, onRelease: release)
-                            }
-                        }
-                    }
-                    // Waiters with no predicted files won't appear under any file above;
-                    // surface every queued session here so none is hidden.
-                    let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
-                    if !unfiled.isEmpty {
-                        section("Queued (no specific file)") {
-                            ForEach(unfiled) { waiter in
-                                WaiterCard(waiter: waiter, onOpen: open)
-                            }
+            // Embedded in the sidebar List the panel must not own a ScrollView (it scrolls
+            // with the list); standalone it scrolls itself.
+            let rows = VStack(alignment: .leading, spacing: 16) {
+                if !snapshot.files.isEmpty {
+                    section("Locked files") {
+                        ForEach(snapshot.files) { lock in
+                            FileLockCard(lock: lock, onOpen: open, onRelease: release)
                         }
                     }
                 }
-                .padding(12)
+                // Waiters with no predicted files won't appear under any file above;
+                // surface every queued session here so none is hidden.
+                let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
+                if !unfiled.isEmpty {
+                    section("Queued (no specific file)") {
+                        ForEach(unfiled) { waiter in
+                            WaiterCard(waiter: waiter, onOpen: open)
+                        }
+                    }
+                }
             }
+            .padding(12)
+            if embedded { rows } else { ScrollView { rows } }
         }
     }
 
@@ -142,8 +147,11 @@ struct SidebarLockPanel: View {
     }
 
     private func centered(@ViewBuilder _ body: () -> some View) -> some View {
+        // Embedded as a list row it can't take infinite height (that collapses the row);
+        // give it a comfortable minimum and let it size to content instead.
         VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: embedded ? 140 : nil,
+                   maxHeight: embedded ? nil : .infinity)
             .padding(16)
     }
 

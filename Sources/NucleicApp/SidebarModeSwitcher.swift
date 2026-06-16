@@ -14,7 +14,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .recents: "Chat"
+        case .recents: "Recents"
         case .intelligence: "Intelligence"
         case .locks: "File Locks"
         }
@@ -22,7 +22,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .recents: "message"
+        case .recents: "clock"
         case .intelligence: "sparkles"
         case .locks: "lock.doc"
         }

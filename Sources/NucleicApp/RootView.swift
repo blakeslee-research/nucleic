@@ -9,9 +9,6 @@ struct RootView: View {
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
-    /// Direction of the last mode change, so the body slides in/out toward the segment the
-    /// user tapped (set synchronously in `selectMode` before the animated `sidebarMode` write).
-    @State private var slideForward = true
     /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
     /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
     @State private var afmActivity = AFMActivityMonitor()
@@ -51,9 +48,9 @@ struct RootView: View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 // The mode switcher sits at the top of the sidebar; tapping a segment
-                // swaps the region below between recent chats, the on-device Intelligence
-                // queue, and the cross-session file-lock queue (each formerly its own
-                // toolbar button + sheet/overlay), sliding toward the tapped segment.
+                // swaps only the region directly beneath it (the "Recents area") between
+                // recent chats, the on-device Intelligence queue, and the cross-session
+                // file-lock queue. The per-project tree below stays put in every mode.
                 SidebarModeSwitcher(
                     mode: sidebarMode,
                     afmActive: afmActivity.hasActivity,
@@ -62,20 +59,7 @@ struct RootView: View {
                 ) { selectMode($0) }
                     .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
                 Divider().opacity(0.6)
-                ZStack {
-                    if sidebarMode == .recents {
-                        recentsList.transition(modeTransition)
-                    }
-                    if sidebarMode == .intelligence {
-                        SidebarIntelligencePanel().transition(modeTransition)
-                    }
-                    if sidebarMode == .locks {
-                        SidebarLockPanel().transition(modeTransition)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Keep a sliding panel from spilling past the column edge mid-transition.
-                .clipped()
+                sidebarList
             }
             .background(AppTheme.sidebar)
             .background {
@@ -254,53 +238,62 @@ struct RootView: View {
         }
     }
 
-    /// Switch the sidebar's top region to `newMode`, recording the travel direction first
-    /// (so the body slides toward the tapped segment) and animating the swap. The slide
-    /// direction is set synchronously before the animated `sidebarMode` write so the
-    /// `modeTransition` reads the correct edge as the transition is built.
+    /// Switch the sidebar's top region to `newMode`, animating both the switcher's pill and
+    /// the swap of the rows beneath it. The swappable rows carry the same
+    /// `.move(edge:.top)`+opacity transition the archived rows in this List use (which the
+    /// macOS list animates reliably), so the new area glides in from the top.
     private func selectMode(_ newMode: SidebarMode) {
         guard newMode != sidebarMode else { return }
-        slideForward = newMode.order > sidebarMode.order
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+        withAnimation(.easeInOut(duration: 0.28)) {
             sidebarMode = newMode
         }
     }
 
-    /// The page-style slide+fade used when swapping sidebar modes: the incoming panel
-    /// enters from the side it sits toward in the switcher, the outgoing one leaves the
-    /// opposite way, so the motion reads as moving across the segmented control.
-    private var modeTransition: AnyTransition {
-        .asymmetric(
-            insertion: .move(edge: slideForward ? .trailing : .leading).combined(with: .opacity),
-            removal: .move(edge: slideForward ? .leading : .trailing).combined(with: .opacity))
+    /// The mode-dependent leading region of `sidebarList` — the "Recents area" the switcher
+    /// drives. Only this swaps between modes; the project tree below is unaffected. Each
+    /// branch is a top-level List row (not nested in a `Section`) to keep the flush-edge
+    /// layout, and the two queue panels render `embedded` so they scroll with the list.
+    @ViewBuilder
+    private var topModeSection: some View {
+        switch sidebarMode {
+        case .recents:
+            // "Recents" pins the most-recently-active chats across every project, each
+            // tagged with its project name (see `recentsRow`), so the user lands back on
+            // what they were doing without hunting per-project.
+            ForEach(store.recentSummaries()) { summary in
+                recentsRow(summary)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        case .intelligence:
+            SidebarIntelligencePanel(embedded: true)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        case .locks:
+            SidebarLockPanel(embedded: true)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
     }
 
-    /// The default sidebar mode: the cross-project "Recents" list (most-recently-active
-    /// chats, each tagged with its project) above the per-project session tree. Pulled out
-    /// of `body` so the mode `switch` above stays legible.
+    /// The sidebar's main List: a swappable "Recents area" at the top (driven by the mode
+    /// switcher) sitting above the always-present per-project session tree. Both share one
+    /// scroll so the column reads as a single list. Pulled out of `body` so it stays legible.
     @ViewBuilder
-    private var recentsList: some View {
+    private var sidebarList: some View {
         // We drive selection manually (tap sets `openSessionID`) and draw our own
         // gray highlight via `.listRowBackground` below, rather than binding
         // `List(selection:)`. On macOS the built-in sidebar selection paints a
         // capsule in the *system* accent color (a saturated blue), which `.tint`
         // cannot override and which drowns out each row's status dot and icons.
         List {
+            // Only this leading region changes with the mode; everything below is constant.
+            topModeSection
             if store.projects.isEmpty {
                 Text("Add a project to begin").foregroundStyle(.secondary)
-            }
-            // "Recents" pins the most-recently-active chats across every project at
-            // the top, each tagged with its project name (see `recentsRow`), so the
-            // user lands back on what they were doing without hunting per-project.
-            let recents = store.recentSummaries()
-            if !recents.isEmpty {
-                sidebarSectionHeader("Recents")
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                ForEach(recents) { summary in
-                    recentsRow(summary)
-                }
             }
             // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
             // list style indents everything nested inside a Section (to reserve room
@@ -474,17 +467,6 @@ struct RootView: View {
         }
         .buttonStyle(.plain)
         .padding(.vertical, 4)
-    }
-
-    @ViewBuilder
-    private func sidebarSectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(.primary)
-            .textCase(nil)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 6)
-            .padding(.bottom, 6)
     }
 
     /// A Recents-section row: the same `SessionRow` used per-project, but tagged with
