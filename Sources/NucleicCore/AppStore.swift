@@ -1352,7 +1352,7 @@ public final class AppStore: ConflictArbiter {
         guard let session = await controllers[sessionID]?.snapshot.session,
               let project = projectsByID[session.projectID]
         else { return "the default branch" }
-        return project.defaultBranch.value
+        return session.parentRef ?? project.defaultBranch.value
     }
 
     /// Human label for an autoship error, naming the responsible chat and its branch
@@ -1702,6 +1702,17 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// The live session whose own branch is `branch`, if any — used at creation to detect a
+    /// nested child (its base is a parent session's branch) and inherit the parent's `rootRef`
+    /// (LOCKING §3.2). Scans controllers; trees are shallow and creation is infrequent.
+    private func liveSession(whoseBranchIs branch: String) async -> Session? {
+        for (_, controller) in controllers {
+            let s = await controller.snapshot.session
+            if s.branch == branch, !s.archived { return s }
+        }
+        return nil
+    }
+
     /// Create a worktree, open a transcript, spawn a (conversational) controller, and
     /// persist. If `prompt` is non-empty the first turn starts immediately; otherwise
     /// the session waits for the user's first message (PLAN M1).
@@ -1734,11 +1745,19 @@ public final class AppStore: ConflictArbiter {
         // Ship implies auto: a session that ships must run autonomously.
         let resolvedAutoShip = autoShip ?? defaultAutoShip
         let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip
+        // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
+        // (`parentRef`). If that base is another live session's branch this is a nested child —
+        // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
+        // this base *is* the root of a new tree.
+        let parentSession = await liveSession(whoseBranchIs: resolvedBase.value)
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
             worktreePath: worktreePath, branch: worktree?.branch ?? resolvedBase.value,
             baseSHA: worktree?.baseSHA,
+            parentRef: resolvedBase.value,
+            rootRef: parentSession?.rootRef ?? resolvedBase.value,
+            parentSessionID: parentSession?.id,
             model: model ?? defaultModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
@@ -2270,7 +2289,7 @@ public final class AppStore: ConflictArbiter {
         guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,
-            target: project.defaultBranch, strategy: .squash))
+            target: session.parentRef.map { GitRef($0) } ?? project.defaultBranch, strategy: .squash))
     }
 
     /// A session classified `.completed` has finished its work, so free its sandbox

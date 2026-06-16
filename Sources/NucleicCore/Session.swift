@@ -53,6 +53,19 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var worktreePath: String?
     public var branch: String?
     public var baseSHA: String?
+    /// The branch this session merges into and **releases its locks against** — its release
+    /// target + update-on-grant source (LOCKING §3, §4.4). A project branch ("dev") for a
+    /// top-level session, or a parent session's branch ("nucleic/<slug>") for a nested child.
+    /// Cascade rewrites it to the grandparent. For a worktree-less session it is the branch it
+    /// edits — "landing in the parent" means committing to that branch.
+    public var parentRef: String?
+    /// The top-level project branch this session's lineage flows to — its **lock domain**
+    /// (LOCKING §2). All sessions sharing a `rootRef` contend on files; different roots don't.
+    /// Invariant under cascade (a child re-targets `parentRef`, never `rootRef`).
+    public var rootRef: String?
+    /// Set when `parentRef` is another session's branch — the parent session's id. Drives the
+    /// dependency tree and cascade (LOCKING §5). nil when the parent is a project branch.
+    public var parentSessionID: SessionID?
     /// Model alias or full id passed via `--model` (nil = CLI default).
     public var model: String?
     /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
@@ -108,6 +121,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         worktreePath: String? = nil,
         branch: String? = nil,
         baseSHA: String? = nil,
+        parentRef: String? = nil,
+        rootRef: String? = nil,
+        parentSessionID: SessionID? = nil,
         model: String? = nil,
         effort: String? = nil,
         lastSeq: UInt64 = 0,
@@ -137,6 +153,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.worktreePath = worktreePath
         self.branch = branch
         self.baseSHA = baseSHA
+        self.parentRef = parentRef
+        self.rootRef = rootRef
+        self.parentSessionID = parentSessionID
         self.model = model
         self.effort = effort
         self.lastSeq = lastSeq

@@ -133,6 +133,14 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session ADD COLUMN auto_ship_failed INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v14-parent-refs") { db in
+            // Parent/root pointers for the lock domain (LOCKING §3.5). parent_ref = release
+            // target; root_ref = lock domain (the tree's top-level branch); parent_session_id
+            // links a nested child to its parent session.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN parent_ref TEXT;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN root_ref TEXT;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN parent_session_id TEXT;")
+        }
         return migrator
     }
 
@@ -306,6 +314,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var worktree_path: String?
     var branch: String?
     var base_sha: String?
+    var parent_ref: String?
+    var root_ref: String?
+    var parent_session_id: String?
     var model: String?
     var effort: String?
     var last_seq: Int64
@@ -338,6 +349,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         worktree_path = s.worktreePath
         branch = s.branch
         base_sha = s.baseSHA
+        parent_ref = s.parentRef
+        root_ref = s.rootRef
+        parent_session_id = s.parentSessionID?.rawValue
         model = s.model
         effort = s.effort
         last_seq = Int64(s.lastSeq)
@@ -375,6 +389,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             worktreePath: worktree_path,
             branch: branch,
             baseSHA: base_sha,
+            parentRef: parent_ref,
+            rootRef: root_ref,
+            parentSessionID: parent_session_id.map { SessionID(rawValue: $0) },
             model: model,
             effort: effort,
             lastSeq: UInt64(max(0, last_seq)),

@@ -722,6 +722,57 @@ struct AppStoreTests {
         #expect(store.openSummary == "FAKE SUMMARY")
     }
 
+    /// Phase A (LOCKING §3): a session records its parent (release target) and root (lock
+    /// domain). A top-level chat forks from the default branch, so both are that branch and it
+    /// has no parent session. A nested child (forked from another session's branch) takes that
+    /// branch as its parent, **inherits the tree's root** (not the immediate parent), links to
+    /// the parent session — and all three survive a relaunch (migration v14 columns round-trip).
+    @Test func parentAndRootRefsTrackTheTreeAndPersist() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let backend: @Sendable (Session) -> any AgentBackend = { _ in
+            ScriptedBackend { e, _ in e.emit(.runFinished(RunFinished(outcome: .completed))) }
+        }
+
+        let parentID: SessionID
+        let childID: SessionID
+        let parentBranch: String
+        do {
+            let db = try GRDBMetadataStore(path: dbPath)
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: backend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+            // Top-level: forks from the default branch ⇒ parentRef = rootRef = "main", no parent.
+            parentID = try await store.createSession(in: project, title: "parent")
+            let parent = try #require(await db.loadSession(id: parentID))
+            #expect(parent.parentRef == "main")
+            #expect(parent.rootRef == "main")
+            #expect(parent.parentSessionID == nil)
+            parentBranch = try #require(parent.branch)
+
+            // Nested child: forks from the parent's branch ⇒ parentRef = that branch,
+            // rootRef inherited ("main", NOT the immediate parent), parentSessionID = parent.
+            childID = try await store.createSession(in: project, title: "child", base: GitRef(parentBranch))
+            let child = try #require(await db.loadSession(id: childID))
+            #expect(child.parentRef == parentBranch)
+            #expect(child.rootRef == "main")
+            #expect(child.parentSessionID == parentID)
+        }
+
+        // Relaunch on the same DB: the three columns round-trip (migration v14).
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let reloaded = try #require(await db2.loadSession(id: childID))
+        #expect(reloaded.parentRef == parentBranch)
+        #expect(reloaded.rootRef == "main")
+        #expect(reloaded.parentSessionID == parentID)
+    }
+
     @Test func sessionsReloadIntoSidebarAfterRelaunch() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

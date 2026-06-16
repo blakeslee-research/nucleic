@@ -626,12 +626,18 @@ public actor SessionController {
         return try await manager.diff(of: worktree, options)
     }
 
-    /// Repo-relative files this session has changed that aren't yet merged into the
-    /// project's default branch — its `check_conflict` footprint. Empties once the work
-    /// lands (the "lock" is released). Returns `[]` for a worktree-less session.
+    /// The ref this session releases its locks against / merges into — its `parentRef`
+    /// (LOCKING §3.3), falling back to the project default for legacy rows without one.
+    private func parentTarget(_ project: Project) -> GitRef {
+        session.parentRef.map { GitRef($0) } ?? project.defaultBranch
+    }
+
+    /// Repo-relative files this session has changed that aren't yet merged into its parent
+    /// (`parentRef`, LOCKING §3.3; falls back to the project default) — its `check_conflict`
+    /// footprint. Empties once the work lands. Returns `[]` for a worktree-less session.
     public func unmergedFiles() async throws -> [String] {
         guard let worktreeManager, let worktree, let project else { return [] }
-        return try await worktreeManager.unmergedFiles(of: worktree, into: project.defaultBranch)
+        return try await worktreeManager.unmergedFiles(of: worktree, into: parentTarget(project))
     }
 
     /// Finalize (commit) then land the session's branch into the project default
@@ -644,7 +650,7 @@ public actor SessionController {
         let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
         try await manager.finalize(worktree, commit: commitOption)
         return try await manager.integrate(
-            worktree, in: project, into: project.defaultBranch, strategy: strategy, message: nil)
+            worktree, in: project, into: parentTarget(project), strategy: strategy, message: nil)
     }
 
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
