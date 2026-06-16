@@ -268,8 +268,13 @@ struct SessionDetailView: View {
         } label: {
             Label("Auto", systemImage: on ? "bolt.fill" : "bolt.slash")
                 .foregroundStyle(on ? palette.accent : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
         .help(on
             ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
