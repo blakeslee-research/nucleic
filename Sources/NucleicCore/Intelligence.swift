@@ -17,8 +17,10 @@ public protocol IntelligenceProviding: Sendable {
     /// the model-backed provider overrides it.
     func sessionName(fromFirstMessage message: String, context digest: String) async -> String?
     /// A one-line gist of a cluster of captured to-do ideas (the home to-do groups).
-    /// Has a heuristic default; the model-backed provider overrides it.
-    func summarizeTodos(_ items: [String]) async -> String
+    /// `group` identifies which group/project the batch belongs to (its id, "" for the
+    /// unassigned bucket) so a model-backed provider can coalesce redundant in-flight work
+    /// per group. Has a heuristic default; the model-backed provider overrides it.
+    func summarizeTodos(_ items: [String], group: String) async -> String
     /// A short, glanceable summary of a single captured idea (shown above its full
     /// text on the list). Has a heuristic default; the model-backed provider
     /// overrides it.
@@ -29,9 +31,11 @@ public protocol IntelligenceProviding: Sendable {
     /// the model-backed provider overrides it.
     func classifyTurn(lastReply: String) async -> TurnDisposition
     /// Triage a batch of captured ideas: rank them by IMPACT (urgent/risky work still
-    /// floats to the top) and assign each a level for the inbox's colored badges. Has
-    /// a heuristic default; the model-backed provider overrides it.
-    func triageTodos(_ items: [TriageInput]) async -> [TriageItem]
+    /// floats to the top) and assign each a level for the inbox's colored badges. Triage
+    /// is per-project, so `group` identifies the project the batch belongs to (its id, ""
+    /// for the unassigned bucket) — a model-backed provider coalesces redundant in-flight
+    /// passes per project. Has a heuristic default; the model-backed provider overrides it.
+    func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem]
     /// Map step of the Bash summary: a one-line, purpose-first gist of a SINGLE shell
     /// command for the collapsed tool-call block — "Ran the test suite" for `swift test`,
     /// never the raw command echoed back. The per-command gists accumulate into the
@@ -66,8 +70,8 @@ extension IntelligenceProviding {
     /// Default: a dependency-free gist, so conformers (and tests) need not implement
     /// it. Declared as a protocol requirement above so the model-backed provider's
     /// override is dynamically dispatched.
-    public func summarizeTodos(_ items: [String]) async -> String {
-        HeuristicSummary.todoGist(items)
+    public func summarizeTodos(_ items: [String], group: String) async -> String {
+        HeuristicSummary.todoGist(items)  // model-free gist needs no per-group coalescing
     }
 
     /// Default: keep the current name — without a model there's no better signal than
@@ -91,8 +95,8 @@ extension IntelligenceProviding {
 
     /// Default: a dependency-free impact ranking (see `summarizeTodos` for why this is
     /// both a requirement and an extension default).
-    public func triageTodos(_ items: [TriageInput]) async -> [TriageItem] {
-        HeuristicTriage.triage(items)
+    public func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem] {
+        HeuristicTriage.triage(items)  // model-free ranking needs no per-project coalescing
     }
 
     /// Default: the command itself is its own "gist" — `mergeBashSummaries` then lists

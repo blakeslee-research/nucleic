@@ -472,6 +472,36 @@ struct AppStoreTests {
         #expect(store.todoGroups.first?.todos.map(\.id) == [first.id, third.id])
     }
 
+    @Test func triageRanksEachProjectIndependently() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let alpha = try #require(await store.addProject(
+            name: "alpha", rootPath: repo.root, defaultBranch: "main"))
+
+        // Two buckets: a project, and the unassigned group. Each gets a clearly-urgent and a
+        // clearly-calm idea.
+        let urgentA = try #require(await store.addTodo(
+            "production outage: users hit a crash, data loss", projectID: alpha.id))
+        let calmA = try #require(await store.addTodo("rename a variable", projectID: alpha.id))
+        let urgentU = try #require(await store.addTodo(
+            "production outage: users hit a crash, data loss"))  // unassigned
+        let calmU = try #require(await store.addTodo("rename a variable"))  // unassigned
+
+        // Each bucket is triaged on its own, so each has its OWN rank-0 top idea — proof the
+        // passes are per-project, not one global ranking (which would assign four unique
+        // ranks 0…3 with a single rank-0 across the whole backlog).
+        await waitFor {
+            !store.triaging
+                && store.triageItem(for: urgentA.id)?.rank == 0
+                && store.triageItem(for: urgentU.id)?.rank == 0
+        }
+        #expect(store.triageItem(for: calmA.id)?.rank == 1)
+        #expect(store.triageItem(for: calmU.id)?.rank == 1)
+        #expect(store.triageLevel(for: urgentA.id) == .critical)
+        #expect(store.triageLevel(for: urgentU.id) == .critical)
+    }
+
     @Test func triageReordersOpenTodosByImpactAndTogglesBack() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

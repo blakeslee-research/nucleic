@@ -272,11 +272,17 @@ public final class AppStore: ConflictArbiter {
 
     /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
-    /// A background triage pass is in flight (the Triage button shows a spinner).
+    /// A background triage pass is in flight (the Triage button shows a spinner). True
+    /// while ANY per-project pass runs; flips off only once they've all settled.
     public private(set) var triaging = false
-    /// Bumped each time a triage pass is issued; a pass stamps its verdicts only while
-    /// still current, so a later add/edit's pass supersedes an in-flight one.
-    private var triageToken = 0
+    /// Per-project token, bumped each time that project's triage pass is issued; a pass
+    /// stamps its verdicts only while still current, so a later add/edit's pass supersedes
+    /// an in-flight one of the SAME project (and never disturbs another project's pass).
+    /// Keyed like `todoGroups` (project id, or "" for the unassigned bucket).
+    private var triageTokens: [String: Int] = [:]
+    /// How many per-project triage passes are currently outstanding; `triaging` mirrors
+    /// `> 0` so concurrent passes don't clear the spinner before the last one finishes.
+    private var outstandingTriagePasses = 0
 
     /// In-flight intelligence work, tracked so tests can deterministically await it
     /// (see `awaitOpenSessionSettled`) instead of sleeping. These chain: reopening a
@@ -977,17 +983,20 @@ public final class AppStore: ConflictArbiter {
 
     /// Open ideas grouped by project (each project in display order, then the
     /// unassigned bucket last), with a glanceable summary per group.
+    /// The to-do group bucket a todo belongs to: its project's id, or "" when unassigned
+    /// (or pointing at a since-deleted project, which folds into the unassigned bucket).
+    /// The shared key behind `todoGroups`, the per-group gist summaries, and the
+    /// per-project triage tokens — so display, gisting, and triage all line up.
+    private func todoGroupKey(for todo: Todo) -> String {
+        todo.projectID.flatMap { projectsByID[$0] } != nil ? todo.projectID!.rawValue : ""
+    }
+
     public var todoGroups: [TodoGroup] {
         let open = openTodos
         guard !open.isEmpty else { return [] }
 
         var byKey: [String: [Todo]] = [:]
-        for todo in open {
-            // Fold ideas pointing at a since-deleted project into "unassigned".
-            let key = todo.projectID.flatMap { projectsByID[$0] } != nil
-                ? todo.projectID!.rawValue : ""
-            byKey[key, default: []].append(todo)
-        }
+        for todo in open { byKey[todoGroupKey(for: todo), default: []].append(todo) }
 
         var groups: [TodoGroup] = []
         for project in projects {  // already sorted by name
@@ -1022,7 +1031,7 @@ public final class AppStore: ConflictArbiter {
             todoSummarySignatures[group.id] = signature
             let id = group.id
             Task {
-                let summary = await intelligence.summarizeTodos(texts)
+                let summary = await intelligence.summarizeTodos(texts, group: id)
                 // Only apply if this group still wants this exact signature.
                 guard self.todoSummarySignatures[id] == signature else { return }
                 self.todoSummaries[id] = summary
@@ -1139,39 +1148,57 @@ public final class AppStore: ConflictArbiter {
     /// added, its text edited, or one leaving/rejoining the set — so the stored ranking
     /// stays current without recomputing on every Triage-button click. Levels and order
     /// come from the intelligence provider (the on-device model when available, else a
-    /// deterministic heuristic). A `triageToken` guards against an older pass clobbering
-    /// a newer one's verdicts.
+    /// deterministic heuristic). Triage runs once PER PROJECT, each pass guarded by its own
+    /// `triageTokens` entry so an older pass can't clobber a newer one's verdicts — and a
+    /// re-triage of one project never touches another's.
     private func retriageOpenTodos() {
-        let open = todos.filter { $0.status == .open }.sorted { $0.createdAt < $1.createdAt }
+        let open = todos.filter { $0.status == .open }
         guard !open.isEmpty else { return }
-        let inputs = open.map { TriageInput(id: $0.id, text: $0.text) }
+        // Triage each project on its own: a project's ideas are ranked among themselves, and
+        // re-triaging one never disturbs another's verdicts or its queued pass. Bucket
+        // exactly as `todoGroups` does so the triage groups line up with the displayed ones.
+        var byKey: [String: [Todo]] = [:]
+        for todo in open { byKey[todoGroupKey(for: todo), default: []].append(todo) }
         let intelligence = self.intelligence
-        triageToken += 1
-        let token = triageToken
-        triaging = true
-        Task {
-            let items = await intelligence.triageTodos(inputs)
-            // A newer pass started while this one ran — let it win.
-            guard token == self.triageToken else { return }
-            let verdicts = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            // Stamp every verdict synchronously (no await between writes) so the list
-            // re-orders atomically, then persist the updated rows.
-            var toPersist: [Todo] = []
-            for input in inputs {
-                guard let index = self.todos.firstIndex(where: { $0.id == input.id }),
-                      let v = verdicts[input.id] else { continue }
-                self.todos[index].triageLevel = v.level
-                self.todos[index].triageRank = v.rank
-                self.todos[index].triageReason = v.reason
-                toPersist.append(self.todos[index])
+        for (key, group) in byKey {
+            let inputs = group.sorted { $0.createdAt < $1.createdAt }
+                .map { TriageInput(id: $0.id, text: $0.text) }
+            let token = (triageTokens[key] ?? 0) + 1
+            triageTokens[key] = token
+            outstandingTriagePasses += 1
+            triaging = true
+            Task {
+                let items = await intelligence.triageTodos(inputs, group: key)
+                // A newer pass for THIS project started while this one ran — let it win.
+                guard token == self.triageTokens[key] else { return self.finishTriagePass() }
+                let verdicts = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                // Stamp every verdict synchronously (no await between writes) so the list
+                // re-orders atomically, then persist the updated rows.
+                var toPersist: [Todo] = []
+                for input in inputs {
+                    guard let index = self.todos.firstIndex(where: { $0.id == input.id }),
+                          let v = verdicts[input.id] else { continue }
+                    self.todos[index].triageLevel = v.level
+                    self.todos[index].triageRank = v.rank
+                    self.todos[index].triageReason = v.reason
+                    toPersist.append(self.todos[index])
+                }
+                self.finishTriagePass()
+                for todo in toPersist { try? await self.database.saveTodo(todo) }
             }
-            self.triaging = false
-            for todo in toPersist { try? await self.database.saveTodo(todo) }
         }
     }
 
+    /// One per-project triage pass finished — applied, or discarded because a newer pass
+    /// for its project superseded it. Drop the outstanding count and clear the spinner only
+    /// once every project's pass has settled.
+    private func finishTriagePass() {
+        outstandingTriagePasses = max(0, outstandingTriagePasses - 1)
+        if outstandingTriagePasses == 0 { triaging = false }
+    }
+
     /// After a load, triage the open ideas if any lacks a stored verdict (e.g. captured
-    /// before this feature, or freshly migrated). One pass covers the whole set.
+    /// before this feature, or freshly migrated). One pass per project covers the set.
     private func ensureTodoTriage() {
         if todos.contains(where: { $0.status == .open && $0.triageLevel == nil }) {
             retriageOpenTodos()
