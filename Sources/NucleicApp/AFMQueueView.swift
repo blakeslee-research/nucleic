@@ -125,9 +125,9 @@ struct SidebarIntelligencePanel: View {
             }
             .font(.caption.weight(.medium))
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background((frozen ? palette.attention : .clear).opacity(frozen ? 0.18 : 0),
+            .background((frozen ? palette.frozen : .clear).opacity(frozen ? 0.18 : 0),
                         in: .capsule)
-            .foregroundStyle(frozen ? palette.attention : .secondary)
+            .foregroundStyle(frozen ? palette.frozen : .secondary)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)

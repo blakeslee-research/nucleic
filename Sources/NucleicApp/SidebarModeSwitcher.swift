@@ -99,9 +99,9 @@ struct SidebarModeSwitcher: View {
             : (m == .locks && deadlocked) ? "lock.doc.fill" : m.icon
         let busy = m == .intelligence && afmActive && !frozen
         let glowing = busy || frozen
-        // White bloom while the model is busy; an icy attention tint while frozen, so the two
+        // White bloom while the model is busy; a cold blue bloom while frozen, so the two
         // states read differently at a glance.
-        let glowColor: Color = frozen ? palette.attention : .white
+        let glowColor: Color = frozen ? palette.frozen : .white
         return Image(systemName: name)
             .font(.system(size: 12, weight: .semibold))
             // A soft bloom (not a recolor) mirroring the old toolbar indicator; the pulse
@@ -126,11 +126,11 @@ struct SidebarModeSwitcher: View {
         }
     }
 
-    /// Idle-segment tint: amber on a lock deadlock or a frozen AI queue, otherwise a calm
-    /// secondary.
+    /// Idle-segment tint: amber on a lock deadlock, cold blue on a frozen AI queue,
+    /// otherwise a calm secondary.
     private func tint(_ m: SidebarMode) -> Color {
         if m == .locks, deadlocked { return palette.attention }
-        if m == .intelligence, afmFrozen { return palette.attention }
+        if m == .intelligence, afmFrozen { return palette.frozen }
         return .secondary
     }
 
