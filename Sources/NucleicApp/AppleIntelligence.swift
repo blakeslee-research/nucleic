@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.ps
 import NucleicCore
 
 #if canImport(FoundationModels)
@@ -31,6 +32,7 @@ private struct TriageRanking {
 enum IntelligenceChoice: String, CaseIterable, Identifiable {
     case onDevice
     case privateCloudCompute
+    case energyAware
     case off
 
     var id: String { rawValue }
@@ -39,6 +41,7 @@ enum IntelligenceChoice: String, CaseIterable, Identifiable {
         switch self {
         case .onDevice: "Apple On-Device"
         case .privateCloudCompute: "Private Cloud Compute"
+        case .energyAware: "Energy Aware"
         case .off: "Off (local summary)"
         }
     }
@@ -47,7 +50,20 @@ enum IntelligenceChoice: String, CaseIterable, Identifiable {
         switch self {
         case .onDevice: "Runs entirely on this Mac. Private and offline."
         case .privateCloudCompute: "Apple's server models with the same privacy guarantees; needs a network connection."
+        case .energyAware: "On-device while plugged into wall power, and Private Cloud Compute on battery. Laptops only."
         case .off: "No model — a quick locally-assembled summary, and randomly named chats."
+        }
+    }
+
+    /// The concrete model this choice backs onto right now. Every choice resolves to
+    /// itself except ``energyAware``, which reads the live power source: the on-device
+    /// model while on AC wall power (and on desktops, which are always "on AC"), and
+    /// Private Cloud Compute on battery. Callers route on this, so the routing switches
+    /// never see ``energyAware``.
+    var resolved: IntelligenceChoice {
+        switch self {
+        case .energyAware: PowerSource.onACPower ? .onDevice : .privateCloudCompute
+        default: self
         }
     }
 
@@ -362,7 +378,9 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// request returns nil — the same "no result" the caller already handles.
     private func generate(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> String? {
         #if canImport(FoundationModels)
-        switch IntelligenceChoice.current {
+        // Route on the resolved choice so `.energyAware` lands on on-device (AC) or PCC
+        // (battery) — it never reaches these cases itself.
+        switch IntelligenceChoice.current.resolved {
         case .onDevice:
             // SystemLanguageModel is available from macOS 26.
             if #available(macOS 26, *) {
@@ -386,7 +404,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                 return try? await LanguageModelSession(model: model, instructions: instructions)
                     .respond(to: prompt).content
             }
-        case .off:
+        case .energyAware, .off:
             return nil
         }
         #endif
@@ -406,7 +424,8 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// guard already discards a stale pass's verdicts.
     @available(macOS 26, *)
     private func rankTriage(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> TriageRanking? {
-        switch IntelligenceChoice.current {
+        // Route on the resolved choice — `.energyAware` becomes on-device or PCC per power.
+        switch IntelligenceChoice.current.resolved {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
@@ -429,7 +448,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                     .respond(to: prompt, generating: TriageRanking.self).content
             }
             return nil
-        case .off:
+        case .energyAware, .off:
             return nil
         }
     }
@@ -504,12 +523,43 @@ enum IntelligenceAvailability {
                 return PrivateCloudComputeLanguageModel().isAvailable ? "Available" : "Unavailable"
             }
             return "Requires macOS 27+"
+        case .energyAware:
+            // Desktops have no battery, so the mode never engages — report it as such;
+            // on a laptop, surface which model it is using right now.
+            guard PowerSource.hasBattery else { return "Laptops only" }
+            return PowerSource.onACPower ? "On power — using on-device" : "On battery — using Private Cloud Compute"
         case .off:
             return "—"
         }
         #else
         return "Unavailable"
         #endif
+    }
+}
+
+/// The Mac's power state, read live from IOKit, for the Energy Aware intelligence mode:
+/// it picks the on-device model on AC wall power and Private Cloud Compute on battery.
+enum PowerSource {
+    /// True when this Mac has an internal battery — i.e. it's a laptop. Desktops have none,
+    /// which is how the Energy Aware mode is gated off for them.
+    static var hasBattery: Bool {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
+        else { return false }
+        return sources.contains { source in
+            guard let desc = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any]
+            else { return false }
+            return desc[kIOPSTypeKey] as? String == kIOPSInternalBatteryType
+        }
+    }
+
+    /// True when running on AC wall power (charger plugged in). Desktops, with no battery,
+    /// always report AC.
+    static var onACPower: Bool {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(snapshot)?.takeRetainedValue() as String?
+        else { return true }
+        return type == kIOPSACPowerValue
     }
 }
 
