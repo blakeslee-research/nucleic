@@ -137,7 +137,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTitle.fromMessage(message)
     }
 
-    func summarizeTodos(_ items: [String]) async -> String {
+    func summarizeTodos(_ items: [String], group: String) async -> String {
         let cleaned = items
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -151,8 +151,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             no quotes — just the sentence.
             """
         let prompt = cleaned.map { "- \($0)" }.joined(separator: "\n")
-        // To-do group gisting — background-tier backlog work.
-        if let text = await generate(priority: .background, label: "To-do group gist", instructions: instructions, prompt: prompt) {
+        // To-do group gisting — background-tier backlog work, coalesced per group: a burst
+        // of edits to one group collapses to its newest gist, while other groups (and
+        // other projects) keep their own waiting work.
+        if let text = await generate(priority: .background, coalesceKey: "todo-gist:\(group)", label: "To-do group gist", instructions: instructions, prompt: prompt) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
@@ -208,7 +210,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTurnClassifier.classify(lastReply)
     }
 
-    func triageTodos(_ items: [TriageInput]) async -> [TriageItem] {
+    func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem] {
         guard !items.isEmpty else { return [] }
         // One idea has nothing to rank against — skip the model, just label it.
         guard items.count > 1 else { return HeuristicTriage.triage(items) }
@@ -227,9 +229,11 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             .joined(separator: "\n")
         #if canImport(FoundationModels)
         // Backlog triage — background-tier: the lowest priority, yielding to chat
-        // naming and session completion when the device model is busy.
+        // naming and session completion when the device model is busy. Coalesced per
+        // project so a burst of edits in one project collapses to its newest pass while
+        // every other project's queued triage is left untouched.
         if #available(macOS 26, *),
-           let ranking = await rankTriage(priority: .background, coalesceKey: "backlog-triage", label: "Backlog triage", instructions: instructions, prompt: prompt),
+           let ranking = await rankTriage(priority: .background, coalesceKey: "backlog-triage:\(group)", label: "Backlog triage", instructions: instructions, prompt: prompt),
            !ranking.items.isEmpty {
             let verdicts = ranking.items.map {
                 HeuristicTriage.ModelVerdict(number: $0.number, level: $0.level, reason: $0.reason)
@@ -346,7 +350,12 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// burst of soft-AI work can't saturate the Neural Engine — user-facing generations
     /// (chat naming) are released ahead of background ones (triage). Private Cloud
     /// Compute runs on Apple's servers, not this device, so it isn't queued.
-    private func generate(priority: AFMRequestQueue.Priority, label: String, instructions: String, prompt: String) async -> String? {
+    ///
+    /// `coalesceKey`, when given, routes the on-device request through the queue's
+    /// coalescing path: a newer keyed request supersedes any earlier still-waiting one of
+    /// the same key (a busy group's redundant gists collapse to the latest). A superseded
+    /// request returns nil — the same "no result" the caller already handles.
+    private func generate(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> String? {
         #if canImport(FoundationModels)
         switch IntelligenceChoice.current {
         case .onDevice:
@@ -354,10 +363,15 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             if #available(macOS 26, *) {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
-                return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt) {
+                let operation: @Sendable () async -> String? = {
                     try? await LanguageModelSession(model: model, instructions: instructions)
                         .respond(to: prompt).content
                 }
+                if let coalesceKey {
+                    return await AFMRequestQueue.shared.runCoalescing(
+                        priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
+                }
+                return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
             }
         case .privateCloudCompute:
             // Private Cloud Compute (and the generic session init) need macOS 27.
