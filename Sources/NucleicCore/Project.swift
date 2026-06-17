@@ -133,9 +133,11 @@ public enum ContainerServiceSettings {
         serviceEnabled && UserDefaults.standard.bool(forKey: sandboxByDefaultKey)
     }
 
-    /// Whether newly cloned projects default to Nucleic Control.
+    /// Whether newly cloned projects default to Nucleic Control. Nucleic Control requires the
+    /// container service (its whole point is the shared sandbox container + git interceptor), so
+    /// this is only reported true while the service is on.
     public static var controlByDefault: Bool {
-        UserDefaults.standard.bool(forKey: controlByDefaultKey)
+        serviceEnabled && UserDefaults.standard.bool(forKey: controlByDefaultKey)
     }
 
     /// A stored integer for `key`, clamped to ≥ 1, falling back when unset/invalid.

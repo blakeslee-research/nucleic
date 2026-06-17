@@ -3,7 +3,7 @@ import NucleicCore
 
 /// App settings, organized into focused tabs so the panel stays legible as the
 /// number of preferences grows: General, Appearance, Chats, Agents, Sandbox,
-/// Intelligence, Remote.
+/// Control, Intelligence, Remote.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
@@ -33,6 +33,9 @@ struct SettingsView: View {
             SandboxSettingsTab()
                 .tabItem { Label("Sandbox", systemImage: "shippingbox") }
                 .tag(6 as Int?)
+            ControlSettingsTab()
+                .tabItem { Label("Control", systemImage: "lock.shield") }
+                .tag(7 as Int?)
             IntelligenceSettingsTab()
                 .tabItem { Label("Intelligence", systemImage: "sparkles") }
                 .tag(4 as Int?)
@@ -101,16 +104,11 @@ private struct GeneralSettingsTab: View {
     }
 }
 
-/// Sandbox containers: the app-wide container service, what new projects default to, and the
-/// CPU/memory pools for the shared Nucleic Control container vs. per-session containers.
+/// Sandbox containers: the app-wide container service and per-session sandbox containers (for
+/// non-control projects). Nucleic Control settings live in their own tab.
 private struct SandboxSettingsTab: View {
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
-    @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
-    @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
-    private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
-    @AppStorage(ContainerServiceSettings.controlContainerMemoryGiBKey)
-    private var controlMemoryGiB = ContainerServiceSettings.defaultControlContainerMemoryGiB
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
@@ -127,7 +125,7 @@ private struct SandboxSettingsTab: View {
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
                 Text("Lets sessions run inside an isolated Apple `container` Linux VM instead of "
                      + "on the host. This doesn't sandbox anything by itself — it makes the "
-                     + "option available (Nucleic Control projects are sandboxed once it's on). "
+                     + "option available, and is required for Nucleic Control (Control tab). "
                      + "Note: the container runtime adds 2+ GB of memory overhead per VM.")
                     .settingsCaption()
 
@@ -147,26 +145,10 @@ private struct SandboxSettingsTab: View {
             .task { containerInstalled = await ContainerRuntime().isAvailable() }
 
             Section("New projects") {
-                Toggle("Make new projects Nucleic Control", isOn: $controlByDefault)
-                Text("New projects you clone start as Nucleic Control — cloned under "
-                     + "~/.nucleic/control/ and managed by Nucleic (shared sandbox, the git "
-                     + "interceptor, autoship-eligible). You can still flip it off per clone.")
-                    .settingsCaption()
-
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
                     .disabled(!containerServiceEnabled)
                 Text("New non-control projects start with their own per-session sandbox "
                      + "container enabled. Requires the container service above.")
-                    .settingsCaption()
-            }
-
-            Section("Primary Nucleic Control container") {
-                Stepper("CPUs: \(controlCPUs)", value: $controlCPUs, in: 1...32)
-                    .disabled(!containerServiceEnabled)
-                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...128)
-                    .disabled(!containerServiceEnabled)
-                Text("Resources for the one shared container that serves every Nucleic Control "
-                     + "session at once — more generous by default.")
                     .settingsCaption()
             }
 
@@ -179,6 +161,60 @@ private struct SandboxSettingsTab: View {
                      + "projects). Resource changes take effect for containers created after the "
                      + "change; a running container keeps its resources until recreated (the "
                      + "shared container is rebuilt on the next app launch).")
+                    .settingsCaption()
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Nucleic Control: repos Nucleic clones under `~/.nucleic/control/` and manages end-to-end
+/// (shared sandbox container, the `git` interceptor, autoship-eligible). Requires the container
+/// service (Sandbox tab).
+private struct ControlSettingsTab: View {
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+    @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
+    @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
+    private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
+    @AppStorage(ContainerServiceSettings.controlContainerMemoryGiBKey)
+    private var controlMemoryGiB = ContainerServiceSettings.defaultControlContainerMemoryGiB
+
+    var body: some View {
+        Form {
+            Section("Nucleic Control") {
+                Text("Nucleic Control repos are cloned under ~/.nucleic/control/ and managed by "
+                     + "Nucleic — kept out of iCloud, sandboxed in one shared container, with a "
+                     + "`git` interceptor for reliable merge detection and file locking, and "
+                     + "eligible for autoship. It requires the container service.")
+                    .settingsCaption()
+
+                if !containerServiceEnabled {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Turn on the container service in Settings → Sandbox to use Nucleic "
+                             + "Control.")
+                            .font(.caption)
+                    }
+                }
+
+                Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
+                    .disabled(!containerServiceEnabled)
+                Text("New projects you clone default to Nucleic Control. You can still flip it "
+                     + "off for an individual clone, or convert a project later from its "
+                     + "settings.")
+                    .settingsCaption()
+            }
+
+            Section("Nucleic Control container") {
+                Stepper("CPUs: \(controlCPUs)", value: $controlCPUs, in: 1...32)
+                    .disabled(!containerServiceEnabled)
+                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...128)
+                    .disabled(!containerServiceEnabled)
+                Text("Resources for the one shared container that serves every Nucleic Control "
+                     + "session at once — more generous by default. Takes effect for containers "
+                     + "created after the change (the shared container is rebuilt on the next "
+                     + "app launch).")
                     .settingsCaption()
             }
         }

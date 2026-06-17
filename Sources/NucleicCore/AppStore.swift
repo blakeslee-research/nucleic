@@ -738,6 +738,12 @@ public final class AppStore: ConflictArbiter {
             lastError = "“\(project.name)” is already a Nucleic Control repo."
             return
         }
+        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        guard ContainerServiceSettings.serviceEnabled else {
+            lastError = "Nucleic Control needs the container service — enable it in "
+                + "Settings → Sandbox first."
+            return
+        }
         try? FileManager.default.createDirectory(
             atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
         await moveProject(id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase))

@@ -14,17 +14,22 @@ struct AddProjectSheet: View {
     @State private var path = ""
     @State private var gitURL = ""
     @State private var defaultBranch = "main"
-    // Seeded from the app-wide "Make new projects Nucleic Control" default. Only takes effect
-    // when cloning (`controlActive` gates on `cloneMode`); the user can still flip it per clone.
+    // Seeded from the app-wide "Enable Nucleic Control on all projects" default (which is itself
+    // gated on the container service). Only takes effect when cloning (`controlActive` gates on
+    // `cloneMode`); the user can still flip it per clone.
     @State private var nucleicControl = ContainerServiceSettings.controlByDefault
+
+    /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
     /// A git URL was entered → we clone instead of registering an on-disk path.
     private var cloneMode: Bool {
         !gitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Control only applies to clones; it's force-off (and disabled) without a URL.
-    private var controlActive: Bool { cloneMode && nucleicControl }
+    /// Control only applies to clones and requires the container service; it's force-off (and
+    /// disabled) without a URL or with the service off.
+    private var controlActive: Bool { cloneMode && nucleicControl && containerServiceEnabled }
 
     /// Preview of where a controlled clone lands, so the user sees the managed location.
     private var controlDestination: String {
@@ -51,7 +56,13 @@ struct AddProjectSheet: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .disabled(!cloneMode)
+            .disabled(!cloneMode || !containerServiceEnabled)
+
+            if cloneMode && !containerServiceEnabled {
+                Text("Nucleic Control needs the container service — turn it on in "
+                    + "Settings → Sandbox.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             if controlActive {
                 Text("Destination: \(controlDestination)")
@@ -349,6 +360,9 @@ struct MoveProjectSheet: View {
     /// Nucleic-Control repo via the same safe-move machinery.
     @State private var convertToControl = false
 
+    /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
     private var folderName: String { (project.rootPath as NSString).lastPathComponent }
     private var alreadyControlled: Bool { project.isNucleicControlled }
     /// The typed destination with a leading `~` expanded to the home directory;
@@ -380,6 +394,12 @@ struct MoveProjectSheet: View {
                             + "of iCloud, so it isn't edited or synced behind your back.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                }
+                .disabled(!containerServiceEnabled)
+                if !containerServiceEnabled {
+                    Text("Nucleic Control needs the container service — turn it on in "
+                        + "Settings → Sandbox.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             if !convertToControl {
