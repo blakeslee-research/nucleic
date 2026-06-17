@@ -1535,6 +1535,66 @@ struct AppStoreTests {
         #expect(autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") })
     }
 
+    @Test func erroredRunDoesNotAutoship() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // Each chat writes a file and signs off with done-looking prose (so the heuristic
+        // classifier lands the turn on `.completed`) — but the run's *outcome* is driven by
+        // the title: a chat titled "broken" ends `.errored`, everything else `.completed`.
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            let name = session.title.replacingOccurrences(of: " ", with: "-") + ".txt"
+            let errored = session.title.contains("broken")
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                try? "by agent\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent(name),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: name, kind: .add)))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: errored ? .errored : .completed)))
+            }
+        }
+        await store.activateConflictArbitration()  // wires the autoship merge queue
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // The run errored mid-flight even though it left done-looking prose and a real file
+        // footprint. Autoship must not fire: half-finished work never lands. The classifier
+        // still runs (so the turn is marked done for the sidebar), giving us a settle point;
+        // we then allow any erroneous enqueue a grace window to surface its "merging…" note.
+        let broken = try await store.createSession(
+            in: project, title: "broken", prompt: "go", useWorktree: true, autoShip: true)
+        store.openSessionID = broken
+        await store.awaitOpenSessionSettled()
+        await waitFor({
+            store.summaries.first { $0.id == broken }?.disposition == .completed
+        }, timeoutMs: 8000)
+        await waitFor({ self.autoshipNotes(store.openTranscript).isEmpty == false }, timeoutMs: 1000)
+        #expect(autoshipNotes(store.openTranscript).isEmpty)
+        #expect(store.lastError == nil)
+
+        // Sanity: an identical chat whose run completes cleanly DOES land — proof the queue is
+        // wired in this store, so the skip above is the outcome gate, not an unwired no-op.
+        let landed = try await store.createSession(
+            in: project, title: "landed", prompt: "go", useWorktree: true, autoShip: true)
+        store.openSessionID = landed
+        await store.awaitOpenSessionSettled()
+        await waitFor({
+            self.autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") }
+        }, timeoutMs: 8000)
+        #expect(autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") })
+    }
+
     @Test func summaryIsCachedAndNotRegeneratedOnReopen() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

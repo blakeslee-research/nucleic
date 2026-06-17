@@ -2271,7 +2271,9 @@ public final class AppStore: ConflictArbiter {
         // A finished turn left the session idle at .awaitingInput; classify (for every
         // session, not just the open one) whether the agent is actually waiting on the
         // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
-        if case .runFinished = event.kind { classifyDisposition(sessionID, controller) }
+        if case .runFinished(let finished) = event.kind {
+            classifyDisposition(sessionID, controller, outcome: finished.outcome)
+        }
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
@@ -2614,7 +2616,9 @@ public final class AppStore: ConflictArbiter {
     /// you" from "the agent finished" and the open session's summary card can switch to
     /// a done recap. Runs off the main loop; the controller ignores a stale
     /// classification if a new turn has since started.
-    private func classifyDisposition(_ sessionID: SessionID, _ controller: SessionController) {
+    private func classifyDisposition(
+        _ sessionID: SessionID, _ controller: SessionController, outcome: RunFinished.Outcome
+    ) {
         let intelligence = self.intelligence
         intelligenceWorkSeq += 1
         classifyTask = Task {
@@ -2632,7 +2636,12 @@ public final class AppStore: ConflictArbiter {
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
-            if disposition == .completed {
+            // Finalize the chat (autoship + free its sandbox/locks) only when the agent both
+            // classified the turn done *and* the run actually completed cleanly. A run that
+            // errored, was interrupted, or hit the turn cap can still leave done-looking prose
+            // the classifier reads as `.completed`; shipping that half-finished work — or
+            // tearing down its sandbox/locks — is exactly the bug this guards against.
+            if disposition == .completed, outcome == .completed {
                 await self.releaseSandboxIfCompleted(sessionID)
                 await self.shipIfCompleted(sessionID)
                 // Release any locks whose work has already landed now that the chat is done, so a
