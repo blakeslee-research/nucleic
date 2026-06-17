@@ -97,19 +97,11 @@ struct SidebarIntelligencePanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
-        // Don't leave the on-device model stalled if the user switches away mid-inspection —
-        // a frozen queue blocks all soft-AI work, so resume when the panel goes away.
-        .onDisappear {
-            if frozen { Task { await AFMRequestQueue.shared.setFrozen(false) } }
-            frozen = false
-            frozenAt = nil
-        }
     }
 
     // The queue moves fast (each generation is a second or two), so poll briskly. The freeze
-    // persists across sidebar mode switches (the switcher's glowing snowflake is the reminder
-    // it's still on), so each poll reconciles the header button with the actor's real state —
-    // the panel may have been torn down and rebuilt while the queue stayed frozen.
+    // persists across sidebar mode switches (owned by the shared monitor, not this view), so
+    // the panel can be torn down and rebuilt while the queue stays frozen.
     private func poll() async {
         while !Task.isCancelled {
             snapshot = await AFMRequestQueue.shared.snapshot()
