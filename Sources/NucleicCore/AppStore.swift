@@ -1357,6 +1357,11 @@ public final class AppStore: ConflictArbiter {
                     await controller?.note(
                         "\(NoteEvent.autoshipPrefix) set aside local changes in \(target) before merging",
                         icon: "archivebox")
+                },
+                onSync: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) synced this chat's branch from \(target)",
+                        icon: "arrow.triangle.2.circlepath")
                 })
             switch result {
             case .clean(_, let commit):

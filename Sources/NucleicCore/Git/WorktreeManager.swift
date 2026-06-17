@@ -138,7 +138,7 @@ public protocol WorktreeManaging: Sendable {
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
     func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath]
     func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
-    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?) async throws -> IntegrationResult
+    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?) async throws -> IntegrationResult
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
@@ -424,7 +424,8 @@ public actor GitWorktreeManager: WorktreeManaging {
     public func integrate(
         _ worktree: Worktree, in project: Project, into target: GitRef,
         strategy: IntegrationStrategy, message: String? = nil,
-        onStash: (@Sendable () async -> Void)? = nil
+        onStash: (@Sendable () async -> Void)? = nil,
+        onSync: (@Sendable () async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let root = project.rootPath
         let commitMessage = message ?? "Merge \(worktree.branch) into \(target.value)"
@@ -519,6 +520,11 @@ public actor GitWorktreeManager: WorktreeManaging {
 
             let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
             await restoreDirt()
+            // The session's work now lives in `target`, but the session's own branch still
+            // forks from the pre-merge base — so its next turn would start out of date with
+            // (and behind) what it just shipped. Pull the freshly-updated target back into the
+            // session branch in its own worktree so it stays in sync for future edits.
+            await resyncBranch(worktree, with: target, onSync: onSync)
             return .clean(mergedInto: target, commit: head)
         } catch {
             await restoreDirt()
@@ -538,6 +544,32 @@ public actor GitWorktreeManager: WorktreeManaging {
              "-m", "nucleic-autoship: set aside \(label) changes before merge"],
             in: cwd)
         return true
+    }
+
+    /// After a clean integration, merge the freshly-updated `target` back into the session's
+    /// own branch *in its worktree* so the session stays current for future edits — otherwise
+    /// its branch keeps forking from the old base and immediately reads as behind what it just
+    /// shipped (and any sibling work that landed in target meanwhile).
+    ///
+    /// Best-effort: the ship has already succeeded, so this must never fail it. If the resync
+    /// conflicts (a sibling session landed overlapping work in target between this session's
+    /// fork point and now), abort it and leave the branch exactly as it was for the user to
+    /// reconcile on the next turn. `onSync` fires only when the resync actually advanced the
+    /// branch, so a no-op (already up to date — e.g. after a `.rebase`/`.merge` integration)
+    /// emits no note. The worktree is clean here: `finalize` committed its work and the squash
+    /// merge ran in the target's checkout, not this one.
+    private func resyncBranch(
+        _ worktree: Worktree, with target: GitRef,
+        onSync: (@Sendable () async -> Void)?
+    ) async {
+        let before = try? await git.run(["rev-parse", "HEAD"], in: worktree.path)
+        let merge = try? await git.run(["merge", "--no-edit", target.value], in: worktree.path)
+        guard merge?.ok == true else {
+            _ = try? await git.run(["merge", "--abort"], in: worktree.path)
+            return
+        }
+        let after = try? await git.run(["rev-parse", "HEAD"], in: worktree.path)
+        if let before, let after, before.stdout != after.stdout { await onSync?() }
     }
 
     // MARK: PR

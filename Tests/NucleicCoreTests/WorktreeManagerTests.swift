@@ -424,6 +424,70 @@ struct WorktreeManagerTests {
         #expect(await dirtyFlag.count == 1)
     }
 
+    // After a clean ship, the session's own branch is brought back in sync with the freshly
+    // updated target — so its next turn starts from what it just shipped (plus any sibling work
+    // that landed in target), not from the stale fork point it would otherwise keep forking off.
+    @Test func integrateResyncsSessionBranchFromTarget() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "resync")
+
+        // The session does its work…
+        try repo.write("mine.txt", "mine\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "mine"))
+
+        // …while a sibling lands an unrelated file straight into main, moving the target ahead
+        // of the session's fork point.
+        try repo.write("theirs.txt", "theirs\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "sibling work"])
+
+        let synced = CallbackFlag()
+        guard case .clean = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .squash, onSync: { await synced.fire() })
+        else {
+            Issue.record("expected clean squash")
+            return
+        }
+
+        // The resync fired once and pulled the sibling's file into the session's own worktree.
+        #expect(await synced.count == 1)
+        #expect(repo.read("theirs.txt", in: wt.path) == "theirs\n")
+        // The session branch now contains main's tip — it's no longer behind what it shipped.
+        let behind = try await repo.run(["rev-list", "--count", "\(wt.branch)..main"], in: wt.path)
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(behind == "0")
+        // Its worktree is left clean and still on its own branch, ready for the next turn.
+        #expect(try await repo.run(["status", "--porcelain"], in: wt.path).stdout.isEmpty)
+        let branch = try await repo.git.checked(["symbolic-ref", "--short", "HEAD"], in: wt.path)
+        #expect(branch == wt.branch)
+    }
+
+    // The resync only fires its note when it actually advances the branch. After a `.rebase`
+    // integration the session branch already *is* the target tip, so there's nothing to pull
+    // back and no spurious "synced…" note is emitted.
+    @Test func integrateDoesNotFireOnSyncWhenBranchAlreadyCurrent() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "noop-sync")
+
+        try repo.write("only.txt", "only\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "only"))
+
+        let synced = CallbackFlag()
+        guard case .clean = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .rebase, onSync: { await synced.fire() })
+        else {
+            Issue.record("expected clean rebase")
+            return
+        }
+        #expect(await synced.fired == false)
+    }
+
     // When the set-aside dirt collides with what was merged (a stray untracked file sharing
     // a merged file's name), the merge still lands cleanly and the user's bytes are retained
     // safely in the stash rather than left as conflict markers in the target tree.

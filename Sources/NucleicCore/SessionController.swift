@@ -714,7 +714,8 @@ public actor SessionController {
     public func integrate(
         strategy: IntegrationStrategy, commit: CommitOption? = nil,
         onCommit: (@Sendable () async -> Void)? = nil,
-        onStash: (@Sendable () async -> Void)? = nil
+        onStash: (@Sendable () async -> Void)? = nil,
+        onSync: (@Sendable () async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let (manager, worktree) = try gitContext()
         guard let project else { throw BackendError.unsupported("no project configured") }
@@ -722,7 +723,7 @@ public actor SessionController {
         try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
         return try await manager.integrate(
             worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
-            onStash: onStash)
+            onStash: onStash, onSync: onSync)
     }
 
     /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
