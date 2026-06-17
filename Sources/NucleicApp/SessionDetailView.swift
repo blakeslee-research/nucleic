@@ -1122,6 +1122,16 @@ struct ApprovalBar: View {
         RiskClassifier.detail(toolName: request.toolName, input: request.input)
     }
 
+    /// A git commit pipeline, when this request is one — rendered as a structured card
+    /// (subject + body + steps) instead of a raw command blob. Nil for any other command.
+    private var gitBlock: GitCommandSummary.Block? {
+        guard request.toolName == "Bash",
+              let command = request.input["command"]?.stringValue,
+              let block = GitCommandSummary.block(for: command), block.isCommit
+        else { return nil }
+        return block
+    }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -1130,7 +1140,9 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(request.title)
+                    // A git commit's headline lives in the card below, so the title row just
+                    // states the gate; everything else shows its own one-line summary.
+                    Text(gitBlock == nil ? request.title : "Permission requested")
                         .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1140,12 +1152,16 @@ struct ApprovalBar: View {
                 }
                 Spacer(minLength: 0)
             }
-            // Full, untruncated content in a monospaced block — the command wraps and
-            // the box fits its content, only scrolling vertically once the content is
-            // genuinely tall, so the user can always see exactly what they are granting
-            // without a giant half-empty box. Shown only when it adds detail beyond the
-            // title (a short command the title already shows in full needs no echo).
-            if !detail.isEmpty, !request.title.contains(detail) {
+            if let gitBlock {
+                // The whole git pipeline as a GUI element; the literal command stays one tap
+                // away under "Show command" so the user can still verify exactly what's granted.
+                GitBlockCard(block: gitBlock, rawCommand: detail, tint: palette.attention)
+            } else if !detail.isEmpty, !request.title.contains(detail) {
+                // Full, untruncated content in a monospaced block — the command wraps and
+                // the box fits its content, only scrolling vertically once the content is
+                // genuinely tall, so the user can always see exactly what they are granting
+                // without a giant half-empty box. Shown only when it adds detail beyond the
+                // title (a short command the title already shows in full needs no echo).
                 ApprovalDetailBox(text: detail)
             }
             HStack(spacing: 8) {
