@@ -81,6 +81,12 @@ public struct ContainerSpec: Sendable, Equatable {
     public let claudeHomeStaging: String
     /// Writable path seeded from the staging copy and used as the container's `~/.claude`.
     public let claudeHomeWritable: String
+    /// Install Nucleic's `git` interceptor shim ahead of real git on PATH (Nucleic Control
+    /// containers). The shim execs real git and reports each invocation back to the host so
+    /// merges and other git ops are observed with certainty. The runtime callback URL + token
+    /// are injected into the exec env by `ClaudeCodeBackend` (gateway/port/token aren't known
+    /// until the container and approval server are up), so the spec only carries the flag.
+    public let installGitInterceptor: Bool
 
     public init(
         name: String,
@@ -90,7 +96,8 @@ public struct ContainerSpec: Sendable, Equatable {
         env: [String: String],
         idleTimeout: TimeInterval,
         claudeHomeStaging: String,
-        claudeHomeWritable: String
+        claudeHomeWritable: String,
+        installGitInterceptor: Bool = false
     ) {
         self.name = name
         self.image = image
@@ -100,6 +107,7 @@ public struct ContainerSpec: Sendable, Equatable {
         self.idleTimeout = idleTimeout
         self.claudeHomeStaging = claudeHomeStaging
         self.claudeHomeWritable = claudeHomeWritable
+        self.installGitInterceptor = installGitInterceptor
     }
 }
 

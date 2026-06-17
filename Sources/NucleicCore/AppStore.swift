@@ -647,6 +647,21 @@ public final class AppStore: ConflictArbiter {
             + "Remove manually with: container delete -f \(list)"
     }
 
+    /// Remove Nucleic's shared primary control container once no live, non-archived session
+    /// still needs it. Per-session `teardown` can't reach it (it derives a `nucleic-<short>`
+    /// name), so this runs at the permanent session/project exits (archive, delete, project
+    /// delete) to avoid leaking the shared container for the rest of the app's lifetime. A
+    /// no-op while any control session survives — its bind mounts are stable, so a later
+    /// control session simply recreates it. Launch-time `reconcile` is the backstop.
+    private func reapSharedControlContainerIfUnused() async {
+        guard let containerManager else { return }
+        let stillUsed = summaries.contains { s in
+            !s.archived && controllers[s.id] != nil
+                && (projectsByID[s.projectID]?.usesSharedControlContainer ?? false)
+        }
+        if !stillUsed { await containerManager.teardownShared() }
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
@@ -700,6 +715,8 @@ public final class AppStore: ConflictArbiter {
         } catch {
             lastError = "Delete project failed: \(error)"
         }
+        // Deleting a control project may have removed the last user of the shared container.
+        await reapSharedControlContainerIfUnused()
     }
 
     /// Convert an existing project into a Nucleic-Control repo by safe-moving its tree into
@@ -1337,6 +1354,10 @@ public final class AppStore: ConflictArbiter {
         guard session.autoShip, !session.archived,
               session.status == .awaitingInput, session.lastTurnDisposition == .completed
         else { return .skipped("session no longer eligible to ship") }
+        // Last-line control gate: a project that lost Nucleic Control while a request sat in
+        // the queue must not merge (autoship is a Control-only capability).
+        guard projectsByID[session.projectID]?.isNucleicControlled == true
+        else { return .skipped("autoship requires Nucleic Control") }
         guard await hasShippableChanges(controller, session) else { return .skipped("nothing to ship") }
 
         do {
@@ -1885,7 +1906,9 @@ public final class AppStore: ConflictArbiter {
 
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         // Ship implies auto: a session that ships must run autonomously.
-        let resolvedAutoShip = autoShip ?? defaultAutoShip
+        // Autoship is gated on Nucleic Control — a non-controlled project never births a
+        // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
+        let resolvedAutoShip = (autoShip ?? defaultAutoShip) && project.isNucleicControlled
         let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
@@ -2036,6 +2059,7 @@ public final class AppStore: ConflictArbiter {
             if let name = await containerManager?.teardown(id, waitForActive: false) {
                 reportSandboxCleanupFailures([name])
             }
+            await reapSharedControlContainerIfUnused()
         } else {
             // Unarchiving: if the cleanup sweep reclaimed this chat's worktree while it was
             // archived, re-create it from the preserved branch so the chat is workable again.
@@ -2096,6 +2120,7 @@ public final class AppStore: ConflictArbiter {
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }
         if openSessionID == id { openSessionID = nil }
+        await reapSharedControlContainerIfUnused()
     }
 
     private func mutateOpenSession(_ body: (SessionController) async -> Void) async {
@@ -2680,8 +2705,11 @@ public final class AppStore: ConflictArbiter {
     private func shipIfCompleted(_ sessionID: SessionID) async {
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
+        // Autoship requires Nucleic Control (defense-in-depth: a session whose flag was
+        // persisted true under an older build, or whose project later left the control dir,
+        // must never enqueue a merge here).
         guard session.autoShip, !session.archived,
-              let project = projectsByID[session.projectID]
+              let project = projectsByID[session.projectID], project.isNucleicControlled
         else { return }
         // A worktree-less session runs directly in the project's main checkout on the chosen
         // branch (typically the default branch) — its edits are already on that branch, so

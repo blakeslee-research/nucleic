@@ -259,7 +259,7 @@ private struct AgentsSettingsTab: View {
                 Text("Auto mode lets Claude auto-approve safe actions; destructive ones still ask.")
                     .settingsCaption()
                 Toggle("Autoship new chats", isOn: $defaultAutoShip)
-                Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode.")
+                Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode, and only takes effect in Nucleic Control projects.")
                     .settingsCaption()
             }
 

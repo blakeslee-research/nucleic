@@ -138,12 +138,17 @@ struct ProjectSettingsSheet: View {
     /// service is enabled in Settings → General.
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
+    /// Nucleic Control projects are sandboxed project-wide by default (in Nucleic's shared
+    /// primary container), so the sandbox toggle is forced on and locked.
+    private var controlled: Bool { project.isNucleicControlled }
+
     init(project: Project) {
         self.project = project
         _defaultBranch = State(initialValue: project.defaultBranch.value)
         _autoShipBranch = State(initialValue: project.autoShipBranch?.value ?? "")
         let sandbox = project.sandbox ?? ProjectSandbox()
-        _sandboxEnabled = State(initialValue: sandbox.enabled)
+        // A control project is always sandboxed (project-wide), regardless of any stored flag.
+        _sandboxEnabled = State(initialValue: project.isNucleicControlled || sandbox.enabled)
         _image = State(initialValue: sandbox.image ?? "")
         _idleMinutes = State(initialValue: max(1, sandbox.idleTimeoutSeconds / 60))
         _allowHostExec = State(initialValue: sandbox.allowHostExec)
@@ -188,9 +193,28 @@ struct ProjectSettingsSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .disabled(!containerServiceEnabled)
+                // Control projects are sandboxed project-wide; the toggle is forced on + locked.
+                .disabled(!containerServiceEnabled || controlled)
 
-                if !containerServiceEnabled {
+                if controlled {
+                    // Nucleic Control: sandboxed project-wide in Nucleic's shared primary
+                    // container, plus a grayed-out placeholder for the future per-session option.
+                    Text("This project is sandboxed by Nucleic Control — its sessions run in "
+                        + "Nucleic's primary managed container. Still respects the container "
+                        + "service in Settings → General (off ⇒ sessions run on the host).")
+                        .font(.caption).foregroundStyle(.secondary)
+
+                    Divider()
+                    Toggle(isOn: .constant(project.sandbox?.perSessionContainers ?? false)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Per-session sandboxing")
+                            Text("Give each session its own container instead of the shared "
+                                + "primary one. Chosen at project creation; not yet available.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(true)
+                } else if !containerServiceEnabled {
                     Text("Turn on the container service in Settings → General to enable "
                         + "sandboxing for this project.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -198,13 +222,18 @@ struct ProjectSettingsSheet: View {
 
                 if sandboxEnabled && containerServiceEnabled {
                     Divider()
-                    HStack {
-                        Text("Image")
-                        TextField(ProjectSandbox.defaultImage, text: $image)
-                            .textFieldStyle(.roundedBorder)
+                    // The shared primary control container always uses the bundled default
+                    // image (it serves many projects), so the per-project image override only
+                    // applies to non-control (per-session) sandboxes.
+                    if !controlled {
+                        HStack {
+                            Text("Image")
+                            TextField(ProjectSandbox.defaultImage, text: $image)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Text("Leave blank to use the bundled default image (built on first use).")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Leave blank to use the bundled default image (built on first use).")
-                        .font(.caption).foregroundStyle(.secondary)
                     Stepper(
                         "Stop container after \(idleMinutes) min idle",
                         value: $idleMinutes, in: 1...240)
@@ -289,10 +318,15 @@ struct ProjectSettingsSheet: View {
         updated.autoShipBranch = (ship.isEmpty || ship == updated.defaultBranch.value) ? nil : GitRef(ship)
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
-            enabled: sandboxEnabled,
-            image: trimmed.isEmpty ? nil : trimmed,
+            // A control project is sandboxed project-wide regardless, but persist `enabled` so
+            // the stored model matches the locked-on UI; its image is ignored (the shared
+            // primary container always uses the default), so don't persist a stray override.
+            enabled: controlled || sandboxEnabled,
+            image: (controlled || trimmed.isEmpty) ? nil : trimmed,
             idleTimeoutSeconds: idleMinutes * 60,
-            allowHostExec: allowHostExec)
+            allowHostExec: allowHostExec,
+            // Per-session containers aren't user-settable yet; preserve any existing choice.
+            perSessionContainers: project.sandbox?.perSessionContainers ?? false)
         await store.updateProject(updated)
         dismiss()
     }

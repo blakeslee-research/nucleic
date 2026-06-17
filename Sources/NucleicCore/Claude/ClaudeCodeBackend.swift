@@ -243,6 +243,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleHostExecCall(call, workdir: workdir)
                 }
             }
+            // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
+            // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
+            // return immediately so a report never blocks the agent's git call.
+            if run.container?.installGitInterceptor == true {
+                await approvalServer.registerGitReport(token: token) { [weak self] call in
+                    Task { await self?.handleGitReport(call) }
+                }
+            }
             let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
 
             // 2. Spawn.
@@ -302,9 +310,17 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Spawn on the host, or wrap the same `claude` invocation in `container exec`.
             let spec: ProcessSpec
             if let sandbox, let cspec = run.container, let name = activeContainerName {
-                let env = Self.mcpTimeoutEnv
+                var env = Self.mcpTimeoutEnv
                     .merging(cspec.env) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
+                // Tell the in-container `git` shim where to report (the host approval server,
+                // reached over the VM gateway) and under which per-session bearer token. The
+                // env is inherited by every git subprocess the agent spawns.
+                if cspec.installGitInterceptor {
+                    env["NUCLEIC_GIT_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.gitEventPath)"
+                    env["NUCLEIC_GIT_HOOK_TOKEN"] = token
+                    env["NUCLEIC_SESSION_ID"] = run.sessionID.rawValue
+                }
                 spec = sandbox.execProcessSpec(
                     name: name, workdir: cspec.workdir, env: env,
                     argv: [configuration.executable] + args)
@@ -618,6 +634,21 @@ public actor ClaudeCodeBackend: AgentBackend {
             nativeType: nativeType,
             kind: kind)
         continuation?.yield(event)
+    }
+
+    /// Record a ground-truth git op reported by the in-container interceptor shim (hopped onto
+    /// this actor from the fire-and-forget `/git-event` handler). Surfaces a **successful
+    /// merge** as a transcript note — the canonical "detect merges with certainty" signal that
+    /// the heuristic Bash-string parse can't guarantee — and classifies every other reported op
+    /// (recognized here for future consumers like lock release / footprint refresh, but kept
+    /// out of the transcript to avoid noise). Best-effort: an unrecognized argv is ignored.
+    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) {
+        guard let op = GitCommandSummary.classify(argv: call.argv) else { return }
+        if op.isMerge && call.exitCode == 0 {
+            emit(.note(NoteEvent(text: "Observed git merge — \(op.label)",
+                                 icon: "arrow.triangle.merge")),
+                 nativeType: "nucleic.git_observed")
+        }
     }
 
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).

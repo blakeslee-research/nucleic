@@ -1474,7 +1474,7 @@ struct AppStoreTests {
     }
 
     @Test func worktreelessSessionDoesNotAutoship() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // autoship requires Nucleic Control
         defer { repo.cleanup() }
         let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
@@ -1503,7 +1503,9 @@ struct AppStoreTests {
             }
         }
         await store.activateConflictArbitration()  // wires the autoship merge queue
+        // Autoship is Control-gated, so the project must be Nucleic-controlled to ship.
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        #expect(project.isNucleicControlled)
 
         // The session under test runs directly in the main checkout on `main` — there is no
         // isolated branch to merge (a branch can't merge into itself). Autoship must skip it
@@ -1536,7 +1538,7 @@ struct AppStoreTests {
     }
 
     @Test func erroredRunDoesNotAutoship() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // autoship requires Nucleic Control
         defer { repo.cleanup() }
         let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)

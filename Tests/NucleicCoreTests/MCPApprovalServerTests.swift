@@ -21,6 +21,54 @@ import Testing
         return (status, try? JSONValue(parsing: data))
     }
 
+    /// POST to the dedicated `/git-event` route the in-container git shim reports to.
+    func postGitEvent(_ body: JSONValue, port: UInt16, token: String?) async throws -> Int {
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(port)\(MCPApprovalServer.gitEventPath)")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try body.encodedData()
+        let (_, response) = try await URLSession.shared.data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode ?? -1
+    }
+
+    @Test func gitEventRouteRecordsReportAndRejectsBadToken() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+
+        actor Captured {
+            private(set) var argv: [String]?
+            private(set) var exitCode: Int?
+            func record(_ c: MCPApprovalServer.GitReportCall) { argv = c.argv; exitCode = c.exitCode }
+        }
+        let captured = Captured()
+        await server.registerGitReport(token: "gtok") { call in
+            Task { await captured.record(call) }
+        }
+
+        let body = JSONValue.object([
+            "argv": .array([.string("merge"), .string("feature/x")]),
+            "cwd": .string("/repo"),
+            "exitCode": .number(0),
+            "subcommand": .string("merge"),
+            "sessionId": .string("s1"),
+        ])
+        // A registered token is accepted (202) and the report reaches the handler.
+        #expect(try await postGitEvent(body, port: port, token: "gtok") == 202)
+        var tries = 0
+        while await captured.argv == nil && tries < 200 {
+            try await Task.sleep(for: .milliseconds(10)); tries += 1
+        }
+        #expect(await captured.argv == ["merge", "feature/x"])
+        #expect(await captured.exitCode == 0)
+
+        // An unknown bearer token is rejected.
+        #expect(try await postGitEvent(body, port: port, token: "wrong") == 401)
+    }
+
     @Test func fullHandshakeAndApprovalCall() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

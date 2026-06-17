@@ -302,6 +302,10 @@ struct SessionDetailView: View {
     private var shipControl: some View {
         let on = session?.autoShip ?? false
         let project = session.flatMap { store.project($0.projectID) }
+        // Autoship is a Nucleic Control capability. Enabling it is blocked off-control; a
+        // stale "on" (persisted before this gate, or a project that left control) can still
+        // be turned off, so only disable the toggle when off-control AND currently off.
+        let controlled = project?.isNucleicControlled == true
         let inherited = project?.resolvedAutoShipBranch.value ?? "main"
         let override = session?.shipBranch
         let current = (override?.isEmpty == false) ? override! : inherited
@@ -316,9 +320,12 @@ struct SessionDetailView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(on
-                ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
-                : "Autoship off: finished work waits for a manual merge.")
+            .disabled(!controlled && !on)
+            .help(!controlled
+                ? "Autoship requires Nucleic Control — clone or move this project under Nucleic Control to enable it."
+                : (on
+                    ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
+                    : "Autoship off: finished work waits for a manual merge."))
 
             if on {
                 Divider().frame(height: 16)

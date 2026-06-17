@@ -37,6 +37,14 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// never auto-approved (HOST_EXEC). Only meaningful when `enabled` is true.
     public var allowHostExec: Bool
 
+    /// Per-session sandbox containers. When false (the default), a Nucleic Control project's
+    /// sessions all share Nucleic's single **primary** managed container; when true, each
+    /// session gets its own container (today's per-session model). The choice is fixed at
+    /// project creation. NOT YET USER-SETTABLE — surfaced as a disabled placeholder toggle in
+    /// a control project's Settings; the creation-time migration that lets a project opt into
+    /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
+    public var perSessionContainers: Bool
+
     /// The bundled default image tag, used when `image` is nil.
     public static let defaultImage = "nucleic-sandbox:latest"
     public static let defaultIdleTimeoutSeconds = 900
@@ -45,17 +53,19 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
         enabled: Bool = false,
         image: String? = nil,
         idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds,
-        allowHostExec: Bool = false
+        allowHostExec: Bool = false,
+        perSessionContainers: Bool = false
     ) {
         self.enabled = enabled
         self.image = image
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.allowHostExec = allowHostExec
+        self.perSessionContainers = perSessionContainers
     }
 
-    // Tolerant decode: rows persisted before `allowHostExec` existed decode with the
-    // default rather than failing the whole blob — the store decodes sandbox config with
-    // `try?`, so a strict miss would silently drop the entire sandbox config.
+    // Tolerant decode: rows persisted before `allowHostExec` / `perSessionContainers` existed
+    // decode with the default rather than failing the whole blob — the store decodes sandbox
+    // config with `try?`, so a strict miss would silently drop the entire sandbox config.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
@@ -64,6 +74,8 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
             ?? ProjectSandbox.defaultIdleTimeoutSeconds
         allowHostExec = try c.decodeIfPresent(Bool.self, forKey: .allowHostExec) ?? false
+        perSessionContainers =
+            try c.decodeIfPresent(Bool.self, forKey: .perSessionContainers) ?? false
     }
 
     /// The image actually used to run containers (resolved override or bundled default).
@@ -156,6 +168,34 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// edits. Derived from `rootPath`, so a move into/out of the control dir flips it.
     public var isNucleicControlled: Bool {
         ProjectCloner.isControlled(rootPath)
+    }
+
+    /// The sandbox config that actually governs this project's sessions, resolving the Nucleic
+    /// Control default: a **controlled** project is sandboxed project-wide by default — even
+    /// with no stored `sandbox`, and even if a stored one is disabled — so it always runs in
+    /// Nucleic's managed container (its `image`/`idleTimeout`/`perSessionContainers` carry
+    /// through when set). A non-controlled project keeps the explicit opt-in: its stored
+    /// `sandbox` when enabled, else `nil` (host-spawned).
+    ///
+    /// This is the single source of truth both the spawn gate (`SessionController`) and the
+    /// teardown paths (`AppStore`) read, so they can't drift. It is still **subordinate to**
+    /// the app-wide `ContainerServiceSettings.serviceEnabled` master switch, which callers
+    /// check first — so with the container service off, even a control project runs on the host.
+    public var effectiveSandbox: ProjectSandbox? {
+        if isNucleicControlled {
+            var s = sandbox ?? ProjectSandbox()
+            s.enabled = true
+            return s
+        }
+        if let sandbox, sandbox.enabled { return sandbox }
+        return nil
+    }
+
+    /// Whether this project's sandboxed sessions share Nucleic's single **primary** managed
+    /// container rather than each getting their own. True only for a Nucleic Control project
+    /// that hasn't opted into per-session containers — the default for control projects.
+    public var usesSharedControlContainer: Bool {
+        isNucleicControlled && !(effectiveSandbox?.perSessionContainers ?? false)
     }
 
     /// `<repoSlug>` used in the worktree path and branch derivation.
