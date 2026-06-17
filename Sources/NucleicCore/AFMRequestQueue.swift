@@ -72,7 +72,10 @@ public actor AFMRequestQueue {
     private struct Entry {
         let seq: UInt64
         let priority: Priority
-        let label: String
+        /// The work's short title for the inspector. Starts as the label queued under
+        /// ("Command summary"), but a request that returns text retitles its history row with
+        /// what it produced (the Bash summary line) on release — see ``release(_:resultTitle:)``.
+        var label: String
         /// A richer, human-readable view of the actual work — typically a preview of the
         /// prompt the model is processing — surfaced when a queue row is expanded.
         let detail: String
@@ -126,14 +129,21 @@ public actor AFMRequestQueue {
     /// The operation itself runs outside the queue's isolation, so a long generation
     /// never blocks the bookkeeping here — only slot accounting is serialized. `label`
     /// describes the work for the queue inspector (e.g. "Chat name", "Backlog triage").
+    ///
+    /// `resultTitle`, when given, derives a title from the operation's result once it
+    /// returns — for text work (a Bash summary), the model's own output — and retitles the
+    /// request's history row with it, so the inspector shows what the model actually said
+    /// rather than the generic queued label. A nil/blank return keeps the original `label`.
     public func run<T: Sendable>(
         priority: Priority, label: String = "", detail: String = "",
+        resultTitle: (@Sendable (T) -> String?)? = nil,
         _ operation: @Sendable () async -> T
     ) async -> T {
         let seq = await acquire(priority: priority, label: label, detail: detail)
+        let result = await operation()
         // Only release a slot we were actually handed — a cancelled waiter never held one.
-        defer { if let seq { release(seq) } }
-        return await operation()
+        if let seq { release(seq, resultTitle: resultTitle?(result)) }
+        return result
     }
 
     /// Like ``run``, but coalesces redundant background work tagged with `coalesceKey` — a
@@ -147,12 +157,14 @@ public actor AFMRequestQueue {
     /// was itself superseded by a newer one before it was handed a slot.
     public func runCoalescing<T: Sendable>(
         priority: Priority, coalesceKey: String, label: String = "", detail: String = "",
+        resultTitle: (@Sendable (T) -> String?)? = nil,
         _ operation: @Sendable () async -> T
     ) async -> T? {
         guard let seq = await acquire(priority: priority, label: label, detail: detail,
                                       coalesceKey: coalesceKey) else { return nil }
-        defer { release(seq) }
-        return await operation()
+        let result = await operation()
+        release(seq, resultTitle: resultTitle?(result))
+        return result
     }
 
     /// Suspends until a slot is free (immediately if one is). Returns the request's ticket
@@ -223,10 +235,19 @@ public actor AFMRequestQueue {
     /// Frees the slot held by `seq`, then hands it to the highest-priority waiter (or lets
     /// the slot go idle if none wait). Removing then re-adding keeps the running count at
     /// `maxConcurrent` when a waiter is promoted, and drops it by one when none is.
-    private func release(_ seq: UInt64) {
+    ///
+    /// `resultTitle`, when non-blank, replaces the finished entry's label before it lands in
+    /// history — so a text request (a Bash summary) shows the model's own output in the
+    /// inspector's history rather than the generic label it queued under. Blank/whitespace
+    /// keeps the original label.
+    private func release(_ seq: UInt64, resultTitle: String? = nil) {
         if let index = runningEntries.firstIndex(where: { $0.seq == seq }) {
             var finished = runningEntries.remove(at: index)
             finished.finishedAt = Date()
+            if let resultTitle,
+               !resultTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                finished.label = resultTitle
+            }
             historyEntries.append(finished)
             if historyEntries.count > maxHistory {
                 historyEntries.removeFirst(historyEntries.count - maxHistory)

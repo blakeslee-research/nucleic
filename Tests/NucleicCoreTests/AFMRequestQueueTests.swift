@@ -236,6 +236,25 @@ final class AFMRequestQueueTests: XCTestCase {
         }
     }
 
+    /// A request that returns text retitles its history row with what it produced — the
+    /// model's own output (a Bash summary line) — so the inspector shows what was said, not
+    /// the generic label it queued under. A nil/blank result keeps the original label.
+    func testResultTitleRetitlesHistoryRow() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+
+        // Text work: the result becomes the history-row title.
+        _ = await queue.run(priority: .bashSummary, label: "Command summary",
+                            resultTitle: { $0 }) { "Ran the test suite" }
+        // Blank output: keep the queued label rather than show an empty title.
+        _ = await queue.run(priority: .bashSummary, label: "Command summary",
+                            resultTitle: { $0 }) { "   " }
+        // No extractor: the label is untouched (structured work that isn't text).
+        await queue.run(priority: .background, label: "Backlog triage") {}
+
+        let labels = await queue.snapshot().history.map(\.label)
+        XCTAssertEqual(labels, ["Backlog triage", "Command summary", "Ran the test suite"])
+    }
+
     /// Freezing holds the waiting queue still: while frozen no waiter is promoted, even
     /// after the running slot frees, and the snapshot reports the paused state. Resuming
     /// fills the idle slot and drains the backlog in release order.
