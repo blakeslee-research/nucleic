@@ -263,14 +263,26 @@ public final class AppStore: ConflictArbiter {
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
+    /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
+    /// the opening message and the provisional title we assigned, plus the sessions whose
+    /// rename pass has already run so it fires at most once.
+    private var firstMessages: [SessionID: String] = [:]
+    private var autoTitles: [SessionID: String] = [:]
+    private var renamedSessions: Set<SessionID> = []
 
     /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
-    /// A background triage pass is in flight (the Triage button shows a spinner).
+    /// A background triage pass is in flight (the Triage button shows a spinner). True
+    /// while ANY per-project pass runs; flips off only once they've all settled.
     public private(set) var triaging = false
-    /// Bumped each time a triage pass is issued; a pass stamps its verdicts only while
-    /// still current, so a later add/edit's pass supersedes an in-flight one.
-    private var triageToken = 0
+    /// Per-project token, bumped each time that project's triage pass is issued; a pass
+    /// stamps its verdicts only while still current, so a later add/edit's pass supersedes
+    /// an in-flight one of the SAME project (and never disturbs another project's pass).
+    /// Keyed like `todoGroups` (project id, or "" for the unassigned bucket).
+    private var triageTokens: [String: Int] = [:]
+    /// How many per-project triage passes are currently outstanding; `triaging` mirrors
+    /// `> 0` so concurrent passes don't clear the spinner before the last one finishes.
+    private var outstandingTriagePasses = 0
 
     /// In-flight intelligence work, tracked so tests can deterministically await it
     /// (see `awaitOpenSessionSettled`) instead of sleeping. These chain: reopening a
@@ -971,17 +983,20 @@ public final class AppStore: ConflictArbiter {
 
     /// Open ideas grouped by project (each project in display order, then the
     /// unassigned bucket last), with a glanceable summary per group.
+    /// The to-do group bucket a todo belongs to: its project's id, or "" when unassigned
+    /// (or pointing at a since-deleted project, which folds into the unassigned bucket).
+    /// The shared key behind `todoGroups`, the per-group gist summaries, and the
+    /// per-project triage tokens — so display, gisting, and triage all line up.
+    private func todoGroupKey(for todo: Todo) -> String {
+        todo.projectID.flatMap { projectsByID[$0] } != nil ? todo.projectID!.rawValue : ""
+    }
+
     public var todoGroups: [TodoGroup] {
         let open = openTodos
         guard !open.isEmpty else { return [] }
 
         var byKey: [String: [Todo]] = [:]
-        for todo in open {
-            // Fold ideas pointing at a since-deleted project into "unassigned".
-            let key = todo.projectID.flatMap { projectsByID[$0] } != nil
-                ? todo.projectID!.rawValue : ""
-            byKey[key, default: []].append(todo)
-        }
+        for todo in open { byKey[todoGroupKey(for: todo), default: []].append(todo) }
 
         var groups: [TodoGroup] = []
         for project in projects {  // already sorted by name
@@ -1011,12 +1026,18 @@ public final class AppStore: ConflictArbiter {
         for group in groups {
             let texts = group.todos.map(\.text)
             let signature = texts.joined(separator: "\u{1}").hashValue
-            // Already summarized this exact set of ideas — leave it.
-            if todoSummarySignatures[group.id] == signature, todoSummaries[group.id] != nil { continue }
+            // Already handled this exact set of ideas — skip it. The signature is recorded
+            // synchronously (below) the moment a pass is enqueued, so a match means a gist
+            // is either already in flight OR its summary has landed; re-enqueuing would just
+            // burn the on-device model on identical work. (The earlier check also required a
+            // landed summary, which re-ran the gist on every regenerate during the in-flight
+            // window — the duplicate-event bug.) A pass later superseded by a newer signature
+            // never strands content unsummarized: the newer signature's pass covers it.
+            if todoSummarySignatures[group.id] == signature { continue }
             todoSummarySignatures[group.id] = signature
             let id = group.id
             Task {
-                let summary = await intelligence.summarizeTodos(texts)
+                let summary = await intelligence.summarizeTodos(texts, group: id)
                 // Only apply if this group still wants this exact signature.
                 guard self.todoSummarySignatures[id] == signature else { return }
                 self.todoSummaries[id] = summary
@@ -1133,39 +1154,57 @@ public final class AppStore: ConflictArbiter {
     /// added, its text edited, or one leaving/rejoining the set — so the stored ranking
     /// stays current without recomputing on every Triage-button click. Levels and order
     /// come from the intelligence provider (the on-device model when available, else a
-    /// deterministic heuristic). A `triageToken` guards against an older pass clobbering
-    /// a newer one's verdicts.
+    /// deterministic heuristic). Triage runs once PER PROJECT, each pass guarded by its own
+    /// `triageTokens` entry so an older pass can't clobber a newer one's verdicts — and a
+    /// re-triage of one project never touches another's.
     private func retriageOpenTodos() {
-        let open = todos.filter { $0.status == .open }.sorted { $0.createdAt < $1.createdAt }
+        let open = todos.filter { $0.status == .open }
         guard !open.isEmpty else { return }
-        let inputs = open.map { TriageInput(id: $0.id, text: $0.text) }
+        // Triage each project on its own: a project's ideas are ranked among themselves, and
+        // re-triaging one never disturbs another's verdicts or its queued pass. Bucket
+        // exactly as `todoGroups` does so the triage groups line up with the displayed ones.
+        var byKey: [String: [Todo]] = [:]
+        for todo in open { byKey[todoGroupKey(for: todo), default: []].append(todo) }
         let intelligence = self.intelligence
-        triageToken += 1
-        let token = triageToken
-        triaging = true
-        Task {
-            let items = await intelligence.triageTodos(inputs)
-            // A newer pass started while this one ran — let it win.
-            guard token == self.triageToken else { return }
-            let verdicts = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            // Stamp every verdict synchronously (no await between writes) so the list
-            // re-orders atomically, then persist the updated rows.
-            var toPersist: [Todo] = []
-            for input in inputs {
-                guard let index = self.todos.firstIndex(where: { $0.id == input.id }),
-                      let v = verdicts[input.id] else { continue }
-                self.todos[index].triageLevel = v.level
-                self.todos[index].triageRank = v.rank
-                self.todos[index].triageReason = v.reason
-                toPersist.append(self.todos[index])
+        for (key, group) in byKey {
+            let inputs = group.sorted { $0.createdAt < $1.createdAt }
+                .map { TriageInput(id: $0.id, text: $0.text) }
+            let token = (triageTokens[key] ?? 0) + 1
+            triageTokens[key] = token
+            outstandingTriagePasses += 1
+            triaging = true
+            Task {
+                let items = await intelligence.triageTodos(inputs, group: key)
+                // A newer pass for THIS project started while this one ran — let it win.
+                guard token == self.triageTokens[key] else { return self.finishTriagePass() }
+                let verdicts = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                // Stamp every verdict synchronously (no await between writes) so the list
+                // re-orders atomically, then persist the updated rows.
+                var toPersist: [Todo] = []
+                for input in inputs {
+                    guard let index = self.todos.firstIndex(where: { $0.id == input.id }),
+                          let v = verdicts[input.id] else { continue }
+                    self.todos[index].triageLevel = v.level
+                    self.todos[index].triageRank = v.rank
+                    self.todos[index].triageReason = v.reason
+                    toPersist.append(self.todos[index])
+                }
+                self.finishTriagePass()
+                for todo in toPersist { try? await self.database.saveTodo(todo) }
             }
-            self.triaging = false
-            for todo in toPersist { try? await self.database.saveTodo(todo) }
         }
     }
 
+    /// One per-project triage pass finished — applied, or discarded because a newer pass
+    /// for its project superseded it. Drop the outstanding count and clear the spinner only
+    /// once every project's pass has settled.
+    private func finishTriagePass() {
+        outstandingTriagePasses = max(0, outstandingTriagePasses - 1)
+        if outstandingTriagePasses == 0 { triaging = false }
+    }
+
     /// After a load, triage the open ideas if any lacks a stored verdict (e.g. captured
-    /// before this feature, or freshly migrated). One pass covers the whole set.
+    /// before this feature, or freshly migrated). One pass per project covers the set.
     private func ensureTodoTriage() {
         if todos.contains(where: { $0.status == .open && $0.triageLevel == nil }) {
             retriageOpenTodos()
@@ -1537,6 +1576,45 @@ public final class AppStore: ConflictArbiter {
         let raw = await lockManager.rawState()
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
+    }
+
+    /// Event-driven release when a chat finishes its turn (LOCKING §4.4), so a *completed* chat
+    /// doesn't keep a lock until the background poll or an archive sweep clears it. A completed
+    /// chat is `awaitingInput` + disposition `.completed` — **not** terminal/archived — so the
+    /// reconcile loop's lifecycle branch never releases it, and `shipIfCompleted` releases nothing
+    /// when there's nothing to ship (the agent declared files via `check_conflict`, acquiring
+    /// locks, but the work already landed or never changed). Those locks then lingered, blocking
+    /// other agents, until a manual release. Releasing them at the completion event closes that:
+    ///
+    /// - **Worktree-backed:** release the held files that have **landed** (match the parent — the
+    ///   same content check the poll uses). In-flight work pending an autoship merge still differs
+    ///   from the parent, so it stays locked and releases via the merge (`.merged` → `releaseAll`)
+    ///   — preserving "release only on merge-into-parent" for unmerged work.
+    /// - **Worktree-less:** the agent edits the branch directly, so finishing the turn *is* the
+    ///   landing (its `unmergedFiles` is empty by construction, and the poll skips it entirely).
+    ///   Release everything it holds.
+    ///
+    /// Internal (not private) only so `AppStoreTests` can drive it directly — completion is
+    /// classification-driven and awkward to combine with a manual lock acquire in a test.
+    func releaseCompletedSessionLocks(_ sessionID: SessionID) async {
+        guard let controller = controllers[sessionID] else {
+            await lockManager.releaseAll(sessionID); return
+        }
+        let held = await lockManager.heldPaths(sessionID)
+        guard !held.isEmpty else { return }
+        if await controller.hasWorktree {
+            let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
+            let landed = Set(held).subtracting(unmerged)
+            guard !landed.isEmpty else {
+                lockLog.notice("LOCKTRACE completion still-unmerged session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")
+                return
+            }
+            lockLog.notice("LOCKTRACE completion release-landed session=\(sessionID.rawValue, privacy: .public) landed=\(landed.sorted().joined(separator: ","), privacy: .public)")
+            await lockManager.release(sessionID, paths: Array(landed))
+        } else {
+            lockLog.notice("LOCKTRACE completion release-all(worktree-less) session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
+            await lockManager.releaseAll(sessionID)
+        }
     }
 
     /// Retired: contention is handled automatically by the `LockManager` queue now (LOCKING
@@ -2177,6 +2255,9 @@ public final class AppStore: ConflictArbiter {
         // session, not just the open one) whether the agent is actually waiting on the
         // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
         if case .runFinished = event.kind { classifyDisposition(sessionID, controller) }
+        // A finished turn is the first point where the agent's actions can sharpen a
+        // weak first-message title; attempt the one-time post-run rename.
+        if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
         // A finished run (or a fresh turn) flips whether the chat is completed; refresh the
@@ -2242,6 +2323,10 @@ public final class AppStore: ConflictArbiter {
                 : Set(TranscriptProjection.summarizableUnits(events).map(\.signature))
             openSession = snapshot.session
             openApprovals = snapshot.pendingApprovals
+            // History is never AFM-summarized, so give its eligible families their final
+            // heuristic line up front — otherwise the view's loading placeholder would spin
+            // forever waiting on an AI line that's never generated.
+            seedHistoricalToolGroupLines(events, root: snapshot.session.worktreePath)
             regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
             // Show the cached summary immediately; only regenerate if we've never
             // produced one for this chat (otherwise it refreshes on each turn end).
@@ -2304,6 +2389,29 @@ public final class AppStore: ConflictArbiter {
         bashCallSummaries = [:]; bashCallSummariesInFlight = []
         bashBlockLines = [:]; bashBlockInputs = [:]; bashBlocksInFlight = []
         familySummaryLines = [:]; familyLinesInFlight = []
+    }
+
+    /// Seed the deterministic heuristic line for every tool group baselined as history at
+    /// open. The engine deliberately never AFM-summarizes a carried-over chat's pre-existing
+    /// groups (see `historicalToolGroupSignatures`) — so without this, the view's loading
+    /// placeholder for an eligible Bash/family line would spin forever, waiting on an AI line
+    /// that is never generated. Seeding gives those lines their final value immediately (no
+    /// model work — it's purely local). If a resumed chat later grows a group, its signature
+    /// leaves the historical set and it summarizes normally, upgrading the seeded line.
+    private func seedHistoricalToolGroupLines(_ events: [AgentEvent], root: String?) {
+        guard summarizeToolCalls else { return }  // off → the view renders heuristics directly
+        let scope = toolSummaryScope
+        for unit in TranscriptProjection.summarizableUnits(events)
+        where historicalToolGroupSignatures.contains(unit.signature) {
+            for family in HeuristicSummary.families(unit.calls) where family.aiEligible(scope: scope) {
+                let line = HeuristicSummary.line(for: family, relativeTo: root)
+                if family.isBash {
+                    if let first = family.calls.first { bashBlockLines[first.toolCallID] = line }
+                } else {
+                    familySummaryLines[TranscriptProjection.toolGroupSignature(family.calls)] = [line]
+                }
+            }
+        }
     }
 
     /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are
@@ -2510,6 +2618,11 @@ public final class AppStore: ConflictArbiter {
             if disposition == .completed {
                 await self.releaseSandboxIfCompleted(sessionID)
                 await self.shipIfCompleted(sessionID)
+                // Release any locks whose work has already landed now that the chat is done, so a
+                // completed chat never sits on a stale lock waiting for the background poll or an
+                // archive sweep (LOCKING §4.4). Unmerged work pending the autoship enqueued just
+                // above stays locked and releases via its merge.
+                await self.releaseCompletedSessionLocks(sessionID)
             }
         }
     }
@@ -2565,6 +2678,7 @@ public final class AppStore: ConflictArbiter {
     private func maybeNameSession(_ id: SessionID, firstMessage: String) {
         guard !namedSessions.contains(id) else { return }
         namedSessions.insert(id)
+        firstMessages[id] = firstMessage
         let intelligence = self.intelligence
         Task {
             guard let controller = self.controllers[id] else { return }
@@ -2575,6 +2689,41 @@ public final class AppStore: ConflictArbiter {
             let name = generated.flatMap { $0.isEmpty ? nil : $0 }
                 ?? HeuristicTitle.fromMessage(firstMessage)
             await controller.rename(name)
+            // Remember the provisional title so the post-run rename can tell it apart
+            // from one the user has since edited.
+            self.autoTitles[id] = name
+            let snapshot = await controller.snapshot
+            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+            if id == self.openSessionID { self.openSession = snapshot.session }
+        }
+    }
+
+    /// Once the first turn has run, re-derive the title from what the agent actually did
+    /// — the cure for a name the first message alone got wrong (a vague "continue",
+    /// pasted error text). Runs at most once per session, only while the title is still
+    /// the provisional one we set, and only when that provisional name was weak: a thin
+    /// opening message or a heuristic fallback the model declined to name. A good
+    /// model-chosen name is left untouched, so re-naming upgrades the misses without
+    /// churning the hits.
+    private func maybeRenameSession(_ id: SessionID, _ controller: SessionController) {
+        guard !renamedSessions.contains(id), namedSessions.contains(id),
+              let firstMessage = firstMessages[id], let autoTitle = autoTitles[id]
+        else { return }
+        let wasHeuristic = autoTitle == HeuristicTitle.fromMessage(firstMessage)
+        guard wasHeuristic || HeuristicTitle.isWeakFirstMessage(firstMessage) else { return }
+        renamedSessions.insert(id)
+        let intelligence = self.intelligence
+        Task {
+            // The user may have edited the title since; if so, leave it alone.
+            guard await controller.snapshot.session.title == autoTitle else { return }
+            let digest = HeuristicSummary.sessionDigest(await controller.transcriptSoFar())
+            guard let better = await intelligence.sessionName(fromFirstMessage: firstMessage, context: digest),
+                  !better.isEmpty, better != autoTitle
+            else { return }
+            // Re-check the title didn't change while the model ran.
+            guard await controller.snapshot.session.title == autoTitle else { return }
+            await controller.rename(better)
+            self.autoTitles[id] = better
             let snapshot = await controller.snapshot
             self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
             if id == self.openSessionID { self.openSession = snapshot.session }

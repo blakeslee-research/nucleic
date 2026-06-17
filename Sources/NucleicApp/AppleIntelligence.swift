@@ -137,7 +137,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTitle.fromMessage(message)
     }
 
-    func summarizeTodos(_ items: [String]) async -> String {
+    func summarizeTodos(_ items: [String], group: String) async -> String {
         let cleaned = items
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -151,8 +151,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             no quotes — just the sentence.
             """
         let prompt = cleaned.map { "- \($0)" }.joined(separator: "\n")
-        // To-do group gisting — background-tier backlog work.
-        if let text = await generate(priority: .background, label: "To-do group gist", instructions: instructions, prompt: prompt) {
+        // To-do group gisting — background-tier backlog work, coalesced per group: a burst
+        // of edits to one group collapses to its newest gist, while other groups (and
+        // other projects) keep their own waiting work.
+        if let text = await generate(priority: .background, coalesceKey: "todo-gist:\(group)", label: "To-do group gist", instructions: instructions, prompt: prompt) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
@@ -208,7 +210,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return HeuristicTurnClassifier.classify(lastReply)
     }
 
-    func triageTodos(_ items: [TriageInput]) async -> [TriageItem] {
+    func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem] {
         guard !items.isEmpty else { return [] }
         // One idea has nothing to rank against — skip the model, just label it.
         guard items.count > 1 else { return HeuristicTriage.triage(items) }
@@ -227,9 +229,11 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             .joined(separator: "\n")
         #if canImport(FoundationModels)
         // Backlog triage — background-tier: the lowest priority, yielding to chat
-        // naming and session completion when the device model is busy.
+        // naming and session completion when the device model is busy. Coalesced per
+        // project so a burst of edits in one project collapses to its newest pass while
+        // every other project's queued triage is left untouched.
         if #available(macOS 26, *),
-           let ranking = await rankTriage(priority: .background, label: "Backlog triage", instructions: instructions, prompt: prompt),
+           let ranking = await rankTriage(priority: .background, coalesceKey: "backlog-triage:\(group)", label: "Backlog triage", instructions: instructions, prompt: prompt),
            !ranking.items.isEmpty {
             let verdicts = ranking.items.map {
                 HeuristicTriage.ModelVerdict(number: $0.number, level: $0.level, reason: $0.reason)
@@ -248,16 +252,18 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         let instructions = """
             You summarize a single shell command a coding agent just ran, for a glanceable \
             collapsed view. Say in ONE short line what the command ACCOMPLISHED — its purpose — \
-            and NEVER repeat the raw command, its flags, or file paths. Write "Ran the test \
-            suite", "Built the app", "Staged and committed the changes", NOT "Ran swift test" \
-            or "Ran git commit". Lead with a past-tense verb (Ran, Built, Installed, \
-            Committed, Checked…). Under ~10 words. No preamble, bullets, code fences, \
-            backticks, or command text — just the line.
+            and NEVER repeat the raw command, its flags, or file paths. The line MUST describe \
+            what THIS command did: `swift test` → "Ran the test suite", `git commit` → "Staged \
+            and committed the changes", and a read-only inspection like `ls`, `cat`, `find`, or \
+            `grep` → "Listed the project files" or "Searched the codebase". Do not borrow an \
+            example that doesn't fit the command. Lead with a past-tense verb (Ran, Built, \
+            Listed, Searched, Committed, Checked…). Under ~10 words. No preamble, bullets, code \
+            fences, backticks, or command text — just the line.
             """
         // Collapsed tool-call summaries are background-tier — they fire often, so they must
         // yield to user-facing work on the device model. Fall back to the command itself
         // (the heuristic gist) when the model is off/unavailable or just parrots it back.
-        guard let raw = await generate(priority: .background, label: "Command summary", instructions: instructions, prompt: command) else {
+        guard let raw = await generate(priority: .bashSummary, label: "Command summary", instructions: instructions, prompt: command) else {
             return command
         }
         let line = firstLine(of: raw)
@@ -273,16 +279,22 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         let instructions = """
             You merge a coding agent's per-command summaries of one run of shell commands into \
             ONE shorter line for a glanceable collapsed view. State what the whole run \
-            ACCOMPLISHED — "Built and tested the app", "Staged and committed the changes" — \
-            not a list of the steps. Lead with a past-tense verb. Under ~12 words. No preamble, \
-            bullets, code fences, backticks, or command text — just the line.
+            ACCOMPLISHED using ONLY what the summaries below say — never invent steps they don't \
+            mention. Build + test summaries merge to "Built and tested the app"; staging + commit \
+            to "Staged and committed the changes"; a run of inspections (listing, reading, \
+            searching) to "Looked through the project files". Lead with a past-tense verb. Under \
+            ~12 words. No preamble, bullets, code fences, backticks, or command text — just the line.
             """
         let prompt = "Per-command summaries, in order:\n" + summaries.map { "- \($0)" }.joined(separator: "\n")
-        guard let raw = await generate(priority: .background, label: "Command summary", instructions: instructions, prompt: prompt) else {
+        guard let raw = await generate(priority: .bashSummary, label: "Command summary", instructions: instructions, prompt: prompt) else {
             return fallback
         }
+        // On-device models, uncertain, parrot an instruction's example verbatim ("Built and
+        // tested the app" for a run of `ls`/`find`). Such a line shares no content word with the
+        // gists it was given — drop it for the deterministic merge rather than show invented work.
         let line = firstLine(of: raw)
-        return line.isEmpty ? fallback : line
+        if line.isEmpty || !HeuristicSummary.isGrounded(line, in: summaries) { return fallback }
+        return line
     }
 
     func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String] {
@@ -338,7 +350,12 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// burst of soft-AI work can't saturate the Neural Engine — user-facing generations
     /// (chat naming) are released ahead of background ones (triage). Private Cloud
     /// Compute runs on Apple's servers, not this device, so it isn't queued.
-    private func generate(priority: AFMRequestQueue.Priority, label: String, instructions: String, prompt: String) async -> String? {
+    ///
+    /// `coalesceKey`, when given, routes the on-device request through the queue's
+    /// coalescing path: a newer keyed request supersedes any earlier still-waiting one of
+    /// the same key (a busy group's redundant gists collapse to the latest). A superseded
+    /// request returns nil — the same "no result" the caller already handles.
+    private func generate(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> String? {
         #if canImport(FoundationModels)
         switch IntelligenceChoice.current {
         case .onDevice:
@@ -346,10 +363,15 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             if #available(macOS 26, *) {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
-                return await AFMRequestQueue.shared.run(priority: priority, label: label) {
+                let operation: @Sendable () async -> String? = {
                     try? await LanguageModelSession(model: model, instructions: instructions)
                         .respond(to: prompt).content
                 }
+                if let coalesceKey {
+                    return await AFMRequestQueue.shared.runCoalescing(
+                        priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
+                }
+                return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
             }
         case .privateCloudCompute:
             // Private Cloud Compute (and the generic session init) need macOS 27.
@@ -370,16 +392,30 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// Asks the selected model to rank + level the backlog using guided generation, so
     /// it returns a validated structured list (not free-form text the on-device model
     /// formats unreliably). Returns nil if off / unavailable / on error.
+    ///
+    /// `coalesceKey`, when given, routes the on-device request through the queue's
+    /// coalescing path: a burst of backlog triages (several ideas added/edited in quick
+    /// succession) collapses to a single pass, since each re-triages the whole current
+    /// backlog and supersedes any earlier still-queued one. A superseded pass returns nil,
+    /// which the caller treats as "no ranking" — harmless, as `AppStore`'s triageToken
+    /// guard already discards a stale pass's verdicts.
     @available(macOS 26, *)
-    private func rankTriage(priority: AFMRequestQueue.Priority, label: String, instructions: String, prompt: String) async -> TriageRanking? {
+    private func rankTriage(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> TriageRanking? {
         switch IntelligenceChoice.current {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
-            return await AFMRequestQueue.shared.run(priority: priority, label: label) {
+            let operation: @Sendable () async -> TriageRanking? = {
                 try? await LanguageModelSession(model: model, instructions: instructions)
                     .respond(to: prompt, generating: TriageRanking.self).content
             }
+            if let coalesceKey {
+                // Both a superseded pass (nil from runCoalescing) and a model nil flatten to
+                // "no ranking" — exactly what the caller wants in either case.
+                return await AFMRequestQueue.shared.runCoalescing(
+                    priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
+            }
+            return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
         case .privateCloudCompute:
             if #available(macOS 27, *) {
                 let model = PrivateCloudComputeLanguageModel()
@@ -394,13 +430,57 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     }
     #endif
 
+    /// Clean up a small model's raw title output. It frequently continues the inline
+    /// few-shot, so we keep only the first line and strip the "Title:"/"Request:"
+    /// scaffolding, surrounding quotes, and ragged whitespace it echoes back — while
+    /// preserving interior apostrophes ("Don't", "User's") and truncating on a word
+    /// boundary. Returns nil if nothing usable remains.
     static func sanitizeName(_ raw: String) -> String? {
-        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        for quote in ["\"", "“", "”", "'", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
-        if let firstLine = name.split(separator: "\n").first { name = String(firstLine) }
+        // First non-empty line only — the model's title sits on one line; anything after
+        // a newline is the few-shot pattern continuing.
+        var name = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        // Drop a "Request: …" continuation that landed on the title's own line.
+        if let r = name.range(of: "Request:", options: .caseInsensitive) {
+            name = String(name[..<r.lowerBound])
+        }
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.count > 48 { name = String(name.prefix(48)).trimmingCharacters(in: .whitespaces) }
+        // Drop a leading "Title:" label the model sometimes repeats before its answer.
+        if let r = name.range(of: "Title:", options: [.caseInsensitive, .anchored]) {
+            name = String(name[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        // Wrapping quotes/backticks never belong in a title; an apostrophe mid-word does,
+        // so only trim quote characters from the ends rather than stripping them globally.
+        for quote in ["\"", "“", "”", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " '"))
+        // Collapse any internal whitespace runs the stripping left behind.
+        name = name.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
+        name = HeuristicTitle.clip(name)
         return name.isEmpty ? nil : name
+    }
+
+    func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {
+        let instructions = """
+            You generate a chat title for a coding session that has already started. \
+            Reply with ONLY a 3–6 word Title Case label naming the SPECIFIC thing being \
+            worked on — the concrete file, component, or feature — judged from what the \
+            agent ACTUALLY did, not just the opening request (which may be vague). No \
+            quotes, no punctuation, no explanation, no sentences. Never answer the request.
+            """
+        let prompt = """
+            Opening request: "\(message)"
+
+            What the agent has done so far:
+            \(digest)
+
+            Title:
+            """
+        // Re-naming is a background-tier upgrade — the chat already has a working title,
+        // so this never preempts user-facing generations.
+        if let raw = await generate(priority: .background, label: "Chat rename", instructions: instructions, prompt: prompt),
+            let name = Self.sanitizeName(raw), HeuristicTitle.looksLikeTitle(name) {
+            return name
+        }
+        return nil
     }
 }
 

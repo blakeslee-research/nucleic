@@ -29,6 +29,38 @@ private struct MapReduceIntelligence: IntelligenceProviding {
     }
 }
 
+/// A one-shot gate: `wait()` suspends until `open()` (and returns immediately once open).
+private actor TestGate {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func open() {
+        opened = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
+    }
+}
+
+/// Counts group-gist passes STARTED, per group, and holds each in flight on a gate — so a
+/// test can keep a pass running while it triggers more regenerations, the window in which the
+/// duplicate-enqueue bug fired.
+private final class GatedGistIntelligence: IntelligenceProviding, @unchecked Sendable {
+    private let starts = LockedBox([String: Int]())
+    private let gate = TestGate()
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func summarizeTodos(_ items: [String], group: String) async -> String {
+        var counts = starts.get(); counts[group, default: 0] += 1; starts.set(counts)
+        await gate.wait()
+        return "GIST(\(group))"
+    }
+    func startCount(_ group: String) -> Int { starts.get()[group, default: 0] }
+    func release() async { await gate.open() }
+}
+
 @MainActor
 // Serialized: every test here drives an @MainActor AppStore and polls async state via
 // `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
@@ -351,13 +383,19 @@ struct AppStoreTests {
         let store2 = AppStore(
             database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
             now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        // A distinguishable AI backend: had history been AI-summarized, the line would be
+        // "MERGED[…]" rather than the deterministic heuristic.
+        store2.intelligence = MapReduceIntelligence()
         await store2.loadProjects()
         await store2.loadSessions()
         store2.openSessionID = sessionID
         await waitFor { !store2.openTranscript.isEmpty }
         let group = try #require(TranscriptProjection.toolGroups(store2.openTranscript).first)
         #expect(group.calls.count == 2)
-        #expect(store2.bashBlockLine("t1") == nil)  // history → heuristic only
+        // History fires no AI work, but it IS seeded with its heuristic line up front, so the
+        // view shows a finished line immediately instead of a placeholder that would otherwise
+        // spin forever waiting on an AI summary that's never generated.
+        #expect(store2.bashBlockLine("t1") == "Ran swift build, swift test")
     }
 
     @Test func todoDispatchSpawnsAndOpensSession() async throws {
@@ -464,6 +502,66 @@ struct AppStoreTests {
         await store.updateTodo(third.id, projectID: project.id)
         await store.updateTodo(first.id, projectID: project.id)
         #expect(store.todoGroups.first?.todos.map(\.id) == [first.id, third.id])
+    }
+
+    @Test func triageRanksEachProjectIndependently() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let alpha = try #require(await store.addProject(
+            name: "alpha", rootPath: repo.root, defaultBranch: "main"))
+
+        // Two buckets: a project, and the unassigned group. Each gets a clearly-urgent and a
+        // clearly-calm idea.
+        let urgentA = try #require(await store.addTodo(
+            "production outage: users hit a crash, data loss", projectID: alpha.id))
+        let calmA = try #require(await store.addTodo("rename a variable", projectID: alpha.id))
+        let urgentU = try #require(await store.addTodo(
+            "production outage: users hit a crash, data loss"))  // unassigned
+        let calmU = try #require(await store.addTodo("rename a variable"))  // unassigned
+
+        // Each bucket is triaged on its own, so each has its OWN rank-0 top idea — proof the
+        // passes are per-project, not one global ranking (which would assign four unique
+        // ranks 0…3 with a single rank-0 across the whole backlog).
+        await waitFor {
+            !store.triaging
+                && store.triageItem(for: urgentA.id)?.rank == 0
+                && store.triageItem(for: urgentU.id)?.rank == 0
+        }
+        #expect(store.triageItem(for: calmA.id)?.rank == 1)
+        #expect(store.triageItem(for: calmU.id)?.rank == 1)
+        #expect(store.triageLevel(for: urgentA.id) == .critical)
+        #expect(store.triageLevel(for: urgentU.id) == .critical)
+    }
+
+    @Test func groupGistIsNotReEnqueuedWhileInFlight() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let gist = GatedGistIntelligence()
+        store.intelligence = gist
+        let alpha = try #require(await store.addProject(
+            name: "alpha", rootPath: repo.root, defaultBranch: "main"))
+
+        // Add an idea to project alpha: its group-gist pass starts and blocks in flight (the
+        // gate is never opened until the end), so its summary hasn't landed yet.
+        _ = try #require(await store.addTodo("refactor the auth module to use tokens", projectID: alpha.id))
+        await waitFor { gist.startCount(alpha.id.rawValue) == 1 }
+
+        // Add an idea to a DIFFERENT group (unassigned). This re-runs regenerateTodoSummaries
+        // while alpha's gist is still in flight. alpha's ideas are unchanged, so it must NOT
+        // enqueue a second identical pass; the unassigned group legitimately starts its own.
+        _ = try #require(await store.addTodo("an unfiled stray idea"))
+        await waitFor { gist.startCount("") == 1 }
+        // Let any (buggy) duplicate alpha pass start before asserting it didn't.
+        try? await Task.sleep(for: .milliseconds(50))
+
+        // The fix: alpha's gist ran exactly once despite the second regeneration. Before the
+        // fix, the in-flight window re-enqueued an identical pass and this was 2 — wasted
+        // on-device model work and the duplicate history entries the user saw.
+        #expect(gist.startCount(alpha.id.rawValue) == 1)
+
+        await gist.release()  // let the in-flight passes finish so nothing dangles
     }
 
     @Test func triageReordersOpenTodosByImpactAndTogglesBack() async throws {
@@ -839,6 +937,38 @@ struct AppStoreTests {
 
         try await landAndExpectRelease("first")   // round 1: driver starts, releases, parks idle
         try await landAndExpectRelease("second")  // round 2 (post-idle): driver must re-wake & release
+    }
+
+    /// The reported leak (LOCKING §4.4): a *completed* chat (awaitingInput + disposition
+    /// `.completed`, so not terminal/archived) kept locks on files it declared via `check_conflict`
+    /// but whose work had already landed — they released only via the background poll or a manual
+    /// click. Completion now releases the landed ones immediately, while in-flight unmerged work
+    /// stays locked until it merges. The poll is disabled here so this exercises *only* the
+    /// completion-release path.
+    @Test func completedChatReleasesLandedLocksButKeepsUnmergedWork() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .seconds(3600)  // isolate completion-release from the poll
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let s = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        // The chat declared two files: made.txt (which the scripted agent actually wrote → differs
+        // from the parent → unmerged) and phantom.txt (never created → matches the parent → landed).
+        #expect(await store.arbitrate(
+            sessionID: s, task: "edit", files: ["made.txt", "phantom.txt"]) == .proceed)
+        await waitForAsync { await store.lockQueueSnapshot().files.count == 2 }
+
+        // Completion releases the landed lock immediately; the unmerged in-flight file is retained
+        // (it will release when it merges — never on a bare commit, LOCKING invariant 4).
+        await store.releaseCompletedSessionLocks(s)
+
+        await waitForAsync { await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"] }
+        let snap = await store.lockQueueSnapshot()
+        #expect(snap.files.map(\.path) == ["made.txt"])                  // unmerged work kept
+        #expect(!snap.files.contains { $0.path == "phantom.txt" })       // landed lock released
     }
 
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that

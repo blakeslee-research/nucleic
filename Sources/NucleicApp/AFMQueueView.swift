@@ -10,16 +10,35 @@ import NucleicCore
 @MainActor
 @Observable
 final class AFMActivityMonitor {
+    /// Shared so the freeze toggle (in the queue panel) and the indicator (in the sidebar
+    /// switcher) read and write one source of truth — the freeze shows on screen the same
+    /// frame it's flipped, instead of waiting for the next poll to notice it.
+    static let shared = AFMActivityMonitor()
+
     private(set) var running = 0
     private(set) var waiting = 0
+    /// The queue is frozen — slot hand-off is paused for inspection (see
+    /// `AFMRequestQueue/setFrozen(_:)`). Drives the switcher's snowflake/glow.
+    private(set) var frozen = false
 
     /// The on-device model is generating right now.
     var isBusy: Bool { running > 0 }
-    /// Anything running or queued — drives whether the toolbar indicator lights up.
-    var hasActivity: Bool { running > 0 || waiting > 0 }
+    /// Anything running, queued, or frozen — drives whether the toolbar indicator lights up.
+    var hasActivity: Bool { running > 0 || waiting > 0 || frozen }
+
+    /// Freeze or resume the queue. Flips `frozen` synchronously so the snowflake/glow update
+    /// this frame, then pushes it to the actor (which actually pauses slot hand-off). This
+    /// monitor is the only thing that ever changes the actor's freeze, so the two never drift
+    /// — which is why the poll below doesn't reconcile `frozen` and a section switch can't
+    /// drop it.
+    func setFrozen(_ value: Bool) {
+        frozen = value
+        Task { await AFMRequestQueue.shared.setFrozen(value) }
+    }
 
     /// Drives the poll loop for as long as the hosting view's `.task` is alive; cancels
-    /// cleanly when that view goes away.
+    /// cleanly when that view goes away. Tracks only the live counts — `frozen` is owned by
+    /// ``setFrozen(_:)`` so it survives the poll cadence and view teardown.
     func run() async {
         while !Task.isCancelled {
             let snapshot = await AFMRequestQueue.shared.snapshot()
@@ -30,103 +49,201 @@ final class AFMActivityMonitor {
     }
 }
 
-/// Live view of the on-device Apple Foundation Model request queue: which soft-AI
-/// generation is running on the Neural Engine right now, and which are waiting behind
-/// it (in the order they'll be released — highest priority first, ties FIFO). The model
-/// is a single shared device resource, so only one request runs at a time; a burst of
-/// background work queues here. Private Cloud Compute requests run on Apple's servers and
-/// never queue, so they don't appear. Polls while open, since the actor isn't observable.
-struct AFMQueueView: View {
+/// An inline inspector for the on-device Apple Foundation Model request queue, rendered as
+/// a sidebar mode (see `SidebarMode`): which soft-AI generation is running on the Neural
+/// Engine right now, and which are waiting behind it (in release order — highest priority
+/// first, ties FIFO). The model is a single shared device resource, so only one request
+/// runs at a time; a burst of background work queues here. Private Cloud Compute requests
+/// run on Apple's servers and never queue, so they don't appear.
+///
+/// Each row expands to reveal what that slot is actually doing (the prompt the model is
+/// processing) and how long it's been running or waiting. Polls while shown, since the
+/// actor isn't observable; the loop cancels when the mode switches away.
+struct SidebarIntelligencePanel: View {
+    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
+    /// (above the project tree): it sizes to its content rather than filling the column.
+    var embedded = false
+    /// Embedded cap for the card chunk (eight recent-session cards' worth). The cards scroll
+    /// within this; below it the chunk shrinks to fit so there's no empty space.
+    var maxHeight: CGFloat?
     @Environment(\.appPalette) private var palette
-    @Environment(\.dismiss) private var dismiss
 
-    @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [])
+    @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
     @State private var loaded = false
+    /// Which rows are expanded, keyed by request id so the state survives the poll
+    /// rebuilding the `Request` values each tick.
+    @State private var expanded: Set<UInt64> = []
+    /// Measured natural height of the card chunk, used to clamp it to `maxHeight` without
+    /// leaving empty space when the queue is short.
+    @State private var contentHeight: CGFloat = 0
+    /// The shared freeze/activity state — the single source of truth for the freeze, so the
+    /// header button here and the switcher's snowflake stay in lock-step and the freeze
+    /// persists across sidebar mode switches.
+    private let afm = AFMActivityMonitor.shared
+    /// The instant the queue was frozen, used to hold the live "running for…" / "waiting…"
+    /// timers still while frozen so even the elapsed counters stop moving. `nil` when running.
+    @State private var frozenAt: Date?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 0) {
             header
             Divider()
-            content
-            Divider()
-            HStack {
-                Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
+            // between polls (the poll only refreshes the queue contents). Frozen, we pin
+            // `now` to the freeze instant so the counters hold still too.
+            TimelineView(.periodic(from: Date(), by: 0.5)) { context in
+                content(now: frozenAt ?? context.date)
             }
-            .padding(16)
         }
-        .frame(width: 460, height: 460)
+        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
     }
 
-    // The queue moves fast (each generation is a second or two), so poll briskly.
+    // The queue moves fast (each generation is a second or two), so poll briskly. The freeze
+    // persists across sidebar mode switches (owned by the shared monitor, not this view), so
+    // the panel can be torn down and rebuilt while the queue stays frozen.
     private func poll() async {
         while !Task.isCancelled {
             snapshot = await AFMRequestQueue.shared.snapshot()
+            // Keep the timer-pin in step with the (shared, persistent) freeze, including when
+            // the panel is reopened while the queue is still frozen.
+            if afm.frozen, frozenAt == nil { frozenAt = Date() }
+            else if !afm.frozen { frozenAt = nil }
             loaded = true
             try? await Task.sleep(for: .milliseconds(400))
         }
     }
 
+    // MARK: Header
+
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "sparkles")
-                .font(.title2).foregroundStyle(palette.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Apple Intelligence Queue").font(.title2).bold()
-                Text("On-device generations running now and waiting for the model.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
+                .font(.caption).foregroundStyle(palette.accent)
+            Text(footerSummary).font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            freezeButton
         }
-        .padding(16)
+        // Embedded, align with the session rows' content inset (8) so the cards below run
+        // nearly the full column width instead of sitting in a narrow inset stripe.
+        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
     }
 
+    /// Pauses (and resumes) the on-device model queue so the user can read what's lined up
+    /// without rows being released and shuffling underneath them. Highlighted while frozen.
+    private var freezeButton: some View {
+        Button(action: toggleFreeze) {
+            HStack(spacing: 4) {
+                Image(systemName: "snowflake")
+                Text(afm.frozen ? "Frozen" : "Freeze")
+            }
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background((afm.frozen ? palette.frozen : .clear).opacity(afm.frozen ? 0.18 : 0),
+                        in: .capsule)
+            .foregroundStyle(afm.frozen ? palette.frozen : .secondary)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .help(afm.frozen
+            ? "Resume on-device model processing"
+            : "Pause processing so you can inspect the queue without it moving")
+    }
+
+    private func toggleFreeze() {
+        let value = !afm.frozen
+        frozenAt = value ? Date() : nil
+        afm.setFrozen(value)
+    }
+
+    // MARK: Content
+
     @ViewBuilder
-    private var content: some View {
+    private func content(now: Date) -> some View {
         if !loaded {
             centered { ProgressView() }
-        } else if snapshot.isEmpty {
+        } else if snapshot.isEmpty && snapshot.history.isEmpty {
             centered {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
-                        .font(.largeTitle).foregroundStyle(.secondary)
-                    Text("Queue is idle")
-                        .font(.headline)
+                        .font(embedded ? .title : .largeTitle).foregroundStyle(.secondary)
+                    Text("Queue is idle").font(.headline)
                     Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
                         + "the on-device model one at a time. Nothing is running right now.")
                         .font(.caption).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 340)
+                        .frame(maxWidth: 280)
                 }
             }
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !snapshot.running.isEmpty {
-                        section("Running") {
-                            ForEach(snapshot.running) { request in
-                                RequestRow(request: request, isRunning: true)
-                            }
-                        }
-                    }
-                    if !snapshot.waiting.isEmpty {
-                        section("Waiting") {
-                            ForEach(snapshot.waiting) { request in
-                                RequestRow(request: request, isRunning: false)
-                            }
+            // Extra top padding sets the card chunk off from the header above it.
+            let rows = VStack(alignment: .leading, spacing: 16) {
+                if !snapshot.running.isEmpty {
+                    section("Running") {
+                        ForEach(snapshot.running) { request in
+                            row(request, kind: .running, position: nil, now: now)
                         }
                     }
                 }
-                .padding(16)
+                if !snapshot.waiting.isEmpty {
+                    section("Waiting") {
+                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
+                            row(request, kind: .waiting, position: index + 1, now: now)
+                        }
+                    }
+                }
+                if !snapshot.history.isEmpty {
+                    section("History") {
+                        ForEach(snapshot.history) { request in
+                            row(request, kind: .history, position: nil, now: now)
+                        }
+                    }
+                }
             }
+            .padding(.top, 16).padding(.bottom, 12).padding(.horizontal, embedded ? 8 : 12)
+            cappedScroll(rows)
         }
+    }
+
+    /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
+    /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
+    @ViewBuilder
+    private func cappedScroll(_ rows: some View) -> some View {
+        if embedded, let maxH = maxHeight {
+            ScrollView {
+                rows.background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { contentHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { _, h in contentHeight = h }
+                    })
+            }
+            .frame(height: contentHeight > 0 ? min(contentHeight, maxH) : maxH)
+            .scrollBounceBehavior(.basedOnSize)
+        } else if embedded {
+            rows
+        } else {
+            ScrollView { rows }
+        }
+    }
+
+    private func row(_ request: AFMRequestQueue.Request, kind: AFMRequestRow.Kind,
+                     position: Int?, now: Date) -> some View {
+        AFMRequestRow(
+            request: request, kind: kind, position: position, now: now,
+            isExpanded: expanded.contains(request.id),
+            palette: palette,
+            onToggle: {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if expanded.contains(request.id) { expanded.remove(request.id) }
+                    else { expanded.insert(request.id) }
+                }
+            })
     }
 
     @ViewBuilder
     private func section(_ title: String, @ViewBuilder _ body: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title.uppercased())
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
@@ -135,7 +252,7 @@ struct AFMQueueView: View {
 
     private func centered(@ViewBuilder _ body: () -> some View) -> some View {
         VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: embedded ? 120 : 180)
             .padding(16)
     }
 
@@ -148,31 +265,157 @@ struct AFMQueueView: View {
     }
 }
 
-/// One request in the queue: a spinner (running) or hourglass (waiting), the work's
-/// description, and a colored priority badge.
-private struct RequestRow: View {
-    @Environment(\.appPalette) private var palette
+/// One request in the queue, expandable to reveal what that slot is actually doing.
+/// Collapsed: a spinner (running), hourglass (waiting), or checkmark (finished), the work's
+/// short label, and a priority badge. Expanded: how long it ran or has been waiting, what
+/// its priority tier means, and a preview of the prompt the model is processing. Finished
+/// rows are rendered grayed out, since they're a record of past work, not live activity.
+private struct AFMRequestRow: View {
+    /// Which queue lane this row belongs to — drives its icon, status line, and (for
+    /// history) the grayed-out treatment.
+    enum Kind { case running, waiting, history }
+
     let request: AFMRequestQueue.Request
-    let isRunning: Bool
+    let kind: Kind
+    /// 1-based position in the waiting line (nil for running and history rows).
+    let position: Int?
+    let now: Date
+    let isExpanded: Bool
+    let palette: AppPalette
+    let onToggle: () -> Void
+
+    private var isRunning: Bool { kind == .running }
+    private var isHistory: Bool { kind == .history }
 
     var body: some View {
-        HStack(spacing: 10) {
-            if isRunning {
-                ProgressView().controlSize(.small).frame(width: 16)
-            } else {
-                Image(systemName: "hourglass")
-                    .foregroundStyle(palette.attention).frame(width: 16)
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: onToggle) {
+                HStack(spacing: 10) {
+                    icon
+                    Text(request.label.isEmpty ? "AI request" : request.label)
+                        .font(.callout).lineLimit(1)
+                    Spacer(minLength: 8)
+                    PriorityBadge(priority: request.priority)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                .contentShape(Rectangle())
             }
-            Text(request.label.isEmpty ? "AI request" : request.label)
-                .font(.callout)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            PriorityBadge(priority: request.priority)
+            .buttonStyle(.plain)
+
+            if isExpanded { detail }
         }
-        .padding(12)
+        // No card box — a flush, full-width row like the session entries, so its label runs
+        // as wide as theirs (the panel supplies the matching horizontal inset).
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        // Finished work is past, not live — mute the whole row so the eye lands on the
+        // running and waiting sections above it.
+        .opacity(isHistory ? 0.55 : 1)
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        switch kind {
+        case .running:
+            ProgressView().controlSize(.small).frame(width: 16)
+        case .waiting:
+            Image(systemName: "hourglass")
+                .foregroundStyle(palette.attention).frame(width: 16)
+        case .history:
+            Image(systemName: "checkmark.circle")
+                .foregroundStyle(.secondary).frame(width: 16)
+        }
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().padding(.top, 10).padding(.bottom, 2)
+
+            Label(statusText, systemImage: statusIcon)
+                .font(.caption).foregroundStyle(statusTint)
+
+            Text(priorityExplanation)
+                .font(.caption).foregroundStyle(.secondary)
+
+            Text("Working on")
+                .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.top, 2)
+            ScrollView {
+                Text(detailText)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 120)
+            .padding(8)
+            .background(AppTheme.background, in: .rect(cornerRadius: 6))
+        }
+        .padding(.top, 2)
+    }
+
+    /// "Running for 3s" / "Waiting 5s · position 2" / "Completed · ran for 2s" — the status
+    /// line, live for running and waiting rows and a final record for history rows.
+    private var statusText: String {
+        if isHistory {
+            guard let ran = request.ranFor else { return "Completed" }
+            return ran < 1 ? "Completed" : "Completed · ran for \(Self.elapsed(ran))"
+        }
+        if let running = request.runningFor(now: now) {
+            return running < 1 ? "Running" : "Running for \(Self.elapsed(running))"
+        }
+        let queued = request.queuedFor(now: now)
+        let base = queued < 1 ? "Waiting" : "Waiting \(Self.elapsed(queued))"
+        if let position { return "\(base) · position \(position)" }
+        return base
+    }
+
+    private var statusIcon: String {
+        switch kind {
+        case .running: "bolt.fill"
+        case .waiting: "hourglass"
+        case .history: "checkmark.circle"
+        }
+    }
+
+    private var statusTint: Color {
+        switch kind {
+        case .running: palette.accent
+        case .waiting: palette.attention
+        case .history: .secondary
+        }
+    }
+
+    private var priorityExplanation: String {
+        switch request.priority {
+        case .interactive:
+            "User-facing work you're waiting on right now — it preempts queued background work."
+        case .bashSummary:
+            "Summarizing command output for a running turn — runs ahead of background backlog work."
+        case .completion:
+            "Wrapping up a finished turn — runs ahead of background backlog work."
+        case .background:
+            "Background backlog work you're not actively watching."
+        }
+    }
+
+    /// The prompt the model is processing, clamped so a huge digest can't blow out the
+    /// panel; the box scrolls and the text is selectable for the rest.
+    private var detailText: String {
+        let trimmed = request.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "No prompt detail for this request." }
+        return trimmed.count > 1500 ? String(trimmed.prefix(1500)) + "…" : trimmed
+    }
+
+    /// "just-now"-free elapsed formatting for durations ≥ 1s: "8s", "1m 04s".
+    private static func elapsed(_ t: TimeInterval) -> String {
+        let total = Int(t)
+        if total < 60 { return "\(total)s" }
+        return "\(total / 60)m \(String(format: "%02d", total % 60))s"
     }
 }
 
@@ -193,6 +436,7 @@ private struct PriorityBadge: View {
     private var tint: Color {
         switch priority {
         case .interactive: palette.accent
+        case .bashSummary: palette.active
         case .completion: palette.success
         case .background: .secondary
         }

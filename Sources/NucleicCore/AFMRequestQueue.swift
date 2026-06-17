@@ -17,14 +17,18 @@ public actor AFMRequestQueue {
     /// each soft-AI feature onto one of these so the queue can order a backlog of work.
     public enum Priority: Int, Comparable, Sendable {
         /// Background backlog work the user isn't actively watching: backlog triage,
-        /// to-do gisting, and collapsed tool-call summaries.
+        /// to-do gisting, and the non-Bash collapsed tool-call summaries (Grep/Glob folds).
         case background = 0
         /// Wrapping up a session: classifying whether a finished turn awaits the user,
         /// and writing its glanceable summary card.
         case completion = 1
+        /// Collapsed Bash tool-call summaries (the map/reduce gist of a run's commands):
+        /// they fold into a line the user reads in the open transcript, so they outrank
+        /// session wrap-up — but still yield to a live chat name.
+        case bashSummary = 2
         /// Directly tied to a fresh user action and visible immediately: naming a chat
         /// from its first message.
-        case interactive = 2
+        case interactive = 3
 
         public static func < (lhs: Priority, rhs: Priority) -> Bool {
             lhs.rawValue < rhs.rawValue
@@ -35,6 +39,7 @@ public actor AFMRequestQueue {
             switch self {
             case .background: "Background"
             case .completion: "Completion"
+            case .bashSummary: "Bash summary"
             case .interactive: "Interactive"
             }
         }
@@ -55,6 +60,22 @@ public actor AFMRequestQueue {
         let seq: UInt64
         let priority: Priority
         let label: String
+        /// A richer, human-readable view of the actual work — typically a preview of the
+        /// prompt the model is processing — surfaced when a queue row is expanded.
+        let detail: String
+        /// Tags a class of redundant background work where only the newest still-waiting
+        /// instance is worth running: enqueuing one supersedes any earlier waiter sharing
+        /// the key (re-triaging the whole backlog covers what a queued triage of an older
+        /// snapshot would have). nil for one-off work that never coalesces.
+        let coalesceKey: String?
+        /// When the request entered the queue.
+        let enqueuedAt: Date
+        /// When it was handed a slot and began generating; nil while still waiting. Drives
+        /// the "running for…" / "waiting…" timers in the inspector.
+        var startedAt: Date?
+        /// When the request finished and gave its slot back; nil while running or waiting.
+        /// Set only on entries moved into ``historyEntries``.
+        var finishedAt: Date?
     }
     /// Requests currently holding a slot — executing, or just handed one and about to
     /// start. A queued (still-waiting) request is NOT here; it's in `waiters`.
@@ -68,6 +89,19 @@ public actor AFMRequestQueue {
     }
     private var waiters: [Waiter] = []
 
+    /// A bounded, most-recent-last log of requests that have finished, so the inspector can
+    /// show what the model just worked on (the queue moves fast and rows vanish the instant
+    /// they complete). Capped so a long-running app can't grow this without bound.
+    private var historyEntries: [Entry] = []
+    private let maxHistory = 50
+
+    /// When `true`, the queue stops handing slots to waiting requests: nothing new starts,
+    /// so the waiting list holds still while the user inspects it in the sidebar. A request
+    /// already in flight isn't interrupted (AFM can't be cancelled mid-generation) — it
+    /// finishes and moves to history, then its slot sits idle until the freeze lifts. New
+    /// requests still enqueue while frozen; they just wait their turn like everything else.
+    private var frozen = false
+
     /// `maxConcurrent` defaults to 1: the on-device model effectively serializes on the
     /// Neural Engine anyway, so one in-flight request at a time is the honest cap.
     public init(maxConcurrent: Int = 1) {
@@ -79,11 +113,31 @@ public actor AFMRequestQueue {
     /// never blocks the bookkeeping here — only slot accounting is serialized. `label`
     /// describes the work for the queue inspector (e.g. "Chat name", "Backlog triage").
     public func run<T: Sendable>(
-        priority: Priority, label: String = "", _ operation: @Sendable () async -> T
+        priority: Priority, label: String = "", detail: String = "",
+        _ operation: @Sendable () async -> T
     ) async -> T {
-        let seq = await acquire(priority: priority, label: label)
+        let seq = await acquire(priority: priority, label: label, detail: detail)
         // Only release a slot we were actually handed — a cancelled waiter never held one.
         defer { if let seq { release(seq) } }
+        return await operation()
+    }
+
+    /// Like ``run``, but coalesces redundant background work tagged with `coalesceKey` — a
+    /// class where only the newest still-waiting instance is worth running because it
+    /// supersedes the rest (re-triaging the whole current backlog covers everything an
+    /// earlier, still-queued triage of an older snapshot would have). Enqueuing here cancels
+    /// every *waiting* request sharing the key — each returns `nil` without running its
+    /// operation — so a burst of identical background work collapses to a single pass. A
+    /// request already in flight is never touched (AFM isn't cancellable mid-generation, and
+    /// it's about to finish anyway). Returns the operation's result, or `nil` if this request
+    /// was itself superseded by a newer one before it was handed a slot.
+    public func runCoalescing<T: Sendable>(
+        priority: Priority, coalesceKey: String, label: String = "", detail: String = "",
+        _ operation: @Sendable () async -> T
+    ) async -> T? {
+        guard let seq = await acquire(priority: priority, label: label, detail: detail,
+                                      coalesceKey: coalesceKey) else { return nil }
+        defer { release(seq) }
         return await operation()
     }
 
@@ -91,11 +145,22 @@ public actor AFMRequestQueue {
     /// when a slot was granted, `nil` if the task was cancelled while waiting (so the
     /// caller must not release). Cancellation-safe: a waiting request cancelled mid-queue
     /// is pulled out and resumed rather than left to leak its continuation.
-    private func acquire(priority: Priority, label: String) async -> UInt64? {
+    private func acquire(priority: Priority, label: String, detail: String,
+                         coalesceKey: String? = nil) async -> UInt64? {
+        // The newest keyed request wins: drop any earlier still-waiting work of the same
+        // class, since this one supersedes it. (A request already holding a slot keeps it —
+        // AFM can't be cancelled mid-generation.) A free slot means there are no waiters to
+        // supersede, so this only ever fires on the waiting path.
+        if let coalesceKey { supersedeWaiters(coalesceKey: coalesceKey) }
         let seq = nextSeq
         nextSeq += 1
-        let entry = Entry(seq: seq, priority: priority, label: label)
-        if runningEntries.count < maxConcurrent {
+        let now = Date()
+        var entry = Entry(seq: seq, priority: priority, label: label, detail: detail,
+                          coalesceKey: coalesceKey, enqueuedAt: now, startedAt: nil)
+        // A frozen queue grants no slots, even an idle one — the request queues so the
+        // user sees it line up without anything starting to run.
+        if !frozen && runningEntries.count < maxConcurrent {
+            entry.startedAt = now
             runningEntries.append(entry)
             return seq
         }
@@ -125,16 +190,64 @@ public actor AFMRequestQueue {
         waiter.resume(false)
     }
 
+    /// Cancels every still-waiting request tagged with `coalesceKey`, resuming each with
+    /// "no slot" so its ``runCoalescing`` returns nil and skips its operation. Called when a
+    /// newer request of the same class arrives and renders the earlier waiters redundant.
+    /// Only waiters are affected — a running request is mid-generation and can't be undone.
+    private func supersedeWaiters(coalesceKey: String) {
+        var kept: [Waiter] = []
+        var superseded: [Waiter] = []
+        for waiter in waiters {
+            if waiter.entry.coalesceKey == coalesceKey { superseded.append(waiter) }
+            else { kept.append(waiter) }
+        }
+        guard !superseded.isEmpty else { return }
+        waiters = kept
+        for waiter in superseded { waiter.resume(false) }
+    }
+
     /// Frees the slot held by `seq`, then hands it to the highest-priority waiter (or lets
     /// the slot go idle if none wait). Removing then re-adding keeps the running count at
     /// `maxConcurrent` when a waiter is promoted, and drops it by one when none is.
     private func release(_ seq: UInt64) {
-        runningEntries.removeAll { $0.seq == seq }
-        guard let index = nextWaiterIndex() else { return }
-        let waiter = waiters.remove(at: index)
-        runningEntries.append(waiter.entry)  // promote the waiter into the freed slot
-        waiter.resume(true)
+        if let index = runningEntries.firstIndex(where: { $0.seq == seq }) {
+            var finished = runningEntries.remove(at: index)
+            finished.finishedAt = Date()
+            historyEntries.append(finished)
+            if historyEntries.count > maxHistory {
+                historyEntries.removeFirst(historyEntries.count - maxHistory)
+            }
+        }
+        // While frozen, leave the freed slot idle so the waiting queue holds still for
+        // inspection; lifting the freeze fills it again (see ``setFrozen``).
+        if !frozen { promoteNextWaiter() }
     }
+
+    /// Promotes the highest-priority waiter into a free slot, stamping the moment it starts
+    /// running and resuming it. No-op when every slot is taken or no one is waiting; returns
+    /// whether a waiter was promoted so ``setFrozen`` can fill all idle slots on resume.
+    @discardableResult
+    private func promoteNextWaiter() -> Bool {
+        guard runningEntries.count < maxConcurrent, let index = nextWaiterIndex() else { return false }
+        let waiter = waiters.remove(at: index)
+        var promoted = waiter.entry  // promote the waiter into the freed slot…
+        promoted.startedAt = Date()  // …and stamp the moment it starts running
+        runningEntries.append(promoted)
+        waiter.resume(true)
+        return true
+    }
+
+    /// Freezes or resumes slot hand-off. While frozen, no waiting request is started, so the
+    /// queue the user is inspecting stops moving. Lifting the freeze immediately fills every
+    /// idle slot from the waiting queue, so processing picks up right where it left off.
+    public func setFrozen(_ value: Bool) {
+        guard frozen != value else { return }
+        frozen = value
+        if !frozen { while promoteNextWaiter() {} }
+    }
+
+    /// Whether slot hand-off is currently frozen.
+    public var isFrozen: Bool { frozen }
 
     /// The index of the next waiter to run: highest priority, ties broken by lowest seq
     /// (earliest arrival).
@@ -160,29 +273,77 @@ public actor AFMRequestQueue {
     public struct Snapshot: Sendable {
         public var running: [Request]
         public var waiting: [Request]
+        /// Recently finished requests, most-recent first. Surfaced as a grayed-out history
+        /// so the user can see what the model just did; doesn't count toward ``isEmpty``,
+        /// which tracks only live (running or waiting) work.
+        public var history: [Request]
+        /// Whether slot hand-off is frozen right now (see ``setFrozen``), so the inspector
+        /// can reflect the paused state and offer to resume.
+        public var frozen: Bool
         public var isEmpty: Bool { running.isEmpty && waiting.isEmpty }
 
-        public init(running: [Request], waiting: [Request]) {
+        public init(running: [Request], waiting: [Request], history: [Request] = [],
+                    frozen: Bool = false) {
             self.running = running
             self.waiting = waiting
+            self.history = history
+            self.frozen = frozen
         }
     }
 
-    /// One request in a ``Snapshot``: its priority and the work's description.
+    /// One request in a ``Snapshot``: its priority, the work's short label, a richer
+    /// detail string (the prompt preview, for the expanded inspector), and the timestamps
+    /// that drive its live "running for…" / "waiting…" timers.
     public struct Request: Sendable, Identifiable {
         public let id: UInt64
         public let priority: Priority
         public let label: String
+        public let detail: String
+        public let enqueuedAt: Date
+        public let startedAt: Date?
+        /// When the request finished; non-nil only for history rows.
+        public let finishedAt: Date?
+
+        public init(id: UInt64, priority: Priority, label: String, detail: String,
+                    enqueuedAt: Date, startedAt: Date?, finishedAt: Date? = nil) {
+            self.id = id
+            self.priority = priority
+            self.label = label
+            self.detail = detail
+            self.enqueuedAt = enqueuedAt
+            self.startedAt = startedAt
+            self.finishedAt = finishedAt
+        }
+
+        /// Seconds since the request entered the queue.
+        public func queuedFor(now: Date) -> TimeInterval { max(0, now.timeIntervalSince(enqueuedAt)) }
+
+        /// Seconds since it started generating, or nil if it hasn't started yet.
+        public func runningFor(now: Date) -> TimeInterval? {
+            startedAt.map { max(0, now.timeIntervalSince($0)) }
+        }
+
+        /// How long the request ran end to end, or nil if it never started or hasn't
+        /// finished. Drives the "ran for…" line on history rows.
+        public var ranFor: TimeInterval? {
+            guard let startedAt, let finishedAt else { return nil }
+            return max(0, finishedAt.timeIntervalSince(startedAt))
+        }
     }
 
     /// A snapshot of the queue right now — running requests in start order, waiting ones
-    /// in the order they'll be released.
+    /// in the order they'll be released, and recently finished ones most-recent first.
     public func snapshot() -> Snapshot {
-        let running = runningEntries.map { Request(id: $0.seq, priority: $0.priority, label: $0.label) }
+        func request(_ e: Entry) -> Request {
+            Request(id: e.seq, priority: e.priority, label: e.label, detail: e.detail,
+                    enqueuedAt: e.enqueuedAt, startedAt: e.startedAt, finishedAt: e.finishedAt)
+        }
+        let running = runningEntries.map(request)
         let ordered = waiters.map(\.entry).sorted {
             $0.priority != $1.priority ? $0.priority > $1.priority : $0.seq < $1.seq
         }
-        let waiting = ordered.map { Request(id: $0.seq, priority: $0.priority, label: $0.label) }
-        return Snapshot(running: running, waiting: waiting)
+        let waiting = ordered.map(request)
+        let history = historyEntries.reversed().map(request)  // most-recent first
+        return Snapshot(running: running, waiting: waiting, history: history, frozen: frozen)
     }
 }

@@ -848,7 +848,7 @@ private struct ToolGroupRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 12).padding(.vertical, 4)
     }
 
     private var seeMore: some View {
@@ -867,17 +867,62 @@ private struct ToolGroupRow: View {
     /// path portion is set in the same monospaced, secondary style the per-call rows give
     /// "Read <path>", so the path stands apart from the verb at a glance. Lines without a
     /// file path — Ran/Searched/Fetched and any AI-rewritten prose — render plain.
+    ///
+    /// Only the filenames, paths, and directories themselves take the monospaced run; the
+    /// connective punctuation the merge inserts between them — the commas, the "; " between
+    /// directory groups, the " from " before a shared directory, and the terminating period
+    /// — stays in the row's regular prose font so it doesn't read as part of a filename.
     private static func styledLine(_ line: String) -> AttributedString {
-        let terminated = HeuristicSummary.terminated(line)
-        guard let (verb, path) = HeuristicSummary.filePathBody(of: terminated) else {
-            return AttributedString(terminated)
+        guard let (verb, path) = HeuristicSummary.filePathBody(of: line) else {
+            return AttributedString(HeuristicSummary.terminated(line))
         }
         var result = AttributedString(verb + " ")
-        var pathRun = AttributedString(path)
-        pathRun.font = .system(.caption, design: .monospaced)
-        pathRun.foregroundColor = .secondary
-        result.append(pathRun)
+        result.append(styledPathBody(path))
+        // The terminating period rides outside the monospaced run, as plain punctuation.
+        if let last = path.last, !".!?…".contains(last) {
+            result.append(AttributedString("."))
+        }
         return result
+    }
+
+    /// Styles a merged file-path body so only the paths render monospaced/secondary while
+    /// the connective tissue the merge inserts stays in the regular prose font: groups are
+    /// joined by "; ", filenames within a group by ", ", a shared directory is introduced by
+    /// " from ", and an overflow count trails as " +N more". See `mergeFilePaths`.
+    private static func styledPathBody(_ body: String) -> AttributedString {
+        // Peel off a trailing "+N more" overflow tag — it's a count, not a path.
+        var core = body
+        var overflow = ""
+        if let range = core.range(of: #" \+\d+ more$"#, options: .regularExpression) {
+            overflow = String(core[range])
+            core = String(core[..<range.lowerBound])
+        }
+        var result = AttributedString()
+        for (groupIndex, group) in core.components(separatedBy: "; ").enumerated() {
+            if groupIndex > 0 { result.append(AttributedString("; ")) }
+            for (itemIndex, item) in group.components(separatedBy: ", ").enumerated() {
+                if itemIndex > 0 { result.append(AttributedString(", ")) }
+                // The last filename of a multi-file group may carry a " from dir/" tail;
+                // monospace the filename and the directory, but not the " from " between.
+                if let from = item.range(of: " from ") {
+                    result.append(monospacedPath(String(item[..<from.lowerBound])))
+                    result.append(AttributedString(" from "))
+                    result.append(monospacedPath(String(item[from.upperBound...])))
+                } else {
+                    result.append(monospacedPath(item))
+                }
+            }
+        }
+        if !overflow.isEmpty { result.append(AttributedString(overflow)) }
+        return result
+    }
+
+    /// A path token in the monospaced, secondary style the per-call rows use for "Read <path>".
+    private static func monospacedPath(_ path: String) -> AttributedString {
+        var run = AttributedString(path)
+        run.font = .system(.caption, design: .monospaced)
+        run.foregroundColor = .secondary
+        return run
     }
 
     /// A per-line glyph from the line's leading verb (Read / Edited / Ran / Searched …),

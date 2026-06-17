@@ -1,18 +1,27 @@
 import SwiftUI
 import NucleicCore
 
-/// Cross-session file-lock queue: which sessions hold a lock on each file (their
-/// unmerged changes are the implicit lock) and which sessions are queued behind them
-/// via "Wait for Access". Refreshes live while open — the holder footprints come from
-/// git (unmerged files), so this polls rather than binding to an observable.
-struct LockQueueView: View {
+/// Cross-session file-lock queue, rendered inline as a sidebar mode (see `SidebarMode`):
+/// which sessions hold a lock on each file (their unmerged changes are the implicit lock)
+/// and which sessions are queued behind them via "Wait for Access". Refreshes live while
+/// shown — the holder footprints come from git (unmerged files), so this polls rather than
+/// binding to an observable; the poll loop cancels when the mode switches away.
+struct SidebarLockPanel: View {
+    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
+    /// (above the project tree): it sizes to its content rather than filling the column.
+    var embedded = false
+    /// Embedded cap for the card chunk (eight recent-session cards' worth). The cards scroll
+    /// within this; below it the chunk shrinks to fit so there's no empty space.
+    var maxHeight: CGFloat?
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
-    @Environment(\.dismiss) private var dismiss
 
     @State private var snapshot = LockQueueSnapshot(files: [], waiters: [])
     @State private var loaded = false
     @State private var confirmingReleaseAll = false
+    /// Measured natural height of the card chunk, used to clamp it to `maxHeight` without
+    /// leaving empty space when there are few locks.
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -22,15 +31,8 @@ struct LockQueueView: View {
             }
             Divider()
             content
-            Divider()
-            HStack {
-                Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-            }
-            .padding(16)
         }
-        .frame(width: 560, height: 560)
+        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
         .confirmationDialog(
             "Release all file locks?",
@@ -62,23 +64,22 @@ struct LockQueueView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "lock.doc")
-                .font(.title2).foregroundStyle(palette.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("File Locks").font(.title2).bold()
-                Text("Which sessions hold each file and which are queued behind them.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
+        HStack(spacing: 8) {
+            Text(footerSummary)
+                .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
             if !holderIDs.isEmpty {
                 Button("Release All", systemImage: "lock.open") {
                     confirmingReleaseAll = true
                 }
+                .buttonStyle(.borderless).font(.caption).controlSize(.small)
                 .help("Force-release every session's file locks so all queued agents can proceed")
             }
         }
-        .padding(16)
+        // Embedded, align with the session rows' content inset (8) so the cards below run
+        // nearly the full column width instead of sitting in a narrow inset stripe.
+        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
     }
 
     /// Shown only when the lock manager finds a wait-for cycle: sessions queued on each other's
@@ -93,7 +94,7 @@ struct LockQueueView: View {
                 .font(.caption)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, embedded ? 8 : 16).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.12))
     }
@@ -117,34 +118,56 @@ struct LockQueueView: View {
                 }
             }
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !snapshot.files.isEmpty {
-                        section("Locked files") {
-                            ForEach(snapshot.files) { lock in
-                                FileLockCard(lock: lock, onOpen: open, onRelease: release)
-                            }
-                        }
-                    }
-                    // Waiters with no predicted files won't appear under any file above;
-                    // surface every queued session here so none is hidden.
-                    let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
-                    if !unfiled.isEmpty {
-                        section("Queued (no specific file)") {
-                            ForEach(unfiled) { waiter in
-                                WaiterCard(waiter: waiter, onOpen: open)
-                            }
+            // Extra top padding sets the card chunk off from the header above it.
+            let rows = VStack(alignment: .leading, spacing: 16) {
+                if !snapshot.files.isEmpty {
+                    section("Locked files") {
+                        ForEach(snapshot.files) { lock in
+                            FileLockCard(lock: lock, onOpen: open, onRelease: release)
                         }
                     }
                 }
-                .padding(16)
+                // Waiters with no predicted files won't appear under any file above;
+                // surface every queued session here so none is hidden.
+                let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
+                if !unfiled.isEmpty {
+                    section("Queued (no specific file)") {
+                        ForEach(unfiled) { waiter in
+                            WaiterCard(waiter: waiter, onOpen: open)
+                        }
+                    }
+                }
             }
+            .padding(.top, 16).padding(.bottom, 12).padding(.horizontal, embedded ? 8 : 12)
+            cappedScroll(rows)
+        }
+    }
+
+    /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
+    /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
+    @ViewBuilder
+    private func cappedScroll(_ rows: some View) -> some View {
+        if embedded, let maxH = maxHeight {
+            ScrollView {
+                rows.background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { contentHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { _, h in contentHeight = h }
+                    })
+            }
+            .frame(height: contentHeight > 0 ? min(contentHeight, maxH) : maxH)
+            .scrollBounceBehavior(.basedOnSize)
+        } else if embedded {
+            rows
+        } else {
+            ScrollView { rows }
         }
     }
 
     @ViewBuilder
     private func section(_ title: String, @ViewBuilder _ body: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title.uppercased())
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
@@ -152,8 +175,11 @@ struct LockQueueView: View {
     }
 
     private func centered(@ViewBuilder _ body: () -> some View) -> some View {
+        // Embedded as a list row it can't take infinite height (that collapses the row);
+        // give it a comfortable minimum and let it size to content instead.
         VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: embedded ? 140 : nil,
+                   maxHeight: embedded ? nil : .infinity)
             .padding(16)
     }
 
@@ -167,7 +193,6 @@ struct LockQueueView: View {
 
     private func open(_ sessionID: SessionID) {
         store.openSessionID = sessionID
-        dismiss()
     }
 
     private func release(_ sessionID: SessionID) {
@@ -186,95 +211,104 @@ struct LockQueueView: View {
     }
 }
 
-/// One locked file: the path, its holder(s) (green lock), and queued waiter(s) (amber).
+/// One locked file, rendered as session-style rows — one per participant. Each row shows a
+/// small lock symbol (green = holding, amber hourglass = waiting) centered against the row,
+/// the file name as the title, and the chat that holds (or waits for) it beneath.
 private struct FileLockCard: View {
     @Environment(\.appPalette) private var palette
     let lock: FileLock
     let onOpen: (SessionID) -> Void
     let onRelease: (SessionID) -> Void
 
+    private var filename: String { (lock.path as NSString).lastPathComponent }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(lock.path)
-                .font(.callout.monospaced()).bold()
-                .lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(lock.holders) { holder in
-                participantRow(
-                    holder, icon: "lock.fill", tint: palette.success, role: "Holding",
-                    trailing: {
-                        Button("Release") { onRelease(holder.sessionID) }
-                            .buttonStyle(.borderless).font(.caption)
-                            .help("Force-release this session's lock so queued agents can proceed. "
-                                + "It re-arms once the session merges or edits again.")
-                    })
+                LockEntryRow(
+                    title: filename, subtitle: holder.title, fullPath: lock.path,
+                    icon: "lock.fill", tint: palette.success,
+                    onOpen: { onOpen(holder.sessionID) },
+                    onRelease: { onRelease(holder.sessionID) })
             }
-
-            if !lock.waiters.isEmpty {
-                Divider()
-                ForEach(lock.waiters) { waiter in
-                    participantRow(
-                        waiter, icon: "hourglass", tint: palette.attention, role: "Waiting",
-                        trailing: { EmptyView() })
-                }
+            ForEach(lock.waiters) { waiter in
+                LockEntryRow(
+                    title: filename, subtitle: waiter.title, fullPath: lock.path,
+                    icon: "hourglass", tint: palette.attention,
+                    onOpen: { onOpen(waiter.sessionID) },
+                    onRelease: nil)
             }
-        }
-        .padding(12)
-        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
-    }
-
-    @ViewBuilder
-    private func participantRow(
-        _ p: LockParticipant, icon: String, tint: Color, role: String,
-        @ViewBuilder trailing: () -> some View
-    ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).foregroundStyle(tint).frame(width: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(role).font(.caption2.weight(.semibold)).foregroundStyle(tint)
-                    Button(p.title) { onOpen(p.sessionID) }
-                        .buttonStyle(.plain).font(.callout).lineLimit(1)
-                        .help("Open “\(p.title)”")
-                }
-                if !p.task.isEmpty {
-                    Text(p.task).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            Spacer(minLength: 8)
-            trailing()
         }
     }
 }
 
-/// A queued session that predicted no specific file (it matched another agent's work
-/// by intent). Shows what it's waiting on and what's blocking it.
+/// A single lock entry styled to match `SessionRow`: a small leading status symbol centered
+/// vertically against the whole row, a title line, and a dimmer subtitle line. Tapping opens
+/// the chat; holders also get a "Release Lock" context action. The symbol + color carry the
+/// holding/waiting distinction, so there's no role text.
+private struct LockEntryRow: View {
+    let title: String
+    /// `nil` hides the second line (e.g. a queued session with nothing to add).
+    var subtitle: String?
+    /// Full path for the tooltip, since the title shows only the file name.
+    var fullPath: String?
+    let icon: String
+    let tint: Color
+    let onOpen: () -> Void
+    /// Holders only — drives the "Release Lock" context action.
+    var onRelease: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            // Sized and centered like SessionRow's status dot so the rows align.
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).lineLimit(1).truncationMode(.middle)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+        }
+        // No horizontal padding here — the panel's card chunk already insets by 8, lining
+        // these rows up with the section title and the session rows below.
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 1)
+        .contentShape(Rectangle())
+        .onTapGesture { onOpen() }
+        .help(fullPath ?? "")
+        .contextMenu {
+            Button("Open Chat") { onOpen() }
+            if let onRelease {
+                Button("Release Lock", role: .destructive) { onRelease() }
+            }
+        }
+    }
+}
+
+/// A queued session that predicted no specific file (it matched another agent's work by
+/// intent). Same session-style row, with the chat name as the title and what's blocking it
+/// (or its task) beneath.
 private struct WaiterCard: View {
     @Environment(\.appPalette) private var palette
     let waiter: WaitingSession
     let onOpen: (SessionID) -> Void
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "hourglass").foregroundStyle(palette.attention).frame(width: 16)
-                Button(waiter.title) { onOpen(waiter.sessionID) }
-                    .buttonStyle(.plain).font(.callout).bold().lineLimit(1)
-                Spacer()
-            }
-            if !waiter.task.isEmpty {
-                Text(waiter.task).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-            if !waiter.blockedBy.isEmpty {
-                Text("Blocked by " + waiter.blockedBy.map(\.title).joined(separator: ", "))
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
+    private var subtitle: String? {
+        if !waiter.blockedBy.isEmpty {
+            return "Blocked by " + waiter.blockedBy.map(\.title).joined(separator: ", ")
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        return waiter.task.isEmpty ? nil : waiter.task
+    }
+
+    var body: some View {
+        LockEntryRow(
+            title: waiter.title, subtitle: subtitle, fullPath: nil,
+            icon: "hourglass", tint: palette.attention,
+            onOpen: { onOpen(waiter.sessionID) }, onRelease: nil)
     }
 }

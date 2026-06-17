@@ -6,11 +6,17 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
-    @State private var showingLockQueue = false
-    @State private var showingAFMQueue = false
-    /// Polls the on-device Apple Foundation Model queue so the toolbar can show, at a
+    /// Which of the three things the sidebar's top region shows — recent chats (default),
+    /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
+    @State private var sidebarMode: SidebarMode = .recents
+    /// Measured height of one recent-session row, sampled from a hidden row (see
+    /// `cardHeightSampler`). The swappable top region (recents / queue panels) is capped at
+    /// eight of these so it never crowds out the project tree below. Seeded with a sensible
+    /// default for the brief moment before the sample lands (or when there are no recents).
+    @State private var sessionCardHeight: CGFloat = 44
+    /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
     /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
-    @State private var afmActivity = AFMActivityMonitor()
+    @State private var afmActivity = AFMActivityMonitor.shared
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
@@ -45,71 +51,22 @@ struct RootView: View {
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
-            // We drive selection manually (tap sets `openSessionID`) and draw our own
-            // gray highlight via `.listRowBackground` below, rather than binding
-            // `List(selection:)`. On macOS the built-in sidebar selection paints a
-            // capsule in the *system* accent color (a saturated blue), which `.tint`
-            // cannot override and which drowns out each row's status dot and icons.
-            List {
-                if store.projects.isEmpty {
-                    Text("Add a project to begin").foregroundStyle(.secondary)
-                }
-                // "Recents" pins the most-recently-active chats across every project at
-                // the top, each tagged with its project name (see `recentsRow`), so the
-                // user lands back on what they were doing without hunting per-project.
-                let recents = store.recentSummaries()
-                if !recents.isEmpty {
-                    sidebarSectionHeader("Recents")
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    ForEach(recents) { summary in
-                        recentsRow(summary)
-                    }
-                }
-                // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
-                // list style indents everything nested inside a Section (to reserve room
-                // for a section collapse triangle), which pushes session titles right
-                // until they clip. Rendering the header as a top-level row and the
-                // sessions as its siblings keeps them flush to the column edge.
-                ForEach(store.projects) { project in
-                    // While the project's repo is relocating, lock the whole block: its
-                    // sessions gray out and stop responding to taps/swipes.
-                    let isMoving = store.moveProgress(of: project.id) != nil
-                    projectHeader(project)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    let sessions = store.summaries(for: project.id)
-                    if sessions.isEmpty {
-                        Text("No chats yet").font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(sessions) { summary in
-                        sessionRow(summary)
-                            .opacity(isMoving ? 0.45 : 1)
-                            .disabled(isMoving)
-                    }
-                    let archived = store.archivedSummaries(for: project.id)
-                    if !archived.isEmpty {
-                        archivedHeader(for: project, count: archived.count)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                        if expandedArchive.contains(project.id) {
-                            ForEach(archived) { summary in
-                                sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
-                                    .disabled(isMoving)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-                        }
-                    }
-                }
+            VStack(spacing: 0) {
+                // The mode switcher sits just above the swappable section (recents / AI /
+                // Interlock) in the sidebar body — detached from the main controls up in the
+                // window toolbar. Below it, the list: that swappable region over the project tree.
+                SidebarModeSwitcher(
+                    mode: sidebarMode,
+                    afmActive: afmActivity.hasActivity,
+                    afmWaiting: afmActivity.waiting,
+                    afmFrozen: afmActivity.frozen,
+                    deadlocked: !store.deadlockedSessions.isEmpty
+                ) { selectMode($0) }
+                    // Match the session rows' content inset (8 — see `SessionRow` and the
+                    // embedded queue panels) so the bar's edges line up with everything below.
+                    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                sidebarList
             }
-            // Inset the row content from the column edges so text/icons aren't flush
-            // against the sides. Applied before `.background` so the sidebar fill stays
-            // full-bleed — only the scrollable content is padded.
-            .safeAreaPadding(.horizontal, 5)
-            .scrollContentBackground(.hidden)
             .background(AppTheme.sidebar)
             .background {
                 GeometryReader { proxy in
@@ -118,6 +75,9 @@ struct RootView: View {
                         .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
                 }
             }
+            // Sample one recent-row's height (hidden) so the swappable section can cap
+            // itself at eight cards regardless of the user's text-size setting.
+            .background(alignment: .top) { cardHeightSampler }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
             .navigationTitle("Nucleic")
             .frame(minWidth: 320)
@@ -162,46 +122,6 @@ struct RootView: View {
                             .foregroundStyle(.primary)
                     }
                     .help("Add a project")
-                }
-                ToolbarItem {
-                    Button { showingLockQueue = true } label: {
-                        // Orange only on a genuine deadlock — a wait-for cycle the queue
-                        // can't clear itself, worth surfacing at a glance. Ordinary queuing
-                        // resolves on its own, so it stays the neutral accent.
-                        let deadlocked = !store.deadlockedSessions.isEmpty
-                        Label("File Locks", systemImage: deadlocked ? "lock.doc.fill" : "lock.doc")
-                            .foregroundStyle(deadlocked ? palette.attention : Color.primary)
-                    }
-                    .help(store.deadlockedSessions.isEmpty
-                        ? "See which sessions hold file locks and which are waiting for one"
-                        : "Deadlock detected: sessions are waiting on each other's locks — open to release one")
-                }
-                ToolbarItem {
-                    Button { showingAFMQueue = true } label: {
-                        // The on-device model is a single shared resource; this is the
-                        // glanceable "is it busy" light. The symbol stays the default
-                        // label color — tinting it strobed teal↔white as the queue drained
-                        // and refilled on every poll. Activity instead reads as a soft
-                        // light-colored glow that fades in while work is running or queued,
-                        // plus a gentle pulse; a waiting count rides alongside when soft-AI
-                        // work is backed up behind the running generation.
-                        HStack(spacing: 3) {
-                            Label("Apple Intelligence", systemImage: "sparkles")
-                                .foregroundStyle(.primary)
-                                .shadow(color: afmActivity.hasActivity ? glowColor.opacity(0.9) : .clear,
-                                        radius: 5)
-                                .shadow(color: afmActivity.hasActivity ? glowColor.opacity(0.7) : .clear,
-                                        radius: 2)
-                                .symbolEffect(.pulse, isActive: afmActivity.hasActivity)
-                                .animation(.easeInOut(duration: 0.35), value: afmActivity.hasActivity)
-                            if afmActivity.waiting > 0 {
-                                Text("\(afmActivity.waiting)")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .help(afmQueueHelp)
                 }
             }
         } detail: {
@@ -254,8 +174,6 @@ struct RootView: View {
             // including the sidebar's title-bar region — which paints an odd overlay over
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
-            .sheet(isPresented: $showingLockQueue) { LockQueueView() }
-            .sheet(isPresented: $showingAFMQueue) { AFMQueueView() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
         }
@@ -329,24 +247,146 @@ struct RootView: View {
         }
     }
 
-    /// A pale, luminous glow for the active Apple Intelligence indicator — light enough
-    /// to read as a soft bloom around the default-colored symbol rather than recoloring
-    /// it. White blooms cleanly around the white symbol in the app's default dark
-    /// appearance; the pulse carries the signal in light mode where a light glow is faint.
-    private var glowColor: Color { .white }
-
-    /// Tooltip for the Apple Intelligence toolbar button: a one-line read of the queue's
-    /// live state (idle, running, and/or how much soft-AI work is waiting).
-    private var afmQueueHelp: String {
-        let running = afmActivity.running, waiting = afmActivity.waiting
-        guard running > 0 || waiting > 0 else {
-            return "Apple Intelligence model is idle — open to see queued on-device work"
+    /// Switch the sidebar's top region to `newMode`, animating both the switcher's pill and
+    /// the swap of the rows beneath it. The swappable rows carry the same
+    /// `.move(edge:.top)`+opacity transition the archived rows in this List use (which the
+    /// macOS list animates reliably), so the new area glides in from the top.
+    private func selectMode(_ newMode: SidebarMode) {
+        guard newMode != sidebarMode else { return }
+        withAnimation(.easeInOut(duration: 0.28)) {
+            sidebarMode = newMode
         }
-        var parts: [String] = []
-        if running > 0 { parts.append("\(running) running") }
-        if waiting > 0 { parts.append("\(waiting) waiting") }
-        return "Apple Intelligence queue: " + parts.joined(separator: " · ")
     }
+
+    /// The mode-dependent leading region of `sidebarList` — the "Recents area" the switcher
+    /// drives. Only this swaps between modes; the project tree below is unaffected. Each
+    /// branch is a top-level List row (not nested in a `Section`) to keep the flush-edge
+    /// layout, and the two queue panels render `embedded` so they scroll with the list.
+    @ViewBuilder
+    private var topModeSection: some View {
+        switch sidebarMode {
+        case .recents:
+            // The AI / Interlock panels open with a status header (a sparkle/idle line,
+            // a lock count) above their content, which gives them a natural top inset.
+            // Recents has no header — its rows would otherwise ride right up against the
+            // mode switcher — so lead with a sliver of empty space to match that breathing
+            // room and keep the three modes feeling consistent.
+            Color.clear
+                .frame(height: 10)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            // "Recents" pins the most-recently-active chats across every project, each
+            // tagged with its project name (see `recentsRow`), so the user lands back on
+            // what they were doing without hunting per-project.
+            ForEach(store.recentSummaries()) { summary in
+                recentsRow(summary)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        case .intelligence:
+            SidebarIntelligencePanel(embedded: true, maxHeight: sectionMaxHeight)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        case .locks:
+            SidebarLockPanel(embedded: true, maxHeight: sectionMaxHeight)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    /// The sidebar's main List: a swappable "Recents area" at the top (driven by the mode
+    /// switcher) sitting above the always-present per-project session tree. Both share one
+    /// scroll so the column reads as a single list. Pulled out of `body` so it stays legible.
+    @ViewBuilder
+    private var sidebarList: some View {
+        // We drive selection manually (tap sets `openSessionID`) and draw our own
+        // gray highlight via `.listRowBackground` below, rather than binding
+        // `List(selection:)`. On macOS the built-in sidebar selection paints a
+        // capsule in the *system* accent color (a saturated blue), which `.tint`
+        // cannot override and which drowns out each row's status dot and icons.
+        List {
+            // Only this leading region changes with the mode; everything below is constant.
+            topModeSection
+            if store.projects.isEmpty {
+                Text("Add a project to begin").foregroundStyle(.secondary)
+            }
+            // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
+            // list style indents everything nested inside a Section (to reserve room
+            // for a section collapse triangle), which pushes session titles right
+            // until they clip. Rendering the header as a top-level row and the
+            // sessions as its siblings keeps them flush to the column edge.
+            ForEach(store.projects) { project in
+                // While the project's repo is relocating, lock the whole block: its
+                // sessions gray out and stop responding to taps/swipes.
+                let isMoving = store.moveProgress(of: project.id) != nil
+                projectHeader(project)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                let sessions = store.summaries(for: project.id)
+                if sessions.isEmpty {
+                    Text("No chats yet").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(sessions) { summary in
+                    sessionRow(summary)
+                        .opacity(isMoving ? 0.45 : 1)
+                        .disabled(isMoving)
+                }
+                let archived = store.archivedSummaries(for: project.id)
+                if !archived.isEmpty {
+                    archivedHeader(for: project, count: archived.count)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    if expandedArchive.contains(project.id) {
+                        ForEach(archived) { summary in
+                            sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
+                                .disabled(isMoving)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                }
+            }
+        }
+        // Pin the sidebar list style: the List used to be the split view's column root
+        // (which applied `.sidebar` automatically), but nesting it under the mode switcher
+        // would otherwise drop it to the default inset style and break the flush-edge,
+        // flat-row layout the comments above depend on.
+        .listStyle(.sidebar)
+        // Inset the row content from the column edges so text/icons aren't flush
+        // against the sides. Applied before `.background` so the sidebar fill stays
+        // full-bleed — only the scrollable content is padded.
+        .safeAreaPadding(.horizontal, 5)
+        .scrollContentBackground(.hidden)
+    }
+
+    /// A hidden, non-interactive recent-session row used only to measure one card's height
+    /// into `sessionCardHeight` (rendered outside the List so its geometry reads cleanly).
+    /// Falls back silently to the seeded default when there are no recents to sample.
+    @ViewBuilder
+    private var cardHeightSampler: some View {
+        if let sample = store.recentSummaries().first {
+            SessionRow(summary: sample, projectName: store.project(sample.projectID)?.name)
+                .fixedSize(horizontal: false, vertical: true)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { sessionCardHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { _, h in sessionCardHeight = h }
+                    }
+                }
+        }
+    }
+
+    /// Maximum height for the swappable top region — eight recent-session cards' worth.
+    /// Recents already cap at eight, so this mainly bounds the queue panels.
+    private var sectionMaxHeight: CGFloat { sessionCardHeight * 8 }
 
     /// Window title: the app name on the dashboard, the project name once a chat is
     /// open within a project.
@@ -470,17 +510,6 @@ struct RootView: View {
         }
         .buttonStyle(.plain)
         .padding(.vertical, 4)
-    }
-
-    @ViewBuilder
-    private func sidebarSectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(.primary)
-            .textCase(nil)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 6)
-            .padding(.bottom, 6)
     }
 
     /// A Recents-section row: the same `SessionRow` used per-project, but tagged with

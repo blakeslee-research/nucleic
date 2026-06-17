@@ -10,9 +10,17 @@ public protocol IntelligenceProviding: Sendable {
     /// A concise title derived from the session's first user message, or nil to
     /// keep the existing (e.g. randomly generated) name.
     func sessionName(fromFirstMessage message: String) async -> String?
+    /// A concise title re-derived once the session has actually run, from the opening
+    /// request plus a `digest` of what the agent did — used to upgrade a name that the
+    /// first message alone got wrong (a vague "continue", pasted error text, etc.).
+    /// Returns nil to keep the current name. Has a heuristic default (keep the name);
+    /// the model-backed provider overrides it.
+    func sessionName(fromFirstMessage message: String, context digest: String) async -> String?
     /// A one-line gist of a cluster of captured to-do ideas (the home to-do groups).
-    /// Has a heuristic default; the model-backed provider overrides it.
-    func summarizeTodos(_ items: [String]) async -> String
+    /// `group` identifies which group/project the batch belongs to (its id, "" for the
+    /// unassigned bucket) so a model-backed provider can coalesce redundant in-flight work
+    /// per group. Has a heuristic default; the model-backed provider overrides it.
+    func summarizeTodos(_ items: [String], group: String) async -> String
     /// A short, glanceable summary of a single captured idea (shown above its full
     /// text on the list). Has a heuristic default; the model-backed provider
     /// overrides it.
@@ -23,9 +31,11 @@ public protocol IntelligenceProviding: Sendable {
     /// the model-backed provider overrides it.
     func classifyTurn(lastReply: String) async -> TurnDisposition
     /// Triage a batch of captured ideas: rank them by IMPACT (urgent/risky work still
-    /// floats to the top) and assign each a level for the inbox's colored badges. Has
-    /// a heuristic default; the model-backed provider overrides it.
-    func triageTodos(_ items: [TriageInput]) async -> [TriageItem]
+    /// floats to the top) and assign each a level for the inbox's colored badges. Triage
+    /// is per-project, so `group` identifies the project the batch belongs to (its id, ""
+    /// for the unassigned bucket) — a model-backed provider coalesces redundant in-flight
+    /// passes per project. Has a heuristic default; the model-backed provider overrides it.
+    func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem]
     /// Map step of the Bash summary: a one-line, purpose-first gist of a SINGLE shell
     /// command for the collapsed tool-call block — "Ran the test suite" for `swift test`,
     /// never the raw command echoed back. The per-command gists accumulate into the
@@ -60,8 +70,15 @@ extension IntelligenceProviding {
     /// Default: a dependency-free gist, so conformers (and tests) need not implement
     /// it. Declared as a protocol requirement above so the model-backed provider's
     /// override is dynamically dispatched.
-    public func summarizeTodos(_ items: [String]) async -> String {
-        HeuristicSummary.todoGist(items)
+    public func summarizeTodos(_ items: [String], group: String) async -> String {
+        HeuristicSummary.todoGist(items)  // model-free gist needs no per-group coalescing
+    }
+
+    /// Default: keep the current name — without a model there's no better signal than
+    /// the first-message name already chosen (see `summarizeTodos` for why this is both
+    /// a requirement and an extension default).
+    public func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {
+        nil
     }
 
     /// Default: a dependency-free single-line clip (see `summarizeTodos` for why this
@@ -78,8 +95,8 @@ extension IntelligenceProviding {
 
     /// Default: a dependency-free impact ranking (see `summarizeTodos` for why this is
     /// both a requirement and an extension default).
-    public func triageTodos(_ items: [TriageInput]) async -> [TriageItem] {
-        HeuristicTriage.triage(items)
+    public func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem] {
+        HeuristicTriage.triage(items)  // model-free ranking needs no per-project coalescing
     }
 
     /// Default: the command itself is its own "gist" — `mergeBashSummaries` then lists
@@ -150,22 +167,59 @@ public enum HeuristicTitle {
             word.prefix(1).uppercased() + word.dropFirst()
         }.joined(separator: " ")
         let trimmed = cased.trimmingCharacters(in: CharacterSet(charactersIn: " .?!,:;\"'`"))
-        return trimmed.isEmpty ? "New chat" : String(trimmed.prefix(48))
+        return trimmed.isEmpty ? "New chat" : clip(trimmed)
     }
 
-    /// Whether a model-produced string is plausibly a title (vs. a refusal/answer).
+    /// Truncate to `max` characters without splitting a word — drops the trailing
+    /// partial word ("Fix The Authentication Middlewar" → "Fix The Authentication")
+    /// rather than leaving a mangled fragment. Hard-cuts a single over-long word.
+    public static func clip(_ raw: String, max: Int = 48) -> String {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        guard s.count > max else { return s }
+        let hard = String(s.prefix(max))
+        if let lastSpace = hard.lastIndex(of: " ") {
+            let onWordBoundary = hard[..<lastSpace].trimmingCharacters(in: .whitespaces)
+            if !onWordBoundary.isEmpty { return String(onWordBoundary) }
+        }
+        return hard.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Whether a model-produced string is plausibly a title (vs. a refusal/answer/gibberish).
     public static func looksLikeTitle(_ candidate: String) -> Bool {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 60 else { return false }
         if trimmed.contains("\n") { return false }
         let words = trimmed.split(separator: " ")
         if words.count > 9 { return false }
+        // Small models sometimes loop a token ("Login Login Button Button"); a run of
+        // two identical adjacent words is the tell-tale, so reject it.
+        let lowerWords = words.map { $0.lowercased() }
+        if lowerWords.count >= 2 {
+            for i in 1..<lowerWords.count where lowerWords[i] == lowerWords[i - 1] { return false }
+        }
         let lowered = trimmed.lowercased()
         let badMarkers = [
             "not applicable", "cannot", "can't", "i'm sorry", "sorry", "as an ai",
             "i can", "unable", "n/a", "gpt", "language model", "apple",
+            "title:", "request:",
         ]
         return !badMarkers.contains { lowered.contains($0) }
+    }
+
+    /// Whether a first message is too thin to name a session well — a one-liner, or a
+    /// bare go-ahead like "continue" / "ok do it" that says nothing about the work. Such
+    /// names are re-derived from the agent's actual actions once the first turn runs.
+    public static func isWeakFirstMessage(_ message: String) -> Bool {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" || $0.isNewline })
+        if words.count < 4 { return true }
+        let lowered = trimmed.lowercased()
+        let vagueOpeners = [
+            "continue", "go ahead", "do it", "go for it", "keep going", "carry on",
+            "ok", "okay", "yes", "yep", "sure", "please proceed", "proceed",
+            "fix this", "fix it", "help me", "do the thing",
+        ]
+        return vagueOpeners.contains { lowered == $0 || lowered.hasPrefix("\($0) ") }
     }
 }
 
@@ -381,6 +435,47 @@ public enum HeuristicSummary {
         // Drop a single leading word (the verb, e.g. "Ran") and compare the remainder.
         let afterVerb = line.drop { $0 != " " }.dropFirst()
         return core(String(afterVerb)) == joined
+    }
+
+    /// Whether a model-written summary line is grounded in the material it was asked to
+    /// condense — i.e. it shares at least one significant content word with the input.
+    ///
+    /// A small on-device model, when the input doesn't strongly match anything it knows,
+    /// regurgitates one of the instruction's *examples* verbatim — the merge of a run of
+    /// `ls`/`find` came back as "Built and tested the app" (the first example in the merge
+    /// prompt) rather than a summary of those inspections. Such a line shares no content
+    /// word with the actual per-command gists, so `mergeBashSummaries` rejects it and falls
+    /// back to the deterministic "Ran a, b, c" line. Verbs and stopwords still count as
+    /// content, so a genuine "Built and tested the app" stays grounded in gists that mention
+    /// building or testing; light suffix-stemming keeps test/tests/tested aligned.
+    public static func isGrounded(_ line: String, in inputs: [String]) -> Bool {
+        let lineWords = contentWords(line)
+        guard !lineWords.isEmpty else { return false }
+        let inputWords = inputs.reduce(into: Set<String>()) { $0.formUnion(contentWords($1)) }
+        // Nothing to ground against (empty/degenerate input) — don't reject the model.
+        guard !inputWords.isEmpty else { return true }
+        return !lineWords.isDisjoint(with: inputWords)
+    }
+
+    /// The significant words of a summary line: lowercased alphanumeric tokens, light
+    /// suffix-stemmed (drop a trailing -ing/-ed/-es/-s so test/tests/tested align), with
+    /// connective stopwords removed. Verbs are kept — "built"/"staged" are exactly the
+    /// signal that tells a grounded summary apart from a parroted example.
+    private static func contentWords(_ string: String) -> Set<String> {
+        let stopwords: Set<String> = [
+            "the", "and", "for", "with", "into", "from", "its", "was", "were",
+            "are", "then", "just", "that", "this", "all", "out", "any",
+        ]
+        var words = Set<String>()
+        for rawToken in string.lowercased().split(whereSeparator: { !CharacterSet.alphanumerics.contains($0.unicodeScalars.first!) }) {
+            var token = String(rawToken)
+            for suffix in ["ing", "ed", "es", "s"] where token.count > suffix.count + 2 && token.hasSuffix(suffix) {
+                token = String(token.dropLast(suffix.count)); break
+            }
+            guard token.count >= 3, !stopwords.contains(token) else { continue }
+            words.insert(token)
+        }
+        return words
     }
 
     /// Renders a Grep pattern for display: a top-level regex alternation reads as a

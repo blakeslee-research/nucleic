@@ -19,6 +19,33 @@ struct IntelligenceTests {
         #expect(!HeuristicTitle.looksLikeTitle(
             "This is a very long sentence that clearly is not a short title at all really"))
         #expect(!HeuristicTitle.looksLikeTitle("line one\nline two"))
+        // Small-model token looping and leaked few-shot scaffolding are gibberish, not titles.
+        #expect(!HeuristicTitle.looksLikeTitle("Login Login Button Button"))
+        #expect(!HeuristicTitle.looksLikeTitle("Title: Fix Login Button"))
+    }
+
+    @Test func clipTruncatesOnWordBoundary() {
+        // Drops the trailing partial word rather than leaving a mangled fragment.
+        #expect(HeuristicTitle.clip("Fix The Authentication Middleware Layer", max: 30)
+            == "Fix The Authentication")
+        // Short strings pass through untouched.
+        #expect(HeuristicTitle.clip("Toolbar Styling Polish") == "Toolbar Styling Polish")
+        // A single over-long word still has to be hard-cut.
+        #expect(HeuristicTitle.clip("Supercalifragilisticexpialidocious", max: 10) == "Supercalif")
+    }
+
+    @Test func fromMessageKeepsApostrophesAndClipsCleanly() {
+        // The mid-word apostrophe survives (no "Dont"); the 6-word cap stays.
+        #expect(HeuristicTitle.fromMessage("Don't break the login flow on tap please")
+            == "Don't Break The Login Flow On")
+    }
+
+    @Test func weakFirstMessageDetection() {
+        #expect(HeuristicTitle.isWeakFirstMessage("continue"))
+        #expect(HeuristicTitle.isWeakFirstMessage("ok do it"))
+        #expect(HeuristicTitle.isWeakFirstMessage("fix this"))
+        #expect(HeuristicTitle.isWeakFirstMessage("go ahead and proceed"))  // vague opener
+        #expect(!HeuristicTitle.isWeakFirstMessage("Fix the login button not responding"))
     }
 
     @Test func toolGroupLinesMergeRedundantCallsByFamily() {
@@ -303,6 +330,26 @@ struct IntelligenceTests {
                                                  commands: ["git add -A", "git commit -m wip"]))
         // Degenerate input never reports an echo.
         #expect(!HeuristicSummary.echoesCommands("Ran the tests", commands: []))
+    }
+
+    @Test func groundingCatchesParrotedExampleInMerge() {
+        // A merge of read-only inspections that comes back as the merge prompt's first
+        // example ("Built and tested the app") shares no content word with the gists — the
+        // on-device model parroted the instruction. Rejected so the deterministic line shows.
+        let inspections = ["Listed the project files", "Searched the codebase", "Searched the codebase"]
+        #expect(!HeuristicSummary.isGrounded("Built and tested the app", in: inspections))
+        // A merge that actually reflects the gists is grounded and kept.
+        #expect(HeuristicSummary.isGrounded("Searched and listed the project files", in: inspections))
+        // A genuine build + test run still merges to the canonical line — "built"/"tested"
+        // are present in the gists, so the line is grounded (light stemming aligns test↔tests).
+        let buildTest = ["Built the app", "Ran the tests"]
+        #expect(HeuristicSummary.isGrounded("Built and tested the app", in: buildTest))
+        // Staging + commit, likewise grounded.
+        #expect(HeuristicSummary.isGrounded("Staged and committed the changes",
+                                            in: ["Staged the changes", "Committed the work"]))
+        // An empty line, or no gists to ground against, are handled without false positives.
+        #expect(!HeuristicSummary.isGrounded("", in: inspections))
+        #expect(HeuristicSummary.isGrounded("Built and tested the app", in: []))
     }
 
     @Test func summaryIsGroundedInAgentActionsNotProse() {

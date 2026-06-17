@@ -27,16 +27,18 @@ final class AFMRequestQueueTests: XCTestCase {
         async let a: Void = queue.run(priority: .background) { await order.append("background") }
         async let b: Void = queue.run(priority: .interactive) { await order.append("interactive") }
         async let c: Void = queue.run(priority: .completion) { await order.append("completion") }
+        async let d: Void = queue.run(priority: .bashSummary) { await order.append("bashSummary") }
 
-        // Give the three a beat to actually suspend in the queue before we release.
+        // Give them a beat to actually suspend in the queue before we release.
         try? await Task.sleep(for: .milliseconds(50))
         await gate.open()
 
-        _ = await (a, b, c)
+        _ = await (a, b, c, d)
         await blocker.value
 
+        // Bash summaries sit just below a live chat name and above session wrap-up.
         let seen = await order.values
-        XCTAssertEqual(seen, ["interactive", "completion", "background"])
+        XCTAssertEqual(seen, ["interactive", "bashSummary", "completion", "background"])
     }
 
     /// `maxConcurrent` is honored: with a cap of 1 the queue never runs two operations at
@@ -89,6 +91,55 @@ final class AFMRequestQueueTests: XCTestCase {
         XCTAssertEqual(seen, ["1", "2", "3"])
     }
 
+    /// Coalescing: when several same-key requests pile up waiting (a burst of backlog
+    /// triages), only the newest runs — the earlier waiters are superseded, return nil, and
+    /// never execute their operation. Requests with a different key (or none) are untouched.
+    func testCoalescingSupersedesEarlierSameKeyWaiters() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        let blockerRunning = expectation(description: "blocker holds the slot")
+        let gate = Gate()
+        let blocker = Task {
+            await queue.run(priority: .background, label: "blocker") {
+                await blockerRunning.fulfill_()
+                await gate.wait()
+            }
+        }
+        await fulfillment(of: [blockerRunning], timeout: 2)
+
+        // Three same-key triages queue behind the blocker; each new arrival supersedes the
+        // last. A fourth request under a different key must be left to run normally.
+        let order = Recorder()
+        async let a = queue.runCoalescing(priority: .background, coalesceKey: "triage", label: "t1") {
+            await order.append("t1"); return "t1"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let b = queue.runCoalescing(priority: .background, coalesceKey: "triage", label: "t2") {
+            await order.append("t2"); return "t2"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let c = queue.runCoalescing(priority: .background, coalesceKey: "triage", label: "t3") {
+            await order.append("t3"); return "t3"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let d = queue.runCoalescing(priority: .background, coalesceKey: "other", label: "o1") {
+            await order.append("o1"); return "o1"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        await gate.open()
+        let results = await (a, b, c, d)
+        await blocker.value
+
+        // The two earlier same-key waiters were superseded: nil, and they never ran.
+        XCTAssertNil(results.0)
+        XCTAssertNil(results.1)
+        XCTAssertEqual(results.2, "t3")
+        XCTAssertEqual(results.3, "o1")
+
+        let ran = await order.values
+        XCTAssertEqual(Set(ran), ["t3", "o1"], "only the newest same-key pass and the other-key pass ran")
+    }
+
     /// The inspector snapshot reports the running request and the waiting backlog in
     /// release order (priority first, ties FIFO), carrying each request's label.
     func testSnapshotReportsRunningAndWaitingInReleaseOrder() async {
@@ -123,6 +174,93 @@ final class AFMRequestQueueTests: XCTestCase {
         // Everything drained — the snapshot is empty again.
         let drained = await queue.snapshot()
         XCTAssertTrue(drained.isEmpty)
+    }
+
+    /// Finished requests land in the snapshot's history, most-recent first, with their run
+    /// duration recorded — and history doesn't count toward `isEmpty` (it's a record of
+    /// past work, not live activity).
+    func testCompletedRequestsAppearInHistoryMostRecentFirst() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+
+        // Run three to completion, in order, so history captures all three.
+        await queue.run(priority: .background, label: "first") {}
+        await queue.run(priority: .interactive, label: "second") {}
+        await queue.run(priority: .completion, label: "third") {}
+
+        let snap = await queue.snapshot()
+        // No live work, but history is populated, so the snapshot still isn't "empty".
+        XCTAssertTrue(snap.running.isEmpty)
+        XCTAssertTrue(snap.waiting.isEmpty)
+        XCTAssertTrue(snap.isEmpty, "isEmpty tracks only live work, not history")
+        // Most-recent first.
+        XCTAssertEqual(snap.history.map(\.label), ["third", "second", "first"])
+        // Each history entry carries a finish time and a non-negative run duration.
+        for request in snap.history {
+            XCTAssertNotNil(request.finishedAt)
+            XCTAssertNotNil(request.ranFor)
+        }
+    }
+
+    /// Freezing holds the waiting queue still: while frozen no waiter is promoted, even
+    /// after the running slot frees, and the snapshot reports the paused state. Resuming
+    /// fills the idle slot and drains the backlog in release order.
+    func testFreezeHoldsWaitersUntilResumed() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+
+        // Occupy the slot, then freeze while it's still held so nothing is promoted when it
+        // releases.
+        let blockerRunning = expectation(description: "blocker holds the slot")
+        let gate = Gate()
+        let blocker = Task {
+            await queue.run(priority: .completion, label: "blocker") {
+                await blockerRunning.fulfill_()
+                await gate.wait()
+            }
+        }
+        await fulfillment(of: [blockerRunning], timeout: 2)
+
+        let order = Recorder()
+        async let a: Void = queue.run(priority: .background, label: "bg") { await order.append("bg") }
+        async let b: Void = queue.run(priority: .interactive, label: "ui") { await order.append("ui") }
+        try? await Task.sleep(for: .milliseconds(50))
+
+        await queue.setFrozen(true)
+        let frozenSnap = await queue.snapshot()
+        XCTAssertTrue(frozenSnap.frozen)
+        XCTAssertEqual(frozenSnap.waiting.map(\.label), ["ui", "bg"])
+
+        // Release the blocker: frozen, the freed slot must stay idle and nobody runs.
+        await gate.open()
+        await blocker.value
+        try? await Task.sleep(for: .milliseconds(50))
+        let stillFrozen = await queue.snapshot()
+        XCTAssertTrue(stillFrozen.running.isEmpty, "no waiter should be promoted while frozen")
+        XCTAssertEqual(stillFrozen.waiting.map(\.label), ["ui", "bg"])
+        let ranWhileFrozen = await order.values
+        XCTAssertTrue(ranWhileFrozen.isEmpty, "nothing should run while frozen")
+
+        // Resume: the backlog drains, highest-priority first.
+        await queue.setFrozen(false)
+        _ = await (a, b)
+        let seen = await order.values
+        XCTAssertEqual(seen, ["ui", "bg"])
+        let drained = await queue.snapshot()
+        XCTAssertFalse(drained.frozen)
+        XCTAssertTrue(drained.isEmpty)
+    }
+
+    /// History is bounded: a long-running app can't grow it without limit. With a cap of 50,
+    /// running 60 requests keeps only the 50 most recent.
+    func testHistoryIsBounded() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        for i in 0..<60 {
+            await queue.run(priority: .background, label: "req-\(i)") {}
+        }
+        let snap = await queue.snapshot()
+        XCTAssertEqual(snap.history.count, 50)
+        // The most recent run is first; the oldest 10 have been dropped.
+        XCTAssertEqual(snap.history.first?.label, "req-59")
+        XCTAssertEqual(snap.history.last?.label, "req-10")
     }
 }
 
