@@ -266,6 +266,16 @@ struct RootView: View {
     private var topModeSection: some View {
         switch sidebarMode {
         case .recents:
+            // The AI / Interlock panels open with a status header (a sparkle/idle line,
+            // a lock count) above their content, which gives them a natural top inset.
+            // Recents has no header — its rows would otherwise ride right up against the
+            // mode switcher — so lead with a sliver of empty space to match that breathing
+            // room and keep the three modes feeling consistent.
+            Color.clear
+                .frame(height: 10)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             // "Recents" pins the most-recently-active chats across every project, each
             // tagged with its project name (see `recentsRow`), so the user lands back on
             // what they were doing without hunting per-project.
