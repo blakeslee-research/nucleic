@@ -273,6 +273,10 @@ struct RootView: View {
             // carries information instead of sitting blank.
             let recents = store.recentSummaries()
             recentsHeader(recents)
+                // The queue panes carry the divider's lower gap inside their single row; the
+                // Recents header is its own list row, so its divider reads tighter against the
+                // first session below. Add the matching gap explicitly.
+                .padding(.bottom, 8)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -317,6 +321,12 @@ struct RootView: View {
         List {
             // Only this leading region changes with the mode; everything below is constant.
             topModeSection
+            // Set the swappable pane area off from the project tree below it.
+            Color.clear
+                .frame(height: 14)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             if store.projects.isEmpty {
                 Text("Add a project to begin").foregroundStyle(.secondary)
             }
