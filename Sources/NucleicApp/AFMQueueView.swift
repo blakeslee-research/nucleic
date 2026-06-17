@@ -182,7 +182,7 @@ struct SidebarIntelligencePanel: View {
 
     @ViewBuilder
     private func section(_ title: String, @ViewBuilder _ body: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title.uppercased())
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
@@ -246,10 +246,10 @@ private struct AFMRequestRow: View {
 
             if isExpanded { detail }
         }
-        .padding(12)
+        // No card box — a flush, full-width row like the session entries, so its label runs
+        // as wide as theirs (the panel supplies the matching horizontal inset).
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
         // Finished work is past, not live — mute the whole row so the eye lands on the
         // running and waiting sections above it.
         .opacity(isHistory ? 0.55 : 1)

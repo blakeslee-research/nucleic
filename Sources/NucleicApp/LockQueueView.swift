@@ -167,7 +167,7 @@ struct SidebarLockPanel: View {
 
     @ViewBuilder
     private func section(_ title: String, @ViewBuilder _ body: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title.uppercased())
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
@@ -219,7 +219,7 @@ private struct FileLockCard: View {
     let onRelease: (SessionID) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(lock.path)
                 .font(.callout.monospaced()).bold()
                 .lineLimit(1).truncationMode(.middle)
@@ -237,7 +237,6 @@ private struct FileLockCard: View {
             }
 
             if !lock.waiters.isEmpty {
-                Divider()
                 ForEach(lock.waiters) { waiter in
                     participantRow(
                         waiter, icon: "hourglass", tint: palette.attention, role: "Waiting",
@@ -245,9 +244,10 @@ private struct FileLockCard: View {
                 }
             }
         }
-        .padding(12)
-        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        // No card box — a flush, full-width row like the session entries, so its text runs
+        // as wide as theirs (the panel supplies the matching horizontal inset).
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -297,9 +297,8 @@ private struct WaiterCard: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }
-        .padding(12)
+        // Flush row, no card box (matches the session entries).
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
 }
