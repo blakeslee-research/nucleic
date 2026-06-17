@@ -108,6 +108,14 @@ struct ProjectView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            if project.isNucleicControlled {
+                HStack(spacing: 6) {
+                    Image(systemName: "atom")
+                    Text("Nucleic Control active")
+                }
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+            }
         }
     }
 
