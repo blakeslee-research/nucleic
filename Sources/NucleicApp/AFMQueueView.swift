@@ -1,25 +1,6 @@
 import SwiftUI
 import NucleicCore
 
-/// Mask for the embedded queue panels' capped scroll region: opaque over the body, fading to
-/// clear across the last `fade` points so a row that doesn't fully fit trails off instead of
-/// shearing at the frame edge. `clipped` is false when the content fits within the cap (the
-/// list isn't scrollable), in which case it stays fully opaque — no point dimming a short list.
-struct BottomFadeMask: View {
-    var clipped: Bool
-    var fade: CGFloat = 22
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Color.black
-            if clipped {
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: fade)
-            }
-        }
-    }
-}
-
 /// A lightweight, main-actor observable that polls the on-device model queue so the
 /// toolbar can show a glanceable "is the model busy" indicator without every view
 /// having to poll the actor itself. The queue is an actor (not observable), so a small
@@ -79,12 +60,9 @@ final class AFMActivityMonitor {
 /// processing) and how long it's been running or waiting. Polls while shown, since the
 /// actor isn't observable; the loop cancels when the mode switches away.
 struct SidebarIntelligencePanel: View {
-    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
-    /// (above the project tree): it sizes to its content rather than filling the column.
-    var embedded = false
-    /// Embedded cap for the card chunk (eight recent-session cards' worth). The cards scroll
-    /// within this; below it the chunk shrinks to fit so there's no empty space.
-    var maxHeight: CGFloat?
+    /// Cap for the card list — eight session cards, matching the Recents section. The pane
+    /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
+    let bodyHeight: CGFloat
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
@@ -101,9 +79,9 @@ struct SidebarIntelligencePanel: View {
     @State private var frozenAt: Date?
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
+        SidebarPane(icon: "sparkles", summary: footerSummary) {
+            freezeButton
+        } content: {
             // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
             // between polls (the poll only refreshes the queue contents). Frozen, we pin
             // `now` to the freeze instant so the counters hold still too.
@@ -111,14 +89,6 @@ struct SidebarIntelligencePanel: View {
                 content(now: frozenAt ?? context.date)
             }
         }
-        // Embedded, every pane in the selector is pinned to the same fixed height (eight
-        // session cards, matching the Recents section) so switching modes never resizes the
-        // region — and so the pane height never depends on content that settles a layout pass
-        // *after* the row first appears (the sidebar List measures the row once on appearance
-        // and won't re-measure it, which is what left the pane stuck at half height until a
-        // mode switch rebuilt it). Free (non-embedded sheet) it fills its container.
-        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
-        .frame(height: embedded ? maxHeight : nil, alignment: .top)
         .task { await poll() }
     }
 
@@ -138,19 +108,6 @@ struct SidebarIntelligencePanel: View {
     }
 
     // MARK: Header
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "sparkles")
-                .font(.caption).foregroundStyle(palette.accent)
-            Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            freezeButton
-        }
-        // Embedded, align with the session rows' content inset (8) so the cards below run
-        // nearly the full column width instead of sitting in a narrow inset stripe.
-        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
-    }
 
     /// Pauses (and resumes) the on-device model queue so the user can read what's lined up
     /// without rows being released and shuffling underneath them. Highlighted while frozen.
@@ -184,12 +141,12 @@ struct SidebarIntelligencePanel: View {
     @ViewBuilder
     private func content(now: Date) -> some View {
         if !loaded {
-            centered { ProgressView() }
+            SidebarPanePlaceholder { ProgressView() }
         } else if snapshot.isEmpty && snapshot.history.isEmpty {
-            centered {
+            SidebarPanePlaceholder {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
-                        .font(embedded ? .title : .largeTitle).foregroundStyle(.secondary)
+                        .font(.title).foregroundStyle(.secondary)
                     Text("Queue is idle").font(.headline)
                     Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
                         + "the on-device model one at a time. Nothing is running right now.")
@@ -199,44 +156,34 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            // Extra top padding sets the card chunk off from the header above it.
-            let rows = VStack(alignment: .leading, spacing: 16) {
-                if !snapshot.running.isEmpty {
-                    section("Running") {
-                        ForEach(snapshot.running) { request in
-                            row(request, kind: .running, position: nil, now: now)
+            SidebarPaneScroll(cap: bodyHeight) {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !snapshot.running.isEmpty {
+                        section("Running") {
+                            ForEach(snapshot.running) { request in
+                                row(request, kind: .running, position: nil, now: now)
+                            }
+                        }
+                    }
+                    if !snapshot.waiting.isEmpty {
+                        section("Waiting") {
+                            ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
+                                row(request, kind: .waiting, position: index + 1, now: now)
+                            }
+                        }
+                    }
+                    if !snapshot.history.isEmpty {
+                        section("History") {
+                            ForEach(snapshot.history) { request in
+                                row(request, kind: .history, position: nil, now: now)
+                            }
                         }
                     }
                 }
-                if !snapshot.waiting.isEmpty {
-                    section("Waiting") {
-                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
-                            row(request, kind: .waiting, position: index + 1, now: now)
-                        }
-                    }
-                }
-                if !snapshot.history.isEmpty {
-                    section("History") {
-                        ForEach(snapshot.history) { request in
-                            row(request, kind: .history, position: nil, now: now)
-                        }
-                    }
-                }
+                // No top inset — the header provides the standard gap below the divider.
+                .padding(.bottom, 12).padding(.horizontal, 8)
             }
-            .padding(.top, 16).padding(.bottom, 12).padding(.horizontal, embedded ? 8 : 12)
-            cappedScroll(rows)
         }
-    }
-
-    /// The card chunk scrolls within the pane's fixed height (see `body`): the cards sit at the
-    /// top and, when there are more than fit, scroll. The bottom edge fades so a row that runs
-    /// past the frame trails off instead of shearing — harmless when the list is short, since
-    /// the fade then falls over the empty space below the last card.
-    @ViewBuilder
-    private func cappedScroll(_ rows: some View) -> some View {
-        ScrollView { rows }
-            .scrollBounceBehavior(.basedOnSize)
-            .mask(BottomFadeMask(clipped: embedded))
     }
 
     private func row(_ request: AFMRequestQueue.Request, kind: AFMRequestRow.Kind,
@@ -260,14 +207,6 @@ struct SidebarIntelligencePanel: View {
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
         }
-    }
-
-    private func centered(@ViewBuilder _ body: () -> some View) -> some View {
-        // Fill the pane (fixed height when embedded, see `body`) so the placeholder centers
-        // within the same footprint the loaded list occupies.
-        VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(16)
     }
 
     private var footerSummary: String {
