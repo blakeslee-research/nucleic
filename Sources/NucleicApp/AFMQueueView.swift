@@ -57,19 +57,33 @@ struct SidebarIntelligencePanel: View {
     /// Measured natural height of the card chunk, used to clamp it to `maxHeight` without
     /// leaving empty space when the queue is short.
     @State private var contentHeight: CGFloat = 0
+    /// Whether the user has frozen the queue. Drives the header button; the actual pause
+    /// lives in the actor (``AFMRequestQueue/setFrozen(_:)``).
+    @State private var frozen = false
+    /// The instant the queue was frozen, used to hold the live "running for…" / "waiting…"
+    /// timers still while frozen so even the elapsed counters stop moving. `nil` when running.
+    @State private var frozenAt: Date?
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
             // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
-            // between polls (the poll only refreshes the queue contents).
+            // between polls (the poll only refreshes the queue contents). Frozen, we pin
+            // `now` to the freeze instant so the counters hold still too.
             TimelineView(.periodic(from: Date(), by: 0.5)) { context in
-                content(now: context.date)
+                content(now: frozenAt ?? context.date)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
+        // Don't leave the on-device model stalled if the user switches away mid-inspection —
+        // a frozen queue blocks all soft-AI work, so resume when the panel goes away.
+        .onDisappear {
+            if frozen { Task { await AFMRequestQueue.shared.setFrozen(false) } }
+            frozen = false
+            frozenAt = nil
+        }
     }
 
     // The queue moves fast (each generation is a second or two), so poll briskly.
@@ -89,10 +103,39 @@ struct SidebarIntelligencePanel: View {
                 .font(.caption).foregroundStyle(palette.accent)
             Text(footerSummary).font(.caption).foregroundStyle(.secondary)
             Spacer(minLength: 8)
+            freezeButton
         }
         // Embedded, align with the session rows' content inset (8) so the cards below run
         // nearly the full column width instead of sitting in a narrow inset stripe.
         .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
+    }
+
+    /// Pauses (and resumes) the on-device model queue so the user can read what's lined up
+    /// without rows being released and shuffling underneath them. Highlighted while frozen.
+    private var freezeButton: some View {
+        Button(action: toggleFreeze) {
+            HStack(spacing: 4) {
+                Image(systemName: "snowflake")
+                Text(frozen ? "Frozen" : "Freeze")
+            }
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background((frozen ? palette.attention : .clear).opacity(frozen ? 0.18 : 0),
+                        in: .capsule)
+            .foregroundStyle(frozen ? palette.attention : .secondary)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .help(frozen
+            ? "Resume on-device model processing"
+            : "Pause processing so you can inspect the queue without it moving")
+    }
+
+    private func toggleFreeze() {
+        frozen.toggle()
+        frozenAt = frozen ? Date() : nil
+        let value = frozen
+        Task { await AFMRequestQueue.shared.setFrozen(value) }
     }
 
     // MARK: Content
