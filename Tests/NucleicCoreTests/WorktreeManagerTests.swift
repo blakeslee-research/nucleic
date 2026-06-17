@@ -140,6 +140,25 @@ struct WorktreeManagerTests {
         #expect(status.ahead == 1)
     }
 
+    @Test func finalizeFiresOnCommitOnlyWhenItCommits() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "cb")
+
+        // Nothing changed → no commit → the callback (which drives the transcript note)
+        // must not fire, so autoship never logs a "committed" line for a no-op turn.
+        let noop = CallbackFlag()
+        try await manager.finalize(wt, commit: .auto(message: "noop"), onCommit: { await noop.fire() })
+        #expect(await noop.fired == false)
+
+        // A real change commits, so the callback fires exactly once.
+        try repo.write("b.txt", "hi\n", in: wt.path)
+        let real = CallbackFlag()
+        try await manager.finalize(wt, commit: .auto(message: "snapshot"), onCommit: { await real.fire() })
+        #expect(await real.count == 1)
+    }
+
     @Test func finalizeManualRejectsDirtyTree() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -379,6 +398,32 @@ struct WorktreeManagerTests {
         #expect(try await repo.run(["stash", "list"]).stdout.isEmpty)
     }
 
+    @Test func integrateFiresOnStashOnlyWhenTargetDirty() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+
+        // Clean target: nothing is set aside, so the "set aside…" note never fires.
+        let cleanWT = try await manager.create(for: .generate(), in: project, base: "main", slug: "cleantgt")
+        try repo.write("a.txt", "a\n", in: cleanWT.path)
+        try await manager.finalize(cleanWT, commit: .auto(message: "a"))
+        let cleanFlag = CallbackFlag()
+        _ = try await manager.integrate(
+            cleanWT, in: project, into: "main", strategy: .merge, onStash: { await cleanFlag.fire() })
+        #expect(await cleanFlag.fired == false)
+
+        // Dirty target: the stray file is stashed before the merge, so the callback fires.
+        let dirtyWT = try await manager.create(for: .generate(), in: project, base: "main", slug: "dirtytgt")
+        try repo.write("b.txt", "b\n", in: dirtyWT.path)
+        try await manager.finalize(dirtyWT, commit: .auto(message: "b"))
+        try repo.write("scratch.txt", "wip\n")
+        let dirtyFlag = CallbackFlag()
+        _ = try await manager.integrate(
+            dirtyWT, in: project, into: "main", strategy: .merge, onStash: { await dirtyFlag.fire() })
+        #expect(await dirtyFlag.count == 1)
+    }
+
     // When the set-aside dirt collides with what was merged (a stray untracked file sharing
     // a merged file's name), the merge still lands cleanly and the user's bytes are retained
     // safely in the stash rather than left as conflict markers in the target tree.
@@ -603,4 +648,11 @@ struct WorktreeParsingTests {
         #expect(Slug.sanitize("résumé café") == "résumé-café")
         #expect(Slug.sanitize("!!!", fallback: "session") == "session")
     }
+}
+
+/// Records how many times a progress callback fired, across actor hops.
+private actor CallbackFlag {
+    private(set) var count = 0
+    var fired: Bool { count > 0 }
+    func fire() { count += 1 }
 }

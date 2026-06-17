@@ -137,8 +137,8 @@ public protocol WorktreeManaging: Sendable {
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
     func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath]
-    func finalize(_ worktree: Worktree, commit: CommitOption) async throws
-    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?) async throws -> IntegrationResult
+    func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
+    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?) async throws -> IntegrationResult
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
@@ -399,13 +399,17 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     // MARK: finalize
 
-    public func finalize(_ worktree: Worktree, commit: CommitOption) async throws {
+    public func finalize(
+        _ worktree: Worktree, commit: CommitOption,
+        onCommit: (@Sendable () async -> Void)? = nil
+    ) async throws {
         switch commit {
         case .auto(let message):
             try await git.checked(["add", "-A"], in: worktree.path)
             let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
             if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
                 try await git.checked(["commit", "-m", message], in: worktree.path)
+                await onCommit?()
             }
         case .manual:
             let porcelain = try await git.checked(["status", "--porcelain"], in: worktree.path)
@@ -419,7 +423,8 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     public func integrate(
         _ worktree: Worktree, in project: Project, into target: GitRef,
-        strategy: IntegrationStrategy, message: String? = nil
+        strategy: IntegrationStrategy, message: String? = nil,
+        onStash: (@Sendable () async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let root = project.rootPath
         let commitMessage = message ?? "Merge \(worktree.branch) into \(target.value)"
@@ -447,6 +452,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         // tree, then restore it. A stash is fully recoverable, so nothing the user had is
         // ever lost (WORKTREE_MANAGER §6.2).
         let stashedDirt = try await stashDirt(in: mergeDir, label: target.value)
+        if stashedDirt { await onStash?() }
 
         // Restore the set-aside dirt — or, if it collides with what we merged, retain it
         // safely in the stash. Called on exactly one exit path per run (clean merge, conflict,

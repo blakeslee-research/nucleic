@@ -712,14 +712,17 @@ public actor SessionController {
     /// Finalize (commit) then land the session's branch into its ship destination. The hub
     /// the macOS "Integrate" flow and autoship both call (UX_MACOS).
     public func integrate(
-        strategy: IntegrationStrategy, commit: CommitOption? = nil
+        strategy: IntegrationStrategy, commit: CommitOption? = nil,
+        onCommit: (@Sendable () async -> Void)? = nil,
+        onStash: (@Sendable () async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let (manager, worktree) = try gitContext()
         guard let project else { throw BackendError.unsupported("no project configured") }
         let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
-        try await manager.finalize(worktree, commit: commitOption)
+        try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
         return try await manager.integrate(
-            worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil)
+            worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
+            onStash: onStash)
     }
 
     /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees

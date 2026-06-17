@@ -1341,8 +1341,23 @@ public final class AppStore: ConflictArbiter {
 
         do {
             // Reuses the manual-merge path: finalize (commit the worktree) then merge into
-            // the live default-branch tip under the worktree manager's per-repo lock.
-            let result = try await controller.integrate(strategy: request.strategy)
+            // the live default-branch tip under the worktree manager's per-repo lock. The
+            // two closures surface the otherwise-invisible sub-steps as transcript notes,
+            // bracketing the queue's "merging…"/"merged" lines: a `committed` note when
+            // finalize records the worktree's work, and a `set aside` note when a dirty
+            // target checkout had to be stashed so the merge could run on a clean tree.
+            let target = await shipTargetLabel(request.sessionID)
+            let result = try await controller.integrate(
+                strategy: request.strategy,
+                onCommit: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
+                },
+                onStash: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) set aside local changes in \(target) before merging",
+                        icon: "archivebox")
+                })
             switch result {
             case .clean(_, let commit):
                 return .merged(commit: commit)
