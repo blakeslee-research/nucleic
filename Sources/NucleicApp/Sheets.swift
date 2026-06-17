@@ -134,6 +134,10 @@ struct ProjectSettingsSheet: View {
     @State private var allowHostExec: Bool
     @State private var showMove = false
 
+    /// App-wide gate: the per-project sandbox controls are only available when the container
+    /// service is enabled in Settings → General.
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
     init(project: Project) {
         self.project = project
         _defaultBranch = State(initialValue: project.defaultBranch.value)
@@ -184,8 +188,15 @@ struct ProjectSettingsSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .disabled(!containerServiceEnabled)
 
-                if sandboxEnabled {
+                if !containerServiceEnabled {
+                    Text("Turn on the container service in Settings → General to enable "
+                        + "sandboxing for this project.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                if sandboxEnabled && containerServiceEnabled {
                     Divider()
                     HStack {
                         Text("Image")

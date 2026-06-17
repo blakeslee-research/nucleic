@@ -71,6 +71,15 @@ private struct GeneralSettingsTab: View {
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+    @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
+
+    /// Whether Apple's `container` CLI is installed. `nil` while the (async) probe is in
+    /// flight on first appearance; drives the "not installed → download" hint below.
+    @State private var containerInstalled: Bool?
+
+    /// Where to get Apple's `container` tool when it isn't installed.
+    private static let containerDownloadURL = URL(string: "https://github.com/apple/container/releases")!
 
     var body: some View {
         Form {
@@ -86,6 +95,37 @@ private struct GeneralSettingsTab: View {
                      ? "Triage badges read as opportunities: Max Impact, High Impact, Worthwhile, Someday."
                      : "Triage badges use the classic severity words: Critical, High, Medium, Low.")
                     .settingsCaption()
+            }
+
+            Section("Sandbox containers") {
+                Toggle("Enable container service", isOn: $containerServiceEnabled)
+                Text("Lets you turn on the sandbox container per project (in that project's "
+                     + "settings). This doesn't sandbox any session by itself — it only makes "
+                     + "the option available. Note: the container runtime adds 2+ GB of memory "
+                     + "overhead per running session.")
+                    .settingsCaption()
+
+                if containerInstalled == false {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Apple's `container` tool isn't installed. Sandboxing won't run "
+                                 + "until you install it and run `container system start`.")
+                            Link("Download Apple container", destination: Self.containerDownloadURL)
+                        }
+                        .font(.caption)
+                    }
+                }
+
+                Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
+                    .disabled(!containerServiceEnabled)
+                Text("New projects you add or clone start with the sandbox container enabled. "
+                     + "Requires the container service above to be on.")
+                    .settingsCaption()
+            }
+            .task {
+                containerInstalled = await ContainerRuntime().isAvailable()
             }
 
             Section("Singularity preparation") {

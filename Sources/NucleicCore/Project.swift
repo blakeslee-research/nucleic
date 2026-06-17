@@ -73,6 +73,34 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     }
 }
 
+/// App-wide container preferences, persisted in `UserDefaults`. These gate and seed the
+/// *per-project* `ProjectSandbox` config above — they never sandbox sessions on their own.
+/// Surfaced in Settings → General; read here so `NucleicCore` (e.g. `SessionController`,
+/// `AppStore`) and the SwiftUI layer agree on the same keys.
+public enum ContainerServiceSettings {
+    /// Master switch. Off → the per-project "run sessions in a sandbox container" option is
+    /// unavailable and no session runs in a container, regardless of its stored setting.
+    /// Turning it on only enables the *ability* to opt a project in; it does not sandbox
+    /// anything by itself. Off by default — the container runtime adds 2+ GB of memory
+    /// overhead per running session.
+    public static let serviceEnabledKey = "nucleic.container.serviceEnabled"
+
+    /// When on, newly added projects start with sandboxing enabled. Only takes effect while
+    /// the container service (above) is also on. Off by default.
+    public static let sandboxByDefaultKey = "nucleic.container.sandboxByDefault"
+
+    /// Whether the container service is enabled app-wide.
+    public static var serviceEnabled: Bool {
+        UserDefaults.standard.bool(forKey: serviceEnabledKey)
+    }
+
+    /// Whether new projects should default to sandboxing on. Only meaningful — and only
+    /// reported true — while the container service is enabled.
+    public static var sandboxByDefault: Bool {
+        serviceEnabled && UserDefaults.standard.bool(forKey: sandboxByDefaultKey)
+    }
+}
+
 /// A registered git repository plus per-project configuration.
 public struct Project: Identifiable, Sendable, Codable, Equatable {
     public let id: ProjectID

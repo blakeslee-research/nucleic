@@ -117,6 +117,7 @@ public actor SessionController {
     /// Host build/run opt-in (HOST_EXEC): only when the project's sandbox is enabled AND host
     /// execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
     private var allowsHostExec: Bool {
+        guard ContainerServiceSettings.serviceEnabled else { return false }
         guard let sandbox = project?.sandbox, sandbox.enabled else { return false }
         return sandbox.allowHostExec
     }
@@ -126,6 +127,9 @@ public actor SessionController {
     /// base at identical paths (so git-worktree links + the cwd-hash resolve), the host
     /// `~/.claude` read-only into a staging path, and a per-session writable claude-home.
     private func containerSpec() -> ContainerSpec? {
+        // The app-wide service switch gates everything: with it off, sessions run on the host
+        // even if a project still has sandboxing turned on from before.
+        guard ContainerServiceSettings.serviceEnabled else { return nil }
         guard let project, let sandbox = project.sandbox, sandbox.enabled else { return nil }
 
         // Canonicalize so container paths match what git recorded in the worktree's `.git`

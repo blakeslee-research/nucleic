@@ -522,7 +522,8 @@ public final class AppStore: ConflictArbiter {
             lastError = "“\(existing.name)” already uses that repository."
             return nil
         }
-        let project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
+        var project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
+        if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -589,7 +590,8 @@ public final class AppStore: ConflictArbiter {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let projectName = trimmedName.isEmpty ? folder : trimmedName
         let branch = await cloner.detectDefaultBranch(at: destination)
-        let project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        var project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
         do {
             try await database.saveProject(project)
             await loadProjects()
