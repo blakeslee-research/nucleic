@@ -264,7 +264,13 @@ private struct IntelligenceSettingsTab: View {
         Form {
             Section("Model") {
                 Picker("Model", selection: $choiceRaw) {
-                    ForEach(IntelligenceChoice.allCases) { Text($0.label).tag($0.rawValue) }
+                    ForEach(IntelligenceChoice.allCases) { option in
+                        // Energy Aware switches on AC vs. battery, so it's meaningless on a
+                        // desktop — gray it out there (desktops have no battery to detect).
+                        Text(option.label)
+                            .tag(option.rawValue)
+                            .disabled(option == .energyAware && !PowerSource.hasBattery)
+                    }
                 }
                 .pickerStyle(.radioGroup)
                 Text(choice.detail)
@@ -301,6 +307,9 @@ private struct IntelligenceSettingsTab: View {
             Section("Status") {
                 LabeledContent("On-device model", value: IntelligenceAvailability.status(for: .onDevice))
                 LabeledContent("Private Cloud Compute", value: IntelligenceAvailability.status(for: .privateCloudCompute))
+                if PowerSource.hasBattery {
+                    LabeledContent("Energy Aware", value: IntelligenceAvailability.status(for: .energyAware))
+                }
             }
             .font(.callout)
         }
