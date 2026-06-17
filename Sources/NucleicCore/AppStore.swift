@@ -421,6 +421,14 @@ public final class AppStore: ConflictArbiter {
     /// Recomputed alongside `sessionsWaitingForAccess`.
     public private(set) var deadlockedSessions: Set<SessionID> = []
 
+    /// Sessions whose current landed work has already been recorded as an agent-performed ship
+    /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
+    /// syncing the parent back in, or a second observed op for the same already-landed work —
+    /// doesn't re-post the "merged" note. Cleared the moment the session edits again (a fresh
+    /// `arbitrate` grant), since new work can land and ship anew. Lives on the `@MainActor` so
+    /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
+    private var agentMergeShippedSessions: Set<SessionID> = []
+
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
@@ -856,6 +864,13 @@ public final class AppStore: ConflictArbiter {
     private func stopSessions(_ sessions: [Session]) async {
         var failedContainers: [String] = []
         for session in sessions {
+            // Release any file locks before the controller goes away. Critical for moveProject:
+            // a move can flip the project out of Nucleic Control (rootPath leaves the control
+            // dir), after which `reconstructLocks` skips it (lockDomain is nil) and would never
+            // re-establish OR clear the control-era locks — stranding a phantom holder. Releasing
+            // here keeps the lock table consistent; if the project is still controlled after the
+            // move, `reconstructLocks` rebuilds the locks from git.
+            await lockManager.releaseAll(session.id)
             if controllers[session.id] != nil {
                 await controllers[session.id]?.shutdown()
                 observers[session.id]?.cancel()
@@ -1431,6 +1446,10 @@ public final class AppStore: ConflictArbiter {
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal", autoshipShipped: true)
             await lockManager.releaseAll(update.sessionID)
+            // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
+            // observed in-container doesn't re-post a duplicate "merged by the agent" note;
+            // cleared when the session edits again (`arbitrate`).
+            agentMergeShippedSessions.insert(update.sessionID)
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
             await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
@@ -1483,7 +1502,15 @@ public final class AppStore: ConflictArbiter {
 
     /// The lock domain for a session: its root tree (`rootRef`), falling back to its parent then
     /// the project default. nil only when nothing resolves (then arbitration fails open).
+    ///
+    /// File locking now applies ONLY to Nucleic Control projects: nil for any non-control
+    /// project, so its sessions never acquire locks (`arbitrate` fails open) and none are
+    /// reconstructed at launch. Rationale — a lock must release when its work *lands* (a `git
+    /// merge`), and the ONLY place Nucleic can observe that merge with certainty is inside the
+    /// control container (the `git` interceptor shim, [[git-event]]). Outside it we couldn't
+    /// reliably unlock, so we don't lock at all rather than strand files.
     private func lockDomain(for session: Session) -> LockDomain? {
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return nil }
         if let root = session.rootRef { return LockDomain(root) }
         if let parent = session.parentRef { return LockDomain(parent) }
         return projectsByID[session.projectID].map { LockDomain($0.defaultBranch.value) }
@@ -1527,6 +1554,10 @@ public final class AppStore: ConflictArbiter {
         guard let controller = controllers[sessionID] else { return .noConflict }
         let session = await controller.snapshot.session
         guard let domain = lockDomain(for: session) else { return .noConflict }
+        // The agent is editing again — new work that can land and ship anew. Re-arm the
+        // agent-merge ship note so a later landing of this fresh work is reported (a no-op
+        // sync-merge with no new edits stays deduped).
+        agentMergeShippedSessions.remove(sessionID)
         let candidateFiles = files
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
@@ -1626,6 +1657,61 @@ public final class AppStore: ConflictArbiter {
         let raw = await lockManager.rawState()
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
+    }
+
+    /// `ConflictArbiter` (LOCKING §4.4): a git op the in-container interceptor shim observed for
+    /// `sessionID`, with certainty. This is the reliable `git merge` signal the file-lock system
+    /// is now built on — and the reason locking applies ONLY to Nucleic Control projects
+    /// (`lockDomain` is nil elsewhere): the control container is the one place Nucleic can see
+    /// the agent's own merge land.
+    ///
+    /// On a successful landing-capable op (merge/commit/rebase/reset/cherry-pick/revert/restore)
+    /// in a control session it (1) kicks `reconcileLocks` immediately so files unlock the moment
+    /// their work lands — content-verified, certain, no 3-second poll lag — and (2) records an
+    /// agent-performed merge that fully landed as an autoship ship (note + shipped marker), so a
+    /// merge the agent did itself reads exactly like one Nucleic shipped.
+    public func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
+        guard exitCode == 0, let op = GitCommandSummary.classify(argv: argv) else { return }
+        // Only ops that can move work toward "landed in the parent" warrant a release check; a
+        // push/fetch/branch/tag/switch changes nothing we lock on. Reconcile is content-based,
+        // so this is purely a fast-path trigger — the periodic poll remains the backstop.
+        let landing: Set<String> = ["merge", "commit", "rebase", "reset", "cherryPick", "revert", "restore"]
+        guard landing.contains(op.kind) else { return }
+        guard let controller = controllers[sessionID],
+              projectsByID[await controller.snapshot.session.projectID]?.isNucleicControlled == true
+        else { return }
+        lockLog.notice("LOCKTRACE observed-git session=\(sessionID.rawValue, privacy: .public) op=\(op.kind, privacy: .public)")
+        // Release first: any landing op that makes a held file match the parent unlocks it,
+        // whether the work merged or was discarded (e.g. `git reset --hard`) — either way the
+        // file is no longer contested. But only a genuine MERGE is a *ship*: a reset/restore
+        // that happens to land content discarded the work, so don't falsely mark it shipped.
+        await reconcileLocks()
+        if op.isMerge { await markShippedIfLanded(sessionID) }
+    }
+
+    /// After an agent-performed merge/landing, if the session opted into autoship and its work
+    /// has now fully landed (nothing left to ship — the same footprint check autoship uses),
+    /// surface the autoship "merged" note + shipped marker exactly once per landing. This
+    /// integrates the interceptor with autoship: a merge the AGENT ran (bypassing Nucleic's own
+    /// merge queue) still lights the shipped marker, and `shipIfCompleted`'s empty-footprint
+    /// guard then prevents a redundant autoship merge of the same work.
+    ///
+    /// Dedup uses the MainActor-local `agentMergeShippedSessions` set, NOT `lastEventWasAutoship`
+    /// (which `ingest` clears on every non-note event, so a second merge in the same turn would
+    /// re-fire it). The set's `insert(...).inserted` is a synchronous check-and-set — atomic
+    /// against concurrent git reports — and is the LAST gate before the async note, closing the
+    /// TOCTOU window. It's cleared when the session next edits (`arbitrate`), so genuinely new
+    /// work that lands later ships anew, while a no-op sync-merge after a ship never re-posts.
+    private func markShippedIfLanded(_ sessionID: SessionID) async {
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard session.autoShip, await controller.hasWorktree else { return }
+        guard await !hasShippableChanges(controller, session) else { return }  // hasn't landed yet
+        guard agentMergeShippedSessions.insert(sessionID).inserted else { return }  // already noted (atomic)
+        let target = await shipTargetLabel(sessionID)
+        await controller.note(
+            "\(NoteEvent.autoshipPrefix) merged into \(target) by the agent",
+            icon: "checkmark.seal", autoshipShipped: true)
     }
 
     /// Event-driven release when a chat finishes its turn (LOCKING §4.4), so a *completed* chat
@@ -2723,6 +2809,9 @@ public final class AppStore: ConflictArbiter {
         // follow-up after the work already landed, has an empty footprint; enqueuing it would
         // emit a spurious "merging…" note — the queue emits `.merging` before the integrator
         // can skip — followed by a no-op merge. Re-checked at merge time in `performShip`.
+        // (No shipped-marker backstop here: an empty footprint can't distinguish "the agent
+        // merged its work" from a plain conversational turn, so lighting the marker would
+        // false-positive. The interceptor's direct path is the only signal that a merge ran.)
         guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,

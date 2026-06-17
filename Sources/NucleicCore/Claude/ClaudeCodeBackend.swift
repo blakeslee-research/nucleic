@@ -636,19 +636,16 @@ public actor ClaudeCodeBackend: AgentBackend {
         continuation?.yield(event)
     }
 
-    /// Record a ground-truth git op reported by the in-container interceptor shim (hopped onto
-    /// this actor from the fire-and-forget `/git-event` handler). Surfaces a **successful
-    /// merge** as a transcript note — the canonical "detect merges with certainty" signal that
-    /// the heuristic Bash-string parse can't guarantee — and classifies every other reported op
-    /// (recognized here for future consumers like lock release / footprint refresh, but kept
-    /// out of the transcript to avoid noise). Best-effort: an unrecognized argv is ignored.
-    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) {
-        guard let op = GitCommandSummary.classify(argv: call.argv) else { return }
-        if op.isMerge && call.exitCode == 0 {
-            emit(.note(NoteEvent(text: "Observed git merge — \(op.label)",
-                                 icon: "arrow.triangle.merge")),
-                 nativeType: "nucleic.git_observed")
-        }
+    /// Forward a ground-truth git op reported by the in-container interceptor shim (hopped onto
+    /// this actor from the fire-and-forget `/git-event` handler) to the host via the shared
+    /// `ConflictCoordinator` — the same seam `check_conflict` uses. `AppStore` owns the
+    /// semantics: releasing file locks the moment a merge lands ([[git-event]] → the lock
+    /// system) and recording an agent-performed merge as an autoship ship. Best-effort: dropped
+    /// when there's no coordinator (pipeline tests).
+    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGitOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
     }
 
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).

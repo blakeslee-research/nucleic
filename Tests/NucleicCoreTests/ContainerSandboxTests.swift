@@ -180,6 +180,34 @@ struct ContainerSandboxTests {
         #expect(decoded.perSessionContainers == false)
     }
 
+    // MARK: - container resource limits (CPUs / memory)
+
+    @Test func containerResourceDefaultsAndSpecClamping() {
+        #expect(ContainerServiceSettings.defaultContainerCPUs == 4)
+        #expect(ContainerServiceSettings.defaultContainerMemoryGiB == 4)
+
+        // ContainerSpec floors cpus/memory at 1 so a bad/zero setting can't produce an invalid
+        // `--cpus 0` / `--memory 0g`.
+        let clamped = ContainerSpec(
+            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 0, memoryGiB: -3)
+        #expect(clamped.cpus == 1)
+        #expect(clamped.memoryGiB == 1)
+
+        let configured = ContainerSpec(
+            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 8, memoryGiB: 16)
+        #expect(configured.cpus == 8)
+        #expect(configured.memoryGiB == 16)
+
+        // Spec defaults track the app-wide defaults.
+        let defaulted = ContainerSpec(
+            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            claudeHomeStaging: "/s", claudeHomeWritable: "/cw")
+        #expect(defaulted.cpus == ContainerServiceSettings.defaultContainerCPUs)
+        #expect(defaulted.memoryGiB == ContainerServiceSettings.defaultContainerMemoryGiB)
+    }
+
     // MARK: - git interceptor op classification
 
     @Test func gitInterceptorClassifiesOpsWithCertainty() {

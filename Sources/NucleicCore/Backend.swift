@@ -87,6 +87,10 @@ public struct ContainerSpec: Sendable, Equatable {
     /// are injected into the exec env by `ClaudeCodeBackend` (gateway/port/token aren't known
     /// until the container and approval server are up), so the spec only carries the flag.
     public let installGitInterceptor: Bool
+    /// CPU count for the container VM (`container run --cpus`).
+    public let cpus: Int
+    /// Memory for the container VM in GiB (`container run --memory Ng`).
+    public let memoryGiB: Int
 
     public init(
         name: String,
@@ -97,7 +101,9 @@ public struct ContainerSpec: Sendable, Equatable {
         idleTimeout: TimeInterval,
         claudeHomeStaging: String,
         claudeHomeWritable: String,
-        installGitInterceptor: Bool = false
+        installGitInterceptor: Bool = false,
+        cpus: Int = ContainerServiceSettings.defaultContainerCPUs,
+        memoryGiB: Int = ContainerServiceSettings.defaultContainerMemoryGiB
     ) {
         self.name = name
         self.image = image
@@ -108,6 +114,8 @@ public struct ContainerSpec: Sendable, Equatable {
         self.claudeHomeStaging = claudeHomeStaging
         self.claudeHomeWritable = claudeHomeWritable
         self.installGitInterceptor = installGitInterceptor
+        self.cpus = max(1, cpus)
+        self.memoryGiB = max(1, memoryGiB)
     }
 }
 

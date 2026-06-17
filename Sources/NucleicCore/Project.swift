@@ -101,6 +101,15 @@ public enum ContainerServiceSettings {
     /// the container service (above) is also on. Off by default.
     public static let sandboxByDefaultKey = "nucleic.container.sandboxByDefault"
 
+    /// CPU count and memory (GiB) given to each Nucleic container VM — most importantly the
+    /// shared primary Nucleic Control container, which serves many sessions at once, so the
+    /// `container` defaults (4 CPUs / 1 GiB) are too lean. Apply via `container run
+    /// --cpus N --memory Ng`. `0`/unset → the sensible defaults below.
+    public static let containerCPUsKey = "nucleic.container.cpus"
+    public static let containerMemoryGiBKey = "nucleic.container.memoryGiB"
+    public static let defaultContainerCPUs = 4
+    public static let defaultContainerMemoryGiB = 4
+
     /// Whether the container service is enabled app-wide.
     public static var serviceEnabled: Bool {
         UserDefaults.standard.bool(forKey: serviceEnabledKey)
@@ -110,6 +119,18 @@ public enum ContainerServiceSettings {
     /// reported true — while the container service is enabled.
     public static var sandboxByDefault: Bool {
         serviceEnabled && UserDefaults.standard.bool(forKey: sandboxByDefaultKey)
+    }
+
+    /// CPUs per container (clamped ≥ 1), defaulting when unset.
+    public static var containerCPUs: Int {
+        let v = UserDefaults.standard.integer(forKey: containerCPUsKey)
+        return v > 0 ? v : defaultContainerCPUs
+    }
+
+    /// Memory per container in GiB (clamped ≥ 1), defaulting when unset.
+    public static var containerMemoryGiB: Int {
+        let v = UserDefaults.standard.integer(forKey: containerMemoryGiBKey)
+        return v > 0 ? v : defaultContainerMemoryGiB
     }
 }
 

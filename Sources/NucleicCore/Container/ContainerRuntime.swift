@@ -115,6 +115,7 @@ public actor ContainerRuntime {
         if (try? await run(["start", spec.name])) != nil { return }
 
         var args = ["run", "--detach", "--name", spec.name]
+        args += ["--cpus", String(spec.cpus), "--memory", "\(spec.memoryGiB)g"]
         for mount in spec.mounts { args += mountArgs(mount) }
         args += [spec.image, "sleep", "infinity"]
         _ = try await run(args)

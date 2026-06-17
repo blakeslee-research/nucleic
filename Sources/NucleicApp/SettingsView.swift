@@ -73,6 +73,10 @@ private struct GeneralSettingsTab: View {
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
+    @AppStorage(ContainerServiceSettings.containerCPUsKey)
+    private var containerCPUs = ContainerServiceSettings.defaultContainerCPUs
+    @AppStorage(ContainerServiceSettings.containerMemoryGiBKey)
+    private var containerMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
 
     /// Whether Apple's `container` CLI is installed. `nil` while the (async) probe is in
     /// flight on first appearance; drives the "not installed → download" hint below.
@@ -122,6 +126,17 @@ private struct GeneralSettingsTab: View {
                     .disabled(!containerServiceEnabled)
                 Text("New projects you add or clone start with the sandbox container enabled. "
                      + "Requires the container service above to be on.")
+                    .settingsCaption()
+
+                Stepper("Container CPUs: \(containerCPUs)", value: $containerCPUs, in: 1...32)
+                    .disabled(!containerServiceEnabled)
+                Stepper("Container memory: \(containerMemoryGiB) GB", value: $containerMemoryGiB, in: 1...64)
+                    .disabled(!containerServiceEnabled)
+                Text("CPUs and memory for each container VM — most importantly the shared "
+                     + "Nucleic Control container, which serves all your control projects' "
+                     + "sessions at once. Takes effect for containers created after the change; "
+                     + "an already-running container keeps its current resources until it's "
+                     + "recreated (the shared container is rebuilt on the next app launch).")
                     .settingsCaption()
             }
             .task {

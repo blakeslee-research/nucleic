@@ -221,7 +221,9 @@ public actor SessionController {
             idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
             claudeHomeStaging: stagingPath,
             claudeHomeWritable: writablePath,
-            installGitInterceptor: installGitInterceptor)
+            installGitInterceptor: installGitInterceptor,
+            cpus: ContainerServiceSettings.containerCPUs,
+            memoryGiB: ContainerServiceSettings.containerMemoryGiB)
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a
