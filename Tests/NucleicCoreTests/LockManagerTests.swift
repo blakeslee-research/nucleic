@@ -24,6 +24,13 @@ private actor GrantRecorder {
     func snapshot() -> [String] { ids }
 }
 
+/// Records the lock-lifecycle events the host hook is fed, for the chat-log audit trail.
+private actor LockEventRecorder {
+    var events: [(String, LockEvent)] = []
+    func add(_ s: String, _ e: LockEvent) { events.append((s, e)) }
+    func snapshot() -> [(String, LockEvent)] { events }
+}
+
 @Suite("LockManager — dedicated file locks", .serialized)
 struct LockManagerTests {
     @Test func disjointFilesBothGrantImmediately() async {
@@ -245,6 +252,40 @@ struct LockManagerTests {
         await waitUntil { await counter.count >= 1 }
         #expect(await counter.count >= 1)
         consumer.cancel()
+    }
+
+    // MARK: Chat-log lifecycle events (host hook)
+
+    /// The lock-event hook feeds the host the full contention story with exact paths: an immediate
+    /// grant emits `.acquired`; a blocked acquire emits `.waiting` then `.acquired` once granted on
+    /// release; and each release emits `.released`. The hook is fire-and-forget, so we poll.
+    @Test func lockEventHookReportsWaitAcquireRelease() async {
+        let lm = LockManager()
+        let rec = LockEventRecorder()
+        await lm.setLockEventHandler { s, e in await rec.add(s.rawValue, e) }
+
+        // Immediate grant → one `.acquired` for the holder, no `.waiting`.
+        #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
+        await waitUntil { await rec.snapshot().contains { $0.0 == "a" && $0.1 == .acquired(["x"]) } }
+
+        // b blocks on the held file → `.waiting`, then `.acquired` once a releases.
+        let asker = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
+        await waitUntil { await rec.snapshot().contains { $0.0 == "b" && $0.1 == .waiting(["x"]) } }
+        await lm.release(sid("a"), paths: ["x"])
+        #expect(await asker.value == .granted)
+        await waitUntil { await rec.snapshot().contains { $0.0 == "b" && $0.1 == .acquired(["x"]) } }
+        await waitUntil { await rec.snapshot().contains { $0.0 == "a" && $0.1 == .released(["x"]) } }
+
+        // releaseAll reports everything b holds.
+        await lm.releaseAll(sid("b"))
+        await waitUntil { await rec.snapshot().contains { $0.0 == "b" && $0.1 == .released(["x"]) } }
+
+        let events = await rec.snapshot()
+        #expect(events.contains { $0.0 == "a" && $0.1 == .acquired(["x"]) })
+        #expect(events.contains { $0.0 == "b" && $0.1 == .waiting(["x"]) })
+        #expect(events.contains { $0.0 == "b" && $0.1 == .acquired(["x"]) })
+        #expect(events.contains { $0.0 == "a" && $0.1 == .released(["x"]) })
+        #expect(events.contains { $0.0 == "b" && $0.1 == .released(["x"]) })
     }
 }
 

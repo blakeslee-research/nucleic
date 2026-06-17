@@ -738,8 +738,8 @@ public actor SessionController {
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
     /// git action from the header). Appears in the chat as a muted note and is
     /// persisted/broadcast like any other event; never changes lifecycle state.
-    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false) async {
-        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped))))
+    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false, lockEvent: Bool = false) async {
+        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped, lockEvent: lockEvent))))
     }
 
     public func discard(force: Bool) async throws {

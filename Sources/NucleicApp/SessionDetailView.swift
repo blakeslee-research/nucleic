@@ -29,6 +29,7 @@ struct SessionDetailView: View {
     /// overriding the at-bottom gate.
     @State private var scrollToBottomRequest = 0
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
@@ -546,8 +547,10 @@ struct SessionDetailView: View {
     /// The live, coalesced transcript: streaming deltas merged into single rows so
     /// thoughts, tool calls, and assistant text show as they're produced.
     private var displayItems: [TranscriptItem] {
-        let items = TranscriptProjection.items(store.openTranscript)
-        return showDebugLines ? items : items.filter { !$0.isDebug }
+        var items = TranscriptProjection.items(store.openTranscript)
+        if !showDebugLines { items = items.filter { !$0.isDebug } }
+        if !showLockEvents { items = items.filter { !$0.isLockEvent } }
+        return items
     }
 
     /// True once the agent's first turn has completed. The summary card stays hidden

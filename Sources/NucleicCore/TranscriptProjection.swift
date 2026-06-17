@@ -42,6 +42,13 @@ public enum TranscriptItem: Identifiable {
         }
     }
 
+    /// A file-lock lifecycle note (waiting/acquired/released). Hidden when the "Show lock
+    /// events" setting is off, so the contention trail can be muted without losing other notes.
+    public var isLockEvent: Bool {
+        guard case .event(let event) = self, case .note(let note) = event.kind else { return false }
+        return note.lockEvent
+    }
+
     /// Items that draw no visible row: hidden debug events, and a `.thinking` block
     /// whose text is empty/whitespace (Claude streams a finalized empty thinking item
     /// whenever the reasoning itself is redacted — the view renders nothing for it).

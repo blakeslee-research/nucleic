@@ -1314,6 +1314,9 @@ public final class AppStore: ConflictArbiter {
             guard let self else { return .clean }
             return await self.runUpdateOnGrant(sid)
         }
+        await lockManager.setLockEventHandler { [weak self] sid, event in
+            await self?.recordLockEvent(sid, event)
+        }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -1473,6 +1476,29 @@ public final class AppStore: ConflictArbiter {
     private func runUpdateOnGrant(_ id: SessionID) async -> LockUpdateResult {
         guard let controller = controllers[id] else { return .clean }
         return await controller.updateFromParent()
+    }
+
+    /// Surface a lock-lifecycle event (LOCKING §4) in the session's chat log as a muted note, so
+    /// the contention story — waiting on a file, acquiring it, releasing it — is visible in-chat,
+    /// not just in the `LOCKTRACE` os_log. Fed by the `LockManager` hook with the exact paths.
+    private func recordLockEvent(_ sessionID: SessionID, _ event: LockEvent) async {
+        guard let controller = controllers[sessionID] else { return }
+        switch event {
+        case .waiting(let paths):
+            await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass", lockEvent: true)
+        case .acquired(let paths):
+            await controller.note("Lock acquired on \(Self.lockPathList(paths)).", icon: "lock.fill", lockEvent: true)
+        case .released(let paths):
+            await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open", lockEvent: true)
+        }
+    }
+
+    /// Format locked paths for a chat note: up to three repo-relative paths, then a "+N more" tail.
+    private static func lockPathList(_ paths: [String]) -> String {
+        guard !paths.isEmpty else { return "no files" }
+        let shown = paths.prefix(3).joined(separator: ", ")
+        let extra = paths.count - min(paths.count, 3)
+        return extra > 0 ? "\(shown) +\(extra) more" : shown
     }
 
     /// Rebuild the LockManager's held locks at launch (LOCKING §6): every live worktree session

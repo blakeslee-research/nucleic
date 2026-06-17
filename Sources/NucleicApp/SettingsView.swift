@@ -175,6 +175,7 @@ private struct ChatSettingsTab: View {
     @Environment(AppStore.self) private var store
 
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
@@ -190,6 +191,10 @@ private struct ChatSettingsTab: View {
             Section("Transcript") {
                 Toggle("Show advanced detail", isOn: $showDebugLines)
                 Text("Adds debug-level lines like rate limits, token usage, and turn markers to the chat. Thinking and tool calls always show.")
+                    .settingsCaption()
+
+                Toggle("Show lock events", isOn: $showLockEvents)
+                Text("Logs file-lock activity in the chat — waiting for a lock, acquiring it, and releasing it — when chats coordinate edits to the same files.")
                     .settingsCaption()
             }
 

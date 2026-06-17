@@ -10,6 +10,9 @@ enum TranscriptDisplay {
     /// model where eligible; when `false`, they stay the deterministic heuristic merge.
     /// (Consecutive calls coalesce into one block and merge by tool either way.)
     static let summarizeToolCallsKey = "nucleic.summarizeToolCalls"
+    /// When `true` (default), file-lock lifecycle notes (waiting/acquired/released) show in
+    /// the transcript; when `false`, they're hidden to keep the chat focused on the agent's work.
+    static let showLockEventsKey = "nucleic.showLockEvents"
 
     /// Which tool-call families the AI rewrites when summarization is on (Bash only, or
     /// every non-Read family). Read is always a plain deterministic merge.

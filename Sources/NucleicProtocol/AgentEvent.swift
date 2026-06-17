@@ -276,14 +276,20 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// the most recent autoship's *outcome*, not merely that autoship ran. `false`
     /// for every non-autoship note.
     public let autoshipShipped: Bool
+    /// Whether this note records a file-lock lifecycle moment (waiting/acquired/released).
+    /// Lets the transcript hide the whole class when the "Show lock events" setting is off,
+    /// without coupling the view to the notes' exact wording or glyphs. `false` for every
+    /// non-lock note.
+    public let lockEvent: Bool
 
-    public init(text: String, icon: String? = nil, autoshipShipped: Bool = false) {
+    public init(text: String, icon: String? = nil, autoshipShipped: Bool = false, lockEvent: Bool = false) {
         self.text = text
         self.icon = icon
         self.autoshipShipped = autoshipShipped
+        self.lockEvent = lockEvent
     }
 
-    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped }
+    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped, lockEvent }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -292,14 +298,17 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         // Tolerate notes persisted before this field existed: they predate the
         // success marker and default to "not a successful ship".
         self.autoshipShipped = try c.decodeIfPresent(Bool.self, forKey: .autoshipShipped) ?? false
+        // Likewise tolerate notes predating the lock-event flag (default "not a lock note").
+        self.lockEvent = try c.decodeIfPresent(Bool.self, forKey: .lockEvent) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(text, forKey: .text)
         try c.encodeIfPresent(icon, forKey: .icon)
-        // Keep transcript lines lean — only emit the flag on the rare success note.
+        // Keep transcript lines lean — only emit each flag when it's actually set.
         if autoshipShipped { try c.encode(autoshipShipped, forKey: .autoshipShipped) }
+        if lockEvent { try c.encode(lockEvent, forKey: .lockEvent) }
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).
