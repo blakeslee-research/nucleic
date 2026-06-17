@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.ps
 import NucleicCore
 
 #if canImport(FoundationModels)
@@ -31,6 +32,7 @@ private struct TriageRanking {
 enum IntelligenceChoice: String, CaseIterable, Identifiable {
     case onDevice
     case privateCloudCompute
+    case energyAware
     case off
 
     var id: String { rawValue }
@@ -39,6 +41,7 @@ enum IntelligenceChoice: String, CaseIterable, Identifiable {
         switch self {
         case .onDevice: "Apple On-Device"
         case .privateCloudCompute: "Private Cloud Compute"
+        case .energyAware: "Energy Aware"
         case .off: "Off (local summary)"
         }
     }
@@ -47,7 +50,20 @@ enum IntelligenceChoice: String, CaseIterable, Identifiable {
         switch self {
         case .onDevice: "Runs entirely on this Mac. Private and offline."
         case .privateCloudCompute: "Apple's server models with the same privacy guarantees; needs a network connection."
+        case .energyAware: "On-device while plugged into wall power, and Private Cloud Compute on battery. Laptops only."
         case .off: "No model — a quick locally-assembled summary, and randomly named chats."
+        }
+    }
+
+    /// The concrete model this choice backs onto right now. Every choice resolves to
+    /// itself except ``energyAware``, which reads the live power source: the on-device
+    /// model while on AC wall power (and on desktops, which are always "on AC"), and
+    /// Private Cloud Compute on battery. Callers route on this, so the routing switches
+    /// never see ``energyAware``.
+    var resolved: IntelligenceChoice {
+        switch self {
+        case .energyAware: PowerSource.onACPower ? .onDevice : .privateCloudCompute
+        default: self
         }
     }
 
@@ -257,8 +273,11 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             and committed the changes", and a read-only inspection like `ls`, `cat`, `find`, or \
             `grep` → "Listed the project files" or "Searched the codebase". Do not borrow an \
             example that doesn't fit the command. Lead with a past-tense verb (Ran, Built, \
-            Listed, Searched, Committed, Checked…). Under ~10 words. No preamble, bullets, code \
-            fences, backticks, or command text — just the line.
+            Listed, Searched, Committed, Checked…). When one specific name is the clearest way to \
+            say what happened — a subcommand, build target, file, or symbol — you MAY wrap that \
+            single token in `backticks`, e.g. "Rebuilt the `nucleic-local` app"; never echo the \
+            whole command that way. Under ~10 words. No preamble, bullets, or code fences — just \
+            the line.
             """
         // Collapsed tool-call summaries are background-tier — they fire often, so they must
         // yield to user-facing work on the device model. Fall back to the command itself
@@ -282,8 +301,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             ACCOMPLISHED using ONLY what the summaries below say — never invent steps they don't \
             mention. Build + test summaries merge to "Built and tested the app"; staging + commit \
             to "Staged and committed the changes"; a run of inspections (listing, reading, \
-            searching) to "Looked through the project files". Lead with a past-tense verb. Under \
-            ~12 words. No preamble, bullets, code fences, backticks, or command text — just the line.
+            searching) to "Looked through the project files". Lead with a past-tense verb. You MAY \
+            wrap a single specific name (a target, file, or symbol) in `backticks` when it sharpens \
+            the line; never echo a whole command. Under ~12 words. No preamble, bullets, or code \
+            fences — just the line.
             """
         let prompt = "Per-command summaries, in order:\n" + summaries.map { "- \($0)" }.joined(separator: "\n")
         guard let raw = await generate(priority: .bashSummary, label: "Command summary", instructions: instructions, prompt: prompt) else {
@@ -357,35 +378,54 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// request returns nil — the same "no result" the caller already handles.
     private func generate(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> String? {
         #if canImport(FoundationModels)
-        switch IntelligenceChoice.current {
+        // Route on the resolved choice so `.energyAware` lands on on-device (AC) or PCC
+        // (battery) — it never reaches these cases itself.
+        switch IntelligenceChoice.current.resolved {
         case .onDevice:
             // SystemLanguageModel is available from macOS 26.
             if #available(macOS 26, *) {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
-                let operation: @Sendable () async -> String? = {
+                return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
+                                       label: label, prompt: prompt) {
                     try? await LanguageModelSession(model: model, instructions: instructions)
                         .respond(to: prompt).content
                 }
-                if let coalesceKey {
-                    return await AFMRequestQueue.shared.runCoalescing(
-                        priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
-                }
-                return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
             }
         case .privateCloudCompute:
-            // Private Cloud Compute (and the generic session init) need macOS 27.
+            // Private Cloud Compute (and the generic session init) need macOS 27. It runs on
+            // Apple's servers, so it routes through the unbounded cloud queue — visible in the
+            // inspector, but never resource-constrained the way the on-device queue is.
             if #available(macOS 27, *) {
-                let model = PrivateCloudComputeLanguageModel()
-                guard model.isAvailable else { return nil }
-                return try? await LanguageModelSession(model: model, instructions: instructions)
-                    .respond(to: prompt).content
+                guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
+                return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
+                                       label: label, prompt: prompt) {
+                    try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
+                                                    instructions: instructions)
+                        .respond(to: prompt).content
+                }
             }
-        case .off:
+        case .energyAware, .off:
             return nil
         }
         #endif
         return nil
+    }
+
+    /// Routes `operation` through `queue` (the on-device or Private Cloud Compute lane) at
+    /// `priority`. With a `coalesceKey`, takes the queue's coalescing path so a burst of
+    /// redundant keyed background work collapses to its newest still-waiting instance; a
+    /// superseded pass flattens to nil — the same "no result" every caller already falls back
+    /// on. (The cloud queue never makes anything wait, so coalescing is a no-op there.)
+    private func runQueued<T: Sendable>(
+        _ queue: AFMRequestQueue, priority: AFMRequestQueue.Priority, coalesceKey: String?,
+        label: String, prompt: String, _ operation: @Sendable () async -> T?
+    ) async -> T? {
+        if let coalesceKey {
+            return await queue.runCoalescing(priority: priority, coalesceKey: coalesceKey,
+                                             label: label, detail: prompt, operation) ?? nil
+        }
+        return await queue.run(priority: priority, label: label, detail: prompt, operation)
     }
 
     #if canImport(FoundationModels)
@@ -401,30 +441,30 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// guard already discards a stale pass's verdicts.
     @available(macOS 26, *)
     private func rankTriage(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> TriageRanking? {
-        switch IntelligenceChoice.current {
+        // Route on the resolved choice — `.energyAware` becomes on-device or PCC per power.
+        switch IntelligenceChoice.current.resolved {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
-            let operation: @Sendable () async -> TriageRanking? = {
+            // Both a superseded pass and a model nil flatten to "no ranking" — exactly what
+            // the caller wants in either case.
+            return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
+                                   label: label, prompt: prompt) {
                 try? await LanguageModelSession(model: model, instructions: instructions)
                     .respond(to: prompt, generating: TriageRanking.self).content
             }
-            if let coalesceKey {
-                // Both a superseded pass (nil from runCoalescing) and a model nil flatten to
-                // "no ranking" — exactly what the caller wants in either case.
-                return await AFMRequestQueue.shared.runCoalescing(
-                    priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
-            }
-            return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
         case .privateCloudCompute:
             if #available(macOS 27, *) {
-                let model = PrivateCloudComputeLanguageModel()
-                guard model.isAvailable else { return nil }
-                return try? await LanguageModelSession(model: model, instructions: instructions)
-                    .respond(to: prompt, generating: TriageRanking.self).content
+                guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
+                return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
+                                       label: label, prompt: prompt) {
+                    try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
+                                                    instructions: instructions)
+                        .respond(to: prompt, generating: TriageRanking.self).content
+                }
             }
             return nil
-        case .off:
+        case .energyAware, .off:
             return nil
         }
     }
@@ -499,12 +539,48 @@ enum IntelligenceAvailability {
                 return PrivateCloudComputeLanguageModel().isAvailable ? "Available" : "Unavailable"
             }
             return "Requires macOS 27+"
+        case .energyAware:
+            // Desktops have no battery, so the mode never engages — report it as such;
+            // on a laptop, surface which model it is using right now.
+            guard PowerSource.hasBattery else { return "Laptops only" }
+            return PowerSource.onACPower ? "On power — using on-device" : "On battery — using Private Cloud Compute"
         case .off:
             return "—"
         }
         #else
         return "Unavailable"
         #endif
+    }
+}
+
+/// The Mac's power state, read live from IOKit, for the Energy Aware intelligence mode:
+/// it picks the on-device model on AC wall power and Private Cloud Compute on battery.
+enum PowerSource {
+    /// Every power-source description in a fresh IOKit snapshot. These are "Get" lookups
+    /// (unowned), so they take the unretained value; the snapshot/list are "Copy" (owned).
+    private static func descriptions() -> [[String: Any]] {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return [] }
+        let list = IOPSCopyPowerSourcesList(snapshot).takeRetainedValue() as [CFTypeRef]
+        return list.compactMap {
+            IOPSGetPowerSourceDescription(snapshot, $0)?.takeUnretainedValue() as? [String: Any]
+        }
+    }
+
+    /// The internal battery's description, if this Mac has one.
+    private static var internalBattery: [String: Any]? {
+        descriptions().first { $0[kIOPSTypeKey] as? String == kIOPSInternalBatteryType }
+    }
+
+    /// True when this Mac has an internal battery — i.e. it's a laptop. Desktops have none,
+    /// which is how the Energy Aware mode is gated off for them.
+    static var hasBattery: Bool { internalBattery != nil }
+
+    /// True when running on AC wall power (charger plugged in). Read from the battery's own
+    /// power-source state (`AC Power` vs `Battery Power`), which flips live as the charger is
+    /// plugged/unplugged. Desktops, with no battery, always report AC.
+    static var onACPower: Bool {
+        guard let battery = internalBattery else { return true }
+        return battery[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
     }
 }
 

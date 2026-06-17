@@ -19,9 +19,6 @@ struct SidebarLockPanel: View {
     @State private var snapshot = LockQueueSnapshot(files: [], waiters: [])
     @State private var loaded = false
     @State private var confirmingReleaseAll = false
-    /// Measured natural height of the card chunk, used to clamp it to `maxHeight` without
-    /// leaving empty space when there are few locks.
-    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -145,19 +142,26 @@ struct SidebarLockPanel: View {
 
     /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
     /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
+    ///
+    /// `ViewThatFits` decides shrink-vs-scroll at layout time, so the height is correct on the
+    /// first render. The earlier version measured the content via a `GeometryReader` and fed it
+    /// back into an explicit `.frame(height:)`, which only settles a frame *after* the row first
+    /// appears — and inside the sidebar `List` that left the row stuck at its initial (half)
+    /// height until a mode switch rebuilt it and forced a fresh measurement.
     @ViewBuilder
     private func cappedScroll(_ rows: some View) -> some View {
         if embedded, let maxH = maxHeight {
-            ScrollView {
-                rows.background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { contentHeight = geo.size.height }
-                            .onChange(of: geo.size.height) { _, h in contentHeight = h }
-                    })
+            ViewThatFits(in: .vertical) {
+                // Short enough to show whole: size to content, no scroll, no empty space.
+                rows
+                // Taller than the cap: scroll within `maxH`. The bottom row hard-clips at the
+                // frame edge, so soften it with a short fade so partial rows trail off instead
+                // of shearing.
+                ScrollView { rows }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .mask(BottomFadeMask(clipped: true))
             }
-            .frame(height: contentHeight > 0 ? min(contentHeight, maxH) : maxH)
-            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: maxH)
         } else if embedded {
             rows
         } else {
@@ -235,6 +239,7 @@ private struct FileLockCard: View {
                 LockEntryRow(
                     title: filename, subtitle: waiter.title, fullPath: lock.path,
                     icon: "hourglass", tint: palette.attention,
+                    indent: 16,
                     onOpen: { onOpen(waiter.sessionID) },
                     onRelease: nil)
             }
@@ -254,8 +259,10 @@ private struct LockEntryRow: View {
     var fullPath: String?
     let icon: String
     let tint: Color
+    /// Leading indent, used to nest waiting rows under the file their holder locked.
+    var indent: CGFloat = 0
     let onOpen: () -> Void
-    /// Holders only — drives the "Release Lock" context action.
+    /// Holders only — drives the trailing "Release" button and context action.
     var onRelease: (() -> Void)?
 
     var body: some View {
@@ -272,9 +279,17 @@ private struct LockEntryRow: View {
                 }
             }
             Spacer(minLength: 8)
+            if let onRelease {
+                Button("Release") { onRelease() }
+                    .buttonStyle(.borderless).font(.caption)
+                    .help("Force-release this session's lock so queued agents can proceed. "
+                        + "It re-arms once the session merges or edits again.")
+            }
         }
-        // No horizontal padding here — the panel's card chunk already insets by 8, lining
-        // these rows up with the section title and the session rows below.
+        // No outer horizontal padding — the panel's card chunk already insets by 8, lining
+        // these rows up with the section title and the session rows below. `indent` nudges
+        // waiting rows to the right so they read as queued under their file.
+        .padding(.leading, indent)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 1)

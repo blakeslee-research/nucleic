@@ -127,6 +127,20 @@ struct TranscriptRow: View {
         .padding(.leading, 6)
     }
 
+    /// Renders a one-line tool summary as inline Markdown, so a model-written line can carry
+    /// `code` spans — a command, file, or symbol set monospaced — the way assistant prose does.
+    /// Only inline constructs apply on a single line (emphasis, links, `code`); a parse failure
+    /// falls back to the plain string. Same `.inlineOnlyPreservingWhitespace` path `MarkdownText`
+    /// uses, so a backtick span reads identically in a summary line and in chat.
+    static func inlineMarkdown(_ string: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        if let attributed = try? AttributedString(markdown: string, options: options) {
+            return attributed
+        }
+        return AttributedString(string)
+    }
+
     static func toolIcon(_ name: String) -> String {
         switch name {
         case "Bash": "terminal"
@@ -457,7 +471,9 @@ private struct ToolCallRow: View {
                 // literal "Bash <command>" never flashes in for a line about to be rewritten.
                 switch aiSummaryLine {
                 case .ready(let text):
-                    Text(text)
+                    // A model rewrite may carry `code` spans (a command or symbol); render them
+                    // as Markdown, matching the group card's summary lines.
+                    Text(TranscriptRow.inlineMarkdown(text))
                         .font(.callout)
                         .foregroundStyle(AppTheme.primaryText)
                         .lineLimit(1).truncationMode(.middle)
@@ -874,7 +890,9 @@ private struct ToolGroupRow: View {
     /// — stays in the row's regular prose font so it doesn't read as part of a filename.
     private static func styledLine(_ line: String) -> AttributedString {
         guard let (verb, path) = HeuristicSummary.filePathBody(of: line) else {
-            return AttributedString(HeuristicSummary.terminated(line))
+            // Ran/Searched/Fetched and any model-rewritten prose: no path to set apart, but the
+            // line may carry `code` spans (a command, flag, or symbol) — render them as Markdown.
+            return TranscriptRow.inlineMarkdown(HeuristicSummary.terminated(line))
         }
         var result = AttributedString(verb + " ")
         result.append(styledPathBody(path))

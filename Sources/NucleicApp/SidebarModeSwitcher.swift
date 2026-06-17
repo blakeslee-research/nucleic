@@ -120,20 +120,6 @@ struct SidebarModeSwitcher: View {
                             radius: glowing ? 1 : 0)
             } animation: { _ in .easeInOut(duration: 1.6) }
             .animation(.easeInOut(duration: 0.35), value: glowing)
-            .overlay(alignment: .topTrailing) { badge(m) }
-    }
-
-    @ViewBuilder
-    private func badge(_ m: SidebarMode) -> some View {
-        if m == .intelligence, afmWaiting > 0 {
-            Text("\(afmWaiting)")
-                .font(.system(size: 8, weight: .bold).monospacedDigit())
-                .foregroundStyle(Color(nsColor: .windowBackgroundColor))
-                .padding(.horizontal, 3).padding(.vertical, 0.5)
-                .background(Color.primary.opacity(0.85), in: .capsule)
-                .offset(x: 5, y: -7)
-                .transition(.scale.combined(with: .opacity))
-        }
     }
 
     /// Idle-segment tint: amber on a lock deadlock, a light icy blue on a frozen AI queue,
