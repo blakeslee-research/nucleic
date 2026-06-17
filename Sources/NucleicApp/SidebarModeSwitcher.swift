@@ -106,10 +106,11 @@ struct SidebarModeSwitcher: View {
         let glowColor: Color = frozen ? Color(red: 0.45, green: 0.78, blue: 1.0) : .white
         return Image(systemName: name)
             .font(.system(size: 12, weight: .semibold))
-            // A soft bloom (not a recolor) mirroring the old toolbar indicator; it gently
-            // pulses in both states so the bloom reads as a live signal.
-            .shadow(color: glowing ? glowColor.opacity(0.95) : .clear, radius: 4)
-            .shadow(color: glowing ? glowColor.opacity(0.8) : .clear, radius: 2)
+            // A faint, tight bloom (not a recolor) — kept small so it reads as a subtle
+            // sheen rather than a blurry halo around the icon; it gently pulses in both
+            // states so the glow reads as a live signal.
+            .shadow(color: glowing ? glowColor.opacity(0.5) : .clear, radius: 1.5)
+            .shadow(color: glowing ? glowColor.opacity(0.3) : .clear, radius: 0.5)
             .symbolEffect(.pulse, isActive: glowing)
             .animation(.easeInOut(duration: 0.35), value: glowing)
             .overlay(alignment: .topTrailing) { badge(m) }
