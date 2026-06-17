@@ -25,6 +25,97 @@ public enum GitCommandSummary {
         return label(for: op, heredoc: parsed.firstHeredocBody)
     }
 
+    // MARK: - Structured block
+
+    /// A shell command decomposed into the git operations it runs, for rendering as a GUI
+    /// element instead of a raw monospaced blob. `commit` carries the parsed commit message
+    /// (subject + body) when the block commits; `steps` lists every recognized git op in run
+    /// order so the pipeline reads as a sequence. Nil from `block(for:)` when no git op is found.
+    public struct Block: Equatable, Sendable {
+        /// A commit's message, split into the subject (first line) and the remaining body
+        /// (which may be empty, and may contain Markdown the renderer formats). `amend` is
+        /// true for `git commit --amend`, so the UI can flag a history rewrite.
+        public struct Commit: Equatable, Sendable {
+            public let subject: String
+            public let body: String
+            public let amend: Bool
+        }
+
+        /// One git op in the pipeline, as a concise verb label plus an SF Symbol name for its
+        /// glyph — the unit a step list renders ("Stage all changes", "Commit", "Show recent
+        /// commits").
+        public struct Step: Equatable, Sendable, Identifiable {
+            public let id: Int
+            public let label: String
+            public let symbol: String
+        }
+
+        public let steps: [Step]
+        public let commit: Commit?
+
+        /// Whether this block is worth rendering as a commit card — it has a commit with a
+        /// non-empty subject (or an amend, which may carry none).
+        public var isCommit: Bool { commit != nil }
+    }
+
+    /// Decomposes a command into its git operations for the GUI, or nil when it contains no
+    /// recognized git op. See ``Block``.
+    public static func block(for command: String) -> Block? {
+        let parsed = parse(command)
+        guard !parsed.ops.isEmpty else { return nil }
+        var steps: [Block.Step] = []
+        var commit: Block.Commit?
+        for (index, op) in parsed.ops.enumerated() {
+            steps.append(Block.Step(id: index, label: stepLabel(for: op), symbol: symbol(for: op.kind)))
+            if op.kind == .commit, commit == nil {
+                commit = commitDetail(op.args, heredoc: parsed.firstHeredocBody)
+            }
+        }
+        return Block(steps: steps, commit: commit)
+    }
+
+    /// The concise verb label for a step list — like `label(for:)` but without a commit's
+    /// subject (the subject lives in ``Block/Commit`` and would only duplicate it here).
+    private static func stepLabel(for op: Op) -> String {
+        if op.kind == .commit { return op.args.contains("--amend") ? "Amend commit" : "Commit" }
+        return label(for: op, heredoc: nil)
+    }
+
+    /// The parsed commit message (subject + body) for a commit op, or — for an `--amend`
+    /// with no new message — an amend marker with empty text. Nil for a non-message commit.
+    private static func commitDetail(_ args: [String], heredoc: String?) -> Block.Commit? {
+        let amend = args.contains("--amend")
+        guard let message = commitMessage(args, heredoc: heredoc),
+              let (subject, body) = splitMessage(message) else {
+            return amend ? Block.Commit(subject: "", body: "", amend: true) : nil
+        }
+        return Block.Commit(subject: subject, body: body, amend: amend)
+    }
+
+    /// An SF Symbol name for a git op's glyph in the step list.
+    private static func symbol(for kind: Kind) -> String {
+        switch kind {
+        case .commit: return "checkmark.seal"
+        case .merge: return "arrow.triangle.merge"
+        case .rebase, .cherryPick, .checkout, .switchBranch, .branch: return "arrow.triangle.branch"
+        case .revert, .reset: return "arrow.uturn.backward"
+        case .push: return "arrow.up.circle"
+        case .pull, .fetch, .clone: return "arrow.down.circle"
+        case .tag: return "tag"
+        case .stash: return "tray"
+        case .restore: return "arrow.counterclockwise"
+        case .remove: return "trash"
+        case .move: return "arrow.left.arrow.right"
+        case .add: return "plus.circle"
+        case .initialize: return "sparkles"
+        case .status: return "info.circle"
+        case .log: return "list.bullet.rectangle"
+        case .diff: return "plusminus"
+        case .show: return "doc.text.magnifyingglass"
+        case .blame: return "person.crop.circle.badge.questionmark"
+        }
+    }
+
     // MARK: - Parsing
 
     /// One recognized git invocation within a command line: its subcommand and the tokens
@@ -320,16 +411,33 @@ public enum GitCommandSummary {
         return "\(verb): \(subject)"
     }
 
-    /// The commit's subject line: an inline `-m`/`--message` value, otherwise the first
-    /// non-empty line of the heredoc when the commit reads its message from stdin.
+    /// The commit's subject line, clipped for the one-line title: the first line of the
+    /// message from `-m`/`--message` or, for `git commit -F -`, the piped heredoc.
     private static func commitSubject(_ args: [String], heredoc: String?) -> String? {
-        if let inline = flagValue(args, short: "-m", long: "--message") {
-            return clipSubject(firstNonEmptyLine(inline))
-        }
-        if readsMessageFromStdin(args), let heredoc, let line = firstNonEmptyLine(heredoc) {
-            return clipSubject(line)
-        }
+        guard let message = commitMessage(args, heredoc: heredoc),
+              let (subject, _) = splitMessage(message) else { return nil }
+        return clipSubject(subject)
+    }
+
+    /// The raw commit message text: an inline `-m`/`--message` value, or the heredoc body
+    /// when the commit reads its message from stdin (`-F -`). Nil when neither is present.
+    private static func commitMessage(_ args: [String], heredoc: String?) -> String? {
+        if let inline = flagValue(args, short: "-m", long: "--message") { return inline }
+        if readsMessageFromStdin(args), let heredoc { return heredoc }
         return nil
+    }
+
+    /// Splits a commit message into its subject (the first non-empty line, trimmed) and body
+    /// (everything after it, trimmed of surrounding blank lines — interior blanks are kept so
+    /// the renderer can format paragraphs and bullet lists). Nil when the message is blank.
+    private static func splitMessage(_ message: String) -> (subject: String, body: String)? {
+        let lines = message.components(separatedBy: "\n")
+        guard let index = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+        else { return nil }
+        let subject = lines[index].trimmingCharacters(in: .whitespaces)
+        let body = lines[(index + 1)...].joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (subject, body)
     }
 
     /// Whether a `git commit` takes its message from stdin — `-F -`, `--file -`, or
@@ -430,12 +538,6 @@ public enum GitCommandSummary {
     private static func repoName(_ url: String) -> String {
         let last = url.split(separator: "/").last.map(String.init) ?? url
         return last.hasSuffix(".git") ? String(last.dropLast(4)) : last
-    }
-
-    private static func firstNonEmptyLine(_ text: String) -> String? {
-        text.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty }
     }
 
     /// A commit subject trimmed to a glanceable length without splitting a word.

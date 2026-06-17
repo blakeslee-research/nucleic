@@ -70,10 +70,25 @@ struct TranscriptRow: View {
     private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool) -> some View {
         if let card = answeredQuestionCard(call: call, result: result) {
             card
+        } else if let card = gitCommitCard(call: call, result: result) {
+            card
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
                         worktreeRoot: store.openSession?.worktreePath)
         }
+    }
+
+    /// A git commit pipeline renders as the same structured card the approval shows — subject,
+    /// body, and steps — rather than the raw "Bash <command>" row. The literal command stays
+    /// reachable under the card's "Show command", and a trailing `git log` result (the new
+    /// hash) shows beneath it. Nil for any non-commit Bash call, which keeps the normal row.
+    private func gitCommitCard(call: ToolCall, result: ToolResult?) -> GitBlockCard? {
+        guard call.name == "Bash",
+              let command = call.input["command"]?.stringValue,
+              let block = GitCommandSummary.block(for: command), block.isCommit
+        else { return nil }
+        let output = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
+        return GitBlockCard(block: block, rawCommand: command, output: output)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
