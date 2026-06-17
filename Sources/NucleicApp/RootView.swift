@@ -51,11 +51,19 @@ struct RootView: View {
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
-            // The mode switcher no longer sits in the sidebar body — it now rides in the
-            // window toolbar to the right of the main controls (see the toolbar below) and
-            // slides out from under them only while the sidebar is open. The body is just
-            // the list: a swappable top region (recents / queue panels) over the project tree.
-            sidebarList
+            VStack(spacing: 0) {
+                // The mode switcher sits just above the swappable section (recents / AI /
+                // Interlock) in the sidebar body — detached from the main controls up in the
+                // window toolbar. Below it, the list: that swappable region over the project tree.
+                SidebarModeSwitcher(
+                    mode: sidebarMode,
+                    afmActive: afmActivity.hasActivity,
+                    afmWaiting: afmActivity.waiting,
+                    deadlocked: !store.deadlockedSessions.isEmpty
+                ) { selectMode($0) }
+                    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                sidebarList
+            }
             .background(AppTheme.sidebar)
             .background {
                 GeometryReader { proxy in
@@ -111,22 +119,6 @@ struct RootView: View {
                             .foregroundStyle(.primary)
                     }
                     .help("Add a project")
-                }
-                // The recents/queue mode switcher, as a combined set of three pills sitting
-                // to the right of the main controls. It's only meaningful while the sidebar
-                // is open, so it's gated on that and slides in from the leading edge — out
-                // from under the main controls when the sidebar opens, back under when it
-                // closes (animated by `toggleSidebar`).
-                if !sidebarColumn.isCollapsed {
-                    ToolbarItem {
-                        SidebarModeSwitcher(
-                            mode: sidebarMode,
-                            afmActive: afmActivity.hasActivity,
-                            afmWaiting: afmActivity.waiting,
-                            deadlocked: !store.deadlockedSessions.isEmpty
-                        ) { selectMode($0) }
-                            .transition(.move(edge: .leading).combined(with: .opacity))
-                    }
                 }
             }
         } detail: {
@@ -244,15 +236,11 @@ struct RootView: View {
     /// reflowing when the column collapses). Falls back to the system action until
     /// the configurator has located the split view.
     private func toggleSidebar() {
-        // Animate the collapse so the toolbar mode switcher slides in/out from under the
-        // main controls in step with the column (its visibility tracks `isCollapsed`).
-        withAnimation(.easeInOut(duration: 0.3)) {
-            if sidebarColumn.hasItem {
-                sidebarColumn.toggle()
-            } else {
-                NSApp.keyWindow?.firstResponder?.tryToPerform(
-                    #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
-            }
+        if sidebarColumn.hasItem {
+            sidebarColumn.toggle()
+        } else {
+            NSApp.keyWindow?.firstResponder?.tryToPerform(
+                #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
         }
     }
 
@@ -358,11 +346,8 @@ struct RootView: View {
         .listStyle(.sidebar)
         // Inset the row content from the column edges so text/icons aren't flush
         // against the sides. Applied before `.background` so the sidebar fill stays
-        // full-bleed — only the scrollable content is padded. The top inset gives the
-        // swappable section a little breathing room below the toolbar rather than sitting
-        // flush against the chrome.
+        // full-bleed — only the scrollable content is padded.
         .safeAreaPadding(.horizontal, 5)
-        .safeAreaPadding(.top, 8)
         .scrollContentBackground(.hidden)
     }
 
