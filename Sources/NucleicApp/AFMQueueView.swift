@@ -92,9 +92,6 @@ struct SidebarIntelligencePanel: View {
     /// Which rows are expanded, keyed by request id so the state survives the poll
     /// rebuilding the `Request` values each tick.
     @State private var expanded: Set<UInt64> = []
-    /// Measured natural height of the card chunk, used to clamp it to `maxHeight` without
-    /// leaving empty space when the queue is short.
-    @State private var contentHeight: CGFloat = 0
     /// The shared freeze/activity state — the single source of truth for the freeze, so the
     /// header button here and the switcher's snowflake stay in lock-step and the freeze
     /// persists across sidebar mode switches.
@@ -226,23 +223,26 @@ struct SidebarIntelligencePanel: View {
 
     /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
     /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
+    ///
+    /// `ViewThatFits` decides shrink-vs-scroll at layout time, so the height is correct on the
+    /// first render. The earlier version measured the content via a `GeometryReader` and fed it
+    /// back into an explicit `.frame(height:)`, which only settles a frame *after* the row first
+    /// appears — and inside the sidebar `List` that left the row stuck at its initial (half)
+    /// height until a mode switch rebuilt it and forced a fresh measurement.
     @ViewBuilder
     private func cappedScroll(_ rows: some View) -> some View {
         if embedded, let maxH = maxHeight {
-            ScrollView {
-                rows.background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { contentHeight = geo.size.height }
-                            .onChange(of: geo.size.height) { _, h in contentHeight = h }
-                    })
+            ViewThatFits(in: .vertical) {
+                // Short enough to show whole: size to content, no scroll, no empty space.
+                rows
+                // Taller than the cap: scroll within `maxH`. The bottom row hard-clips at the
+                // frame edge, so soften it with a short fade so partial rows trail off instead
+                // of shearing.
+                ScrollView { rows }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .mask(BottomFadeMask(clipped: true))
             }
-            .frame(height: contentHeight > 0 ? min(contentHeight, maxH) : maxH)
-            .scrollBounceBehavior(.basedOnSize)
-            // When the chunk is taller than the cap, the bottom row gets hard-clipped at the
-            // frame edge. Soften that with a short bottom fade so partial rows trail off
-            // instead of shearing. Only when actually clipped, so a short list isn't dimmed.
-            .mask(BottomFadeMask(clipped: contentHeight > maxH))
+            .frame(maxHeight: maxH)
         } else if embedded {
             rows
         } else {
