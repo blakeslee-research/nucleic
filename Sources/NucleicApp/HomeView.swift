@@ -335,6 +335,15 @@ struct HomeView: View {
                 ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the destination branch via the merge queue (keeps Auto on)."
                 : "Autoship off: finished work waits for a manual merge.")
             : "Autoship requires Nucleic Control — clone or move this project under Nucleic Control to enable it.")
+        // macOS suppresses .help tooltips on disabled controls, so overlay an enabled,
+        // transparent hit area to carry the explanation when Merge is grayed out off-control.
+        .overlay {
+            if !shipAvailable {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .help("Autoship/automerge is only available for Nucleic Control projects — clone or move this project under Nucleic Control to enable it.")
+            }
+        }
     }
 
     private var branchMenu: some View {

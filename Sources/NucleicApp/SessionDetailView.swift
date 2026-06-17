@@ -327,6 +327,15 @@ struct SessionDetailView: View {
                 : (on
                     ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
                     : "Autoship off: finished work waits for a manual merge."))
+            // macOS suppresses .help tooltips on disabled controls, so overlay an enabled,
+            // transparent hit area to carry the explanation when Merge is grayed out off-control.
+            .overlay {
+                if !controlled && !on {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .help("Autoship/automerge is only available for Nucleic Control projects — clone or move this project under Nucleic Control to enable it.")
+                }
+            }
 
             if on {
                 Divider().frame(height: 16)
