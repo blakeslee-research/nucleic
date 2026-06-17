@@ -28,6 +28,13 @@ public actor ContainerManager {
         "nucleic-\(session.short.lowercased())"
     }
 
+    /// The single **primary** container shared by all Nucleic Control projects that haven't
+    /// opted into per-session containers. Deliberately not of the `nucleic-<8 hex>` shape, so
+    /// the reconcile/list parser never mistakes it for a per-session container (and so a
+    /// per-session `teardown` — which computes a `nucleic-<short>` name — never removes it).
+    /// Its busy/idle lifecycle is ref-counted by name across every control session that uses it.
+    public static let sharedControlContainerName = "nucleic-control"
+
     /// Ensure the session's container is up and return its name plus the host-gateway IP
     /// (the container's view of the Mac, for routing the approval MCP server). Marks a turn
     /// as in-flight; pair with `finished(name:)`.
@@ -83,6 +90,19 @@ public actor ContainerManager {
         return removed ? nil : name
     }
 
+    /// Stop and remove the shared primary control container and clear its bookkeeping. A no-op
+    /// while a turn is still in flight in it (so a sibling control session isn't yanked out) or
+    /// when it doesn't exist. Per-session `teardown` can't reach the shared container (it derives
+    /// a `nucleic-<short>` name), so AppStore calls this once the last control session is gone.
+    public func teardownShared() async {
+        let name = Self.sharedControlContainerName
+        guard (active[name] ?? 0) == 0 else { return }
+        cancelIdleTimer(name)
+        active[name] = nil
+        idleTimeouts[name] = nil
+        await runtime.remove(name: name)
+    }
+
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
     /// turn can't block cleanup forever). Awaiting releases the actor, letting `finished`
     /// run and decrement the count.
@@ -97,11 +117,15 @@ public actor ContainerManager {
     }
 
     /// On app launch, remove `nucleic-*` containers that don't correspond to a live session.
+    /// Also remove the shared primary control container so it is rebuilt fresh on next use —
+    /// nothing is exec'ing into it at launch, and recreating it guarantees its bind mounts
+    /// (the control base + the sessions dir) reflect the current paths.
     public func reconcile(activeSessions: [SessionID]) async {
         let keep = Set(activeSessions.map { Self.containerName(for: $0) })
         for name in await runtime.list() where !keep.contains(name) {
             await runtime.remove(name: name)
         }
+        await runtime.remove(name: Self.sharedControlContainerName)
     }
 
     // MARK: - Idle timer

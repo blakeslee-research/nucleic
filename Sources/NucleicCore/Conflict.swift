@@ -171,6 +171,11 @@ public struct LockQueueSnapshot: Sendable, Equatable {
 /// knows every session) conforms; the shared `ConflictCoordinator` forwards to it.
 public protocol ConflictArbiter: AnyObject, Sendable {
     @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution
+    /// A ground-truth git op the in-container interceptor shim observed for `sessionID` (the
+    /// tokens after `git`, plus its exit code). The arbiter uses it to release file locks the
+    /// moment work lands — the certain `git merge` signal the content poll only approximated —
+    /// and to record an agent-performed merge as an autoship ship. No-op outside Nucleic Control.
+    @MainActor func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async
 }
 
 /// Pure, deterministic conflict detection — the model-free core (mirrors

@@ -115,25 +115,105 @@ public actor ContainerRuntime {
         if (try? await run(["start", spec.name])) != nil { return }
 
         var args = ["run", "--detach", "--name", spec.name]
+        args += ["--cpus", String(spec.cpus), "--memory", "\(spec.memoryGiB)g"]
         for mount in spec.mounts { args += mountArgs(mount) }
         args += [spec.image, "sleep", "infinity"]
         _ = try await run(args)
         try await seedClaudeHome(spec)
     }
 
-    /// One-time per-container setup: (1) copy the read-only host `~/.claude` (mounted at the
-    /// staging path) into the writable claude-home so `claude` can persist native
-    /// session/transcript files without ever mutating the user's real credentials, and
-    /// (2) mark the bind-mounted repo as a git "safe directory" — the container runs as root
-    /// (uid 0) while the host files are owned by the user, which otherwise trips git's
-    /// dubious-ownership guard and breaks every `git` call. Best-effort.
+    /// One-time per-container setup. Marks the bind-mounted repo(s) as a git "safe directory" —
+    /// the container runs as root (uid 0) while the host files are owned by the user, which
+    /// otherwise trips git's dubious-ownership guard and breaks every `git` call — and, for a
+    /// Nucleic Control container, installs the `git` interceptor shim ahead of real git on
+    /// PATH. (The writable claude-home is now seeded host-side, so no in-container copy.)
+    /// Best-effort.
     private func seedClaudeHome(_ spec: ContainerSpec) async throws {
-        let script = "mkdir -p \(shellQuote(spec.claudeHomeWritable)); "
-            + "cp -a \(shellQuote(spec.claudeHomeStaging))/. \(shellQuote(spec.claudeHomeWritable))/ "
-            + "2>/dev/null || true; "
-            + "git config --global --add safe.directory '*' 2>/dev/null || true"
+        // Use `--system` (/etc/gitconfig) rather than `--global` (~/.gitconfig): it is read
+        // regardless of `$HOME`, so the dubious-ownership guard stays disabled even if an agent
+        // overrides HOME, and it's seeded once for the long-lived shared control container.
+        var script = "git config --system --add safe.directory '*' 2>/dev/null || true"
+        if spec.installGitInterceptor {
+            // base64-pipe the multi-line Node shim in so its source needs no shell escaping.
+            let b64 = Data(Self.gitInterceptorSource.utf8).base64EncodedString()
+            script += "; mkdir -p /usr/local/bin"
+                + " && printf %s \(shellQuote(b64)) | base64 -d > /usr/local/bin/git"
+                + " && chmod 0755 /usr/local/bin/git"
+        }
         _ = try? await run(["exec", spec.name, "sh", "-c", script])
     }
+
+    /// Source of the `git` interceptor shim installed at `/usr/local/bin/git` (which precedes
+    /// `/usr/bin` on the container's default PATH) in Nucleic Control containers. It runs the
+    /// real git transparently (stdio inherited, exit status preserved), then — for mutating
+    /// ops — reports the invocation to the Nucleic host via the per-session callback URL/token
+    /// injected into the exec env (`NUCLEIC_GIT_HOOK_URL`, `NUCLEIC_GIT_HOOK_TOKEN`,
+    /// `NUCLEIC_SESSION_ID`). Implemented in Node (always present in the image) so JSON
+    /// encoding and the HTTP POST are robust; reporting is strictly best-effort.
+    nonisolated static let gitInterceptorSource = #"""
+        #!/usr/bin/env node
+        'use strict';
+        // Nucleic git interceptor. See ContainerRuntime.gitInterceptorSource.
+        const { spawnSync } = require('child_process');
+        const http = require('http');
+
+        const REAL_GIT = process.env.NUCLEIC_REAL_GIT || '/usr/bin/git';
+        const args = process.argv.slice(2);
+
+        const result = spawnSync(REAL_GIT, args, { stdio: 'inherit' });
+        const code = (result.status != null) ? result.status : (result.signal ? 1 : 0);
+
+        let done = false;
+        function finish() { if (done) return; done = true; process.exit(code); }
+
+        function firstSubcommand(a) {
+          for (let i = 0; i < a.length; i++) {
+            const t = a[i];
+            if (t === '-C' || t === '-c') { i++; continue; }
+            if (t.charAt(0) === '-') continue;
+            return t;
+          }
+          return null;
+        }
+
+        // Report only mutating / state-changing ops; reads are skipped to avoid spamming the
+        // host. The host re-classifies the argv authoritatively.
+        const REPORTABLE = new Set([
+          'merge','commit','rebase','cherry-pick','revert','reset','push','pull','fetch','clone',
+          'switch','checkout','branch','tag','stash','init','am','restore','mv','rm','apply','format-patch',
+        ]);
+
+        const url = process.env.NUCLEIC_GIT_HOOK_URL;
+        const token = process.env.NUCLEIC_GIT_HOOK_TOKEN;
+        const sub = firstSubcommand(args);
+        let target = null;
+        if (url) { try { target = new URL(url); } catch (e) { target = null; } }
+
+        if (!token || !target || !sub || !REPORTABLE.has(sub)) {
+          finish();
+        } else {
+          const body = JSON.stringify({
+            argv: args, cwd: process.cwd(), exitCode: code,
+            subcommand: sub, sessionId: process.env.NUCLEIC_SESSION_ID || null,
+          });
+          const req = http.request({
+            hostname: target.hostname,
+            port: target.port,
+            path: target.pathname || '/git-event',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + token,
+              'Content-Length': Buffer.byteLength(body),
+            },
+            timeout: 1500,
+          }, function (res) { res.resume(); res.on('end', finish); res.on('error', finish); });
+          req.on('error', finish);
+          req.on('timeout', function () { req.destroy(); finish(); });
+          req.end(body);
+        }
+        """#
+
 
     /// Build the `ProcessSpec` that runs `argv` inside the container via `container exec`.
     /// The caller launches it through its own `ProcessHost` so stdin/stdout streaming

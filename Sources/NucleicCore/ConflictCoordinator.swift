@@ -23,4 +23,10 @@ public actor ConflictCoordinator {
         guard let arbiter else { return .noConflict }
         return await arbiter.arbitrate(sessionID: sessionID, task: task, files: files)
     }
+
+    /// Forward a git op the interceptor shim observed to the arbiter. Best-effort: dropped when
+    /// no arbiter is attached (tests / early startup).
+    public func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
+        await arbiter?.observeGitOp(sessionID: sessionID, argv: argv, exitCode: exitCode)
+    }
 }

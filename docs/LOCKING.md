@@ -342,7 +342,14 @@ The poll timer replaces today's 2-second `waiterPollInterval`; with release now 
 (a release calls `poll(D)` directly), the timer is only a crash/skew backstop and can be
 slower (e.g. 5 s).
 
-### 4.4 Release — mediated + git-ancestry poll
+### 4.4 Release — mediated + interceptor event + git-ancestry poll
+
+> **Scope (2026-06-17): locking applies ONLY to Nucleic Control projects.** `AppStore.lockDomain`
+> returns `nil` for any non-control project, so its sessions never acquire a lock (`arbitrate`
+> fails open) and none are reconstructed at launch. Rationale: a lock must release when its work
+> *lands* (a `git merge`), and the only place Nucleic observes that merge **with certainty** is
+> inside the control container, via the `git` interceptor shim ([[git-event]] / RUNTIME). Outside
+> it we could not reliably unlock, so we don't lock at all rather than strand files.
 
 A lock releases when its file's work has **landed in the parent**, by any path:
 
@@ -351,6 +358,13 @@ A lock releases when its file's work has **landed in the parent**, by any path:
    instead of `forceReleaseLocks` — **after** `integrate` returns `.clean` (so a lock is never
    released before the merge fully completes). A future Nucleic-initiated manual merge does the
    same.
+1b. **Interceptor event (immediate, certain).** When the in-container `git` shim reports a
+   successful landing-capable op (merge/rebase/reset/commit/cherry-pick/revert/restore),
+   `AppStore.observeGitOp` kicks `reconcileLocks` *immediately* — the agent's own `git merge`
+   lands its work without Nucleic mediating, and the shim is the certain signal the poll only
+   approximated. Reconcile is still content-verified (below), so the event is purely a fast-path
+   trigger — only files that actually match the parent release. An agent-performed merge that
+   fully lands an autoship session's work is also recorded as a ship (`markShippedIfLanded`).
 2. **Detected (backstop poll).** For each holder `S`, the poll asks `landed(S, paths)` once over
    all of S's held paths (batched):
 

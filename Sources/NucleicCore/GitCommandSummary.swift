@@ -74,6 +74,33 @@ public enum GitCommandSummary {
         return Block(steps: steps, commit: commit)
     }
 
+    /// A git op observed with certainty from a raw argv — the ground-truth counterpart to
+    /// `summary(for:)` (which heuristically parses a Bash command string). Reported by the
+    /// in-container `git` interceptor shim and classified here so Nucleic detects merges and
+    /// other state changes without guessing.
+    public struct ObservedGitOp: Equatable, Sendable {
+        /// The recognized git subcommand, normalized (`merge`, `commit`, `switchBranch`, …).
+        public let kind: String
+        /// Human one-liner (e.g. "Merge feature/x", "Commit: Fix the bug").
+        public let label: String
+        /// True for `git merge` specifically — the op autoship/lock-release care about most.
+        public let isMerge: Bool
+        /// True for ops that change repo/worktree/ref state (vs read-only status/log/diff).
+        public let isMutating: Bool
+    }
+
+    /// Classify a raw git argv — the tokens after `git`, as the interceptor shim reports them
+    /// (it may still include global options like `-C <path>`/`-c <cfg>` before the subcommand).
+    /// Returns nil when it isn't a git subcommand we model.
+    public static func classify(argv: [String]) -> ObservedGitOp? {
+        guard let op = parseGit(["git"] + argv) else { return nil }
+        return ObservedGitOp(
+            kind: op.kind.rawValue,
+            label: label(for: op, heredoc: nil),
+            isMerge: op.kind == .merge,
+            isMutating: op.kind.isMutating)
+    }
+
     /// The concise verb label for a step list — like `label(for:)` but without a commit's
     /// subject (the subject lives in ``Block/Commit`` and would only duplicate it here).
     private static func stepLabel(for op: Op) -> String {
@@ -159,6 +186,16 @@ public enum GitCommandSummary {
             case .initialize: return 35
             case .status, .diff, .show, .blame: return 20
             case .log: return 15
+            }
+        }
+
+        /// Whether this op changes repo/worktree/ref state — everything except the pure reads
+        /// (status, log, diff, show, blame). Lets the git-interceptor consumer ignore the
+        /// agent's read-only git without re-deriving intent.
+        var isMutating: Bool {
+            switch self {
+            case .status, .log, .diff, .show, .blame: return false
+            default: return true
             }
         }
     }

@@ -111,9 +111,34 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A ground-truth report from the in-container `git` interceptor shim: the real git the
+    /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
+    /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
+    public struct GitReportCall: Sendable {
+        public let argv: [String]
+        public let cwd: String
+        public let exitCode: Int
+        public let subcommand: String?
+        public let sessionID: String?
+        public init(argv: [String], cwd: String, exitCode: Int, subcommand: String?, sessionID: String?) {
+            self.argv = argv
+            self.cwd = cwd
+            self.exitCode = exitCode
+            self.subcommand = subcommand
+            self.sessionID = sessionID
+        }
+    }
+
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
+    /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
+    /// so a git report never blocks the agent's git call.
+    public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
+
+    /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
+    /// the MCP route, but a plain JSON POST rather than JSON-RPC.
+    public static let gitEventPath = "/git-event"
 
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
@@ -131,6 +156,7 @@ public actor MCPApprovalServer {
     private var handlers: [String: Handler] = [:]
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
+    private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
     public private(set) var port: UInt16 = 0
@@ -183,6 +209,7 @@ public actor MCPApprovalServer {
         handlers.removeAll()
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
+        gitReportHandlers.removeAll()
     }
 
     public func register(token: String, handler: @escaping Handler) {
@@ -200,10 +227,17 @@ public actor MCPApprovalServer {
         hostExecHandlers[token] = handler
     }
 
+    /// Register the per-session `git` interceptor report handler under the same bearer token.
+    /// Called for the `POST /git-event` route the in-container shim uses.
+    public func registerGitReport(token: String, handler: @escaping GitReportHandler) {
+        gitReportHandlers[token] = handler
+    }
+
     public func unregister(token: String) {
         handlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
+        gitReportHandlers.removeValue(forKey: token)
     }
 
     /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
@@ -354,6 +388,11 @@ public actor MCPApprovalServer {
                 status: 405, statusText: "Method Not Allowed", contentType: nil, body: Data())
         }
 
+        // The `git` interceptor shim posts here (not JSON-RPC). Route it before MCP dispatch.
+        if request.path == Self.gitEventPath {
+            return handleGitEvent(request)
+        }
+
         let authorization = request.headers["authorization"] ?? ""
         let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
         guard let handler = handlers[token] else {
@@ -500,6 +539,31 @@ public actor MCPApprovalServer {
         default:
             return rpcError(id: id, code: -32601, message: "Method not found: \(method)")
         }
+    }
+
+    /// Handle a `POST /git-event` from the in-container `git` interceptor shim: bearer-token
+    /// gated like the MCP route, but a plain JSON body `{argv, cwd, exitCode, subcommand,
+    /// sessionId}`. Fire-and-forget — the registered handler returns immediately (it offloads
+    /// any real work), so a report never blocks the agent's git call. Always 202s a known
+    /// token (even on a malformed body) so the shim never retries or stalls; 401s an unknown one.
+    private func handleGitEvent(_ request: HTTPRequest) -> HTTPResponse {
+        let authorization = request.headers["authorization"] ?? ""
+        let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+        guard let handler = gitReportHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        if let message = try? JSONValue(parsing: request.body) {
+            let argv = (message["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
+            handler(GitReportCall(
+                argv: argv,
+                cwd: message["cwd"]?.stringValue ?? "",
+                exitCode: message["exitCode"]?.intValue ?? 0,
+                subcommand: message["subcommand"]?.stringValue,
+                sessionID: message["sessionId"]?.stringValue))
+        }
+        return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
     }
 
     /// A successful `tools/call` result wrapping `text` in a single MCP text content block.

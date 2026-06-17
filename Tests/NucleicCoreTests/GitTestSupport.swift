@@ -12,9 +12,14 @@ struct GitTestRepo {
     /// Parent of `root`; the default worktree base lands a sibling here.
     let container: String
 
-    init(defaultBranch: String = "main") async throws {
+    /// When `controlled` is true the repo is created under the Nucleic Control base
+    /// (`~/.nucleic/control/`) so `Project.isNucleicControlled` is true — needed by tests that
+    /// exercise Control-gated features (autoship, the managed sandbox). A unique UUID subdir
+    /// keeps it isolated, and `cleanup()` removes it. Otherwise it lands under the temp dir.
+    init(defaultBranch: String = "main", controlled: Bool = false) async throws {
         git = GitRunner()
-        container = (NSTemporaryDirectory() as NSString)
+        let parent = controlled ? ProjectCloner.controlBase : NSTemporaryDirectory()
+        container = (parent as NSString)
             .appendingPathComponent("nucleic-tests-\(UUID().uuidString)")
         root = (container as NSString).appendingPathComponent("repo")
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)

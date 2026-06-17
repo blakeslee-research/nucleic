@@ -32,6 +32,20 @@ private func makeController(
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
 }
 
+/// A Project whose rootPath sits under the Nucleic Control base, so `isNucleicControlled`
+/// is true. `isControlled` is pure path math (canonical-prefix), so no filesystem is needed.
+private func controlledProject() -> Project {
+    Project(
+        name: "ctl",
+        rootPath: (ProjectCloner.controlBase as NSString).appendingPathComponent("repo"),
+        defaultBranch: "main")
+}
+
+/// A Project outside the control base — `isNucleicControlled` is false.
+private func uncontrolledProject() -> Project {
+    Project(name: "plain", rootPath: "/tmp/nucleic-test-plain-repo", defaultBranch: "main")
+}
+
 private func waitForStatus(
     _ controller: SessionController, _ status: SessionStatus, timeoutMs: Int = 3000
 ) async {
@@ -256,7 +270,8 @@ struct SessionControllerTests {
         // turns autoship off and sets a sticky failure marker, and re-enabling autoship
         // clears it. A clean user toggle-off must NOT set the marker.
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
-        let (controller, _, cleanup) = try makeController(backend: backend)
+        // Autoship is Control-gated, so this session's project must be Nucleic-controlled.
+        let (controller, _, cleanup) = try makeController(backend: backend, project: controlledProject())
         defer { cleanup() }
         await controller.setAutoShip(true)
         #expect(await controller.snapshot.session.autoShip == true)
@@ -275,6 +290,31 @@ struct SessionControllerTests {
         await controller.setAutoShip(true)
         #expect(await controller.snapshot.session.autoShip == true)
         #expect(await controller.snapshot.session.autoShipFailed == false)
+    }
+
+    @Test func autoshipEnableRequiresNucleicControl() async throws {
+        // Autoship is a Nucleic Control capability: enabling it on a non-controlled project
+        // is a no-op at the single runtime chokepoint (so the UI gate can't be bypassed).
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend, project: uncontrolledProject())
+        defer { cleanup() }
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == false)
+        // And it did not flip `auto` on as a side effect of a blocked enable.
+        #expect(await controller.snapshot.session.auto == false)
+        // Disabling is always allowed (clears a flag persisted true under an older build).
+        await controller.setAutoShip(false)
+        #expect(await controller.snapshot.session.autoShip == false)
+    }
+
+    @Test func autoshipEnableAllowedUnderNucleicControl() async throws {
+        // A Nucleic-controlled project may enable autoship, which implies Auto.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend, project: controlledProject())
+        defer { cleanup() }
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.auto == true)
     }
 
     @Test func openingChatClearsAutoshipFailureMarkerButLeavesAutoshipOff() async throws {

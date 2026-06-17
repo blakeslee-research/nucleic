@@ -804,7 +804,7 @@ struct AppStoreTests {
     }
 
     @Test func waitForAccessGrantsOnceConflictingWorkMerges() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .milliseconds(20)  // detect landed/lifecycle promptly
@@ -837,7 +837,7 @@ struct AppStoreTests {
     }
 
     @Test func forceReleaseGrantsWaiterWithoutMerging() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .milliseconds(20)
@@ -865,7 +865,7 @@ struct AppStoreTests {
     }
 
     @Test func lockQueueSnapshotReportsHoldersAndWaiters() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .milliseconds(20)
@@ -905,7 +905,7 @@ struct AppStoreTests {
     }
 
     @Test func archivingReleasesLocksAndGrantsWaiter() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .milliseconds(20)  // the reconcile poll releases archived holders
@@ -936,7 +936,7 @@ struct AppStoreTests {
     /// an agent's own `git merge` would), and the reconcile poll detects it and grants the waiter
     /// without Nucleic performing any merge.
     @Test func reconcilePollReleasesWhenWorkLandsOutsideNucleic() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .milliseconds(20)
@@ -965,6 +965,103 @@ struct AppStoreTests {
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
 
+    @Test func lockingIsScopedToNucleicControl() async throws {
+        // File locking now applies ONLY to Nucleic Control projects (that's the only place we
+        // can reliably intercept `git merge` to unlock). A non-control project's arbitration
+        // fails open and acquires nothing.
+        let repo = try await GitTestRepo()  // NOT controlled
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "plain", rootPath: repo.root, defaultBranch: "main")!
+        #expect(!project.isNucleicControlled)
+
+        let s = try await store.createSession(in: project, title: "s", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+        #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]) == .noConflict)
+        #expect(await store.lockQueueSnapshot().files.isEmpty)
+    }
+
+    @Test func observeGitOpReleasesLockOnObservedMerge() async throws {
+        // The interceptor's certain `git merge` signal (`observeGitOp`) releases a holder's
+        // landed locks immediately, without the background poll. The poll is parked far out, so
+        // this isolates the interceptor-driven release.
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .seconds(3600)  // effectively disable the periodic poll
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == doer }?.status == .awaitingInput
+                && store.summaries.first { $0.id == asker }?.status == .awaitingInput
+        }
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+        let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
+
+        // doer's made.txt stops differing from the parent (its work "landed", agent-merge style).
+        store.openSessionID = doer
+        await waitFor { store.openSession?.id == doer }
+        let worktree = try #require(store.openSession?.worktreePath)
+        try FileManager.default.removeItem(atPath: (worktree as NSString).appendingPathComponent("made.txt"))
+
+        // The interceptor reports the agent's merge → the held-but-landed lock releases at once,
+        // granting the waiter — the poll never fired.
+        await store.observeGitOp(sessionID: doer, argv: ["merge", "made"], exitCode: 0)
+        #expect(await arbitration.value == .proceed)
+        #expect(store.sessionsWaitingForAccess.isEmpty)
+    }
+
+    @Test func agentMergeDoesNotDoublePostShippedNote() async throws {
+        // Once a session's work is shipped (here by the autoship merge queue), a follow-up
+        // agent sync-merge observed in-container must NOT re-post a duplicate "merged" note —
+        // the queue ship and the interceptor share one dedup latch, cleared only by new edits.
+        let repo = try await GitTestRepo(controlled: true)  // autoship + locking need Control
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            let name = session.title.replacingOccurrences(of: " ", with: "-") + ".txt"
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                try? "by agent\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent(name),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: name, kind: .add)))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        await store.activateConflictArbitration()  // wires the autoship merge queue
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let landed = try await store.createSession(
+            in: project, title: "landed", prompt: "go", useWorktree: true, autoShip: true)
+        store.openSessionID = landed
+        await store.awaitOpenSessionSettled()
+        await waitFor({
+            self.autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") }
+        }, timeoutMs: 8000)
+        let mergedNotes = { self.autoshipNotes(store.openTranscript).filter { $0.contains("merged into") }.count }
+        #expect(mergedNotes() == 1)
+
+        // A follow-up agent sync-merge (no new edits) must not add a second shipped note.
+        await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
+        await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
+        #expect(mergedNotes() == 1)
+    }
+
     /// Liveness regression (LOCKING §4.4): the release-reconcile driver must keep detecting
     /// landings across the lock system going fully idle. A lone holder (no waiter forcing the loop
     /// alive) acquires, its work lands by an agent-style merge, and the driver releases it with an
@@ -973,7 +1070,7 @@ struct AppStoreTests {
     /// and could terminate holding a lock no one was watching for its landing, stranding it until a
     /// mediated merge or manual release; this proves the driver re-wakes on the next acquire.
     @Test func detectedReleaseSurvivesTheLockSystemGoingIdle() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .milliseconds(20)
@@ -1008,7 +1105,7 @@ struct AppStoreTests {
     /// stays locked until it merges. The poll is disabled here so this exercises *only* the
     /// completion-release path.
     @Test func completedChatReleasesLandedLocksButKeepsUnmergedWork() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .seconds(3600)  // isolate completion-release from the poll
@@ -1036,7 +1133,7 @@ struct AppStoreTests {
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that
     /// edited a file but never merged it still holds it, so a fresh session contends.
     @Test func reconstructLocksRestoresHeldFromGitOnLaunch() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         store.lockReconcileInterval = .milliseconds(20)
@@ -1065,7 +1162,7 @@ struct AppStoreTests {
     /// Cascade (LOCKING §5.2): deleting a parent session re-targets its children to the
     /// grandparent (the parent's own parent); the lock domain `rootRef` is unchanged.
     @Test func cascadeRetargetsChildrenToGrandparentOnParentDelete() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }
         let db = try GRDBMetadataStore(path: nil)
         let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
@@ -1474,7 +1571,7 @@ struct AppStoreTests {
     }
 
     @Test func worktreelessSessionDoesNotAutoship() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // autoship requires Nucleic Control
         defer { repo.cleanup() }
         let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
@@ -1503,7 +1600,9 @@ struct AppStoreTests {
             }
         }
         await store.activateConflictArbitration()  // wires the autoship merge queue
+        // Autoship is Control-gated, so the project must be Nucleic-controlled to ship.
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        #expect(project.isNucleicControlled)
 
         // The session under test runs directly in the main checkout on `main` — there is no
         // isolated branch to merge (a branch can't merge into itself). Autoship must skip it
@@ -1536,7 +1635,7 @@ struct AppStoreTests {
     }
 
     @Test func erroredRunDoesNotAutoship() async throws {
-        let repo = try await GitTestRepo()
+        let repo = try await GitTestRepo(controlled: true)  // autoship requires Nucleic Control
         defer { repo.cleanup() }
         let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
