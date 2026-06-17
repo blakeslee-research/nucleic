@@ -89,7 +89,7 @@ struct SidebarIntelligencePanel: View {
     @State private var frozenAt: Date?
 
     var body: some View {
-        SidebarPane(icon: "sparkles", summary: footerSummary, bodyHeight: bodyHeight) {
+        SidebarPane(icon: "sparkles", summary: footerSummary, maxBodyHeight: bodyHeight) {
             freezeButton
         } content: {
             // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
@@ -186,33 +186,31 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            SidebarPaneScroll {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !snapshot.running.isEmpty {
-                        section("Running") {
-                            ForEach(snapshot.running, id: \.traceID) { request in
-                                row(request, kind: .running, position: nil, now: now)
-                            }
-                        }
-                    }
-                    if !snapshot.waiting.isEmpty {
-                        section("Waiting") {
-                            ForEach(Array(snapshot.waiting.enumerated()), id: \.element.traceID) { index, request in
-                                row(request, kind: .waiting, position: index + 1, now: now)
-                            }
-                        }
-                    }
-                    if !snapshot.history.isEmpty {
-                        section("History") {
-                            ForEach(snapshot.history, id: \.traceID) { request in
-                                row(request, kind: .history, position: nil, now: now)
-                            }
+            VStack(alignment: .leading, spacing: 16) {
+                if !snapshot.running.isEmpty {
+                    section("Running") {
+                        ForEach(snapshot.running, id: \.traceID) { request in
+                            row(request, kind: .running, position: nil, now: now)
                         }
                     }
                 }
-                // No top inset — the header provides the standard gap below the divider.
-                .padding(.bottom, 12).padding(.horizontal, 8)
+                if !snapshot.waiting.isEmpty {
+                    section("Waiting") {
+                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.traceID) { index, request in
+                            row(request, kind: .waiting, position: index + 1, now: now)
+                        }
+                    }
+                }
+                if !snapshot.history.isEmpty {
+                    section("History") {
+                        ForEach(snapshot.history, id: \.traceID) { request in
+                            row(request, kind: .history, position: nil, now: now)
+                        }
+                    }
+                }
             }
+            // No top inset — the header provides the standard gap below the divider.
+            .padding(.bottom, 12).padding(.horizontal, 8)
         }
     }
 

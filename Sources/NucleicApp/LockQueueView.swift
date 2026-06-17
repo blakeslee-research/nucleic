@@ -18,7 +18,7 @@ struct SidebarLockPanel: View {
     @State private var confirmingReleaseAll = false
 
     var body: some View {
-        SidebarPane(icon: "lock", summary: footerSummary, bodyHeight: bodyHeight) {
+        SidebarPane(icon: "lock", summary: footerSummary, maxBodyHeight: bodyHeight) {
             releaseAllButton
         } content: {
             // The deadlock banner shares the fixed body so the pane's height holds steady
@@ -109,29 +109,27 @@ struct SidebarLockPanel: View {
                 }
             }
         } else {
-            SidebarPaneScroll {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !snapshot.files.isEmpty {
-                        section("Locked files") {
-                            ForEach(snapshot.files) { lock in
-                                FileLockCard(lock: lock, onOpen: open, onRelease: release)
-                            }
-                        }
-                    }
-                    // Waiters with no predicted files won't appear under any file above;
-                    // surface every queued session here so none is hidden.
-                    let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
-                    if !unfiled.isEmpty {
-                        section("Queued (no specific file)") {
-                            ForEach(unfiled) { waiter in
-                                WaiterCard(waiter: waiter, onOpen: open)
-                            }
+            VStack(alignment: .leading, spacing: 16) {
+                if !snapshot.files.isEmpty {
+                    section("Locked files") {
+                        ForEach(snapshot.files) { lock in
+                            FileLockCard(lock: lock, onOpen: open, onRelease: release)
                         }
                     }
                 }
-                // No top inset — the header provides the standard gap below the divider.
-                .padding(.bottom, 12).padding(.horizontal, 8)
+                // Waiters with no predicted files won't appear under any file above;
+                // surface every queued session here so none is hidden.
+                let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
+                if !unfiled.isEmpty {
+                    section("Queued (no specific file)") {
+                        ForEach(unfiled) { waiter in
+                            WaiterCard(waiter: waiter, onOpen: open)
+                        }
+                    }
+                }
             }
+            // No top inset — the header provides the standard gap below the divider.
+            .padding(.bottom, 12).padding(.horizontal, 8)
         }
     }
 

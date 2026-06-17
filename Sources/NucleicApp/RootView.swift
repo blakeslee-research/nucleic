@@ -320,14 +320,10 @@ struct RootView: View {
         // cannot override and which drowns out each row's status dot and icons.
         List {
             // Only this leading region changes with the mode; everything below is constant.
+            // No dedicated spacer below the pane area — a separate list row added the list's own
+            // inter-row spacing above and below it, which (with the project header's top inset)
+            // read far too tall. The first project header's top inset carries the separation.
             topModeSection
-            // A slim gap off the project tree below; the first project header's own top inset
-            // carries most of the separation, so keep this small to avoid them stacking tall.
-            Color.clear
-                .frame(height: 2)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
             if store.projects.isEmpty {
                 Text("Add a project to begin").foregroundStyle(.secondary)
             }

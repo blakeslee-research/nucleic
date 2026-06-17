@@ -11,9 +11,16 @@ import SwiftUI
 // in the project tree just below. It therefore uses only `SidebarPaneHeader`.
 //
 // The queue panes are each a single List row built from `SidebarPane`: a header over a body
-// (`SidebarPaneScroll`) that shrinks to fit its cards up to an eight-card cap, then scrolls
-// within that cap (their contents aren't shown anywhere else). The cap is eight session-card
-// heights, matching the Recents section.
+// that shrinks to fit its content and scrolls within an eight-card cap when there's more (their
+// contents aren't shown anywhere else). The cap is eight session-card heights, matching Recents.
+
+/// Carries the body's natural (unclipped) height up so `SidebarPane` can size to it.
+private struct SidebarPaneBodyHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
 
 /// The summary header shared by every pane: accent glyph, status line, optional trailing
 /// control, and a divider beneath. Recents uses this on its own; the queue panes get it via
@@ -53,57 +60,62 @@ extension SidebarPaneHeader where Trailing == EmptyView {
     }
 }
 
-/// A queue pane (Intelligence, Interlock): the shared header over a fixed-height body. The
-/// `content` builds the body — typically `SidebarPaneScroll` for the card list or
-/// `SidebarPanePlaceholder` for an idle/loading state.
+/// A queue pane (Intelligence, Interlock): the shared header over a body that **shrinks to fit**
+/// its content and scrolls within `maxBodyHeight` (eight session-card heights, matching Recents)
+/// once the content is taller. Idle/few-card panes stay compact; busy ones cap and scroll, with
+/// a bottom fade.
 ///
-/// The body is pinned to `bodyHeight` (eight session-card heights, matching the Recents section)
-/// in EVERY state — loading, idle, and loaded alike. This is deliberate: a dynamic-height single
-/// row inside the macOS sidebar List is unreliable — the List caches the row's first-rendered
-/// height and won't re-measure it when the content later grows, so a pane that sized to its
-/// content would intermittently freeze at its loading/low-row height (the "opens at one entry"
-/// bug). A constant height removes anything for the List to mis-cache.
+/// Height is driven by an explicit `.frame(height:)` set from the body's measured natural height
+/// — NOT the row's intrinsic size. That matters inside the macOS sidebar List, which caches a
+/// row's intrinsic height and won't re-measure it (a plain self-sizing row froze at its
+/// loading/low-row height — the "opens at one entry" bug). The List does follow an explicit
+/// frame, so we measure the body inside the ScrollView (its true height, no feedback) and feed
+/// that back. `measured` starts at 0 → the first frame is the full cap, so the pane can only
+/// ever *shrink* to the real height, never open clipped to a single row.
 struct SidebarPane<Trailing: View, Content: View>: View {
     let icon: String
     let summary: String
-    /// Fixed body height — eight session cards, matching the Recents section.
-    let bodyHeight: CGFloat
+    /// Cap — eight session-card heights, matching the Recents section.
+    let maxBodyHeight: CGFloat
     @ViewBuilder var trailing: () -> Trailing
     @ViewBuilder var content: () -> Content
+
+    /// Measured natural height of the body; 0 until the first measurement (renders at full cap).
+    @State private var measured: CGFloat = 0
+
+    private var bodyHeight: CGFloat {
+        measured > 0 ? min(measured, maxBodyHeight) : maxBodyHeight
+    }
+    private var scrollable: Bool { measured > maxBodyHeight + 0.5 }
 
     var body: some View {
         VStack(spacing: 0) {
             SidebarPaneHeader(icon: icon, summary: summary, trailing: trailing)
-            content()
-                .frame(maxWidth: .infinity, minHeight: bodyHeight, maxHeight: bodyHeight,
-                       alignment: .top)
+            ScrollView {
+                content()
+                    .background(GeometryReader { geo in
+                        Color.clear.preference(key: SidebarPaneBodyHeightKey.self,
+                                               value: geo.size.height)
+                    })
+            }
+            .frame(height: bodyHeight)
+            .scrollBounceBehavior(.basedOnSize)
+            // Fade the bottom edge only while the list actually overflows the cap.
+            .mask(BottomFadeMask(clipped: scrollable))
+            .onPreferenceChange(SidebarPaneBodyHeightKey.self) { measured = $0 }
         }
     }
 }
 
-/// The scrollable card list for the queue panes: the cards sit at the top of the pane's fixed
-/// body and scroll when there are more than fit. The bottom edge fades so an overflowing row
-/// trails off instead of shearing; when the list is short the fade falls over the empty space
-/// below the last card and is invisible.
-struct SidebarPaneScroll<Content: View>: View {
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        ScrollView { content() }
-            .scrollBounceBehavior(.basedOnSize)
-            .mask(BottomFadeMask(clipped: true))
-    }
-}
-
-/// An idle/loading placeholder for the queue panes, centered within the pane's fixed body so it
-/// occupies the same footprint the loaded card list would.
+/// An idle/loading placeholder for the queue panes — sized to its content (so the pane shrinks
+/// to fit it), centered horizontally with a little breathing room.
 struct SidebarPanePlaceholder<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack { Spacer(); content(); Spacer() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 16)
+        content()
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 20).padding(.horizontal, 16)
     }
 }
 
