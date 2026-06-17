@@ -107,6 +107,10 @@ struct SidebarModeSwitcher: View {
         let glowColor: Color = frozen ? Color(red: 0.45, green: 0.78, blue: 1.0) : .white
         return Image(systemName: name)
             .font(.system(size: 12, weight: .semibold))
+            // Swap the symbol (sparkle ↔ snowflake) instantly rather than cross-fading: the
+            // default content transition blends the two glyphs, which — caught between the glow
+            // fade and the phase animator — stalls mid-blend on a sparkle/snowflake composite.
+            .contentTransition(.identity)
             // The icon itself never dims: a faint bloom breathes on top of it, from nothing up
             // to a subtle peak and back, so its lowest state is exactly its normal (un-glowing)
             // brightness — the glow only ever adds light. Slow cycle so it's a calm sheen, not a
