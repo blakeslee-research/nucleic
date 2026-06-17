@@ -323,7 +323,7 @@ struct RootView: View {
             topModeSection
             // Set the swappable pane area off from the project tree below it.
             Color.clear
-                .frame(height: 14)
+                .frame(height: 5)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
