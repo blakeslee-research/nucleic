@@ -1790,6 +1790,14 @@ public final class AppStore: ConflictArbiter {
             .map { $0 }
     }
 
+    /// How many non-archived chats were active within the last `window` (default 24h),
+    /// measured by `updatedAt`. Drives the Recents header's "N recent" rollup — unlike
+    /// `recentSummaries` it isn't capped at eight, so it reflects the true count of the
+    /// day's chats rather than just the rows on screen.
+    public func recentCount(within window: TimeInterval = 24 * 3600, now: Date = Date()) -> Int {
+        summaries.filter { !$0.archived && now.timeIntervalSince($0.updatedAt) < window }.count
+    }
+
     // MARK: - Session lifecycle
 
     /// Create a randomly-named chat under a project and open it. The session's
