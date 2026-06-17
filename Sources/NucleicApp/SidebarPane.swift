@@ -70,47 +70,35 @@ struct SidebarPane<Trailing: View, Content: View>: View {
     }
 }
 
-/// The scrollable card list for the queue panes: it shrinks to fit its cards when they are
-/// shorter than `cap` (eight session-card heights) and scrolls within `cap` when they overflow.
-/// The bottom edge fades only while scrollable, so an overflowing row trails off instead of
-/// shearing at the frame edge.
+/// The scrollable card list for the queue panes. With `maxRows` rows or fewer it sizes to its
+/// content (shrink-to-fit, no scroll, no empty space); with more, it scrolls within `cap` (eight
+/// session-card heights, matching the Recents section) and fades its bottom edge so an
+/// overflowing row trails off instead of shearing at the frame.
 ///
-/// The height is driven by a measured natural height (`measured`) seeded so the pane renders at
-/// the full `cap` first, then *shrinks* once a clean measurement arrives. That direction is
-/// deliberate: a too-early or stale measurement can only leave the pane at full height (the safe
-/// fallback), never the half-height the old content-fed frame produced inside the sidebar List.
-/// The measurement is taken from a hidden copy of the content at its natural (`fixedSize`)
-/// height, so it reflects the true card-stack height regardless of the scroll frame around it.
+/// The scroll-vs-fit decision is driven by `rows` — a count from the snapshot — not by a
+/// measured height. That's deliberate: the pane's height is then settled in a single layout pass
+/// with no geometry feedback, so it can't render at one height and then jump to another (which
+/// the measured version did, and which the sidebar List would sometimes freeze at the wrong
+/// value — opening at a single row's height, or resizing on reopen).
 struct SidebarPaneScroll<Content: View>: View {
+    /// Height ceiling once the list scrolls — eight session-card heights.
     let cap: CGFloat
+    /// Number of card rows in `content`; above `maxRows` the list scrolls within `cap`.
+    let rows: Int
     @ViewBuilder var content: () -> Content
-    /// Natural height of the card stack; 0 until measured, which renders at the full `cap`.
-    @State private var measured: CGFloat = 0
 
-    private var height: CGFloat { measured > 0 ? min(measured, cap) : cap }
-    private var scrollable: Bool { measured > cap }
+    /// At most eight cards show before the list starts to scroll.
+    static var maxRows: Int { 8 }
 
     var body: some View {
-        ScrollView { content() }
-            .frame(height: height)
-            .scrollBounceBehavior(.basedOnSize)
-            .mask(BottomFadeMask(clipped: scrollable))
-            .background(measurer)
-    }
-
-    /// A hidden copy of the content, laid out at its natural height, whose geometry feeds
-    /// `measured`. `fixedSize` makes it ignore the (capped) frame it sits behind and report the
-    /// stack's true height.
-    private var measurer: some View {
-        content()
-            .fixedSize(horizontal: false, vertical: true)
-            .hidden()
-            .allowsHitTesting(false)
-            .background(GeometryReader { geo in
-                Color.clear
-                    .onAppear { measured = geo.size.height }
-                    .onChange(of: geo.size.height) { _, h in measured = h }
-            })
+        if rows > Self.maxRows {
+            ScrollView { content() }
+                .frame(height: cap)
+                .scrollBounceBehavior(.basedOnSize)
+                .mask(BottomFadeMask(clipped: true))
+        } else {
+            content()
+        }
     }
 }
 

@@ -109,7 +109,12 @@ struct SidebarLockPanel: View {
                 }
             }
         } else {
-            SidebarPaneScroll(cap: bodyHeight) {
+            // Count the visual rows (one per holder/waiter entry, plus each unfiled waiter) so
+            // the list scrolls past eight rather than measuring its own height.
+            let unfiledCount = snapshot.waiters.filter { $0.wantedFiles.isEmpty }.count
+            let rowCount = snapshot.files.reduce(0) { $0 + $1.holders.count + $1.waiters.count }
+                + unfiledCount
+            SidebarPaneScroll(cap: bodyHeight, rows: rowCount) {
                 VStack(alignment: .leading, spacing: 16) {
                     if !snapshot.files.isEmpty {
                         section("Locked files") {

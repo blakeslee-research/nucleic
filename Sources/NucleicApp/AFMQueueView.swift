@@ -186,7 +186,8 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            SidebarPaneScroll(cap: bodyHeight) {
+            let rowCount = snapshot.running.count + snapshot.waiting.count + snapshot.history.count
+            SidebarPaneScroll(cap: bodyHeight, rows: rowCount) {
                 VStack(alignment: .leading, spacing: 16) {
                     if !snapshot.running.isEmpty {
                         section("Running") {
