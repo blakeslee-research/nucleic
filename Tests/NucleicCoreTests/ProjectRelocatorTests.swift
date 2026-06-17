@@ -178,4 +178,23 @@ struct AppStoreMoveTests {
         #expect(store.lastError != nil)
         #expect(store.project(project.id)?.rootPath == repo.root)  // unchanged
     }
+
+    @Test func moveRejectsNucleicControlProject() async throws {
+        // Once a project is under Nucleic Control it can't be moved/released.
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        #expect(project.isNucleicControlled)
+
+        let destParent = (repo.container as NSString).appendingPathComponent("out")
+        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
+        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+
+        #expect(store.lastError != nil)
+        // Untouched — still controlled at its original location.
+        #expect(store.project(project.id)?.rootPath == repo.root)
+        #expect(store.project(project.id)?.isNucleicControlled == true)
+    }
 }

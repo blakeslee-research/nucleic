@@ -759,6 +759,14 @@ public final class AppStore: ConflictArbiter {
     /// The new repo folder keeps the source's folder name: `destParent/<repoFolderName>`.
     public func moveProject(_ id: ProjectID, toParent destParent: URL) async {
         guard moves[id] == nil, let project = projectsByID[id] else { return }
+        // A Nucleic Control project can't be moved — that would relocate it out of
+        // ~/.nucleic/control/ and release it from control, which isn't permitted once a project
+        // is under Nucleic Control. (`convertProjectToControl` moves a NON-control project *into*
+        // control, so this guard never blocks it.)
+        if project.isNucleicControlled {
+            lastError = "“\(project.name)” is a Nucleic Control project and can't be moved or released."
+            return
+        }
         let relocator = ProjectRelocator()
         let oldRoot = GitWorktreeManager.canonical(project.rootPath)
         let folderName = (oldRoot as NSString).lastPathComponent

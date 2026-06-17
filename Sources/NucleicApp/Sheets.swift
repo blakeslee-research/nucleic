@@ -285,11 +285,16 @@ struct ProjectSettingsSheet: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
-                    Button("Move…") { showMove = true }
+                    // A Nucleic Control repo can't be moved — moving it would release it from
+                    // control, which isn't allowed once a project is under Nucleic Control.
+                    if !project.isNucleicControlled {
+                        Button("Move…") { showMove = true }
+                    }
                 }
                 Text(project.isNucleicControlled
-                    ? "This repo is managed by Nucleic under ~/.nucleic/control/ — outside "
-                        + "iCloud and your own folders. Move it out to hand control back."
+                    ? "This repo is permanently managed by Nucleic under ~/.nucleic/control/ — "
+                        + "outside iCloud and your own folders. A Nucleic Control project can't "
+                        + "be moved or released."
                     : "Relocate this repo to a new folder — e.g. out of iCloud, or into "
                         + "Nucleic Control. Live chats pause and resume automatically; the "
                         + "original is removed only after the move is verified.")
