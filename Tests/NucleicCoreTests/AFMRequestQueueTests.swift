@@ -201,6 +201,54 @@ final class AFMRequestQueueTests: XCTestCase {
         }
     }
 
+    /// Freezing holds the waiting queue still: while frozen no waiter is promoted, even
+    /// after the running slot frees, and the snapshot reports the paused state. Resuming
+    /// fills the idle slot and drains the backlog in release order.
+    func testFreezeHoldsWaitersUntilResumed() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+
+        // Occupy the slot, then freeze while it's still held so nothing is promoted when it
+        // releases.
+        let blockerRunning = expectation(description: "blocker holds the slot")
+        let gate = Gate()
+        let blocker = Task {
+            await queue.run(priority: .completion, label: "blocker") {
+                await blockerRunning.fulfill_()
+                await gate.wait()
+            }
+        }
+        await fulfillment(of: [blockerRunning], timeout: 2)
+
+        let order = Recorder()
+        async let a: Void = queue.run(priority: .background, label: "bg") { await order.append("bg") }
+        async let b: Void = queue.run(priority: .interactive, label: "ui") { await order.append("ui") }
+        try? await Task.sleep(for: .milliseconds(50))
+
+        await queue.setFrozen(true)
+        let frozenSnap = await queue.snapshot()
+        XCTAssertTrue(frozenSnap.frozen)
+        XCTAssertEqual(frozenSnap.waiting.map(\.label), ["ui", "bg"])
+
+        // Release the blocker: frozen, the freed slot must stay idle and nobody runs.
+        await gate.open()
+        await blocker.value
+        try? await Task.sleep(for: .milliseconds(50))
+        let stillFrozen = await queue.snapshot()
+        XCTAssertTrue(stillFrozen.running.isEmpty, "no waiter should be promoted while frozen")
+        XCTAssertEqual(stillFrozen.waiting.map(\.label), ["ui", "bg"])
+        let ranWhileFrozen = await order.values
+        XCTAssertTrue(ranWhileFrozen.isEmpty, "nothing should run while frozen")
+
+        // Resume: the backlog drains, highest-priority first.
+        await queue.setFrozen(false)
+        _ = await (a, b)
+        let seen = await order.values
+        XCTAssertEqual(seen, ["ui", "bg"])
+        let drained = await queue.snapshot()
+        XCTAssertFalse(drained.frozen)
+        XCTAssertTrue(drained.isEmpty)
+    }
+
     /// History is bounded: a long-running app can't grow it without limit. With a cap of 50,
     /// running 60 requests keeps only the 50 most recent.
     func testHistoryIsBounded() async {

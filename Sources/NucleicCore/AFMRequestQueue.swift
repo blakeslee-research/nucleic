@@ -95,6 +95,13 @@ public actor AFMRequestQueue {
     private var historyEntries: [Entry] = []
     private let maxHistory = 50
 
+    /// When `true`, the queue stops handing slots to waiting requests: nothing new starts,
+    /// so the waiting list holds still while the user inspects it in the sidebar. A request
+    /// already in flight isn't interrupted (AFM can't be cancelled mid-generation) — it
+    /// finishes and moves to history, then its slot sits idle until the freeze lifts. New
+    /// requests still enqueue while frozen; they just wait their turn like everything else.
+    private var frozen = false
+
     /// `maxConcurrent` defaults to 1: the on-device model effectively serializes on the
     /// Neural Engine anyway, so one in-flight request at a time is the honest cap.
     public init(maxConcurrent: Int = 1) {
@@ -150,7 +157,9 @@ public actor AFMRequestQueue {
         let now = Date()
         var entry = Entry(seq: seq, priority: priority, label: label, detail: detail,
                           coalesceKey: coalesceKey, enqueuedAt: now, startedAt: nil)
-        if runningEntries.count < maxConcurrent {
+        // A frozen queue grants no slots, even an idle one — the request queues so the
+        // user sees it line up without anything starting to run.
+        if !frozen && runningEntries.count < maxConcurrent {
             entry.startedAt = now
             runningEntries.append(entry)
             return seq
@@ -209,13 +218,36 @@ public actor AFMRequestQueue {
                 historyEntries.removeFirst(historyEntries.count - maxHistory)
             }
         }
-        guard let index = nextWaiterIndex() else { return }
+        // While frozen, leave the freed slot idle so the waiting queue holds still for
+        // inspection; lifting the freeze fills it again (see ``setFrozen``).
+        if !frozen { promoteNextWaiter() }
+    }
+
+    /// Promotes the highest-priority waiter into a free slot, stamping the moment it starts
+    /// running and resuming it. No-op when every slot is taken or no one is waiting; returns
+    /// whether a waiter was promoted so ``setFrozen`` can fill all idle slots on resume.
+    @discardableResult
+    private func promoteNextWaiter() -> Bool {
+        guard runningEntries.count < maxConcurrent, let index = nextWaiterIndex() else { return false }
         let waiter = waiters.remove(at: index)
         var promoted = waiter.entry  // promote the waiter into the freed slot…
         promoted.startedAt = Date()  // …and stamp the moment it starts running
         runningEntries.append(promoted)
         waiter.resume(true)
+        return true
     }
+
+    /// Freezes or resumes slot hand-off. While frozen, no waiting request is started, so the
+    /// queue the user is inspecting stops moving. Lifting the freeze immediately fills every
+    /// idle slot from the waiting queue, so processing picks up right where it left off.
+    public func setFrozen(_ value: Bool) {
+        guard frozen != value else { return }
+        frozen = value
+        if !frozen { while promoteNextWaiter() {} }
+    }
+
+    /// Whether slot hand-off is currently frozen.
+    public var isFrozen: Bool { frozen }
 
     /// The index of the next waiter to run: highest priority, ties broken by lowest seq
     /// (earliest arrival).
@@ -245,12 +277,17 @@ public actor AFMRequestQueue {
         /// so the user can see what the model just did; doesn't count toward ``isEmpty``,
         /// which tracks only live (running or waiting) work.
         public var history: [Request]
+        /// Whether slot hand-off is frozen right now (see ``setFrozen``), so the inspector
+        /// can reflect the paused state and offer to resume.
+        public var frozen: Bool
         public var isEmpty: Bool { running.isEmpty && waiting.isEmpty }
 
-        public init(running: [Request], waiting: [Request], history: [Request] = []) {
+        public init(running: [Request], waiting: [Request], history: [Request] = [],
+                    frozen: Bool = false) {
             self.running = running
             self.waiting = waiting
             self.history = history
+            self.frozen = frozen
         }
     }
 
@@ -307,6 +344,6 @@ public actor AFMRequestQueue {
         }
         let waiting = ordered.map(request)
         let history = historyEntries.reversed().map(request)  // most-recent first
-        return Snapshot(running: running, waiting: waiting, history: history)
+        return Snapshot(running: running, waiting: waiting, history: history, frozen: frozen)
     }
 }
