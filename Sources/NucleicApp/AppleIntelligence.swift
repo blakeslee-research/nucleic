@@ -257,8 +257,11 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             and committed the changes", and a read-only inspection like `ls`, `cat`, `find`, or \
             `grep` → "Listed the project files" or "Searched the codebase". Do not borrow an \
             example that doesn't fit the command. Lead with a past-tense verb (Ran, Built, \
-            Listed, Searched, Committed, Checked…). Under ~10 words. No preamble, bullets, code \
-            fences, backticks, or command text — just the line.
+            Listed, Searched, Committed, Checked…). When one specific name is the clearest way to \
+            say what happened — a subcommand, build target, file, or symbol — you MAY wrap that \
+            single token in `backticks`, e.g. "Rebuilt the `nucleic-local` app"; never echo the \
+            whole command that way. Under ~10 words. No preamble, bullets, or code fences — just \
+            the line.
             """
         // Collapsed tool-call summaries are background-tier — they fire often, so they must
         // yield to user-facing work on the device model. Fall back to the command itself
@@ -282,8 +285,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             ACCOMPLISHED using ONLY what the summaries below say — never invent steps they don't \
             mention. Build + test summaries merge to "Built and tested the app"; staging + commit \
             to "Staged and committed the changes"; a run of inspections (listing, reading, \
-            searching) to "Looked through the project files". Lead with a past-tense verb. Under \
-            ~12 words. No preamble, bullets, code fences, backticks, or command text — just the line.
+            searching) to "Looked through the project files". Lead with a past-tense verb. You MAY \
+            wrap a single specific name (a target, file, or symbol) in `backticks` when it sharpens \
+            the line; never echo a whole command. Under ~12 words. No preamble, bullets, or code \
+            fences — just the line.
             """
         let prompt = "Per-command summaries, in order:\n" + summaries.map { "- \($0)" }.joined(separator: "\n")
         guard let raw = await generate(priority: .bashSummary, label: "Command summary", instructions: instructions, prompt: prompt) else {
