@@ -52,19 +52,9 @@ struct RootView: View {
         @Bindable var store = store
         NavigationSplitView {
             VStack(spacing: 0) {
-                // The mode switcher sits just above the swappable section (recents / AI /
-                // Interlock) in the sidebar body — detached from the main controls up in the
-                // window toolbar. Below it, the list: that swappable region over the project tree.
-                SidebarModeSwitcher(
-                    mode: sidebarMode,
-                    afmActive: afmActivity.hasActivity,
-                    afmWaiting: afmActivity.waiting,
-                    afmFrozen: afmActivity.frozen,
-                    deadlocked: !store.deadlockedSessions.isEmpty
-                ) { selectMode($0) }
-                    // Match the session rows' content inset (8 — see `SessionRow` and the
-                    // embedded queue panels) so the bar's edges line up with everything below.
-                    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                // The mode switcher leads the sidebar list (recents / AI / Interlock) as its
+                // first row, so it scrolls away with the content rather than staying pinned
+                // above it. It used to sit here in the VStack, outside the List's scroll.
                 sidebarList
             }
             .background(AppTheme.sidebar)
@@ -319,6 +309,21 @@ struct RootView: View {
         // capsule in the *system* accent color (a saturated blue), which `.tint`
         // cannot override and which drowns out each row's status dot and icons.
         List {
+            // The mode switcher rides as the list's first row (rather than pinned in the VStack
+            // above) so it scrolls away with the content. Match the session rows' content inset
+            // (8 — see `SessionRow` and the embedded queue panels) so the bar's edges line up
+            // with everything below.
+            SidebarModeSwitcher(
+                mode: sidebarMode,
+                afmActive: afmActivity.hasActivity,
+                afmWaiting: afmActivity.waiting,
+                afmFrozen: afmActivity.frozen,
+                deadlocked: !store.deadlockedSessions.isEmpty
+            ) { selectMode($0) }
+                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             // Only this leading region changes with the mode; everything below is constant.
             // No dedicated spacer below the pane area — a separate list row added the list's own
             // inter-row spacing above and below it, which (with the project header's top inset)
