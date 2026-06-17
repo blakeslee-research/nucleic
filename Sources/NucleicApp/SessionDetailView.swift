@@ -695,11 +695,21 @@ struct SessionDetailView: View {
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity)
             }
-            // Initial layout is anchored at the bottom. Because this view is only
-            // created once content is loaded (see `transcript`), the anchor's first
-            // appearance has the full, eagerly-laid-out transcript and lands on the
-            // true bottom — an opened chat renders already at the end, no scrolling.
-            .defaultScrollAnchor(.bottom)
+            // On macOS 14 the single-argument `defaultScrollAnchor(.bottom)` governs
+            // BOTH the initial offset AND how the scroll view re-pins on content size
+            // changes — it sticks the bottom edge in view as the transcript grows. That
+            // native stickiness is what we want while the user is parked at the bottom
+            // (the chat opens at the end and follows live output), but it's also what
+            // yanked them back down whenever anything changed while they'd scrolled up
+            // to read history — it overrides any gating we do in `onChange`.
+            //
+            // So gate the anchor itself: drop it to `nil` the moment the user scrolls
+            // away from the bottom, which lets new content land off-screen below instead
+            // of dragging the viewport. It returns to `.bottom` (following resumes) once
+            // they're back at the end. The first appearance always reads at-bottom (the
+            // measurements start at 0 ⇒ `isScrolledToBottom` is true), so an opened chat
+            // still lands on the true bottom in one pass.
+            .defaultScrollAnchor(isScrolledToBottom ? .bottom : nil)
             .scrollContentBackground(.hidden)
             .coordinateSpace(name: Self.scrollSpace)
             // Measure the viewport (the scroll view's own bounds) so the bottom-edge
