@@ -70,14 +70,10 @@ struct ProjectView: View {
             HStack(alignment: .center) {
                 Text(project.name)
                     .font(.system(size: 34, weight: .bold))
-                // Nucleic Control projects show an atom where a plain sandboxed project shows
-                // the shield (matches the sidebar).
-                if project.isNucleicControlled {
-                    Image(systemName: "atom")
-                        .font(.title3)
-                        .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
-                        .help("Nucleic Control project")
-                } else if sandboxEnabled {
+                // Nucleic Control projects get the "Nucleic Control active" line below, so the
+                // atom next to the title would be redundant — only plain sandboxed projects show
+                // the shield here.
+                if !project.isNucleicControlled, sandboxEnabled {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.title3)
                         .foregroundStyle(.tint)
