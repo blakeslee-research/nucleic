@@ -76,6 +76,9 @@ struct ProjectView: View {
                     Image(systemName: "atom")
                         .font(.title3)
                         .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                        // Center alignment sits the atom on the title's full line box, which reads
+                        // slightly high; nudge down to balance against the cap height of the name.
+                        .offset(y: 2)
                         .help("Nucleic Control project")
                 } else if sandboxEnabled {
                     Image(systemName: "shield.lefthalf.filled")
