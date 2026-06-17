@@ -60,20 +60,24 @@ final class AFMActivityMonitor {
     /// ``setFrozen(_:)`` so it survives the poll cadence and view teardown.
     func run() async {
         while !Task.isCancelled {
-            let snapshot = await AFMRequestQueue.shared.snapshot()
-            running = snapshot.running.count
-            waiting = snapshot.waiting.count
+            // Both lanes feed the indicator: in PCC mode the on-device queue sits idle while
+            // all the work is in the cloud queue, so summing keeps the toolbar honest.
+            let onDevice = await AFMRequestQueue.shared.snapshot()
+            let cloud = await AFMRequestQueue.sharedCloud.snapshot()
+            running = onDevice.running.count + cloud.running.count
+            waiting = onDevice.waiting.count + cloud.waiting.count
             try? await Task.sleep(for: .milliseconds(hasActivity ? 400 : 1500))
         }
     }
 }
 
-/// An inline inspector for the on-device Apple Foundation Model request queue, rendered as
-/// a sidebar mode (see `SidebarMode`): which soft-AI generation is running on the Neural
-/// Engine right now, and which are waiting behind it (in release order — highest priority
-/// first, ties FIFO). The model is a single shared device resource, so only one request
-/// runs at a time; a burst of background work queues here. Private Cloud Compute requests
-/// run on Apple's servers and never queue, so they don't appear.
+/// An inline inspector for the Apple Foundation Model request queues, rendered as a sidebar
+/// mode (see `SidebarMode`): which soft-AI generations are running right now, and which are
+/// waiting behind them (in release order — highest priority first, ties FIFO). On-device work
+/// shares the single Neural Engine, so it runs one request at a time and a burst of background
+/// work queues up; Private Cloud Compute runs on Apple's servers and isn't resource-constrained,
+/// so its requests fire concurrently. Both lanes are merged here, with PCC rows marked by a
+/// cloud glyph.
 ///
 /// Each row expands to reveal what that slot is actually doing (the prompt the model is
 /// processing) and how long it's been running or waiting. Polls while shown, since the
@@ -89,9 +93,10 @@ struct SidebarIntelligencePanel: View {
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
     @State private var loaded = false
-    /// Which rows are expanded, keyed by request id so the state survives the poll
-    /// rebuilding the `Request` values each tick.
-    @State private var expanded: Set<UInt64> = []
+    /// Which rows are expanded, keyed by each request's cross-queue `traceID` so the state
+    /// survives the poll rebuilding the `Request` values each tick (and the on-device and
+    /// cloud queues' independent ids can't collide).
+    @State private var expanded: Set<String> = []
     /// The shared freeze/activity state — the single source of truth for the freeze, so the
     /// header button here and the switcher's snowflake stay in lock-step and the freeze
     /// persists across sidebar mode switches.
@@ -120,7 +125,7 @@ struct SidebarIntelligencePanel: View {
     // the panel can be torn down and rebuilt while the queue stays frozen.
     private func poll() async {
         while !Task.isCancelled {
-            snapshot = await AFMRequestQueue.shared.snapshot()
+            snapshot = await Self.mergedSnapshot()
             // Keep the timer-pin in step with the (shared, persistent) freeze, including when
             // the panel is reopened while the queue is still frozen.
             if afm.frozen, frozenAt == nil { frozenAt = Date() }
@@ -128,6 +133,26 @@ struct SidebarIntelligencePanel: View {
             loaded = true
             try? await Task.sleep(for: .milliseconds(400))
         }
+    }
+
+    /// Merges the on-device and cloud queues into one view for the inspector: running sorted
+    /// oldest-first, waiting in release order (priority then arrival), history most-recent
+    /// first and bounded. Each request keeps its `isCloud` flag, so the rows can mark PCC work.
+    /// The freeze flag reflects the on-device queue — the cloud queue is never frozen, since it
+    /// fires immediately and has no waiting line to hold still.
+    private static func mergedSnapshot() async -> AFMRequestQueue.Snapshot {
+        let onDevice = await AFMRequestQueue.shared.snapshot()
+        let cloud = await AFMRequestQueue.sharedCloud.snapshot()
+        let running = (onDevice.running + cloud.running)
+            .sorted { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
+        let waiting = (onDevice.waiting + cloud.waiting).sorted {
+            $0.priority != $1.priority ? $0.priority > $1.priority : $0.enqueuedAt < $1.enqueuedAt
+        }
+        let history = Array((onDevice.history + cloud.history)
+            .sorted { ($0.finishedAt ?? .distantPast) > ($1.finishedAt ?? .distantPast) }
+            .prefix(50))
+        return AFMRequestQueue.Snapshot(running: running, waiting: waiting, history: history,
+                                        frozen: onDevice.frozen)
     }
 
     // MARK: Header
@@ -185,7 +210,7 @@ struct SidebarIntelligencePanel: View {
                         .font(embedded ? .title : .largeTitle).foregroundStyle(.secondary)
                     Text("Queue is idle").font(.headline)
                     Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
-                        + "the on-device model one at a time. Nothing is running right now.")
+                        + "the on-device or Private Cloud Compute model. Nothing is running right now.")
                         .font(.caption).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 280)
@@ -196,21 +221,21 @@ struct SidebarIntelligencePanel: View {
             let rows = VStack(alignment: .leading, spacing: 16) {
                 if !snapshot.running.isEmpty {
                     section("Running") {
-                        ForEach(snapshot.running) { request in
+                        ForEach(snapshot.running, id: \.traceID) { request in
                             row(request, kind: .running, position: nil, now: now)
                         }
                     }
                 }
                 if !snapshot.waiting.isEmpty {
                     section("Waiting") {
-                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.id) { index, request in
+                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.traceID) { index, request in
                             row(request, kind: .waiting, position: index + 1, now: now)
                         }
                     }
                 }
                 if !snapshot.history.isEmpty {
                     section("History") {
-                        ForEach(snapshot.history) { request in
+                        ForEach(snapshot.history, id: \.traceID) { request in
                             row(request, kind: .history, position: nil, now: now)
                         }
                     }
@@ -254,12 +279,12 @@ struct SidebarIntelligencePanel: View {
                      position: Int?, now: Date) -> some View {
         AFMRequestRow(
             request: request, kind: kind, position: position, now: now,
-            isExpanded: expanded.contains(request.id),
+            isExpanded: expanded.contains(request.traceID),
             palette: palette,
             onToggle: {
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    if expanded.contains(request.id) { expanded.remove(request.id) }
-                    else { expanded.insert(request.id) }
+                    if expanded.contains(request.traceID) { expanded.remove(request.traceID) }
+                    else { expanded.insert(request.traceID) }
                 }
             })
     }
@@ -318,6 +343,14 @@ private struct AFMRequestRow: View {
                     Text(request.label.isEmpty ? "AI request" : request.label)
                         .font(.callout).lineLimit(1)
                     Spacer(minLength: 8)
+                    if request.isCloud {
+                        // Cloud outline marks a Private Cloud Compute call — it ran on Apple's
+                        // servers, not this device's Neural Engine.
+                        Image(systemName: "cloud")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("Ran in Private Cloud Compute")
+                    }
                     PriorityBadge(priority: request.priority)
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.semibold))
@@ -360,6 +393,12 @@ private struct AFMRequestRow: View {
 
             Label(statusText, systemImage: statusIcon)
                 .font(.caption).foregroundStyle(statusTint)
+
+            if request.isCloud {
+                Label("Private Cloud Compute — runs on Apple's servers, off this device.",
+                      systemImage: "cloud")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             Text(priorityExplanation)
                 .font(.caption).foregroundStyle(.secondary)

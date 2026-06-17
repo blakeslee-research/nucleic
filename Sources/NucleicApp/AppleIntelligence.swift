@@ -386,29 +386,46 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             if #available(macOS 26, *) {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
-                let operation: @Sendable () async -> String? = {
+                return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
+                                       label: label, prompt: prompt) {
                     try? await LanguageModelSession(model: model, instructions: instructions)
                         .respond(to: prompt).content
                 }
-                if let coalesceKey {
-                    return await AFMRequestQueue.shared.runCoalescing(
-                        priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
-                }
-                return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
             }
         case .privateCloudCompute:
-            // Private Cloud Compute (and the generic session init) need macOS 27.
+            // Private Cloud Compute (and the generic session init) need macOS 27. It runs on
+            // Apple's servers, so it routes through the unbounded cloud queue — visible in the
+            // inspector, but never resource-constrained the way the on-device queue is.
             if #available(macOS 27, *) {
-                let model = PrivateCloudComputeLanguageModel()
-                guard model.isAvailable else { return nil }
-                return try? await LanguageModelSession(model: model, instructions: instructions)
-                    .respond(to: prompt).content
+                guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
+                return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
+                                       label: label, prompt: prompt) {
+                    try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
+                                                    instructions: instructions)
+                        .respond(to: prompt).content
+                }
             }
         case .energyAware, .off:
             return nil
         }
         #endif
         return nil
+    }
+
+    /// Routes `operation` through `queue` (the on-device or Private Cloud Compute lane) at
+    /// `priority`. With a `coalesceKey`, takes the queue's coalescing path so a burst of
+    /// redundant keyed background work collapses to its newest still-waiting instance; a
+    /// superseded pass flattens to nil — the same "no result" every caller already falls back
+    /// on. (The cloud queue never makes anything wait, so coalescing is a no-op there.)
+    private func runQueued<T: Sendable>(
+        _ queue: AFMRequestQueue, priority: AFMRequestQueue.Priority, coalesceKey: String?,
+        label: String, prompt: String, _ operation: @Sendable () async -> T?
+    ) async -> T? {
+        if let coalesceKey {
+            return await queue.runCoalescing(priority: priority, coalesceKey: coalesceKey,
+                                             label: label, detail: prompt, operation) ?? nil
+        }
+        return await queue.run(priority: priority, label: label, detail: prompt, operation)
     }
 
     #if canImport(FoundationModels)
@@ -429,23 +446,22 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
-            let operation: @Sendable () async -> TriageRanking? = {
+            // Both a superseded pass and a model nil flatten to "no ranking" — exactly what
+            // the caller wants in either case.
+            return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
+                                   label: label, prompt: prompt) {
                 try? await LanguageModelSession(model: model, instructions: instructions)
                     .respond(to: prompt, generating: TriageRanking.self).content
             }
-            if let coalesceKey {
-                // Both a superseded pass (nil from runCoalescing) and a model nil flatten to
-                // "no ranking" — exactly what the caller wants in either case.
-                return await AFMRequestQueue.shared.runCoalescing(
-                    priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
-            }
-            return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
         case .privateCloudCompute:
             if #available(macOS 27, *) {
-                let model = PrivateCloudComputeLanguageModel()
-                guard model.isAvailable else { return nil }
-                return try? await LanguageModelSession(model: model, instructions: instructions)
-                    .respond(to: prompt, generating: TriageRanking.self).content
+                guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
+                return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
+                                       label: label, prompt: prompt) {
+                    try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
+                                                    instructions: instructions)
+                        .respond(to: prompt, generating: TriageRanking.self).content
+                }
             }
             return nil
         case .energyAware, .off:

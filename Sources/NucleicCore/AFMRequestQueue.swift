@@ -45,11 +45,23 @@ public actor AFMRequestQueue {
         }
     }
 
-    /// The one queue every provider shares. The on-device model is a single device
-    /// resource, so concurrency has to be capped globally, not per provider value.
-    public static let shared = AFMRequestQueue()
+    /// The on-device queue every provider shares for local model work. The Neural Engine is a
+    /// single device resource, so concurrency is capped at one — a burst of soft-AI work lines
+    /// up here instead of contending for the chip.
+    public static let shared = AFMRequestQueue(maxConcurrent: 1, isCloud: false)
+
+    /// The Private Cloud Compute queue. PCC runs on Apple's servers, not this device, so it
+    /// isn't resource-constrained the way the Neural Engine is — many requests can be in flight
+    /// at once. Work still routes through a queue so the inspector can show what the cloud is
+    /// generating and what it just finished; this queue simply never makes anything wait (its
+    /// concurrency cap is effectively unbounded), so the requests fire concurrently.
+    public static let sharedCloud = AFMRequestQueue(maxConcurrent: .max, isCloud: true)
 
     private let maxConcurrent: Int
+    /// Whether this queue's work runs in Private Cloud Compute (Apple's servers) rather than on
+    /// this device's Neural Engine. Stamped into every ``Request`` so the merged inspector can
+    /// flag PCC rows with a cloud glyph; it doesn't affect ordering or concurrency.
+    private let isCloud: Bool
     /// Monotonic ticket, stamped on each request to break same-priority ties FIFO and to
     /// identify a request when it's released or cancelled.
     private var nextSeq: UInt64 = 0
@@ -104,8 +116,9 @@ public actor AFMRequestQueue {
 
     /// `maxConcurrent` defaults to 1: the on-device model effectively serializes on the
     /// Neural Engine anyway, so one in-flight request at a time is the honest cap.
-    public init(maxConcurrent: Int = 1) {
+    public init(maxConcurrent: Int = 1, isCloud: Bool = false) {
         self.maxConcurrent = max(1, maxConcurrent)
+        self.isCloud = isCloud
     }
 
     /// Runs `operation` once a slot is free, with waiting requests ordered by `priority`.
@@ -269,7 +282,8 @@ public actor AFMRequestQueue {
 
     /// A point-in-time view of the queue for the inspector UI: what's running now and
     /// what's waiting (already ordered by release order — highest priority first, ties
-    /// FIFO). On-device requests only; Private Cloud Compute work never queues here.
+    /// FIFO). One queue is on-device, one is Private Cloud Compute; the inspector merges
+    /// both and marks each request by the backend it ran on (see ``Request/isCloud``).
     public struct Snapshot: Sendable {
         public var running: [Request]
         public var waiting: [Request]
@@ -303,9 +317,13 @@ public actor AFMRequestQueue {
         public let startedAt: Date?
         /// When the request finished; non-nil only for history rows.
         public let finishedAt: Date?
+        /// Whether this request ran in Private Cloud Compute rather than on-device — drives
+        /// the cloud glyph the merged inspector puts on PCC rows.
+        public let isCloud: Bool
 
         public init(id: UInt64, priority: Priority, label: String, detail: String,
-                    enqueuedAt: Date, startedAt: Date?, finishedAt: Date? = nil) {
+                    enqueuedAt: Date, startedAt: Date?, finishedAt: Date? = nil,
+                    isCloud: Bool = false) {
             self.id = id
             self.priority = priority
             self.label = label
@@ -313,7 +331,13 @@ public actor AFMRequestQueue {
             self.enqueuedAt = enqueuedAt
             self.startedAt = startedAt
             self.finishedAt = finishedAt
+            self.isCloud = isCloud
         }
+
+        /// A key unique across both queues. The per-queue `id` alone collides between the
+        /// on-device and cloud queues (they share no counter), so the merged inspector keys
+        /// row identity and expansion on this instead.
+        public var traceID: String { "\(isCloud ? "pcc" : "afm"):\(id)" }
 
         /// Seconds since the request entered the queue.
         public func queuedFor(now: Date) -> TimeInterval { max(0, now.timeIntervalSince(enqueuedAt)) }
@@ -336,7 +360,8 @@ public actor AFMRequestQueue {
     public func snapshot() -> Snapshot {
         func request(_ e: Entry) -> Request {
             Request(id: e.seq, priority: e.priority, label: e.label, detail: e.detail,
-                    enqueuedAt: e.enqueuedAt, startedAt: e.startedAt, finishedAt: e.finishedAt)
+                    enqueuedAt: e.enqueuedAt, startedAt: e.startedAt, finishedAt: e.finishedAt,
+                    isCloud: isCloud)
         }
         let running = runningEntries.map(request)
         let ordered = waiters.map(\.entry).sorted {
