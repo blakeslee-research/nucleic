@@ -321,9 +321,10 @@ struct RootView: View {
         List {
             // Only this leading region changes with the mode; everything below is constant.
             topModeSection
-            // Set the swappable pane area off from the project tree below it.
+            // A slim gap off the project tree below; the first project header's own top inset
+            // carries most of the separation, so keep this small to avoid them stacking tall.
             Color.clear
-                .frame(height: 5)
+                .frame(height: 2)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
