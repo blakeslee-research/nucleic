@@ -178,7 +178,18 @@ public actor GitWorktreeManager: WorktreeManaging {
             try await initializeRepo(at: root, branch: base.value)
         }
 
-        let baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        var baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        if !baseResult.ok, !base.value.contains("/"),
+           let remoteRef = await remoteTrackingRef(for: base.value, in: root) {
+            // The base exists only as a remote-tracking branch — a fresh clone (e.g. a Nucleic
+            // Control repo) has just its checked-out default branch as a local ref; every other
+            // branch is only `origin/<name>`. Materialize a local branch tracking the remote so
+            // this worktree's base resolves AND a later merge/autoship into the same branch
+            // (also a local-ref op) works. Best-effort: re-resolve regardless of the result, so
+            // a concurrent create that already made the branch still proceeds.
+            _ = try? await git.run(["branch", "--track", base.value, remoteRef], in: root)
+            baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        }
         guard baseResult.ok else {
             throw GitError.baseResolutionFailed(ref: base.value, stderr: baseResult.stderr)
         }
@@ -202,6 +213,26 @@ public actor GitWorktreeManager: WorktreeManaging {
                 command: "git worktree add \(path)", status: add.status, stderr: add.stderr)
         }
         return Worktree(sessionID: session, path: path, branch: branch, baseSHA: baseSHA, createdAt: now())
+    }
+
+    /// The remote-tracking ref (e.g. `origin/dev`) for a bare branch `name`, or nil if no remote
+    /// has it. Tries `origin` first (the usual case for a clone), then any other remote. Used to
+    /// recover a base branch that exists only remotely in a fresh clone.
+    private func remoteTrackingRef(for name: String, in root: String) async -> String? {
+        var remotes = ["origin"]
+        if let listed = try? await git.run(["remote"], in: root), listed.ok {
+            for r in listed.stdout.split(whereSeparator: \.isNewline).map(String.init)
+            where !r.isEmpty && !remotes.contains(r) {
+                remotes.append(r)
+            }
+        }
+        for remote in remotes {
+            let ref = "\(remote)/\(name)"
+            if (try? await git.run(["rev-parse", "--verify", "--quiet", "\(ref)^{commit}"], in: root))?.ok == true {
+                return ref
+            }
+        }
+        return nil
     }
 
     /// Initializes a fresh git repo at `root` on `branch` and seeds an empty commit so

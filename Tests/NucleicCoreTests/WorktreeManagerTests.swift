@@ -33,6 +33,41 @@ struct WorktreeManagerTests {
         #expect(mainStatus.isEmpty)
     }
 
+    @Test func createBasesOffRemoteOnlyBranchInAClone() async throws {
+        // Regression: a fresh clone (e.g. a Nucleic Control repo) has only its checked-out
+        // default branch as a local ref; another branch like `dev` exists only as `origin/dev`,
+        // so `git rev-parse dev^{commit}` fails with "Needed a single revision". Basing a chat
+        // off such a branch must still work by materializing a local tracking branch.
+        let origin = try await GitTestRepo()
+        defer { origin.cleanup() }
+        try await origin.run(["checkout", "-b", "dev"])
+        try origin.write("ondev.txt", "on dev\n")
+        try await origin.run(["add", "-A"])
+        try await origin.run(["commit", "-m", "dev work"])
+        let devSHA = try await origin.revParse("HEAD")
+        try await origin.run(["checkout", "main"])
+
+        // Clone it: the clone has `main` local and `dev` only as `origin/dev`.
+        let cloneParent = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-clone-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: cloneParent) }
+        try FileManager.default.createDirectory(atPath: cloneParent, withIntermediateDirectories: true)
+        let clonePath = (cloneParent as NSString).appendingPathComponent("repo")
+        try await GitRunner().checked(["clone", origin.root, clonePath], in: cloneParent)
+        let git = GitRunner()
+        #expect(try await git.run(["rev-parse", "--verify", "--quiet", "dev^{commit}"], in: clonePath).ok == false)
+
+        let project = Project(name: "clone", rootPath: clonePath, defaultBranch: "main")
+        let wt = try await manager().create(for: .generate(), in: project, base: "dev", slug: "off dev")
+
+        // The worktree was created off origin/dev's tip…
+        #expect(wt.baseSHA == devSHA)
+        #expect(FileManager.default.fileExists(
+            atPath: (wt.path as NSString).appendingPathComponent("ondev.txt")))
+        // …and a local `dev` branch now exists (so a later merge into it also resolves).
+        #expect(try await git.run(["rev-parse", "--verify", "--quiet", "dev^{commit}"], in: clonePath).ok == true)
+    }
+
     @Test func createDedupesSlugOnCollision() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
