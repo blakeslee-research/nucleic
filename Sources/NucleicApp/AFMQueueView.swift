@@ -10,6 +10,11 @@ import NucleicCore
 @MainActor
 @Observable
 final class AFMActivityMonitor {
+    /// Shared so the freeze toggle (in the queue panel) and the indicator (in the sidebar
+    /// switcher) read and write one source of truth — the freeze shows on screen the same
+    /// frame it's flipped, instead of waiting for the next poll to notice it.
+    static let shared = AFMActivityMonitor()
+
     private(set) var running = 0
     private(set) var waiting = 0
     /// The queue is frozen — slot hand-off is paused for inspection (see
@@ -21,14 +26,24 @@ final class AFMActivityMonitor {
     /// Anything running, queued, or frozen — drives whether the toolbar indicator lights up.
     var hasActivity: Bool { running > 0 || waiting > 0 || frozen }
 
+    /// Freeze or resume the queue. Flips `frozen` synchronously so the snowflake/glow update
+    /// this frame, then pushes it to the actor (which actually pauses slot hand-off). This
+    /// monitor is the only thing that ever changes the actor's freeze, so the two never drift
+    /// — which is why the poll below doesn't reconcile `frozen` and a section switch can't
+    /// drop it.
+    func setFrozen(_ value: Bool) {
+        frozen = value
+        Task { await AFMRequestQueue.shared.setFrozen(value) }
+    }
+
     /// Drives the poll loop for as long as the hosting view's `.task` is alive; cancels
-    /// cleanly when that view goes away.
+    /// cleanly when that view goes away. Tracks only the live counts — `frozen` is owned by
+    /// ``setFrozen(_:)`` so it survives the poll cadence and view teardown.
     func run() async {
         while !Task.isCancelled {
             let snapshot = await AFMRequestQueue.shared.snapshot()
             running = snapshot.running.count
             waiting = snapshot.waiting.count
-            frozen = snapshot.frozen
             try? await Task.sleep(for: .milliseconds(hasActivity ? 400 : 1500))
         }
     }
@@ -61,9 +76,10 @@ struct SidebarIntelligencePanel: View {
     /// Measured natural height of the card chunk, used to clamp it to `maxHeight` without
     /// leaving empty space when the queue is short.
     @State private var contentHeight: CGFloat = 0
-    /// Whether the user has frozen the queue. Drives the header button; the actual pause
-    /// lives in the actor (``AFMRequestQueue/setFrozen(_:)``).
-    @State private var frozen = false
+    /// The shared freeze/activity state — the single source of truth for the freeze, so the
+    /// header button here and the switcher's snowflake stay in lock-step and the freeze
+    /// persists across sidebar mode switches.
+    private let afm = AFMActivityMonitor.shared
     /// The instant the queue was frozen, used to hold the live "running for…" / "waiting…"
     /// timers still while frozen so even the elapsed counters stop moving. `nil` when running.
     @State private var frozenAt: Date?
@@ -89,12 +105,11 @@ struct SidebarIntelligencePanel: View {
     // the panel may have been torn down and rebuilt while the queue stayed frozen.
     private func poll() async {
         while !Task.isCancelled {
-            let snap = await AFMRequestQueue.shared.snapshot()
-            snapshot = snap
-            if snap.frozen != frozen {
-                frozen = snap.frozen
-                frozenAt = snap.frozen ? (frozenAt ?? Date()) : nil
-            }
+            snapshot = await AFMRequestQueue.shared.snapshot()
+            // Keep the timer-pin in step with the (shared, persistent) freeze, including when
+            // the panel is reopened while the queue is still frozen.
+            if afm.frozen, frozenAt == nil { frozenAt = Date() }
+            else if !afm.frozen { frozenAt = nil }
             loaded = true
             try? await Task.sleep(for: .milliseconds(400))
         }
@@ -121,26 +136,25 @@ struct SidebarIntelligencePanel: View {
         Button(action: toggleFreeze) {
             HStack(spacing: 4) {
                 Image(systemName: "snowflake")
-                Text(frozen ? "Frozen" : "Freeze")
+                Text(afm.frozen ? "Frozen" : "Freeze")
             }
             .font(.caption.weight(.medium))
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background((frozen ? palette.frozen : .clear).opacity(frozen ? 0.18 : 0),
+            .background((afm.frozen ? palette.frozen : .clear).opacity(afm.frozen ? 0.18 : 0),
                         in: .capsule)
-            .foregroundStyle(frozen ? palette.frozen : .secondary)
+            .foregroundStyle(afm.frozen ? palette.frozen : .secondary)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .help(frozen
+        .help(afm.frozen
             ? "Resume on-device model processing"
             : "Pause processing so you can inspect the queue without it moving")
     }
 
     private func toggleFreeze() {
-        frozen.toggle()
-        frozenAt = frozen ? Date() : nil
-        let value = frozen
-        Task { await AFMRequestQueue.shared.setFrozen(value) }
+        let value = !afm.frozen
+        frozenAt = value ? Date() : nil
+        afm.setFrozen(value)
     }
 
     // MARK: Content

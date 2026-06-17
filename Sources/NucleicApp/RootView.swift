@@ -16,7 +16,7 @@ struct RootView: View {
     @State private var sessionCardHeight: CGFloat = 44
     /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
     /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
-    @State private var afmActivity = AFMActivityMonitor()
+    @State private var afmActivity = AFMActivityMonitor.shared
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
