@@ -1,6 +1,25 @@
 import SwiftUI
 import NucleicCore
 
+/// Mask for the embedded queue panels' capped scroll region: opaque over the body, fading to
+/// clear across the last `fade` points so a row that doesn't fully fit trails off instead of
+/// shearing at the frame edge. `clipped` is false when the content fits within the cap (the
+/// list isn't scrollable), in which case it stays fully opaque — no point dimming a short list.
+struct BottomFadeMask: View {
+    var clipped: Bool
+    var fade: CGFloat = 22
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.black
+            if clipped {
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: fade)
+            }
+        }
+    }
+}
+
 /// A lightweight, main-actor observable that polls the on-device model queue so the
 /// toolbar can show a glanceable "is the model busy" indicator without every view
 /// having to poll the actor itself. The queue is an actor (not observable), so a small
@@ -220,6 +239,10 @@ struct SidebarIntelligencePanel: View {
             }
             .frame(height: contentHeight > 0 ? min(contentHeight, maxH) : maxH)
             .scrollBounceBehavior(.basedOnSize)
+            // When the chunk is taller than the cap, the bottom row gets hard-clipped at the
+            // frame edge. Soften that with a short bottom fade so partial rows trail off
+            // instead of shearing. Only when actually clipped, so a short list isn't dimmed.
+            .mask(BottomFadeMask(clipped: contentHeight > maxH))
         } else if embedded {
             rows
         } else {

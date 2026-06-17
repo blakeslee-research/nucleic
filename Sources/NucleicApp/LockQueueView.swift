@@ -158,6 +158,10 @@ struct SidebarLockPanel: View {
             }
             .frame(height: contentHeight > 0 ? min(contentHeight, maxH) : maxH)
             .scrollBounceBehavior(.basedOnSize)
+            // When the chunk is taller than the cap, the bottom row gets hard-clipped at the
+            // frame edge. Soften that with a short bottom fade so partial rows trail off
+            // instead of shearing. Only when actually clipped, so a short list isn't dimmed.
+            .mask(BottomFadeMask(clipped: contentHeight > maxH))
         } else if embedded {
             rows
         } else {
