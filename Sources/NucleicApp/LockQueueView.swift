@@ -239,6 +239,7 @@ private struct FileLockCard: View {
                 LockEntryRow(
                     title: filename, subtitle: waiter.title, fullPath: lock.path,
                     icon: "hourglass", tint: palette.attention,
+                    indent: 16,
                     onOpen: { onOpen(waiter.sessionID) },
                     onRelease: nil)
             }
@@ -258,8 +259,10 @@ private struct LockEntryRow: View {
     var fullPath: String?
     let icon: String
     let tint: Color
+    /// Leading indent, used to nest waiting rows under the file their holder locked.
+    var indent: CGFloat = 0
     let onOpen: () -> Void
-    /// Holders only — drives the "Release Lock" context action.
+    /// Holders only — drives the trailing "Release" button and context action.
     var onRelease: (() -> Void)?
 
     var body: some View {
@@ -276,9 +279,17 @@ private struct LockEntryRow: View {
                 }
             }
             Spacer(minLength: 8)
+            if let onRelease {
+                Button("Release") { onRelease() }
+                    .buttonStyle(.borderless).font(.caption)
+                    .help("Force-release this session's lock so queued agents can proceed. "
+                        + "It re-arms once the session merges or edits again.")
+            }
         }
-        // No horizontal padding here — the panel's card chunk already insets by 8, lining
-        // these rows up with the section title and the session rows below.
+        // No outer horizontal padding — the panel's card chunk already insets by 8, lining
+        // these rows up with the section title and the session rows below. `indent` nudges
+        // waiting rows to the right so they read as queued under their file.
+        .padding(.leading, indent)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 1)
