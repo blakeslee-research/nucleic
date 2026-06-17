@@ -358,17 +358,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
 
     /// The first non-empty line of a model reply, stripped of leading list/bullet markers
     /// — the single glanceable line these collapsed summaries want.
-    private func firstLine(of raw: String) -> String { Self.summaryLine(from: raw) ?? "" }
-
-    /// The single glanceable line a model reply reduces to — first non-empty line, stripped
-    /// of leading list/bullet markers — or nil if nothing usable remains. Used both to
-    /// clean a summary for display and, as the `resultTitle` extractor, to retitle a text
-    /// request's queue-history row with what the model actually said.
-    static func summaryLine(from raw: String?) -> String? {
-        let line = (raw ?? "").split(whereSeparator: \.isNewline)
+    private func firstLine(of raw: String) -> String {
+        raw.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
             .first { !$0.isEmpty } ?? ""
-        return line.isEmpty ? nil : line
     }
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
@@ -385,10 +378,11 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// request returns nil — the same "no result" the caller already handles.
     private func generate(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> String? {
         #if canImport(FoundationModels)
-        // The model's reply becomes this request's history-row title (cleaned to its single
-        // glanceable line), so the inspector shows what the model actually said — the Bash
-        // summary line — not the generic queued label.
-        let resultTitle: @Sendable (String?) -> String? = { Self.summaryLine(from: $0) }
+        // Carry the model's reply onto the request's history entry (trimmed), so clicking the
+        // finished row in the inspector reveals the output it produced — the Bash summary line.
+        let resultText: @Sendable (String?) -> String? = {
+            $0?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         // Route on the resolved choice so `.energyAware` lands on on-device (AC) or PCC
         // (battery) — it never reaches these cases itself.
         switch IntelligenceChoice.current.resolved {
@@ -398,7 +392,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
                 return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
-                                       label: label, prompt: prompt, resultTitle: resultTitle) {
+                                       label: label, prompt: prompt, resultText: resultText) {
                     try? await LanguageModelSession(model: model, instructions: instructions)
                         .respond(to: prompt).content
                 }
@@ -410,7 +404,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             if #available(macOS 27, *) {
                 guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
                 return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
-                                       label: label, prompt: prompt, resultTitle: resultTitle) {
+                                       label: label, prompt: prompt, resultText: resultText) {
                     try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
                                                     instructions: instructions)
                         .respond(to: prompt).content
@@ -429,22 +423,22 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// superseded pass flattens to nil — the same "no result" every caller already falls back
     /// on. (The cloud queue never makes anything wait, so coalescing is a no-op there.)
     ///
-    /// `resultTitle`, when given, derives the request's history-row title from its result —
-    /// for the text path, the model's own output — so the inspector shows what the model said
-    /// instead of the queued label. Omitted for structured work, whose result isn't text.
+    /// `resultText`, when given, derives the request's recorded output from its result — for
+    /// the text path, the model's own reply — so the inspector's expanded detail can show what
+    /// it produced. Omitted for structured work, whose result isn't text.
     private func runQueued<T: Sendable>(
         _ queue: AFMRequestQueue, priority: AFMRequestQueue.Priority, coalesceKey: String?,
         label: String, prompt: String,
-        resultTitle: (@Sendable (T?) -> String?)? = nil,
+        resultText: (@Sendable (T?) -> String?)? = nil,
         _ operation: @Sendable () async -> T?
     ) async -> T? {
         if let coalesceKey {
             return await queue.runCoalescing(priority: priority, coalesceKey: coalesceKey,
                                              label: label, detail: prompt,
-                                             resultTitle: resultTitle, operation) ?? nil
+                                             resultText: resultText, operation) ?? nil
         }
         return await queue.run(priority: priority, label: label, detail: prompt,
-                               resultTitle: resultTitle, operation)
+                               resultText: resultText, operation)
     }
 
     #if canImport(FoundationModels)

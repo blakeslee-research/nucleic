@@ -72,10 +72,7 @@ public actor AFMRequestQueue {
     private struct Entry {
         let seq: UInt64
         let priority: Priority
-        /// The work's short title for the inspector. Starts as the label queued under
-        /// ("Command summary"), but a request that returns text retitles its history row with
-        /// what it produced (the Bash summary line) on release — see ``release(_:resultTitle:)``.
-        var label: String
+        let label: String
         /// A richer, human-readable view of the actual work — typically a preview of the
         /// prompt the model is processing — surfaced when a queue row is expanded.
         let detail: String
@@ -92,6 +89,10 @@ public actor AFMRequestQueue {
         /// When the request finished and gave its slot back; nil while running or waiting.
         /// Set only on entries moved into ``historyEntries``.
         var finishedAt: Date?
+        /// The text the request produced, captured on release for the inspector's expanded
+        /// detail — what the model actually said (the Bash summary line). nil while running or
+        /// waiting, and for work that returns no text (structured triage).
+        var result: String?
     }
     /// Requests currently holding a slot — executing, or just handed one and about to
     /// start. A queued (still-waiting) request is NOT here; it's in `waiters`.
@@ -130,19 +131,19 @@ public actor AFMRequestQueue {
     /// never blocks the bookkeeping here — only slot accounting is serialized. `label`
     /// describes the work for the queue inspector (e.g. "Chat name", "Backlog triage").
     ///
-    /// `resultTitle`, when given, derives a title from the operation's result once it
-    /// returns — for text work (a Bash summary), the model's own output — and retitles the
-    /// request's history row with it, so the inspector shows what the model actually said
-    /// rather than the generic queued label. A nil/blank return keeps the original `label`.
+    /// `resultText`, when given, derives the request's output from its result once it returns
+    /// — for text work (a Bash summary), the model's own reply — and stores it on the request's
+    /// history entry, so the inspector's expanded detail can show what the model produced. A
+    /// nil/blank return leaves the entry with no recorded output.
     public func run<T: Sendable>(
         priority: Priority, label: String = "", detail: String = "",
-        resultTitle: (@Sendable (T) -> String?)? = nil,
+        resultText: (@Sendable (T) -> String?)? = nil,
         _ operation: @Sendable () async -> T
     ) async -> T {
         let seq = await acquire(priority: priority, label: label, detail: detail)
         let result = await operation()
         // Only release a slot we were actually handed — a cancelled waiter never held one.
-        if let seq { release(seq, resultTitle: resultTitle?(result)) }
+        if let seq { release(seq, result: resultText?(result)) }
         return result
     }
 
@@ -157,13 +158,13 @@ public actor AFMRequestQueue {
     /// was itself superseded by a newer one before it was handed a slot.
     public func runCoalescing<T: Sendable>(
         priority: Priority, coalesceKey: String, label: String = "", detail: String = "",
-        resultTitle: (@Sendable (T) -> String?)? = nil,
+        resultText: (@Sendable (T) -> String?)? = nil,
         _ operation: @Sendable () async -> T
     ) async -> T? {
         guard let seq = await acquire(priority: priority, label: label, detail: detail,
                                       coalesceKey: coalesceKey) else { return nil }
         let result = await operation()
-        release(seq, resultTitle: resultTitle?(result))
+        release(seq, result: resultText?(result))
         return result
     }
 
@@ -236,17 +237,16 @@ public actor AFMRequestQueue {
     /// the slot go idle if none wait). Removing then re-adding keeps the running count at
     /// `maxConcurrent` when a waiter is promoted, and drops it by one when none is.
     ///
-    /// `resultTitle`, when non-blank, replaces the finished entry's label before it lands in
-    /// history — so a text request (a Bash summary) shows the model's own output in the
-    /// inspector's history rather than the generic label it queued under. Blank/whitespace
-    /// keeps the original label.
-    private func release(_ seq: UInt64, resultTitle: String? = nil) {
+    /// `result`, when non-blank, is recorded on the finished entry before it lands in history
+    /// — so a text request (a Bash summary) carries the model's own output into the inspector's
+    /// expanded detail. Blank/whitespace records nothing.
+    private func release(_ seq: UInt64, result: String? = nil) {
         if let index = runningEntries.firstIndex(where: { $0.seq == seq }) {
             var finished = runningEntries.remove(at: index)
             finished.finishedAt = Date()
-            if let resultTitle,
-               !resultTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                finished.label = resultTitle
+            if let result,
+               !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                finished.result = result
             }
             historyEntries.append(finished)
             if historyEntries.count > maxHistory {
@@ -339,13 +339,16 @@ public actor AFMRequestQueue {
         public let startedAt: Date?
         /// When the request finished; non-nil only for history rows.
         public let finishedAt: Date?
+        /// The text the request produced — the model's reply — shown in the expanded detail
+        /// when a finished row is clicked. nil while running/waiting and for non-text work.
+        public let result: String?
         /// Whether this request ran in Private Cloud Compute rather than on-device — drives
         /// the cloud glyph the merged inspector puts on PCC rows.
         public let isCloud: Bool
 
         public init(id: UInt64, priority: Priority, label: String, detail: String,
                     enqueuedAt: Date, startedAt: Date?, finishedAt: Date? = nil,
-                    isCloud: Bool = false) {
+                    result: String? = nil, isCloud: Bool = false) {
             self.id = id
             self.priority = priority
             self.label = label
@@ -353,6 +356,7 @@ public actor AFMRequestQueue {
             self.enqueuedAt = enqueuedAt
             self.startedAt = startedAt
             self.finishedAt = finishedAt
+            self.result = result
             self.isCloud = isCloud
         }
 
@@ -383,7 +387,7 @@ public actor AFMRequestQueue {
         func request(_ e: Entry) -> Request {
             Request(id: e.seq, priority: e.priority, label: e.label, detail: e.detail,
                     enqueuedAt: e.enqueuedAt, startedAt: e.startedAt, finishedAt: e.finishedAt,
-                    isCloud: isCloud)
+                    result: e.result, isCloud: isCloud)
         }
         let running = runningEntries.map(request)
         let ordered = waiters.map(\.entry).sorted {

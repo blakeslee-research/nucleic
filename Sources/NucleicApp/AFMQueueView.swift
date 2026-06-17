@@ -351,6 +351,25 @@ private struct AFMRequestRow: View {
             .frame(maxHeight: 120)
             .padding(8)
             .background(AppTheme.background, in: .rect(cornerRadius: 6))
+
+            // What the model produced — shown once the request finishes and recorded a text
+            // output (a Bash summary line). Absent while it's still running, and for structured
+            // work that returns no text.
+            if let output = outputText {
+                Text("Output")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                ScrollView {
+                    Text(output)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 120)
+                .padding(8)
+                .background(AppTheme.background, in: .rect(cornerRadius: 6))
+            }
         }
         .padding(.top, 2)
     }
@@ -405,6 +424,15 @@ private struct AFMRequestRow: View {
     private var detailText: String {
         let trimmed = request.detail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "No prompt detail for this request." }
+        return trimmed.count > 1500 ? String(trimmed.prefix(1500)) + "…" : trimmed
+    }
+
+    /// The model's reply for a finished request, clamped like the prompt box. nil when the
+    /// request produced no text (still running, or structured work) so the Output section
+    /// stays hidden.
+    private var outputText: String? {
+        guard let trimmed = request.result?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
         return trimmed.count > 1500 ? String(trimmed.prefix(1500)) + "…" : trimmed
     }
 

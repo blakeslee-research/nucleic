@@ -236,23 +236,26 @@ final class AFMRequestQueueTests: XCTestCase {
         }
     }
 
-    /// A request that returns text retitles its history row with what it produced — the
-    /// model's own output (a Bash summary line) — so the inspector shows what was said, not
-    /// the generic label it queued under. A nil/blank result keeps the original label.
-    func testResultTitleRetitlesHistoryRow() async {
+    /// A request that returns text records its output on the history entry — the model's own
+    /// reply (a Bash summary line) — for the inspector's expanded detail, while the label
+    /// stays the event type. A nil/blank result records no output.
+    func testResultTextIsRecordedOnHistoryEntry() async {
         let queue = AFMRequestQueue(maxConcurrent: 1)
 
-        // Text work: the result becomes the history-row title.
+        // Text work: the result is recorded as the entry's output; the label is untouched.
         _ = await queue.run(priority: .bashSummary, label: "Command summary",
-                            resultTitle: { $0 }) { "Ran the test suite" }
-        // Blank output: keep the queued label rather than show an empty title.
+                            resultText: { $0 }) { "Ran the test suite" }
+        // Blank output: nothing recorded.
         _ = await queue.run(priority: .bashSummary, label: "Command summary",
-                            resultTitle: { $0 }) { "   " }
-        // No extractor: the label is untouched (structured work that isn't text).
+                            resultText: { $0 }) { "   " }
+        // No extractor: no output (structured work that isn't text).
         await queue.run(priority: .background, label: "Backlog triage") {}
 
-        let labels = await queue.snapshot().history.map(\.label)
-        XCTAssertEqual(labels, ["Backlog triage", "Command summary", "Ran the test suite"])
+        let history = await queue.snapshot().history
+        // Labels stay the event type for every row, most-recent first.
+        XCTAssertEqual(history.map(\.label), ["Backlog triage", "Command summary", "Command summary"])
+        // Only the text request with non-blank output carries a recorded result.
+        XCTAssertEqual(history.map(\.result), [nil, nil, "Ran the test suite"])
     }
 
     /// Freezing holds the waiting queue still: while frozen no waiter is promoted, even
