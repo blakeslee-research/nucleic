@@ -15,8 +15,8 @@ enum SidebarMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .recents: "Recents"
-        case .intelligence: "Intelligence"
-        case .locks: "File Locks"
+        case .intelligence: "AI"
+        case .locks: "Interlock"
         }
     }
 
@@ -29,20 +29,19 @@ enum SidebarMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// A slim, container-less row of icon "pills" pinned to the top of the sidebar that drives
-/// `SidebarMode` — deliberately echoing the unified toolbar's glass pill buttons just above
-/// rather than a heavy bordered segmented control. The selected mode gets a neutral glass
-/// (material) capsule that slides between icons (`matchedGeometryEffect`); the rest are bare
-/// icons. The two queue icons keep the glanceable signals their old toolbar buttons had — the
-/// Intelligence icon glows and pulses while the on-device model is busy and shows a waiting
-/// count, and the File Locks icon turns to the attention color on a genuine deadlock.
+/// A compact bordered segmented control that drives `SidebarMode`. Every segment shows its
+/// icon *and* label at all times; the selected one gets a neutral rounded-rect fill that
+/// slides between segments (`matchedGeometryEffect`). The two queue segments keep the
+/// glanceable signals their old toolbar buttons had — the AI icon glows and pulses while the
+/// on-device model is busy and shows a waiting count, and the Interlock icon turns to the
+/// attention color on a genuine deadlock.
 struct SidebarModeSwitcher: View {
     let mode: SidebarMode
-    /// On-device model is running or has queued work — drives the Intelligence glow/pulse.
+    /// On-device model is running or has queued work — drives the AI glow/pulse.
     var afmActive: Bool
     /// How many soft-AI requests are queued behind the running one.
     var afmWaiting: Int
-    /// A wait-for cycle the lock queue can't clear itself — recolors the Locks segment.
+    /// A wait-for cycle the lock queue can't clear itself — recolors the Interlock segment.
     var deadlocked: Bool
     var onSelect: (SidebarMode) -> Void
 
@@ -50,27 +49,36 @@ struct SidebarModeSwitcher: View {
     @Environment(\.appPalette) private var palette
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 2) {
             ForEach(SidebarMode.allCases) { segment($0) }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(3)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
 
     @ViewBuilder
     private func segment(_ m: SidebarMode) -> some View {
         let selected = mode == m
         Button { onSelect(m) } label: {
-            icon(m, selected: selected)
-                .frame(width: 34, height: 26)
-                .background {
-                    if selected {
-                        Capsule(style: .continuous)
-                            .fill(.regularMaterial)
-                            .overlay(Capsule().strokeBorder(AppTheme.hairline, lineWidth: 1))
-                            .matchedGeometryEffect(id: "switcherPill", in: pill)
-                    }
+            HStack(spacing: 5) {
+                icon(m, selected: selected)
+                Text(m.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .foregroundStyle(selected ? .primary : tint(m))
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(0.12))
+                        .matchedGeometryEffect(id: "switcherPill", in: pill)
                 }
-                .contentShape(.capsule)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(helpText(m))
@@ -80,8 +88,7 @@ struct SidebarModeSwitcher: View {
         let name = (m == .locks && deadlocked) ? "lock.doc.fill" : m.icon
         let glowing = m == .intelligence && afmActive
         return Image(systemName: name)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(selected ? .primary : tint(m))
+            .font(.system(size: 12, weight: .semibold))
             // A soft white bloom (not a recolor) while the model is busy, mirroring the
             // old toolbar indicator; the pulse carries the signal where the glow is faint.
             .shadow(color: glowing ? .white.opacity(0.9) : .clear, radius: 4)
@@ -99,7 +106,7 @@ struct SidebarModeSwitcher: View {
                 .foregroundStyle(Color(nsColor: .windowBackgroundColor))
                 .padding(.horizontal, 3).padding(.vertical, 0.5)
                 .background(Color.primary.opacity(0.85), in: .capsule)
-                .offset(x: 7, y: -6)
+                .offset(x: 5, y: -7)
                 .transition(.scale.combined(with: .opacity))
         }
     }
