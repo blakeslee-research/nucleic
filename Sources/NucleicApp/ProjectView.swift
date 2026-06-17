@@ -67,7 +67,7 @@ struct ProjectView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .center) {
                 Text(project.name)
                     .font(.system(size: 34, weight: .bold))
                 // Nucleic Control projects show an atom where a plain sandboxed project shows
@@ -75,7 +75,7 @@ struct ProjectView: View {
                 if project.isNucleicControlled {
                     Image(systemName: "atom")
                         .font(.title3)
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
                         .help("Nucleic Control project")
                 } else if sandboxEnabled {
                     Image(systemName: "shield.lefthalf.filled")

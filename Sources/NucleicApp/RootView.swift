@@ -445,7 +445,7 @@ struct RootView: View {
                         if project.isNucleicControlled {
                             Image(systemName: "atom")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.accent)
+                                .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
                                 .help("\(project.name) is a Nucleic Control project")
                         } else if project.sandbox?.enabled == true {
                             Image(systemName: "shield.lefthalf.filled")
