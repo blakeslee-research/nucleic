@@ -61,7 +61,9 @@ struct RootView: View {
                     afmWaiting: afmActivity.waiting,
                     deadlocked: !store.deadlockedSessions.isEmpty
                 ) { selectMode($0) }
-                    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                    // Match the list's horizontal row inset (5) so the bar's edges line up
+                    // with the session-row members below.
+                    .padding(.horizontal, 5).padding(.top, 8).padding(.bottom, 8)
                 sidebarList
             }
             .background(AppTheme.sidebar)

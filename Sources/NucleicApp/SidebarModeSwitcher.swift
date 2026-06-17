@@ -52,6 +52,7 @@ struct SidebarModeSwitcher: View {
         HStack(spacing: 2) {
             ForEach(SidebarMode.allCases) { segment($0) }
         }
+        .frame(maxWidth: .infinity)
         .padding(3)
         .background(AppTheme.surface, in: .rect(cornerRadius: 9))
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(AppTheme.hairline, lineWidth: 1))
@@ -70,6 +71,9 @@ struct SidebarModeSwitcher: View {
             }
             .padding(.vertical, 5)
             .padding(.horizontal, 10)
+            // Each segment takes an equal share so the bar spans the column, lining its
+            // edges up with the session-row members below it.
+            .frame(maxWidth: .infinity)
             .foregroundStyle(selected ? .primary : tint(m))
             .background {
                 if selected {
