@@ -45,14 +45,19 @@ final class AFMActivityMonitor {
     /// Anything running, queued, or frozen — drives whether the toolbar indicator lights up.
     var hasActivity: Bool { running > 0 || waiting > 0 || frozen }
 
-    /// Freeze or resume the queue. Flips `frozen` synchronously so the snowflake/glow update
-    /// this frame, then pushes it to the actor (which actually pauses slot hand-off). This
-    /// monitor is the only thing that ever changes the actor's freeze, so the two never drift
-    /// — which is why the poll below doesn't reconcile `frozen` and a section switch can't
-    /// drop it.
+    /// Freeze or resume both queues. Flips `frozen` synchronously so the snowflake/glow update
+    /// this frame, then pushes it to both actors (which actually pause slot hand-off). Freezing
+    /// the cloud queue lines its requests up as waiters instead of firing them, so the merged
+    /// inspector holds still; resuming drains them all at once (its cap is unbounded). This
+    /// monitor is the only thing that ever changes either actor's freeze, so the three never
+    /// drift — which is why the poll below doesn't reconcile `frozen` and a section switch
+    /// can't drop it.
     func setFrozen(_ value: Bool) {
         frozen = value
-        Task { await AFMRequestQueue.shared.setFrozen(value) }
+        Task {
+            await AFMRequestQueue.shared.setFrozen(value)
+            await AFMRequestQueue.sharedCloud.setFrozen(value)
+        }
     }
 
     /// Drives the poll loop for as long as the hosting view's `.task` is alive; cancels
@@ -138,8 +143,8 @@ struct SidebarIntelligencePanel: View {
     /// Merges the on-device and cloud queues into one view for the inspector: running sorted
     /// oldest-first, waiting in release order (priority then arrival), history most-recent
     /// first and bounded. Each request keeps its `isCloud` flag, so the rows can mark PCC work.
-    /// The freeze flag reflects the on-device queue — the cloud queue is never frozen, since it
-    /// fires immediately and has no waiting line to hold still.
+    /// Both queues freeze together (see `AFMActivityMonitor/setFrozen(_:)`), so either flag
+    /// reflects the paused state.
     private static func mergedSnapshot() async -> AFMRequestQueue.Snapshot {
         let onDevice = await AFMRequestQueue.shared.snapshot()
         let cloud = await AFMRequestQueue.sharedCloud.snapshot()
@@ -152,7 +157,7 @@ struct SidebarIntelligencePanel: View {
             .sorted { ($0.finishedAt ?? .distantPast) > ($1.finishedAt ?? .distantPast) }
             .prefix(50))
         return AFMRequestQueue.Snapshot(running: running, waiting: waiting, history: history,
-                                        frozen: onDevice.frozen)
+                                        frozen: onDevice.frozen || cloud.frozen)
     }
 
     // MARK: Header
@@ -187,7 +192,7 @@ struct SidebarIntelligencePanel: View {
         }
         .buttonStyle(.plain)
         .help(afm.frozen
-            ? "Resume on-device model processing"
+            ? "Resume model processing"
             : "Pause processing so you can inspect the queue without it moving")
     }
 

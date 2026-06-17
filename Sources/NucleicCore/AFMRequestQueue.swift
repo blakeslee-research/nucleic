@@ -53,8 +53,9 @@ public actor AFMRequestQueue {
     /// The Private Cloud Compute queue. PCC runs on Apple's servers, not this device, so it
     /// isn't resource-constrained the way the Neural Engine is — many requests can be in flight
     /// at once. Work still routes through a queue so the inspector can show what the cloud is
-    /// generating and what it just finished; this queue simply never makes anything wait (its
-    /// concurrency cap is effectively unbounded), so the requests fire concurrently.
+    /// generating and what it just finished; with an effectively unbounded concurrency cap it
+    /// fires requests concurrently and never makes anything wait — except while frozen for
+    /// inspection, where new requests line up as waiters and resume drains them all at once.
     public static let sharedCloud = AFMRequestQueue(maxConcurrent: .max, isCloud: true)
 
     private let maxConcurrent: Int
