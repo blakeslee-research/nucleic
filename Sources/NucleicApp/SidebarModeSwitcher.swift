@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import NucleicCore
 
 /// The three things the top region of the sidebar can show. "Recents" is the default
@@ -106,12 +107,11 @@ struct SidebarModeSwitcher: View {
         let glowColor: Color = frozen ? Color(red: 0.45, green: 0.78, blue: 1.0) : .white
         return Image(systemName: name)
             .font(.system(size: 12, weight: .semibold))
-            // A faint, tight bloom (not a recolor) — kept small so it reads as a subtle
-            // sheen rather than a blurry halo around the icon; it gently pulses in both
-            // states so the glow reads as a live signal.
-            .shadow(color: glowing ? glowColor.opacity(0.5) : .clear, radius: 1.5)
-            .shadow(color: glowing ? glowColor.opacity(0.3) : .clear, radius: 0.5)
-            .symbolEffect(.pulse, isActive: glowing)
+            // A faint, tight bloom (not a recolor) — kept very small so it reads as a subtle
+            // sheen rather than a halo around the icon; it pulses slowly in both states so the
+            // glow breathes as a live signal without drawing the eye.
+            .shadow(color: glowing ? glowColor.opacity(0.45) : .clear, radius: 1)
+            .symbolEffect(.pulse, options: .speed(0.5), isActive: glowing)
             .animation(.easeInOut(duration: 0.35), value: glowing)
             .overlay(alignment: .topTrailing) { badge(m) }
     }
@@ -129,12 +129,23 @@ struct SidebarModeSwitcher: View {
         }
     }
 
-    /// Idle-segment tint: amber on a lock deadlock, cold blue on a frozen AI queue,
+    /// Idle-segment tint: amber on a lock deadlock, a light icy blue on a frozen AI queue,
     /// otherwise a calm secondary.
     private func tint(_ m: SidebarMode) -> Color {
         if m == .locks, deadlocked { return palette.attention }
-        if m == .intelligence, afmFrozen { return palette.frozen }
+        if m == .intelligence, afmFrozen { return frozenTint }
         return .secondary
+    }
+
+    /// The inactive AI segment's snowflake + label color while frozen. A light icy blue that
+    /// keeps strong contrast on the dark sidebar — the night-softened `palette.frozen` resolved
+    /// too dim — while dropping to a deeper blue in light mode so it stays legible there.
+    private var frozenTint: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(srgbRed: 0.66, green: 0.86, blue: 1.0, alpha: 1)
+                : NSColor(srgbRed: 0.13, green: 0.46, blue: 0.84, alpha: 1)
+        })
     }
 
     private func helpText(_ m: SidebarMode) -> String {
