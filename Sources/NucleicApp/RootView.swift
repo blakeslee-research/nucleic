@@ -266,20 +266,20 @@ struct RootView: View {
     private var topModeSection: some View {
         switch sidebarMode {
         case .recents:
-            // The AI / Interlock panels open with a status header (a sparkle/idle line,
-            // a lock count) above their content, which gives them a natural top inset.
-            // Recents has no header — its rows would otherwise ride right up against the
-            // mode switcher — so lead with a sliver of empty space to match that breathing
-            // room and keep the three modes feeling consistent.
-            Color.clear
-                .frame(height: 10)
+            // Lead with a status header, the way the AI and Interlock panels open with
+            // their own one-line summary (running/idle, lock counts) and a divider. Here
+            // it's a glanceable rollup of the recent chats — how many there are, how many
+            // are working, how many are waiting on you — so the space above the list
+            // carries information instead of sitting blank.
+            let recents = store.recentSummaries()
+            recentsHeader(recents)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             // "Recents" pins the most-recently-active chats across every project, each
             // tagged with its project name (see `recentsRow`), so the user lands back on
             // what they were doing without hunting per-project.
-            ForEach(store.recentSummaries()) { summary in
+            ForEach(recents) { summary in
                 recentsRow(summary)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -510,6 +510,43 @@ struct RootView: View {
         }
         .buttonStyle(.plain)
         .padding(.vertical, 4)
+    }
+
+    /// The Recents mode's status header — the analogue of the AI / Interlock panels'
+    /// summary line: a clock glyph, a terse rollup of the recent chats, and a divider
+    /// so the header reads apart from the rows beneath it.
+    @ViewBuilder
+    private func recentsHeader(_ recents: [SessionSummary]) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "clock")
+                    .font(.caption).foregroundStyle(palette.accent)
+                Text(recentsSummary(recents))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+            }
+            // Align with the session rows' content inset (8), matching the queue panels'
+            // embedded headers so the line sits over the rows, not in a narrow stripe.
+            .padding(.horizontal, 8).padding(.vertical, 10)
+            Divider()
+        }
+    }
+
+    /// Terse, glanceable summary of the recent chats — the total plus the two states
+    /// worth surfacing up front: how many are actively working and how many are waiting
+    /// on the user. Mirrors the AI ("2 running · 1 waiting") and lock summaries.
+    private func recentsSummary(_ recents: [SessionSummary]) -> String {
+        guard !recents.isEmpty else { return "No recent chats" }
+        let working = recents.filter { $0.status == .running || $0.status == .provisioning }.count
+        let needsYou = recents.filter {
+            $0.status == .awaitingApproval
+                || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
+        }.count
+        var parts = ["\(recents.count) recent"]
+        if working > 0 { parts.append("\(working) working") }
+        if needsYou > 0 { parts.append("\(needsYou) need\(needsYou == 1 ? "s" : "") you") }
+        return parts.joined(separator: " · ")
     }
 
     /// A Recents-section row: the same `SessionRow` used per-project, but tagged with
