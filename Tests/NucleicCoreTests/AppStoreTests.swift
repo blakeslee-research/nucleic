@@ -61,6 +61,28 @@ private final class GatedGistIntelligence: IntelligenceProviding, @unchecked Sen
     func release() async { await gate.open() }
 }
 
+/// Counts group-gist passes per group (completing each immediately) and triages every group
+/// into REVERSE capture order — so a group of ≥2 ideas flips its display order the moment
+/// triage lands. Lets a test prove the gist's de-dup fingerprint ignores a pure reorder of an
+/// otherwise-unchanged idea set.
+private final class ReorderingGistIntelligence: IntelligenceProviding, @unchecked Sendable {
+    private let starts = LockedBox([String: Int]())
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func summarizeTodos(_ items: [String], group: String) async -> String {
+        var counts = starts.get(); counts[group, default: 0] += 1; starts.set(counts)
+        return "GIST(\(group))"
+    }
+    func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem] {
+        // Rank last-captured first (rank 0 = top) so a ≥2-idea group's display order flips.
+        let n = items.count
+        return items.enumerated().map {
+            TriageItem(id: $0.element.id, level: .medium, rank: n - 1 - $0.offset, reason: nil)
+        }
+    }
+    func startCount(_ group: String) -> Int { starts.get()[group, default: 0] }
+}
+
 @MainActor
 // Serialized: every test here drives an @MainActor AppStore and polls async state via
 // `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
@@ -562,6 +584,46 @@ struct AppStoreTests {
         #expect(gist.startCount(alpha.id.rawValue) == 1)
 
         await gist.release()  // let the in-flight passes finish so nothing dangles
+    }
+
+    @Test func groupGistIgnoresPureTriageReorder() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        // Distinct, increasing timestamps so capture order is deterministic ([a, b]) and the
+        // triage reorder ([b, a]) is a real flip — not a sort tie on equal `createdAt`.
+        let tick = LockedBox(0)
+        let store = makeStore(repo: repo) {
+            let v = tick.get(); tick.set(v + 1)
+            return Date(timeIntervalSince1970: 1_700_000_000 + Double(v))
+        }
+        let intel = ReorderingGistIntelligence()
+        store.intelligence = intel
+        store.enableTriageSort()  // display order follows triage rank, so a reorder bites
+
+        let alpha = try #require(await store.addProject(
+            name: "alpha", rootPath: repo.root, defaultBranch: "main"))
+
+        // Two ideas in alpha. Each add re-gists the (genuinely changed) set, so alpha's gist
+        // runs exactly twice — that's the baseline the reorder must not push past.
+        let a = try #require(await store.addTodo("refactor the auth module", projectID: alpha.id))
+        let b = try #require(await store.addTodo("rename the session token", projectID: alpha.id))
+        await waitFor { intel.startCount(alpha.id.rawValue) == 2 }
+
+        // Let triage flip alpha's display order to [b, a] (last-captured ranked top).
+        await waitFor {
+            store.triageItem(for: b.id)?.rank == 0 && store.triageItem(for: a.id)?.rank == 1
+        }
+
+        // Touch a DIFFERENT group (unassigned). This regenerates every group's gist — alpha's
+        // ideas are UNCHANGED, only reordered, so it must NOT re-gist.
+        _ = try #require(await store.addTodo("an unfiled stray idea"))
+        await waitFor { intel.startCount("") == 1 }
+        try? await Task.sleep(for: .milliseconds(50))  // let any (buggy) reorder re-gist start
+
+        // The fix: the de-dup fingerprint is order-independent, so the reorder didn't re-fire
+        // alpha's gist. Before the fix, hashing the reordered texts made this 3 — wasted
+        // on-device model work on an idea set that never changed.
+        #expect(intel.startCount(alpha.id.rawValue) == 2)
     }
 
     @Test func triageReordersOpenTodosByImpactAndTogglesBack() async throws {

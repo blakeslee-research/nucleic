@@ -1025,7 +1025,14 @@ public final class AppStore: ConflictArbiter {
         let intelligence = self.intelligence
         for group in groups {
             let texts = group.todos.map(\.text)
-            let signature = texts.joined(separator: "\u{1}").hashValue
+            // Fingerprint the SET of ideas, not their order: the gist names common themes,
+            // which don't depend on order, but `group.todos` follows the live display order —
+            // and that flips when triage re-ranks the group (see `openTodos`). Hashing the
+            // raw order would treat a pure reorder as new ideas and re-gist an unchanged set
+            // on the next regenerate, burning the on-device model on identical work. Sorting
+            // first makes the fingerprint order-independent; `texts` keeps display order for
+            // the gist itself.
+            let signature = texts.sorted().joined(separator: "\u{1}").hashValue
             // Already handled this exact set of ideas — skip it. The signature is recorded
             // synchronously (below) the moment a pass is enqueued, so a match means a gist
             // is either already in flight OR its summary has landed; re-enqueuing would just
