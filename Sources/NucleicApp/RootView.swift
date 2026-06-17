@@ -440,7 +440,14 @@ struct RootView: View {
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(move == nil ? .primary : .secondary)
                             .textCase(nil)
-                        if project.sandbox?.enabled == true {
+                        // Nucleic Control projects show an atom where a plain sandboxed project
+                        // shows the shield.
+                        if project.isNucleicControlled {
+                            Image(systemName: "atom")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.accent)
+                                .help("\(project.name) is a Nucleic Control project")
+                        } else if project.sandbox?.enabled == true {
                             Image(systemName: "shield.lefthalf.filled")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(palette.accent)

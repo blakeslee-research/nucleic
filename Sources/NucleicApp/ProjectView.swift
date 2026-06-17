@@ -70,7 +70,14 @@ struct ProjectView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(project.name)
                     .font(.system(size: 34, weight: .bold))
-                if sandboxEnabled {
+                // Nucleic Control projects show an atom where a plain sandboxed project shows
+                // the shield (matches the sidebar).
+                if project.isNucleicControlled {
+                    Image(systemName: "atom")
+                        .font(.title3)
+                        .foregroundStyle(.tint)
+                        .help("Nucleic Control project")
+                } else if sandboxEnabled {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.title3)
                         .foregroundStyle(.tint)
