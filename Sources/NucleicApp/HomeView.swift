@@ -24,6 +24,12 @@ struct HomeView: View {
     /// Measured height of the activity column, mirrored onto the usage card so the two
     /// sit at the same height (the card's content is shorter, so it stretches to match).
     @State private var activityHeight: CGFloat = 0
+    /// Measured width of the activity/usage row, so it can reflow from side-by-side to
+    /// a vertical stack once there isn't room to hold both columns.
+    @State private var dashboardWidth: CGFloat = 0
+    /// Below this content width the usage card drops beneath the activity card instead
+    /// of being squeezed up over it.
+    private let dashboardStackThreshold: CGFloat = 600
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -72,31 +78,7 @@ struct HomeView: View {
                         }
                     }
 
-                    HStack(alignment: .top, spacing: 28) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("Activity").font(.headline)
-                            ActivityGrid(activityByDay: store.activityByDay)
-                            HStack(spacing: 5) {
-                                Text("Less").font(.caption2).foregroundStyle(.secondary)
-                                ForEach(0..<4, id: \.self) { level in
-                                    RoundedRectangle(cornerRadius: 2)
-                                        .fill(palette.activity(level: level))
-                                        .frame(width: 11, height: 11)
-                                }
-                                Text("More").font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(GeometryReader { proxy in
-                            Color.clear
-                                .onAppear { activityHeight = proxy.size.height }
-                                .onChange(of: proxy.size.height) { _, height in activityHeight = height }
-                        })
-
-                        QuotaCard(matchHeight: activityHeight)
-                            .frame(maxWidth: .infinity, alignment: .top)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    dashboardRow
 
                     HStack(spacing: 16) {
                         StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
@@ -118,6 +100,51 @@ struct HomeView: View {
         .task { await store.loadTodos() }
         .task(id: selectedProject?.id) { await loadBranches() }
         .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
+    }
+
+    /// Activity and usage cards: side by side when there's room, but once the row
+    /// narrows past `dashboardStackThreshold` the usage card drops below the activity
+    /// card rather than being squeezed up over it.
+    private var dashboardRow: some View {
+        let stacked = dashboardWidth > 0 && dashboardWidth < dashboardStackThreshold
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 28))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 28))
+        return layout {
+            activityColumn
+            // Only mirror the activity height side-by-side; stacked, the card sizes
+            // to its own content at full width.
+            QuotaCard(matchHeight: stacked ? 0 : activityHeight)
+                .frame(maxWidth: .infinity, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(GeometryReader { proxy in
+            Color.clear
+                .onAppear { dashboardWidth = proxy.size.width }
+                .onChange(of: proxy.size.width) { _, width in dashboardWidth = width }
+        })
+    }
+
+    private var activityColumn: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Activity").font(.headline)
+            ActivityGrid(activityByDay: store.activityByDay)
+            HStack(spacing: 5) {
+                Text("Less").font(.caption2).foregroundStyle(.secondary)
+                ForEach(0..<4, id: \.self) { level in
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(palette.activity(level: level))
+                        .frame(width: 11, height: 11)
+                }
+                Text("More").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(GeometryReader { proxy in
+            Color.clear
+                .onAppear { activityHeight = proxy.size.height }
+                .onChange(of: proxy.size.height) { _, height in activityHeight = height }
+        })
     }
 
     private func loadBranches() async {

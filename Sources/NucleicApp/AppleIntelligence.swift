@@ -229,7 +229,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         // Backlog triage — background-tier: the lowest priority, yielding to chat
         // naming and session completion when the device model is busy.
         if #available(macOS 26, *),
-           let ranking = await rankTriage(priority: .background, label: "Backlog triage", instructions: instructions, prompt: prompt),
+           let ranking = await rankTriage(priority: .background, coalesceKey: "backlog-triage", label: "Backlog triage", instructions: instructions, prompt: prompt),
            !ranking.items.isEmpty {
             let verdicts = ranking.items.map {
                 HeuristicTriage.ModelVerdict(number: $0.number, level: $0.level, reason: $0.reason)
@@ -378,16 +378,30 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// Asks the selected model to rank + level the backlog using guided generation, so
     /// it returns a validated structured list (not free-form text the on-device model
     /// formats unreliably). Returns nil if off / unavailable / on error.
+    ///
+    /// `coalesceKey`, when given, routes the on-device request through the queue's
+    /// coalescing path: a burst of backlog triages (several ideas added/edited in quick
+    /// succession) collapses to a single pass, since each re-triages the whole current
+    /// backlog and supersedes any earlier still-queued one. A superseded pass returns nil,
+    /// which the caller treats as "no ranking" — harmless, as `AppStore`'s triageToken
+    /// guard already discards a stale pass's verdicts.
     @available(macOS 26, *)
-    private func rankTriage(priority: AFMRequestQueue.Priority, label: String, instructions: String, prompt: String) async -> TriageRanking? {
+    private func rankTriage(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> TriageRanking? {
         switch IntelligenceChoice.current {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
-            return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt) {
+            let operation: @Sendable () async -> TriageRanking? = {
                 try? await LanguageModelSession(model: model, instructions: instructions)
                     .respond(to: prompt, generating: TriageRanking.self).content
             }
+            if let coalesceKey {
+                // Both a superseded pass (nil from runCoalescing) and a model nil flatten to
+                // "no ranking" — exactly what the caller wants in either case.
+                return await AFMRequestQueue.shared.runCoalescing(
+                    priority: priority, coalesceKey: coalesceKey, label: label, detail: prompt, operation) ?? nil
+            }
+            return await AFMRequestQueue.shared.run(priority: priority, label: label, detail: prompt, operation)
         case .privateCloudCompute:
             if #available(macOS 27, *) {
                 let model = PrivateCloudComputeLanguageModel()

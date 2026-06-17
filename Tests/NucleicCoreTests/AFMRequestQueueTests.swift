@@ -91,6 +91,55 @@ final class AFMRequestQueueTests: XCTestCase {
         XCTAssertEqual(seen, ["1", "2", "3"])
     }
 
+    /// Coalescing: when several same-key requests pile up waiting (a burst of backlog
+    /// triages), only the newest runs — the earlier waiters are superseded, return nil, and
+    /// never execute their operation. Requests with a different key (or none) are untouched.
+    func testCoalescingSupersedesEarlierSameKeyWaiters() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        let blockerRunning = expectation(description: "blocker holds the slot")
+        let gate = Gate()
+        let blocker = Task {
+            await queue.run(priority: .background, label: "blocker") {
+                await blockerRunning.fulfill_()
+                await gate.wait()
+            }
+        }
+        await fulfillment(of: [blockerRunning], timeout: 2)
+
+        // Three same-key triages queue behind the blocker; each new arrival supersedes the
+        // last. A fourth request under a different key must be left to run normally.
+        let order = Recorder()
+        async let a = queue.runCoalescing(priority: .background, coalesceKey: "triage", label: "t1") {
+            await order.append("t1"); return "t1"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let b = queue.runCoalescing(priority: .background, coalesceKey: "triage", label: "t2") {
+            await order.append("t2"); return "t2"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let c = queue.runCoalescing(priority: .background, coalesceKey: "triage", label: "t3") {
+            await order.append("t3"); return "t3"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        async let d = queue.runCoalescing(priority: .background, coalesceKey: "other", label: "o1") {
+            await order.append("o1"); return "o1"
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        await gate.open()
+        let results = await (a, b, c, d)
+        await blocker.value
+
+        // The two earlier same-key waiters were superseded: nil, and they never ran.
+        XCTAssertNil(results.0)
+        XCTAssertNil(results.1)
+        XCTAssertEqual(results.2, "t3")
+        XCTAssertEqual(results.3, "o1")
+
+        let ran = await order.values
+        XCTAssertEqual(Set(ran), ["t3", "o1"], "only the newest same-key pass and the other-key pass ran")
+    }
+
     /// The inspector snapshot reports the running request and the waiting backlog in
     /// release order (priority first, ties FIFO), carrying each request's label.
     func testSnapshotReportsRunningAndWaitingInReleaseOrder() async {

@@ -63,6 +63,11 @@ public actor AFMRequestQueue {
         /// A richer, human-readable view of the actual work — typically a preview of the
         /// prompt the model is processing — surfaced when a queue row is expanded.
         let detail: String
+        /// Tags a class of redundant background work where only the newest still-waiting
+        /// instance is worth running: enqueuing one supersedes any earlier waiter sharing
+        /// the key (re-triaging the whole backlog covers what a queued triage of an older
+        /// snapshot would have). nil for one-off work that never coalesces.
+        let coalesceKey: String?
         /// When the request entered the queue.
         let enqueuedAt: Date
         /// When it was handed a slot and began generating; nil while still waiting. Drives
@@ -110,16 +115,41 @@ public actor AFMRequestQueue {
         return await operation()
     }
 
+    /// Like ``run``, but coalesces redundant background work tagged with `coalesceKey` — a
+    /// class where only the newest still-waiting instance is worth running because it
+    /// supersedes the rest (re-triaging the whole current backlog covers everything an
+    /// earlier, still-queued triage of an older snapshot would have). Enqueuing here cancels
+    /// every *waiting* request sharing the key — each returns `nil` without running its
+    /// operation — so a burst of identical background work collapses to a single pass. A
+    /// request already in flight is never touched (AFM isn't cancellable mid-generation, and
+    /// it's about to finish anyway). Returns the operation's result, or `nil` if this request
+    /// was itself superseded by a newer one before it was handed a slot.
+    public func runCoalescing<T: Sendable>(
+        priority: Priority, coalesceKey: String, label: String = "", detail: String = "",
+        _ operation: @Sendable () async -> T
+    ) async -> T? {
+        guard let seq = await acquire(priority: priority, label: label, detail: detail,
+                                      coalesceKey: coalesceKey) else { return nil }
+        defer { release(seq) }
+        return await operation()
+    }
+
     /// Suspends until a slot is free (immediately if one is). Returns the request's ticket
     /// when a slot was granted, `nil` if the task was cancelled while waiting (so the
     /// caller must not release). Cancellation-safe: a waiting request cancelled mid-queue
     /// is pulled out and resumed rather than left to leak its continuation.
-    private func acquire(priority: Priority, label: String, detail: String) async -> UInt64? {
+    private func acquire(priority: Priority, label: String, detail: String,
+                         coalesceKey: String? = nil) async -> UInt64? {
+        // The newest keyed request wins: drop any earlier still-waiting work of the same
+        // class, since this one supersedes it. (A request already holding a slot keeps it —
+        // AFM can't be cancelled mid-generation.) A free slot means there are no waiters to
+        // supersede, so this only ever fires on the waiting path.
+        if let coalesceKey { supersedeWaiters(coalesceKey: coalesceKey) }
         let seq = nextSeq
         nextSeq += 1
         let now = Date()
         var entry = Entry(seq: seq, priority: priority, label: label, detail: detail,
-                          enqueuedAt: now, startedAt: nil)
+                          coalesceKey: coalesceKey, enqueuedAt: now, startedAt: nil)
         if runningEntries.count < maxConcurrent {
             entry.startedAt = now
             runningEntries.append(entry)
@@ -149,6 +179,22 @@ public actor AFMRequestQueue {
         guard let index = waiters.firstIndex(where: { $0.entry.seq == seq }) else { return }
         let waiter = waiters.remove(at: index)
         waiter.resume(false)
+    }
+
+    /// Cancels every still-waiting request tagged with `coalesceKey`, resuming each with
+    /// "no slot" so its ``runCoalescing`` returns nil and skips its operation. Called when a
+    /// newer request of the same class arrives and renders the earlier waiters redundant.
+    /// Only waiters are affected — a running request is mid-generation and can't be undone.
+    private func supersedeWaiters(coalesceKey: String) {
+        var kept: [Waiter] = []
+        var superseded: [Waiter] = []
+        for waiter in waiters {
+            if waiter.entry.coalesceKey == coalesceKey { superseded.append(waiter) }
+            else { kept.append(waiter) }
+        }
+        guard !superseded.isEmpty else { return }
+        waiters = kept
+        for waiter in superseded { waiter.resume(false) }
     }
 
     /// Frees the slot held by `seq`, then hands it to the highest-priority waiter (or lets
