@@ -183,8 +183,11 @@ struct ContainerSandboxTests {
     // MARK: - container resource limits (CPUs / memory)
 
     @Test func containerResourceDefaultsAndSpecClamping() {
+        // Two pools: the shared control container is more generous than a per-session one.
         #expect(ContainerServiceSettings.defaultContainerCPUs == 4)
         #expect(ContainerServiceSettings.defaultContainerMemoryGiB == 4)
+        #expect(ContainerServiceSettings.defaultControlContainerCPUs == 8)
+        #expect(ContainerServiceSettings.defaultControlContainerMemoryGiB == 8)
 
         // ContainerSpec floors cpus/memory at 1 so a bad/zero setting can't produce an invalid
         // `--cpus 0` / `--memory 0g`.

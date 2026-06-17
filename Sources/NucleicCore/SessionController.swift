@@ -175,6 +175,10 @@ public actor SessionController {
         let name: String
         let image: String
         let writablePath: String
+        // Two resource pools: the shared control container serves every control session at once
+        // (more generous); a per-session container serves one.
+        let cpus: Int
+        let memoryGiB: Int
         if shared {
             let controlBase = canon(ProjectCloner.controlBase)
             try? FileManager.default.createDirectory(
@@ -200,6 +204,8 @@ public actor SessionController {
             env["CLAUDE_CONFIG_DIR"] = writableHost
             name = ContainerManager.sharedControlContainerName
             image = ProjectSandbox.defaultImage
+            cpus = ContainerServiceSettings.controlContainerCPUs
+            memoryGiB = ContainerServiceSettings.controlContainerMemoryGiB
         } else {
             let rootPath = canon(project.rootPath)
             let worktreeBase = canon(project.resolvedWorktreeBase)
@@ -210,6 +216,8 @@ public actor SessionController {
             env["HOME"] = "/root"
             name = ContainerManager.containerName(for: session.id)
             image = sandbox.resolvedImage
+            cpus = ContainerServiceSettings.sessionContainerCPUs
+            memoryGiB = ContainerServiceSettings.sessionContainerMemoryGiB
         }
 
         return ContainerSpec(
@@ -222,8 +230,8 @@ public actor SessionController {
             claudeHomeStaging: stagingPath,
             claudeHomeWritable: writablePath,
             installGitInterceptor: installGitInterceptor,
-            cpus: ContainerServiceSettings.containerCPUs,
-            memoryGiB: ContainerServiceSettings.containerMemoryGiB)
+            cpus: cpus,
+            memoryGiB: memoryGiB)
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a

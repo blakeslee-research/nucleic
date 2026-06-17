@@ -101,14 +101,26 @@ public enum ContainerServiceSettings {
     /// the container service (above) is also on. Off by default.
     public static let sandboxByDefaultKey = "nucleic.container.sandboxByDefault"
 
-    /// CPU count and memory (GiB) given to each Nucleic container VM — most importantly the
-    /// shared primary Nucleic Control container, which serves many sessions at once, so the
-    /// `container` defaults (4 CPUs / 1 GiB) are too lean. Apply via `container run
-    /// --cpus N --memory Ng`. `0`/unset → the sensible defaults below.
-    public static let containerCPUsKey = "nucleic.container.cpus"
-    public static let containerMemoryGiBKey = "nucleic.container.memoryGiB"
+    /// When on, newly *cloned* projects default to Nucleic Control (cloned under
+    /// `~/.nucleic/control/`, managed by Nucleic — shared sandbox, git interceptor,
+    /// autoship-eligible). Off by default. The Add-Project sheet seeds its Nucleic Control
+    /// switch from this.
+    public static let controlByDefaultKey = "nucleic.container.controlByDefault"
+
+    /// CPU count and memory (GiB) for Nucleic container VMs, split into two pools: the shared
+    /// primary Nucleic Control container serves *every* control session at once (so it wants
+    /// more), while a per-session container serves one. Applied via `container run --cpus N
+    /// --memory Ng`; `0`/unset → the sensible defaults. (`container`'s own defaults are 4 / 1 GiB.)
+    public static let controlContainerCPUsKey = "nucleic.container.control.cpus"
+    public static let controlContainerMemoryGiBKey = "nucleic.container.control.memoryGiB"
+    public static let sessionContainerCPUsKey = "nucleic.container.session.cpus"
+    public static let sessionContainerMemoryGiBKey = "nucleic.container.session.memoryGiB"
+    /// Per-session defaults (one session per VM) — also the `ContainerSpec` fallback.
     public static let defaultContainerCPUs = 4
     public static let defaultContainerMemoryGiB = 4
+    /// Shared primary control-container defaults (serves every control session) — more generous.
+    public static let defaultControlContainerCPUs = 8
+    public static let defaultControlContainerMemoryGiB = 8
 
     /// Whether the container service is enabled app-wide.
     public static var serviceEnabled: Bool {
@@ -121,16 +133,31 @@ public enum ContainerServiceSettings {
         serviceEnabled && UserDefaults.standard.bool(forKey: sandboxByDefaultKey)
     }
 
-    /// CPUs per container (clamped ≥ 1), defaulting when unset.
-    public static var containerCPUs: Int {
-        let v = UserDefaults.standard.integer(forKey: containerCPUsKey)
-        return v > 0 ? v : defaultContainerCPUs
+    /// Whether newly cloned projects default to Nucleic Control.
+    public static var controlByDefault: Bool {
+        UserDefaults.standard.bool(forKey: controlByDefaultKey)
     }
 
-    /// Memory per container in GiB (clamped ≥ 1), defaulting when unset.
-    public static var containerMemoryGiB: Int {
-        let v = UserDefaults.standard.integer(forKey: containerMemoryGiBKey)
-        return v > 0 ? v : defaultContainerMemoryGiB
+    /// A stored integer for `key`, clamped to ≥ 1, falling back when unset/invalid.
+    private static func resource(_ key: String, default fallback: Int) -> Int {
+        let v = UserDefaults.standard.integer(forKey: key)
+        return v > 0 ? v : fallback
+    }
+
+    /// CPUs / memory (GiB) for the shared primary Nucleic Control container.
+    public static var controlContainerCPUs: Int {
+        resource(controlContainerCPUsKey, default: defaultControlContainerCPUs)
+    }
+    public static var controlContainerMemoryGiB: Int {
+        resource(controlContainerMemoryGiBKey, default: defaultControlContainerMemoryGiB)
+    }
+
+    /// CPUs / memory (GiB) for a per-session container.
+    public static var sessionContainerCPUs: Int {
+        resource(sessionContainerCPUsKey, default: defaultContainerCPUs)
+    }
+    public static var sessionContainerMemoryGiB: Int {
+        resource(sessionContainerMemoryGiBKey, default: defaultContainerMemoryGiB)
     }
 }
 

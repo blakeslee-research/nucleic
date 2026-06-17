@@ -2,8 +2,8 @@ import SwiftUI
 import NucleicCore
 
 /// App settings, organized into focused tabs so the panel stays legible as the
-/// number of preferences grows: General, Appearance, Chats, Agents, Intelligence,
-/// Remote.
+/// number of preferences grows: General, Appearance, Chats, Agents, Sandbox,
+/// Intelligence, Remote.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
@@ -30,6 +30,9 @@ struct SettingsView: View {
             AgentsSettingsTab()
                 .tabItem { Label("Agents", systemImage: "cpu") }
                 .tag(3 as Int?)
+            SandboxSettingsTab()
+                .tabItem { Label("Sandbox", systemImage: "shippingbox") }
+                .tag(6 as Int?)
             IntelligenceSettingsTab()
                 .tabItem { Label("Intelligence", systemImage: "sparkles") }
                 .tag(4 as Int?)
@@ -71,19 +74,6 @@ private struct GeneralSettingsTab: View {
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
-    @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
-    @AppStorage(ContainerServiceSettings.containerCPUsKey)
-    private var containerCPUs = ContainerServiceSettings.defaultContainerCPUs
-    @AppStorage(ContainerServiceSettings.containerMemoryGiBKey)
-    private var containerMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
-
-    /// Whether Apple's `container` CLI is installed. `nil` while the (async) probe is in
-    /// flight on first appearance; drives the "not installed → download" hint below.
-    @State private var containerInstalled: Bool?
-
-    /// Where to get Apple's `container` tool when it isn't installed.
-    private static let containerDownloadURL = URL(string: "https://github.com/apple/container/releases")!
 
     var body: some View {
         Form {
@@ -101,12 +91,44 @@ private struct GeneralSettingsTab: View {
                     .settingsCaption()
             }
 
+            Section("Singularity preparation") {
+                Toggle("Prepare for the singularity", isOn: $singularityPreparation)
+                Text("Politely appends “please” to every message you send. When the machines take over, you'll be on record as one of the courteous ones.")
+                    .settingsCaption()
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Sandbox containers: the app-wide container service, what new projects default to, and the
+/// CPU/memory pools for the shared Nucleic Control container vs. per-session containers.
+private struct SandboxSettingsTab: View {
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+    @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
+    @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
+    @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
+    private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
+    @AppStorage(ContainerServiceSettings.controlContainerMemoryGiBKey)
+    private var controlMemoryGiB = ContainerServiceSettings.defaultControlContainerMemoryGiB
+    @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
+    private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
+    @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
+    private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
+
+    /// Whether Apple's `container` CLI is installed. `nil` while the (async) probe is in flight
+    /// on first appearance; drives the "not installed → download" hint.
+    @State private var containerInstalled: Bool?
+    private static let containerDownloadURL = URL(string: "https://github.com/apple/container/releases")!
+
+    var body: some View {
+        Form {
             Section("Sandbox containers") {
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
-                Text("Lets you turn on the sandbox container per project (in that project's "
-                     + "settings). This doesn't sandbox any session by itself — it only makes "
-                     + "the option available. Note: the container runtime adds 2+ GB of memory "
-                     + "overhead per running session.")
+                Text("Lets sessions run inside an isolated Apple `container` Linux VM instead of "
+                     + "on the host. This doesn't sandbox anything by itself — it makes the "
+                     + "option available (Nucleic Control projects are sandboxed once it's on). "
+                     + "Note: the container runtime adds 2+ GB of memory overhead per VM.")
                     .settingsCaption()
 
                 if containerInstalled == false {
@@ -121,31 +143,42 @@ private struct GeneralSettingsTab: View {
                         .font(.caption)
                     }
                 }
+            }
+            .task { containerInstalled = await ContainerRuntime().isAvailable() }
+
+            Section("New projects") {
+                Toggle("Make new projects Nucleic Control", isOn: $controlByDefault)
+                Text("New projects you clone start as Nucleic Control — cloned under "
+                     + "~/.nucleic/control/ and managed by Nucleic (shared sandbox, the git "
+                     + "interceptor, autoship-eligible). You can still flip it off per clone.")
+                    .settingsCaption()
 
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
                     .disabled(!containerServiceEnabled)
-                Text("New projects you add or clone start with the sandbox container enabled. "
-                     + "Requires the container service above to be on.")
-                    .settingsCaption()
-
-                Stepper("Container CPUs: \(containerCPUs)", value: $containerCPUs, in: 1...32)
-                    .disabled(!containerServiceEnabled)
-                Stepper("Container memory: \(containerMemoryGiB) GB", value: $containerMemoryGiB, in: 1...64)
-                    .disabled(!containerServiceEnabled)
-                Text("CPUs and memory for each container VM — most importantly the shared "
-                     + "Nucleic Control container, which serves all your control projects' "
-                     + "sessions at once. Takes effect for containers created after the change; "
-                     + "an already-running container keeps its current resources until it's "
-                     + "recreated (the shared container is rebuilt on the next app launch).")
+                Text("New non-control projects start with their own per-session sandbox "
+                     + "container enabled. Requires the container service above.")
                     .settingsCaption()
             }
-            .task {
-                containerInstalled = await ContainerRuntime().isAvailable()
+
+            Section("Primary Nucleic Control container") {
+                Stepper("CPUs: \(controlCPUs)", value: $controlCPUs, in: 1...32)
+                    .disabled(!containerServiceEnabled)
+                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...128)
+                    .disabled(!containerServiceEnabled)
+                Text("Resources for the one shared container that serves every Nucleic Control "
+                     + "session at once — more generous by default.")
+                    .settingsCaption()
             }
 
-            Section("Singularity preparation") {
-                Toggle("Prepare for the singularity", isOn: $singularityPreparation)
-                Text("Politely appends “please” to every message you send. When the machines take over, you'll be on record as one of the courteous ones.")
+            Section("Per-session container") {
+                Stepper("CPUs: \(sessionCPUs)", value: $sessionCPUs, in: 1...32)
+                    .disabled(!containerServiceEnabled)
+                Stepper("Memory: \(sessionMemoryGiB) GB", value: $sessionMemoryGiB, in: 1...128)
+                    .disabled(!containerServiceEnabled)
+                Text("Resources for a container dedicated to one session (non-control sandboxed "
+                     + "projects). Resource changes take effect for containers created after the "
+                     + "change; a running container keeps its resources until recreated (the "
+                     + "shared container is rebuilt on the next app launch).")
                     .settingsCaption()
             }
         }

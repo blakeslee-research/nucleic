@@ -14,7 +14,9 @@ struct AddProjectSheet: View {
     @State private var path = ""
     @State private var gitURL = ""
     @State private var defaultBranch = "main"
-    @State private var nucleicControl = false
+    // Seeded from the app-wide "Make new projects Nucleic Control" default. Only takes effect
+    // when cloning (`controlActive` gates on `cloneMode`); the user can still flip it per clone.
+    @State private var nucleicControl = ContainerServiceSettings.controlByDefault
 
     /// A git URL was entered → we clone instead of registering an on-disk path.
     private var cloneMode: Bool {
