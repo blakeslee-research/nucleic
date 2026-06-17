@@ -7,12 +7,9 @@ import NucleicCore
 /// shown — the holder footprints come from git (unmerged files), so this polls rather than
 /// binding to an observable; the poll loop cancels when the mode switches away.
 struct SidebarLockPanel: View {
-    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
-    /// (above the project tree): it sizes to its content rather than filling the column.
-    var embedded = false
-    /// Embedded cap for the card chunk (eight recent-session cards' worth). The cards scroll
-    /// within this; below it the chunk shrinks to fit so there's no empty space.
-    var maxHeight: CGFloat?
+    /// Cap for the card list — eight session cards, matching the Recents section. The pane
+    /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
+    let bodyHeight: CGFloat
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
 
@@ -21,15 +18,18 @@ struct SidebarLockPanel: View {
     @State private var confirmingReleaseAll = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            if !store.deadlockedSessions.isEmpty {
-                deadlockBanner
+        SidebarPane(icon: "lock", summary: footerSummary) {
+            releaseAllButton
+        } content: {
+            // The deadlock banner shares the fixed body so the pane's height holds steady
+            // whether or not a cycle is present; the card list fills whatever remains.
+            VStack(alignment: .leading, spacing: 0) {
+                if !store.deadlockedSessions.isEmpty {
+                    deadlockBanner
+                }
+                content
             }
-            Divider()
-            content
         }
-        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
         .confirmationDialog(
             "Release all file locks?",
@@ -60,23 +60,17 @@ struct SidebarLockPanel: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            Text(footerSummary)
-                .font(.caption).foregroundStyle(.secondary)
-                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            if !holderIDs.isEmpty {
-                Button("Release All", systemImage: "lock.open") {
-                    confirmingReleaseAll = true
-                }
-                .buttonStyle(.borderless).font(.caption).controlSize(.small)
-                .help("Force-release every session's file locks so all queued agents can proceed")
+    /// Force-releases every session's locks at once. Shown in the pane header only while some
+    /// session is actually holding a lock.
+    @ViewBuilder
+    private var releaseAllButton: some View {
+        if !holderIDs.isEmpty {
+            Button("Release All", systemImage: "lock.open") {
+                confirmingReleaseAll = true
             }
+            .buttonStyle(.borderless).font(.caption).controlSize(.small)
+            .help("Force-release every session's file locks so all queued agents can proceed")
         }
-        // Embedded, align with the session rows' content inset (8) so the cards below run
-        // nearly the full column width instead of sitting in a narrow inset stripe.
-        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
     }
 
     /// Shown only when the lock manager finds a wait-for cycle: sessions queued on each other's
@@ -91,7 +85,7 @@ struct SidebarLockPanel: View {
                 .font(.caption)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, embedded ? 8 : 16).padding(.vertical, 10)
+        .padding(.horizontal, 8).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.12))
     }
@@ -99,9 +93,9 @@ struct SidebarLockPanel: View {
     @ViewBuilder
     private var content: some View {
         if !loaded {
-            centered { ProgressView() }
+            SidebarPanePlaceholder { ProgressView() }
         } else if snapshot.isEmpty {
-            centered {
+            SidebarPanePlaceholder {
                 VStack(spacing: 8) {
                     Image(systemName: "lock.open")
                         .font(.largeTitle).foregroundStyle(.secondary)
@@ -115,57 +109,29 @@ struct SidebarLockPanel: View {
                 }
             }
         } else {
-            // Extra top padding sets the card chunk off from the header above it.
-            let rows = VStack(alignment: .leading, spacing: 16) {
-                if !snapshot.files.isEmpty {
-                    section("Locked files") {
-                        ForEach(snapshot.files) { lock in
-                            FileLockCard(lock: lock, onOpen: open, onRelease: release)
+            SidebarPaneScroll(cap: bodyHeight) {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !snapshot.files.isEmpty {
+                        section("Locked files") {
+                            ForEach(snapshot.files) { lock in
+                                FileLockCard(lock: lock, onOpen: open, onRelease: release)
+                            }
+                        }
+                    }
+                    // Waiters with no predicted files won't appear under any file above;
+                    // surface every queued session here so none is hidden.
+                    let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
+                    if !unfiled.isEmpty {
+                        section("Queued (no specific file)") {
+                            ForEach(unfiled) { waiter in
+                                WaiterCard(waiter: waiter, onOpen: open)
+                            }
                         }
                     }
                 }
-                // Waiters with no predicted files won't appear under any file above;
-                // surface every queued session here so none is hidden.
-                let unfiled = snapshot.waiters.filter { $0.wantedFiles.isEmpty }
-                if !unfiled.isEmpty {
-                    section("Queued (no specific file)") {
-                        ForEach(unfiled) { waiter in
-                            WaiterCard(waiter: waiter, onOpen: open)
-                        }
-                    }
-                }
+                // No top inset — the header provides the standard gap below the divider.
+                .padding(.bottom, 12).padding(.horizontal, 8)
             }
-            .padding(.top, 16).padding(.bottom, 12).padding(.horizontal, embedded ? 8 : 12)
-            cappedScroll(rows)
-        }
-    }
-
-    /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
-    /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
-    ///
-    /// `ViewThatFits` decides shrink-vs-scroll at layout time, so the height is correct on the
-    /// first render. The earlier version measured the content via a `GeometryReader` and fed it
-    /// back into an explicit `.frame(height:)`, which only settles a frame *after* the row first
-    /// appears — and inside the sidebar `List` that left the row stuck at its initial (half)
-    /// height until a mode switch rebuilt it and forced a fresh measurement.
-    @ViewBuilder
-    private func cappedScroll(_ rows: some View) -> some View {
-        if embedded, let maxH = maxHeight {
-            ViewThatFits(in: .vertical) {
-                // Short enough to show whole: size to content, no scroll, no empty space.
-                rows
-                // Taller than the cap: scroll within `maxH`. The bottom row hard-clips at the
-                // frame edge, so soften it with a short fade so partial rows trail off instead
-                // of shearing.
-                ScrollView { rows }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .mask(BottomFadeMask(clipped: true))
-            }
-            .frame(maxHeight: maxH)
-        } else if embedded {
-            rows
-        } else {
-            ScrollView { rows }
         }
     }
 
@@ -176,15 +142,6 @@ struct SidebarLockPanel: View {
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
         }
-    }
-
-    private func centered(@ViewBuilder _ body: () -> some View) -> some View {
-        // Embedded as a list row it can't take infinite height (that collapses the row);
-        // give it a comfortable minimum and let it size to content instead.
-        VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, minHeight: embedded ? 140 : nil,
-                   maxHeight: embedded ? nil : .infinity)
-            .padding(16)
     }
 
     private var footerSummary: String {

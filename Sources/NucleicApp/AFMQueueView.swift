@@ -1,25 +1,6 @@
 import SwiftUI
 import NucleicCore
 
-/// Mask for the embedded queue panels' capped scroll region: opaque over the body, fading to
-/// clear across the last `fade` points so a row that doesn't fully fit trails off instead of
-/// shearing at the frame edge. `clipped` is false when the content fits within the cap (the
-/// list isn't scrollable), in which case it stays fully opaque — no point dimming a short list.
-struct BottomFadeMask: View {
-    var clipped: Bool
-    var fade: CGFloat = 22
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Color.black
-            if clipped {
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: fade)
-            }
-        }
-    }
-}
-
 /// A lightweight, main-actor observable that polls the on-device model queue so the
 /// toolbar can show a glanceable "is the model busy" indicator without every view
 /// having to poll the actor itself. The queue is an actor (not observable), so a small
@@ -88,12 +69,9 @@ final class AFMActivityMonitor {
 /// processing) and how long it's been running or waiting. Polls while shown, since the
 /// actor isn't observable; the loop cancels when the mode switches away.
 struct SidebarIntelligencePanel: View {
-    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
-    /// (above the project tree): it sizes to its content rather than filling the column.
-    var embedded = false
-    /// Embedded cap for the card chunk (eight recent-session cards' worth). The cards scroll
-    /// within this; below it the chunk shrinks to fit so there's no empty space.
-    var maxHeight: CGFloat?
+    /// Cap for the card list — eight session cards, matching the Recents section. The pane
+    /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
+    let bodyHeight: CGFloat
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
@@ -111,9 +89,9 @@ struct SidebarIntelligencePanel: View {
     @State private var frozenAt: Date?
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
+        SidebarPane(icon: "sparkles", summary: footerSummary) {
+            freezeButton
+        } content: {
             // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
             // between polls (the poll only refreshes the queue contents). Frozen, we pin
             // `now` to the freeze instant so the counters hold still too.
@@ -121,7 +99,6 @@ struct SidebarIntelligencePanel: View {
                 content(now: frozenAt ?? context.date)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
     }
 
@@ -162,19 +139,6 @@ struct SidebarIntelligencePanel: View {
 
     // MARK: Header
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "sparkles")
-                .font(.caption).foregroundStyle(palette.accent)
-            Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            freezeButton
-        }
-        // Embedded, align with the session rows' content inset (8) so the cards below run
-        // nearly the full column width instead of sitting in a narrow inset stripe.
-        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
-    }
-
     /// Pauses (and resumes) the on-device model queue so the user can read what's lined up
     /// without rows being released and shuffling underneath them. Highlighted while frozen.
     private var freezeButton: some View {
@@ -207,12 +171,12 @@ struct SidebarIntelligencePanel: View {
     @ViewBuilder
     private func content(now: Date) -> some View {
         if !loaded {
-            centered { ProgressView() }
+            SidebarPanePlaceholder { ProgressView() }
         } else if snapshot.isEmpty && snapshot.history.isEmpty {
-            centered {
+            SidebarPanePlaceholder {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
-                        .font(embedded ? .title : .largeTitle).foregroundStyle(.secondary)
+                        .font(.title).foregroundStyle(.secondary)
                     Text("Queue is idle").font(.headline)
                     Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
                         + "the on-device or Private Cloud Compute model. Nothing is running right now.")
@@ -222,61 +186,33 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            // Extra top padding sets the card chunk off from the header above it.
-            let rows = VStack(alignment: .leading, spacing: 16) {
-                if !snapshot.running.isEmpty {
-                    section("Running") {
-                        ForEach(snapshot.running, id: \.traceID) { request in
-                            row(request, kind: .running, position: nil, now: now)
+            SidebarPaneScroll(cap: bodyHeight) {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !snapshot.running.isEmpty {
+                        section("Running") {
+                            ForEach(snapshot.running, id: \.traceID) { request in
+                                row(request, kind: .running, position: nil, now: now)
+                            }
+                        }
+                    }
+                    if !snapshot.waiting.isEmpty {
+                        section("Waiting") {
+                            ForEach(Array(snapshot.waiting.enumerated()), id: \.element.traceID) { index, request in
+                                row(request, kind: .waiting, position: index + 1, now: now)
+                            }
+                        }
+                    }
+                    if !snapshot.history.isEmpty {
+                        section("History") {
+                            ForEach(snapshot.history, id: \.traceID) { request in
+                                row(request, kind: .history, position: nil, now: now)
+                            }
                         }
                     }
                 }
-                if !snapshot.waiting.isEmpty {
-                    section("Waiting") {
-                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.traceID) { index, request in
-                            row(request, kind: .waiting, position: index + 1, now: now)
-                        }
-                    }
-                }
-                if !snapshot.history.isEmpty {
-                    section("History") {
-                        ForEach(snapshot.history, id: \.traceID) { request in
-                            row(request, kind: .history, position: nil, now: now)
-                        }
-                    }
-                }
+                // No top inset — the header provides the standard gap below the divider.
+                .padding(.bottom, 12).padding(.horizontal, 8)
             }
-            .padding(.top, 16).padding(.bottom, 12).padding(.horizontal, embedded ? 8 : 12)
-            cappedScroll(rows)
-        }
-    }
-
-    /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
-    /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
-    ///
-    /// `ViewThatFits` decides shrink-vs-scroll at layout time, so the height is correct on the
-    /// first render. The earlier version measured the content via a `GeometryReader` and fed it
-    /// back into an explicit `.frame(height:)`, which only settles a frame *after* the row first
-    /// appears — and inside the sidebar `List` that left the row stuck at its initial (half)
-    /// height until a mode switch rebuilt it and forced a fresh measurement.
-    @ViewBuilder
-    private func cappedScroll(_ rows: some View) -> some View {
-        if embedded, let maxH = maxHeight {
-            ViewThatFits(in: .vertical) {
-                // Short enough to show whole: size to content, no scroll, no empty space.
-                rows
-                // Taller than the cap: scroll within `maxH`. The bottom row hard-clips at the
-                // frame edge, so soften it with a short fade so partial rows trail off instead
-                // of shearing.
-                ScrollView { rows }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .mask(BottomFadeMask(clipped: true))
-            }
-            .frame(maxHeight: maxH)
-        } else if embedded {
-            rows
-        } else {
-            ScrollView { rows }
         }
     }
 
@@ -301,12 +237,6 @@ struct SidebarIntelligencePanel: View {
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
         }
-    }
-
-    private func centered(@ViewBuilder _ body: () -> some View) -> some View {
-        VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, minHeight: embedded ? 120 : 180)
-            .padding(16)
     }
 
     private var footerSummary: String {

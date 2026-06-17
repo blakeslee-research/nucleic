@@ -290,13 +290,13 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         case .intelligence:
-            SidebarIntelligencePanel(embedded: true, maxHeight: sectionMaxHeight)
+            SidebarIntelligencePanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .transition(.move(edge: .top).combined(with: .opacity))
         case .locks:
-            SidebarLockPanel(embedded: true, maxHeight: sectionMaxHeight)
+            SidebarLockPanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -523,20 +523,9 @@ struct RootView: View {
     /// so the header reads apart from the rows beneath it.
     @ViewBuilder
     private func recentsHeader(_ recents: [SessionSummary]) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "clock")
-                    .font(.caption).foregroundStyle(palette.accent)
-                Text(recentsSummary(recents))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-            }
-            // Align with the session rows' content inset (8), matching the queue panels'
-            // embedded headers so the line sits over the rows, not in a narrow stripe.
-            .padding(.horizontal, 8).padding(.vertical, 10)
-            Divider()
-        }
+        // Same header chrome as the AI / Interlock panes (see `SidebarPane`); Recents has no
+        // trailing control, and its rows flow into the list below rather than into a scroll.
+        SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
     }
 
     /// Terse, glanceable summary of the recent chats — the count of chats active in the
