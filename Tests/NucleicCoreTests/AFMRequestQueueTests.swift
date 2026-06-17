@@ -62,6 +62,41 @@ final class AFMRequestQueueTests: XCTestCase {
         XCTAssertEqual(peak, 1, "queue ran \(peak) operations at once; cap was 1")
     }
 
+    /// The Private Cloud Compute queue isn't resource-constrained: with an unbounded cap it
+    /// fires many requests concurrently rather than serializing them, and stamps each as a
+    /// cloud request so the merged inspector can mark it.
+    func testCloudQueueRunsConcurrentlyAndFlagsRequests() async {
+        let queue = AFMRequestQueue(maxConcurrent: .max, isCloud: true)
+        let meter = ConcurrencyMeter()
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    await queue.run(priority: .background) {
+                        await meter.enter()
+                        try? await Task.sleep(for: .milliseconds(20))
+                        await meter.leave()
+                    }
+                }
+            }
+        }
+        let peak = await meter.peak
+        XCTAssertGreaterThan(peak, 1, "cloud queue should run requests concurrently, not serialize")
+
+        // History rows carry the cloud flag, so the inspector can show a cloud glyph on them.
+        let snap = await queue.snapshot()
+        XCTAssertEqual(snap.history.count, 8)
+        XCTAssertTrue(snap.history.allSatisfy(\.isCloud), "cloud queue must flag its requests")
+    }
+
+    /// The on-device queue leaves `isCloud` false, so its rows stay un-glyphed.
+    func testOnDeviceQueueDoesNotFlagRequestsAsCloud() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        await queue.run(priority: .background, label: "local") {}
+        let snap = await queue.snapshot()
+        XCTAssertEqual(snap.history.map(\.isCloud), [false])
+    }
+
     /// Same-priority requests keep FIFO arrival order.
     func testSamePriorityIsFIFO() async {
         let queue = AFMRequestQueue(maxConcurrent: 1)
