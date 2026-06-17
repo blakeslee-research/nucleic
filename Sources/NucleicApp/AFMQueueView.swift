@@ -111,7 +111,14 @@ struct SidebarIntelligencePanel: View {
                 content(now: frozenAt ?? context.date)
             }
         }
+        // Embedded, every pane in the selector is pinned to the same fixed height (eight
+        // session cards, matching the Recents section) so switching modes never resizes the
+        // region — and so the pane height never depends on content that settles a layout pass
+        // *after* the row first appears (the sidebar List measures the row once on appearance
+        // and won't re-measure it, which is what left the pane stuck at half height until a
+        // mode switch rebuilt it). Free (non-embedded sheet) it fills its container.
         .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
+        .frame(height: embedded ? maxHeight : nil, alignment: .top)
         .task { await poll() }
     }
 
@@ -221,33 +228,15 @@ struct SidebarIntelligencePanel: View {
         }
     }
 
-    /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
-    /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
-    ///
-    /// `ViewThatFits` decides shrink-vs-scroll at layout time, so the height is correct on the
-    /// first render. The earlier version measured the content via a `GeometryReader` and fed it
-    /// back into an explicit `.frame(height:)`, which only settles a frame *after* the row first
-    /// appears — and inside the sidebar `List` that left the row stuck at its initial (half)
-    /// height until a mode switch rebuilt it and forced a fresh measurement.
+    /// The card chunk scrolls within the pane's fixed height (see `body`): the cards sit at the
+    /// top and, when there are more than fit, scroll. The bottom edge fades so a row that runs
+    /// past the frame trails off instead of shearing — harmless when the list is short, since
+    /// the fade then falls over the empty space below the last card.
     @ViewBuilder
     private func cappedScroll(_ rows: some View) -> some View {
-        if embedded, let maxH = maxHeight {
-            ViewThatFits(in: .vertical) {
-                // Short enough to show whole: size to content, no scroll, no empty space.
-                rows
-                // Taller than the cap: scroll within `maxH`. The bottom row hard-clips at the
-                // frame edge, so soften it with a short fade so partial rows trail off instead
-                // of shearing.
-                ScrollView { rows }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .mask(BottomFadeMask(clipped: true))
-            }
-            .frame(maxHeight: maxH)
-        } else if embedded {
-            rows
-        } else {
-            ScrollView { rows }
-        }
+        ScrollView { rows }
+            .scrollBounceBehavior(.basedOnSize)
+            .mask(BottomFadeMask(clipped: embedded))
     }
 
     private func row(_ request: AFMRequestQueue.Request, kind: AFMRequestRow.Kind,
@@ -274,8 +263,10 @@ struct SidebarIntelligencePanel: View {
     }
 
     private func centered(@ViewBuilder _ body: () -> some View) -> some View {
+        // Fill the pane (fixed height when embedded, see `body`) so the placeholder centers
+        // within the same footprint the loaded list occupies.
         VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, minHeight: embedded ? 120 : 180)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(16)
     }
 
