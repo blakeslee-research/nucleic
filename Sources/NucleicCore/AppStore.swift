@@ -1026,8 +1026,14 @@ public final class AppStore: ConflictArbiter {
         for group in groups {
             let texts = group.todos.map(\.text)
             let signature = texts.joined(separator: "\u{1}").hashValue
-            // Already summarized this exact set of ideas — leave it.
-            if todoSummarySignatures[group.id] == signature, todoSummaries[group.id] != nil { continue }
+            // Already handled this exact set of ideas — skip it. The signature is recorded
+            // synchronously (below) the moment a pass is enqueued, so a match means a gist
+            // is either already in flight OR its summary has landed; re-enqueuing would just
+            // burn the on-device model on identical work. (The earlier check also required a
+            // landed summary, which re-ran the gist on every regenerate during the in-flight
+            // window — the duplicate-event bug.) A pass later superseded by a newer signature
+            // never strands content unsummarized: the newer signature's pass covers it.
+            if todoSummarySignatures[group.id] == signature { continue }
             todoSummarySignatures[group.id] = signature
             let id = group.id
             Task {
