@@ -211,94 +211,104 @@ struct SidebarLockPanel: View {
     }
 }
 
-/// One locked file: the path, its holder(s) (green lock), and queued waiter(s) (amber).
+/// One locked file, rendered as session-style rows — one per participant. Each row shows a
+/// small lock symbol (green = holding, amber hourglass = waiting) centered against the row,
+/// the file name as the title, and the chat that holds (or waits for) it beneath.
 private struct FileLockCard: View {
     @Environment(\.appPalette) private var palette
     let lock: FileLock
     let onOpen: (SessionID) -> Void
     let onRelease: (SessionID) -> Void
 
+    private var filename: String { (lock.path as NSString).lastPathComponent }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(lock.path)
-                .font(.callout.monospaced()).bold()
-                .lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(lock.holders) { holder in
-                participantRow(
-                    holder, icon: "lock.fill", tint: palette.success, role: "Holding",
-                    trailing: {
-                        Button("Release") { onRelease(holder.sessionID) }
-                            .buttonStyle(.borderless).font(.caption)
-                            .help("Force-release this session's lock so queued agents can proceed. "
-                                + "It re-arms once the session merges or edits again.")
-                    })
+                LockEntryRow(
+                    title: filename, subtitle: holder.title, fullPath: lock.path,
+                    icon: "lock.fill", tint: palette.success,
+                    onOpen: { onOpen(holder.sessionID) },
+                    onRelease: { onRelease(holder.sessionID) })
             }
-
-            if !lock.waiters.isEmpty {
-                ForEach(lock.waiters) { waiter in
-                    participantRow(
-                        waiter, icon: "hourglass", tint: palette.attention, role: "Waiting",
-                        trailing: { EmptyView() })
-                }
+            ForEach(lock.waiters) { waiter in
+                LockEntryRow(
+                    title: filename, subtitle: waiter.title, fullPath: lock.path,
+                    icon: "hourglass", tint: palette.attention,
+                    onOpen: { onOpen(waiter.sessionID) },
+                    onRelease: nil)
             }
-        }
-        // No card box — a flush, full-width row like the session entries, so its text runs
-        // as wide as theirs (the panel supplies the matching horizontal inset).
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private func participantRow(
-        _ p: LockParticipant, icon: String, tint: Color, role: String,
-        @ViewBuilder trailing: () -> some View
-    ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).foregroundStyle(tint).frame(width: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(role).font(.caption2.weight(.semibold)).foregroundStyle(tint)
-                    Button(p.title) { onOpen(p.sessionID) }
-                        .buttonStyle(.plain).font(.callout).lineLimit(1)
-                        .help("Open “\(p.title)”")
-                }
-                if !p.task.isEmpty {
-                    Text(p.task).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            Spacer(minLength: 8)
-            trailing()
         }
     }
 }
 
-/// A queued session that predicted no specific file (it matched another agent's work
-/// by intent). Shows what it's waiting on and what's blocking it.
+/// A single lock entry styled to match `SessionRow`: a small leading status symbol centered
+/// vertically against the whole row, a title line, and a dimmer subtitle line. Tapping opens
+/// the chat; holders also get a "Release Lock" context action. The symbol + color carry the
+/// holding/waiting distinction, so there's no role text.
+private struct LockEntryRow: View {
+    let title: String
+    /// `nil` hides the second line (e.g. a queued session with nothing to add).
+    var subtitle: String?
+    /// Full path for the tooltip, since the title shows only the file name.
+    var fullPath: String?
+    let icon: String
+    let tint: Color
+    let onOpen: () -> Void
+    /// Holders only — drives the "Release Lock" context action.
+    var onRelease: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            // Sized and centered like SessionRow's status dot so the rows align.
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).lineLimit(1).truncationMode(.middle)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+        }
+        // No horizontal padding here — the panel's card chunk already insets by 8, lining
+        // these rows up with the section title and the session rows below.
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 1)
+        .contentShape(Rectangle())
+        .onTapGesture { onOpen() }
+        .help(fullPath ?? "")
+        .contextMenu {
+            Button("Open Chat") { onOpen() }
+            if let onRelease {
+                Button("Release Lock", role: .destructive) { onRelease() }
+            }
+        }
+    }
+}
+
+/// A queued session that predicted no specific file (it matched another agent's work by
+/// intent). Same session-style row, with the chat name as the title and what's blocking it
+/// (or its task) beneath.
 private struct WaiterCard: View {
     @Environment(\.appPalette) private var palette
     let waiter: WaitingSession
     let onOpen: (SessionID) -> Void
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "hourglass").foregroundStyle(palette.attention).frame(width: 16)
-                Button(waiter.title) { onOpen(waiter.sessionID) }
-                    .buttonStyle(.plain).font(.callout).bold().lineLimit(1)
-                Spacer()
-            }
-            if !waiter.task.isEmpty {
-                Text(waiter.task).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-            if !waiter.blockedBy.isEmpty {
-                Text("Blocked by " + waiter.blockedBy.map(\.title).joined(separator: ", "))
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
+    private var subtitle: String? {
+        if !waiter.blockedBy.isEmpty {
+            return "Blocked by " + waiter.blockedBy.map(\.title).joined(separator: ", ")
         }
-        // Flush row, no card box (matches the session entries).
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        return waiter.task.isEmpty ? nil : waiter.task
+    }
+
+    var body: some View {
+        LockEntryRow(
+            title: waiter.title, subtitle: subtitle, fullPath: nil,
+            icon: "hourglass", tint: palette.attention,
+            onOpen: { onOpen(waiter.sessionID) }, onRelease: nil)
     }
 }
