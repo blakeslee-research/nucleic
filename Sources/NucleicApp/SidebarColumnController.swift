@@ -13,9 +13,16 @@ import AppKit
 /// automatic (and divider-drag) collapsing; we still collapse/expand on demand by
 /// driving `isCollapsed` directly, which is honoured regardless of `canCollapse`.
 @MainActor
+@Observable
 final class SidebarColumnController {
     private weak var item: NSSplitViewItem?
-    private var resizeObserver: NSObjectProtocol?
+    @ObservationIgnored private var resizeObserver: NSObjectProtocol?
+
+    /// Whether the sidebar column is currently collapsed. Mirrors the AppKit item's
+    /// `isCollapsed` so SwiftUI (e.g. the toolbar mode switcher, which only shows while
+    /// the sidebar is open) can react to opening/closing. We pin `canCollapse = false`, so
+    /// our `toggle()` is the only thing that flips it — no external observation needed.
+    private(set) var isCollapsed = false
 
     /// Adopt the sidebar item once SwiftUI has built the split view, and pin it
     /// open against window-driven collapsing. Re-asserted on every window resize
@@ -23,6 +30,7 @@ final class SidebarColumnController {
     func adopt(_ item: NSSplitViewItem, in window: NSWindow?) {
         self.item = item
         lockCollapse()
+        isCollapsed = item.isCollapsed
         guard resizeObserver == nil, let window else { return }
         resizeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didResizeNotification, object: window, queue: .main
@@ -44,6 +52,7 @@ final class SidebarColumnController {
     func toggle() {
         guard let item else { return }
         item.animator().isCollapsed.toggle()
+        isCollapsed = item.isCollapsed
     }
 }
 

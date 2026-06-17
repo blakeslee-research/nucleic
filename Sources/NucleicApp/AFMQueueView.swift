@@ -42,9 +42,11 @@ final class AFMActivityMonitor {
 /// actor isn't observable; the loop cancels when the mode switches away.
 struct SidebarIntelligencePanel: View {
     /// When `true`, the panel is rendered as a single row inside the sidebar's main List
-    /// (above the project tree): it sizes to its content and scrolls with the list rather
-    /// than owning its own ScrollView / filling the column.
+    /// (above the project tree): it sizes to its content rather than filling the column.
     var embedded = false
+    /// Embedded cap for the card chunk (eight recent-session cards' worth). The cards scroll
+    /// within this; below it the chunk shrinks to fit so there's no empty space.
+    var maxHeight: CGFloat?
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
@@ -52,6 +54,9 @@ struct SidebarIntelligencePanel: View {
     /// Which rows are expanded, keyed by request id so the state survives the poll
     /// rebuilding the `Request` values each tick.
     @State private var expanded: Set<UInt64> = []
+    /// Measured natural height of the card chunk, used to clamp it to `maxHeight` without
+    /// leaving empty space when the queue is short.
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -110,8 +115,7 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            // Embedded in the sidebar List the panel must not own a ScrollView (it scrolls
-            // with the list); standalone it scrolls itself.
+            // Extra top padding sets the card chunk off from the header above it.
             let rows = VStack(alignment: .leading, spacing: 16) {
                 if !snapshot.running.isEmpty {
                     section("Running") {
@@ -135,8 +139,30 @@ struct SidebarIntelligencePanel: View {
                     }
                 }
             }
-            .padding(.vertical, 12).padding(.horizontal, embedded ? 8 : 12)
-            if embedded { rows } else { ScrollView { rows } }
+            .padding(.top, 16).padding(.bottom, 12).padding(.horizontal, embedded ? 8 : 12)
+            cappedScroll(rows)
+        }
+    }
+
+    /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
+    /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
+    @ViewBuilder
+    private func cappedScroll(_ rows: some View) -> some View {
+        if embedded, let maxH = maxHeight {
+            ScrollView {
+                rows.background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { contentHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { _, h in contentHeight = h }
+                    })
+            }
+            .frame(height: contentHeight > 0 ? min(contentHeight, maxH) : maxH)
+            .scrollBounceBehavior(.basedOnSize)
+        } else if embedded {
+            rows
+        } else {
+            ScrollView { rows }
         }
     }
 

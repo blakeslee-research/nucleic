@@ -9,6 +9,11 @@ struct RootView: View {
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
+    /// Measured height of one recent-session row, sampled from a hidden row (see
+    /// `cardHeightSampler`). The swappable top region (recents / queue panels) is capped at
+    /// eight of these so it never crowds out the project tree below. Seeded with a sensible
+    /// default for the brief moment before the sample lands (or when there are no recents).
+    @State private var sessionCardHeight: CGFloat = 44
     /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
     /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
     @State private var afmActivity = AFMActivityMonitor()
@@ -46,21 +51,11 @@ struct RootView: View {
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
-            VStack(spacing: 0) {
-                // The mode switcher sits at the top of the sidebar; tapping a segment
-                // swaps only the region directly beneath it (the "Recents area") between
-                // recent chats, the on-device Intelligence queue, and the cross-session
-                // file-lock queue. The per-project tree below stays put in every mode.
-                SidebarModeSwitcher(
-                    mode: sidebarMode,
-                    afmActive: afmActivity.hasActivity,
-                    afmWaiting: afmActivity.waiting,
-                    deadlocked: !store.deadlockedSessions.isEmpty
-                ) { selectMode($0) }
-                    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
-                Divider().opacity(0.6)
-                sidebarList
-            }
+            // The mode switcher no longer sits in the sidebar body — it now rides in the
+            // window toolbar to the right of the main controls (see the toolbar below) and
+            // slides out from under them only while the sidebar is open. The body is just
+            // the list: a swappable top region (recents / queue panels) over the project tree.
+            sidebarList
             .background(AppTheme.sidebar)
             .background {
                 GeometryReader { proxy in
@@ -69,6 +64,9 @@ struct RootView: View {
                         .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
                 }
             }
+            // Sample one recent-row's height (hidden) so the swappable section can cap
+            // itself at eight cards regardless of the user's text-size setting.
+            .background(alignment: .top) { cardHeightSampler }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
             .navigationTitle("Nucleic")
             .frame(minWidth: 320)
@@ -113,6 +111,22 @@ struct RootView: View {
                             .foregroundStyle(.primary)
                     }
                     .help("Add a project")
+                }
+                // The recents/queue mode switcher, as a combined set of three pills sitting
+                // to the right of the main controls. It's only meaningful while the sidebar
+                // is open, so it's gated on that and slides in from the leading edge — out
+                // from under the main controls when the sidebar opens, back under when it
+                // closes (animated by `toggleSidebar`).
+                if !sidebarColumn.isCollapsed {
+                    ToolbarItem {
+                        SidebarModeSwitcher(
+                            mode: sidebarMode,
+                            afmActive: afmActivity.hasActivity,
+                            afmWaiting: afmActivity.waiting,
+                            deadlocked: !store.deadlockedSessions.isEmpty
+                        ) { selectMode($0) }
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                    }
                 }
             }
         } detail: {
@@ -230,11 +244,15 @@ struct RootView: View {
     /// reflowing when the column collapses). Falls back to the system action until
     /// the configurator has located the split view.
     private func toggleSidebar() {
-        if sidebarColumn.hasItem {
-            sidebarColumn.toggle()
-        } else {
-            NSApp.keyWindow?.firstResponder?.tryToPerform(
-                #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
+        // Animate the collapse so the toolbar mode switcher slides in/out from under the
+        // main controls in step with the column (its visibility tracks `isCollapsed`).
+        withAnimation(.easeInOut(duration: 0.3)) {
+            if sidebarColumn.hasItem {
+                sidebarColumn.toggle()
+            } else {
+                NSApp.keyWindow?.firstResponder?.tryToPerform(
+                    #selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
+            }
         }
     }
 
@@ -265,13 +283,13 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         case .intelligence:
-            SidebarIntelligencePanel(embedded: true)
+            SidebarIntelligencePanel(embedded: true, maxHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .transition(.move(edge: .top).combined(with: .opacity))
         case .locks:
-            SidebarLockPanel(embedded: true)
+            SidebarLockPanel(embedded: true, maxHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -340,10 +358,37 @@ struct RootView: View {
         .listStyle(.sidebar)
         // Inset the row content from the column edges so text/icons aren't flush
         // against the sides. Applied before `.background` so the sidebar fill stays
-        // full-bleed — only the scrollable content is padded.
+        // full-bleed — only the scrollable content is padded. The top inset gives the
+        // swappable section a little breathing room below the toolbar rather than sitting
+        // flush against the chrome.
         .safeAreaPadding(.horizontal, 5)
+        .safeAreaPadding(.top, 8)
         .scrollContentBackground(.hidden)
     }
+
+    /// A hidden, non-interactive recent-session row used only to measure one card's height
+    /// into `sessionCardHeight` (rendered outside the List so its geometry reads cleanly).
+    /// Falls back silently to the seeded default when there are no recents to sample.
+    @ViewBuilder
+    private var cardHeightSampler: some View {
+        if let sample = store.recentSummaries().first {
+            SessionRow(summary: sample, projectName: store.project(sample.projectID)?.name)
+                .fixedSize(horizontal: false, vertical: true)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { sessionCardHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { _, h in sessionCardHeight = h }
+                    }
+                }
+        }
+    }
+
+    /// Maximum height for the swappable top region — eight recent-session cards' worth.
+    /// Recents already cap at eight, so this mainly bounds the queue panels.
+    private var sectionMaxHeight: CGFloat { sessionCardHeight * 8 }
 
     /// Window title: the app name on the dashboard, the project name once a chat is
     /// open within a project.
