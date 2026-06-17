@@ -279,7 +279,13 @@ struct RootView: View {
             // "Recents" pins the most-recently-active chats across every project, each
             // tagged with its project name (see `recentsRow`), so the user lands back on
             // what they were doing without hunting per-project.
-            ForEach(recents) { summary in
+            // Key these rows by a Recents-specific identity, NOT the raw `SessionID`.
+            // A recent session also appears under its own project further down this
+            // same `List`, so sharing `id` across both rows is a duplicate-ID bug:
+            // SwiftUI reuses one row's content for the other, which is why the
+            // project-name subtext would drop out of Recents or bleed onto the
+            // in-project row. The distinct id keeps the two rows independent.
+            ForEach(recents, id: \.recentsRowID) { summary in
                 recentsRow(summary)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -615,6 +621,15 @@ struct RootView: View {
                 .tint(.gray)
             }
     }
+}
+
+private extension SessionSummary {
+    /// List-row identity for the cross-project "Recents" section. The same session
+    /// also has a row under its own project in the *same* `List`; keying both by the
+    /// raw `SessionID` is a duplicate-ID bug (SwiftUI merges/reuses the rows). The
+    /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
+    /// stays put and never leaks onto the in-project row.
+    var recentsRowID: String { "recents-\(id.rawValue)" }
 }
 
 struct SessionRow: View {
