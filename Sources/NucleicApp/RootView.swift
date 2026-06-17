@@ -59,6 +59,7 @@ struct RootView: View {
                     mode: sidebarMode,
                     afmActive: afmActivity.hasActivity,
                     afmWaiting: afmActivity.waiting,
+                    afmFrozen: afmActivity.frozen,
                     deadlocked: !store.deadlockedSessions.isEmpty
                 ) { selectMode($0) }
                     // Match the list's horizontal row inset (5) so the bar's edges line up

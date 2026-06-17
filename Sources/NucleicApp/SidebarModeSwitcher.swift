@@ -41,6 +41,9 @@ struct SidebarModeSwitcher: View {
     var afmActive: Bool
     /// How many soft-AI requests are queued behind the running one.
     var afmWaiting: Int
+    /// The queue is frozen for inspection — swaps the AI sparkle for a snowflake and lights
+    /// the segment with a steady (non-pulsing) glow.
+    var afmFrozen: Bool
     /// A wait-for cycle the lock queue can't clear itself — recolors the Interlock segment.
     var deadlocked: Bool
     var onSelect: (SidebarMode) -> Void
@@ -89,15 +92,23 @@ struct SidebarModeSwitcher: View {
     }
 
     private func icon(_ m: SidebarMode, selected: Bool) -> some View {
-        let name = (m == .locks && deadlocked) ? "lock.doc.fill" : m.icon
-        let glowing = m == .intelligence && afmActive
+        // Frozen wins over the busy state for the AI segment: a snowflake in place of the
+        // sparkle, lit by a steady glow rather than the busy pulse (the queue is held still).
+        let frozen = m == .intelligence && afmFrozen
+        let name = frozen ? "snowflake"
+            : (m == .locks && deadlocked) ? "lock.doc.fill" : m.icon
+        let busy = m == .intelligence && afmActive && !frozen
+        let glowing = busy || frozen
+        // White bloom while the model is busy; an icy attention tint while frozen, so the two
+        // states read differently at a glance.
+        let glowColor: Color = frozen ? palette.attention : .white
         return Image(systemName: name)
             .font(.system(size: 12, weight: .semibold))
-            // A soft white bloom (not a recolor) while the model is busy, mirroring the
-            // old toolbar indicator; the pulse carries the signal where the glow is faint.
-            .shadow(color: glowing ? .white.opacity(0.9) : .clear, radius: 4)
-            .shadow(color: glowing ? .white.opacity(0.7) : .clear, radius: 2)
-            .symbolEffect(.pulse, isActive: glowing)
+            // A soft bloom (not a recolor) mirroring the old toolbar indicator; the pulse
+            // carries the busy signal where the glow is faint — frozen stays steady.
+            .shadow(color: glowing ? glowColor.opacity(0.9) : .clear, radius: 4)
+            .shadow(color: glowing ? glowColor.opacity(0.7) : .clear, radius: 2)
+            .symbolEffect(.pulse, isActive: busy)
             .animation(.easeInOut(duration: 0.35), value: glowing)
             .overlay(alignment: .topTrailing) { badge(m) }
     }
@@ -115,9 +126,11 @@ struct SidebarModeSwitcher: View {
         }
     }
 
-    /// Idle-segment tint: amber on a lock deadlock, otherwise a calm secondary.
+    /// Idle-segment tint: amber on a lock deadlock or a frozen AI queue, otherwise a calm
+    /// secondary.
     private func tint(_ m: SidebarMode) -> Color {
         if m == .locks, deadlocked { return palette.attention }
+        if m == .intelligence, afmFrozen { return palette.attention }
         return .secondary
     }
 
@@ -126,6 +139,10 @@ struct SidebarModeSwitcher: View {
         case .recents:
             return "Recent chats across every project"
         case .intelligence:
+            if afmFrozen {
+                let held = afmWaiting > 0 ? " — \(afmWaiting) held" : ""
+                return "Apple Intelligence — queue frozen\(held)"
+            }
             if afmWaiting > 0 { return "Apple Intelligence queue — \(afmWaiting) waiting" }
             return afmActive ? "Apple Intelligence — model is busy" : "Apple Intelligence queue"
         case .locks:

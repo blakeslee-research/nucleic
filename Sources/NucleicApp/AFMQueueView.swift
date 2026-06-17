@@ -12,11 +12,14 @@ import NucleicCore
 final class AFMActivityMonitor {
     private(set) var running = 0
     private(set) var waiting = 0
+    /// The queue is frozen — slot hand-off is paused for inspection (see
+    /// `AFMRequestQueue/setFrozen(_:)`). Drives the switcher's snowflake/glow.
+    private(set) var frozen = false
 
     /// The on-device model is generating right now.
     var isBusy: Bool { running > 0 }
-    /// Anything running or queued — drives whether the toolbar indicator lights up.
-    var hasActivity: Bool { running > 0 || waiting > 0 }
+    /// Anything running, queued, or frozen — drives whether the toolbar indicator lights up.
+    var hasActivity: Bool { running > 0 || waiting > 0 || frozen }
 
     /// Drives the poll loop for as long as the hosting view's `.task` is alive; cancels
     /// cleanly when that view goes away.
@@ -25,6 +28,7 @@ final class AFMActivityMonitor {
             let snapshot = await AFMRequestQueue.shared.snapshot()
             running = snapshot.running.count
             waiting = snapshot.waiting.count
+            frozen = snapshot.frozen
             try? await Task.sleep(for: .milliseconds(hasActivity ? 400 : 1500))
         }
     }
@@ -77,19 +81,20 @@ struct SidebarIntelligencePanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
-        // Don't leave the on-device model stalled if the user switches away mid-inspection —
-        // a frozen queue blocks all soft-AI work, so resume when the panel goes away.
-        .onDisappear {
-            if frozen { Task { await AFMRequestQueue.shared.setFrozen(false) } }
-            frozen = false
-            frozenAt = nil
-        }
     }
 
-    // The queue moves fast (each generation is a second or two), so poll briskly.
+    // The queue moves fast (each generation is a second or two), so poll briskly. The freeze
+    // persists across sidebar mode switches (the switcher's glowing snowflake is the reminder
+    // it's still on), so each poll reconciles the header button with the actor's real state —
+    // the panel may have been torn down and rebuilt while the queue stayed frozen.
     private func poll() async {
         while !Task.isCancelled {
-            snapshot = await AFMRequestQueue.shared.snapshot()
+            let snap = await AFMRequestQueue.shared.snapshot()
+            snapshot = snap
+            if snap.frozen != frozen {
+                frozen = snap.frozen
+                frozenAt = snap.frozen ? (frozenAt ?? Date()) : nil
+            }
             loaded = true
             try? await Task.sleep(for: .milliseconds(400))
         }
