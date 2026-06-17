@@ -89,7 +89,7 @@ struct SidebarIntelligencePanel: View {
     @State private var frozenAt: Date?
 
     var body: some View {
-        SidebarPane(icon: "sparkles", summary: footerSummary) {
+        SidebarPane(icon: "sparkles", summary: footerSummary, bodyHeight: bodyHeight) {
             freezeButton
         } content: {
             // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
@@ -186,8 +186,7 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            let rowCount = snapshot.running.count + snapshot.waiting.count + snapshot.history.count
-            SidebarPaneScroll(cap: bodyHeight, rows: rowCount) {
+            SidebarPaneScroll {
                 VStack(alignment: .leading, spacing: 16) {
                     if !snapshot.running.isEmpty {
                         section("Running") {

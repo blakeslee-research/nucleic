@@ -53,12 +53,21 @@ extension SidebarPaneHeader where Trailing == EmptyView {
     }
 }
 
-/// A queue pane (Intelligence, Interlock): the shared header over a self-sizing body. The
+/// A queue pane (Intelligence, Interlock): the shared header over a fixed-height body. The
 /// `content` builds the body — typically `SidebarPaneScroll` for the card list or
 /// `SidebarPanePlaceholder` for an idle/loading state.
+///
+/// The body is pinned to `bodyHeight` (eight session-card heights, matching the Recents section)
+/// in EVERY state — loading, idle, and loaded alike. This is deliberate: a dynamic-height single
+/// row inside the macOS sidebar List is unreliable — the List caches the row's first-rendered
+/// height and won't re-measure it when the content later grows, so a pane that sized to its
+/// content would intermittently freeze at its loading/low-row height (the "opens at one entry"
+/// bug). A constant height removes anything for the List to mis-cache.
 struct SidebarPane<Trailing: View, Content: View>: View {
     let icon: String
     let summary: String
+    /// Fixed body height — eight session cards, matching the Recents section.
+    let bodyHeight: CGFloat
     @ViewBuilder var trailing: () -> Trailing
     @ViewBuilder var content: () -> Content
 
@@ -66,52 +75,35 @@ struct SidebarPane<Trailing: View, Content: View>: View {
         VStack(spacing: 0) {
             SidebarPaneHeader(icon: icon, summary: summary, trailing: trailing)
             content()
+                .frame(maxWidth: .infinity, minHeight: bodyHeight, maxHeight: bodyHeight,
+                       alignment: .top)
         }
     }
 }
 
-/// The scrollable card list for the queue panes. With `maxRows` rows or fewer it sizes to its
-/// content (shrink-to-fit, no scroll, no empty space); with more, it scrolls within `cap` (eight
-/// session-card heights, matching the Recents section) and fades its bottom edge so an
-/// overflowing row trails off instead of shearing at the frame.
-///
-/// The scroll-vs-fit decision is driven by `rows` — a count from the snapshot — not by a
-/// measured height. That's deliberate: the pane's height is then settled in a single layout pass
-/// with no geometry feedback, so it can't render at one height and then jump to another (which
-/// the measured version did, and which the sidebar List would sometimes freeze at the wrong
-/// value — opening at a single row's height, or resizing on reopen).
+/// The scrollable card list for the queue panes: the cards sit at the top of the pane's fixed
+/// body and scroll when there are more than fit. The bottom edge fades so an overflowing row
+/// trails off instead of shearing; when the list is short the fade falls over the empty space
+/// below the last card and is invisible.
 struct SidebarPaneScroll<Content: View>: View {
-    /// Height ceiling once the list scrolls — eight session-card heights.
-    let cap: CGFloat
-    /// Number of card rows in `content`; above `maxRows` the list scrolls within `cap`.
-    let rows: Int
     @ViewBuilder var content: () -> Content
 
-    /// At most eight cards show before the list starts to scroll.
-    static var maxRows: Int { 8 }
-
     var body: some View {
-        if rows > Self.maxRows {
-            ScrollView { content() }
-                .frame(height: cap)
-                .scrollBounceBehavior(.basedOnSize)
-                .mask(BottomFadeMask(clipped: true))
-        } else {
-            content()
-        }
+        ScrollView { content() }
+            .scrollBounceBehavior(.basedOnSize)
+            .mask(BottomFadeMask(clipped: true))
     }
 }
 
-/// An idle/loading placeholder for the queue panes — sized to its content (the panes shrink to
-/// fit), centered horizontally with a little breathing room.
+/// An idle/loading placeholder for the queue panes, centered within the pane's fixed body so it
+/// occupies the same footprint the loaded card list would.
 struct SidebarPanePlaceholder<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        content()
-            .frame(maxWidth: .infinity)
-            // No top inset — the header already provides the standard gap below the divider.
-            .padding(.bottom, 24).padding(.horizontal, 16)
+        VStack { Spacer(); content(); Spacer() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 16)
     }
 }
 

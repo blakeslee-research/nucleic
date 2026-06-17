@@ -18,7 +18,7 @@ struct SidebarLockPanel: View {
     @State private var confirmingReleaseAll = false
 
     var body: some View {
-        SidebarPane(icon: "lock", summary: footerSummary) {
+        SidebarPane(icon: "lock", summary: footerSummary, bodyHeight: bodyHeight) {
             releaseAllButton
         } content: {
             // The deadlock banner shares the fixed body so the pane's height holds steady
@@ -109,12 +109,7 @@ struct SidebarLockPanel: View {
                 }
             }
         } else {
-            // Count the visual rows (one per holder/waiter entry, plus each unfiled waiter) so
-            // the list scrolls past eight rather than measuring its own height.
-            let unfiledCount = snapshot.waiters.filter { $0.wantedFiles.isEmpty }.count
-            let rowCount = snapshot.files.reduce(0) { $0 + $1.holders.count + $1.waiters.count }
-                + unfiledCount
-            SidebarPaneScroll(cap: bodyHeight, rows: rowCount) {
+            SidebarPaneScroll {
                 VStack(alignment: .leading, spacing: 16) {
                     if !snapshot.files.isEmpty {
                         section("Locked files") {
