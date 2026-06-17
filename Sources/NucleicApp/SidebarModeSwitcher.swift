@@ -93,22 +93,24 @@ struct SidebarModeSwitcher: View {
 
     private func icon(_ m: SidebarMode, selected: Bool) -> some View {
         // Frozen wins over the busy state for the AI segment: a snowflake in place of the
-        // sparkle, lit by a steady glow rather than the busy pulse (the queue is held still).
+        // sparkle, lit by a cold blue bloom (vs. the white busy bloom) so the two read apart.
         let frozen = m == .intelligence && afmFrozen
         let name = frozen ? "snowflake"
             : (m == .locks && deadlocked) ? "lock.doc.fill" : m.icon
         let busy = m == .intelligence && afmActive && !frozen
         let glowing = busy || frozen
-        // White bloom while the model is busy; a cold blue bloom while frozen, so the two
-        // states read differently at a glance.
-        let glowColor: Color = frozen ? palette.frozen : .white
+        // White bloom while the model is busy; a bright icy blue while frozen. The bloom is
+        // kept lighter than the (night-softened) `palette.frozen` used for the button/tint —
+        // that resolved blue is too dim to read as a glow on the dark sidebar, same reason the
+        // busy bloom is pure white.
+        let glowColor: Color = frozen ? Color(red: 0.45, green: 0.78, blue: 1.0) : .white
         return Image(systemName: name)
             .font(.system(size: 12, weight: .semibold))
-            // A soft bloom (not a recolor) mirroring the old toolbar indicator; the pulse
-            // carries the busy signal where the glow is faint — frozen stays steady.
-            .shadow(color: glowing ? glowColor.opacity(0.9) : .clear, radius: 4)
-            .shadow(color: glowing ? glowColor.opacity(0.7) : .clear, radius: 2)
-            .symbolEffect(.pulse, isActive: busy)
+            // A soft bloom (not a recolor) mirroring the old toolbar indicator; it gently
+            // pulses in both states so the bloom reads as a live signal.
+            .shadow(color: glowing ? glowColor.opacity(0.95) : .clear, radius: 4)
+            .shadow(color: glowing ? glowColor.opacity(0.8) : .clear, radius: 2)
+            .symbolEffect(.pulse, isActive: glowing)
             .animation(.easeInOut(duration: 0.35), value: glowing)
             .overlay(alignment: .topTrailing) { badge(m) }
     }
