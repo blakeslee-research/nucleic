@@ -107,11 +107,14 @@ struct SidebarModeSwitcher: View {
         let glowColor: Color = frozen ? Color(red: 0.45, green: 0.78, blue: 1.0) : .white
         return Image(systemName: name)
             .font(.system(size: 12, weight: .semibold))
-            // A faint, tight bloom (not a recolor) — kept very small so it reads as a subtle
-            // sheen rather than a halo around the icon; it pulses slowly in both states so the
-            // glow breathes as a live signal without drawing the eye.
-            .shadow(color: glowing ? glowColor.opacity(0.45) : .clear, radius: 1)
-            .symbolEffect(.pulse, options: .speed(0.5), isActive: glowing)
+            // The icon itself never dims: a faint bloom breathes on top of it, from nothing up
+            // to a subtle peak and back, so its lowest state is exactly its normal (un-glowing)
+            // brightness — the glow only ever adds light. Slow cycle so it's a calm sheen, not a
+            // throb. (A symbol `.pulse` would instead fade the icon below its normal brightness.)
+            .phaseAnimator([false, true]) { view, lit in
+                view.shadow(color: glowing ? glowColor.opacity(lit ? 0.5 : 0) : .clear,
+                            radius: glowing ? 1 : 0)
+            } animation: { _ in .easeInOut(duration: 1.6) }
             .animation(.easeInOut(duration: 0.35), value: glowing)
             .overlay(alignment: .topTrailing) { badge(m) }
     }
