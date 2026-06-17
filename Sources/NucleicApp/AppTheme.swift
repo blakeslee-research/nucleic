@@ -162,6 +162,9 @@ struct AppPalette: Equatable {
     var success: Color
     var paused: Color
     var danger: Color
+    /// A cold "iced" blue for the frozen on-device model queue — the AFM freeze button and
+    /// the AI sidebar segment's snowflake/glow.
+    var frozen: Color
     var activityBase: Color
 
     static func make(_ mode: ColorVisionMode) -> AppPalette {
@@ -193,6 +196,7 @@ struct AppPalette: Equatable {
                 success: Color(red: 0.30, green: 0.80, blue: 0.45),    // green
                 paused: Color(red: 0.62, green: 0.49, blue: 0.93),     // purple
                 danger: Color(red: 0.92, green: 0.34, blue: 0.34),     // red
+                frozen: Color(red: 0.26, green: 0.64, blue: 0.96),     // cold "iced" blue
                 activityBase: Color(red: 0.30, green: 0.80, blue: 0.45))
         case .deuteranopia, .protanopia:
             // Okabe–Ito-derived: avoids relying on red↔green separation.
@@ -204,6 +208,7 @@ struct AppPalette: Equatable {
                 success: Color(red: 0.34, green: 0.71, blue: 0.91),    // sky blue
                 paused: Color(red: 0.80, green: 0.47, blue: 0.65),     // reddish purple
                 danger: Color(red: 0.84, green: 0.37, blue: 0.00),     // vermillion
+                frozen: Color(red: 0.20, green: 0.58, blue: 0.86),     // cool sky blue
                 activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
         case .tritanopia:
             // Blue↔yellow weak; red↔green is intact, so lean on those plus magenta.
@@ -215,6 +220,7 @@ struct AppPalette: Equatable {
                 success: Color(red: 0.00, green: 0.45, blue: 0.70),    // blue
                 paused: Color(red: 0.67, green: 0.36, blue: 0.66),     // purple
                 danger: Color(red: 0.79, green: 0.10, blue: 0.15),     // red
+                frozen: Color(red: 0.30, green: 0.72, blue: 0.85),     // light cyan (kept bright to stay legible)
                 activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
         }
     }
@@ -232,6 +238,7 @@ struct AppPalette: Equatable {
             success: AppPalette.nightSoft(success),
             paused: AppPalette.nightSoft(paused),
             danger: AppPalette.nightSoft(danger),
+            frozen: AppPalette.nightSoft(frozen),
             activityBase: AppPalette.nightSoft(activityBase))
     }
 
