@@ -533,9 +533,10 @@ struct RootView: View {
         }
     }
 
-    /// Terse, glanceable summary of the recent chats — the total plus the two states
-    /// worth surfacing up front: how many are actively working and how many are waiting
-    /// on the user. Mirrors the AI ("2 running · 1 waiting") and lock summaries.
+    /// Terse, glanceable summary of the recent chats — the count of chats active in the
+    /// last 24h, plus the two states worth surfacing up front from the listed rows: how
+    /// many are actively working and how many are waiting on the user. Mirrors the AI
+    /// ("2 running · 1 waiting") and lock summaries.
     private func recentsSummary(_ recents: [SessionSummary]) -> String {
         guard !recents.isEmpty else { return "No recent chats" }
         let working = recents.filter { $0.status == .running || $0.status == .provisioning }.count
@@ -543,7 +544,9 @@ struct RootView: View {
             $0.status == .awaitingApproval
                 || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
         }.count
-        var parts = ["\(recents.count) recent"]
+        // The count is every unarchived chat touched in the last 24h — not the (eight-row)
+        // listed set — so it reflects the day's real activity, not just what's on screen.
+        var parts = ["\(store.recentCount()) recent"]
         if working > 0 { parts.append("\(working) working") }
         if needsYou > 0 { parts.append("\(needsYou) need\(needsYou == 1 ? "s" : "") you") }
         return parts.joined(separator: " · ")
