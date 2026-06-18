@@ -39,35 +39,50 @@ public struct ProjectRelocator: Sendable {
     /// materialize (a plain copy of a `*.icloud` stub would relocate an empty
     /// placeholder, not the file), then drop any unresolved iCloud conflict copies,
     /// keeping the current version. A no-op on a non-ubiquitous tree.
-    /// `progress` (0...1) reports how much of the initial placeholder backlog has
-    /// materialized, so the caller can drive a progress bar through the long download.
+    /// `progress` (0...1) is called only when the backlog actually shrinks (so a caller can
+    /// use it as a true progress/heartbeat signal, not just "the loop is spinning"), and the
+    /// whole thing bails promptly when the enclosing `Task` is cancelled.
     public func prepareICloud(at root: String, progress: (@Sendable (Double) -> Void)? = nil) async {
         await downloadPlaceholders(at: root, progress: progress)
+        if Task.isCancelled { return }
         resolveConflicts(at: root)
     }
 
     /// Force-download iCloud placeholder stubs under `root`, polling until none remain
     /// (bounded, so a stuck download can't hang the move forever). Reports the fraction of
-    /// the initial backlog that has materialized as it goes.
+    /// the initial backlog that has materialized — **only when it advances**, so the caller's
+    /// heartbeat reflects real download progress (a download that stops shrinking goes quiet,
+    /// which is what lets the UI flag it as stalled). Returns at once if the `Task` is cancelled.
     private func downloadPlaceholders(at root: String, progress: (@Sendable (Double) -> Void)? = nil) async {
         let fm = FileManager.default
         var attempts = 0
         var initialCount: Int?
+        var lastReported = -1.0
         while attempts < 120 {  // ~60s ceiling
+            if Task.isCancelled { return }
             let pending = Self.placeholderRealURLs(under: root)
             let total = initialCount ?? pending.count
             initialCount = total
-            if pending.isEmpty { progress?(1); return }
-            if total > 0 { progress?(Double(total - pending.count) / Double(total)) }
+            if pending.isEmpty {
+                if lastReported < 1 { progress?(1) }
+                return
+            }
+            let frac = total > 0 ? Double(total - pending.count) / Double(total) : 0
+            if frac > lastReported { progress?(frac); lastReported = frac }
             for url in pending { try? fm.startDownloadingUbiquitousItem(at: url) }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }  // cancelled
             attempts += 1
         }
     }
 
-    /// The *visible* item URLs for any iCloud placeholder stubs under `root`. iCloud
-    /// stores an undownloaded file `foo.txt` as a hidden `.foo.txt.icloud` stub; the
-    /// download API wants the real item URL (`foo.txt`), so map back to it.
+    /// The *visible* item URLs for any iCloud placeholder stubs under `root` that are genuinely
+    /// undownloaded. iCloud stores an undownloaded file `foo.txt` as a hidden `.foo.txt.icloud`
+    /// stub; the download API wants the real item URL (`foo.txt`), so map back to it.
+    ///
+    /// A `.icloud` stub whose real file *already exists on disk* is a stale leftover — a known
+    /// iCloud quirk where the hidden stub lingers after the content has downloaded (e.g. on a
+    /// "Keep Downloaded" tree). Treating those as pending made the download phase spin to its
+    /// ceiling with nothing to do, so skip any stub whose real file is already present.
     static func placeholderRealURLs(under root: String) -> [URL] {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
@@ -77,9 +92,26 @@ public struct ProjectRelocator: Sendable {
             var name = url.lastPathComponent
             name.removeLast(".icloud".count)         // strip ".icloud"
             if name.hasPrefix(".") { name.removeFirst() }  // strip the leading dot
-            urls.append(url.deletingLastPathComponent().appendingPathComponent(name))
+            let real = url.deletingLastPathComponent().appendingPathComponent(name)
+            if fm.fileExists(atPath: real.path) { continue }  // stale stub — content is downloaded
+            urls.append(real)
         }
         return urls
+    }
+
+    /// Sum of on-disk allocated sizes under `path` (best-effort; 0 on error). Used to watch a
+    /// copy/clone destination grow so the move can report real progress + liveness during an
+    /// otherwise-opaque bulk copy. Cheap-ish: a metadata-only walk, no file contents read.
+    public static func directoryAllocatedSize(_ path: String) -> Int64 {
+        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: URL(fileURLWithPath: path), includingPropertiesForKeys: Array(keys)) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: keys)
+            total += Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? 0)
+        }
+        return total
     }
 
     /// Resolve any iCloud document conflicts under `root` by keeping the current version
