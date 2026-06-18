@@ -35,7 +35,7 @@ import Testing
                 #expect(request.input == ["command": "rm -rf build/"])
                 #expect(request.toolCallID == "toolu_01")
                 #expect(request.risk == .destructive)
-                #expect(request.title == "Run: rm -rf build/")
+                #expect(request.title == "Delete build/ (recursive, forced)")
                 try await backend.respond(to: request.id, .allow())
             }
         }
