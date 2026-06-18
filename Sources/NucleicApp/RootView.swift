@@ -454,8 +454,11 @@ struct RootView: View {
     private let narrowSidebarThreshold: CGFloat = 360
 
     /// A move with no real progress (no phase change / download-shrink / copy-growth) for this
-    /// long is shown as stalled — long enough that a slow-but-working step doesn't false-trip it.
-    private let moveStallSeconds: TimeInterval = 12
+    /// long is shown as stalled. Deliberately generous: the pipeline now emits a liveness
+    /// heartbeat throughout its opaque phases (iCloud download/conflict scan, bulk copy), so only a
+    /// genuinely wedged step goes this long without a single update — a slow-but-working move
+    /// shouldn't flicker to "Stalled" and back.
+    private let moveStallSeconds: TimeInterval = 45
 
     @ViewBuilder
     private func projectHeader(_ project: Project) -> some View {
@@ -539,23 +542,27 @@ struct RootView: View {
                 .help("New chat in \(project.name)")
             }
             if let move {
-                // Re-check liveness every second (independent of progress events): if no real
-                // progress has landed for `moveStallSeconds`, flag the move as stalled — the bar
-                // turns amber and a "Not progressing" badge replaces the working spinner, so a
-                // genuinely wedged move reads apart from a slow-but-working one. Cancel is always
-                // offered while a move is in flight.
+                // Re-check liveness every 2s (independent of progress events): if no real progress
+                // has landed for `moveStallSeconds`, flag the move as stalled — the bar turns amber
+                // and a "Stalled" badge replaces the working spinner, so a genuinely wedged move
+                // reads apart from a slow-but-working one. While the user is canceling we show a
+                // calm "Canceling…" spinner instead (an in-flight step may take a moment to wind
+                // down — that's expected, not a stall). Cancel is offered until it's requested.
                 TimelineView(.periodic(from: .now, by: 2)) { context in
-                    let stalled = context.date.timeIntervalSince(move.updatedAt) > moveStallSeconds
+                    let stalled = !move.canceling
+                        && context.date.timeIntervalSince(move.updatedAt) > moveStallSeconds
                     VStack(alignment: .leading, spacing: 2) {
                         ProgressView(value: move.fraction)
                             .progressViewStyle(.linear)
                             .controlSize(.small)
                             .tint(stalled ? palette.attention : palette.accent)
                         HStack(spacing: 5) {
-                            if stalled {
+                            if move.canceling {
+                                ProgressView().controlSize(.mini)  // winding down the current step
+                            } else if stalled {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(palette.attention)
-                                Text("Not progressing")
+                                Text("Stalled")
                                     .fontWeight(.semibold)
                                     .foregroundStyle(palette.attention)
                             } else {
@@ -568,6 +575,7 @@ struct RootView: View {
                             Button("Cancel") { store.cancelMove(project.id) }
                                 .buttonStyle(.borderless)
                                 .controlSize(.small)
+                                .disabled(move.canceling)
                                 .help("Stop this move and leave the original where it is")
                         }
                         .font(.caption2)
