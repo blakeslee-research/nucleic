@@ -236,6 +236,28 @@ final class AFMRequestQueueTests: XCTestCase {
         }
     }
 
+    /// A request that returns text records its output on the history entry — the model's own
+    /// reply (a Bash summary line) — for the inspector's expanded detail, while the label
+    /// stays the event type. A nil/blank result records no output.
+    func testResultTextIsRecordedOnHistoryEntry() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+
+        // Text work: the result is recorded as the entry's output; the label is untouched.
+        _ = await queue.run(priority: .bashSummary, label: "Command summary",
+                            resultText: { $0 }) { "Ran the test suite" }
+        // Blank output: nothing recorded.
+        _ = await queue.run(priority: .bashSummary, label: "Command summary",
+                            resultText: { $0 }) { "   " }
+        // No extractor: no output (structured work that isn't text).
+        await queue.run(priority: .background, label: "Backlog triage") {}
+
+        let history = await queue.snapshot().history
+        // Labels stay the event type for every row, most-recent first.
+        XCTAssertEqual(history.map(\.label), ["Backlog triage", "Command summary", "Command summary"])
+        // Only the text request with non-blank output carries a recorded result.
+        XCTAssertEqual(history.map(\.result), [nil, nil, "Ran the test suite"])
+    }
+
     /// Freezing holds the waiting queue still: while frozen no waiter is promoted, even
     /// after the running slot frees, and the snapshot reports the paused state. Resuming
     /// fills the idle slot and drains the backlog in release order.

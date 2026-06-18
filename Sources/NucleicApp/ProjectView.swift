@@ -67,16 +67,27 @@ struct ProjectView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .center) {
                 Text(project.name)
                     .font(.system(size: 34, weight: .bold))
-                if sandboxEnabled {
+                // Nucleic Control projects show an atom next to the title; plain sandboxed
+                // projects show the shield (matches the sidebar).
+                if project.isNucleicControlled {
+                    Image(systemName: "atom")
+                        .font(.title3)
+                        .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                        // Center alignment sits the atom on the title's full line box, which reads
+                        // slightly high; nudge down to balance against the cap height of the name.
+                        .offset(y: 2)
+                        .help("Nucleic Control project")
+                } else if sandboxEnabled {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.title3)
                         .foregroundStyle(.tint)
                         .help("Sessions run in a sandbox container")
                 }
                 Spacer()
+                BuildRunControls(project: project)
                 Button {
                     showingSettings = true
                 } label: {
@@ -91,10 +102,21 @@ struct ProjectView: View {
                 .buttonStyle(.borderedProminent)
             }
             HStack(spacing: 6) {
-                Image(systemName: "folder")
-                Text(project.rootPath)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                // The leading slot swaps between the on-disk path and the "Nucleic Control
+                // active" marker — Control replaces the path (the project lives behind the
+                // control bundle, so the local path isn't meaningful) while the branch stays
+                // pinned to the right of the row either way. Each keeps its own styling: the
+                // path stays plain gray caption, the marker stays bold lavender.
+                if project.isNucleicControlled {
+                    Text("Nucleic Control active")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                } else {
+                    Image(systemName: "folder")
+                    Text(project.rootPath)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 Text("·")
                 Image(systemName: "arrow.triangle.branch")
                 Text(project.defaultBranch.value)

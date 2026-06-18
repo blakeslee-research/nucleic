@@ -378,6 +378,11 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// request returns nil — the same "no result" the caller already handles.
     private func generate(priority: AFMRequestQueue.Priority, coalesceKey: String? = nil, label: String, instructions: String, prompt: String) async -> String? {
         #if canImport(FoundationModels)
+        // Carry the model's reply onto the request's history entry (trimmed), so clicking the
+        // finished row in the inspector reveals the output it produced — the Bash summary line.
+        let resultText: @Sendable (String?) -> String? = {
+            $0?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         // Route on the resolved choice so `.energyAware` lands on on-device (AC) or PCC
         // (battery) — it never reaches these cases itself.
         switch IntelligenceChoice.current.resolved {
@@ -387,7 +392,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                 let model = SystemLanguageModel.default
                 guard model.isAvailable else { return nil }
                 return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
-                                       label: label, prompt: prompt) {
+                                       label: label, prompt: prompt, resultText: resultText) {
                     try? await LanguageModelSession(model: model, instructions: instructions)
                         .respond(to: prompt).content
                 }
@@ -399,7 +404,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             if #available(macOS 27, *) {
                 guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
                 return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
-                                       label: label, prompt: prompt) {
+                                       label: label, prompt: prompt, resultText: resultText) {
                     try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
                                                     instructions: instructions)
                         .respond(to: prompt).content
@@ -417,15 +422,23 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     /// redundant keyed background work collapses to its newest still-waiting instance; a
     /// superseded pass flattens to nil — the same "no result" every caller already falls back
     /// on. (The cloud queue never makes anything wait, so coalescing is a no-op there.)
+    ///
+    /// `resultText`, when given, derives the request's recorded output from its result — for
+    /// the text path, the model's own reply — so the inspector's expanded detail can show what
+    /// it produced. Omitted for structured work, whose result isn't text.
     private func runQueued<T: Sendable>(
         _ queue: AFMRequestQueue, priority: AFMRequestQueue.Priority, coalesceKey: String?,
-        label: String, prompt: String, _ operation: @Sendable () async -> T?
+        label: String, prompt: String,
+        resultText: (@Sendable (T?) -> String?)? = nil,
+        _ operation: @Sendable () async -> T?
     ) async -> T? {
         if let coalesceKey {
             return await queue.runCoalescing(priority: priority, coalesceKey: coalesceKey,
-                                             label: label, detail: prompt, operation) ?? nil
+                                             label: label, detail: prompt,
+                                             resultText: resultText, operation) ?? nil
         }
-        return await queue.run(priority: priority, label: label, detail: prompt, operation)
+        return await queue.run(priority: priority, label: label, detail: prompt,
+                               resultText: resultText, operation)
     }
 
     #if canImport(FoundationModels)

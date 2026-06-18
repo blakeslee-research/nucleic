@@ -33,6 +33,41 @@ struct WorktreeManagerTests {
         #expect(mainStatus.isEmpty)
     }
 
+    @Test func createBasesOffRemoteOnlyBranchInAClone() async throws {
+        // Regression: a fresh clone (e.g. a Nucleic Control repo) has only its checked-out
+        // default branch as a local ref; another branch like `dev` exists only as `origin/dev`,
+        // so `git rev-parse dev^{commit}` fails with "Needed a single revision". Basing a chat
+        // off such a branch must still work by materializing a local tracking branch.
+        let origin = try await GitTestRepo()
+        defer { origin.cleanup() }
+        try await origin.run(["checkout", "-b", "dev"])
+        try origin.write("ondev.txt", "on dev\n")
+        try await origin.run(["add", "-A"])
+        try await origin.run(["commit", "-m", "dev work"])
+        let devSHA = try await origin.revParse("HEAD")
+        try await origin.run(["checkout", "main"])
+
+        // Clone it: the clone has `main` local and `dev` only as `origin/dev`.
+        let cloneParent = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-clone-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: cloneParent) }
+        try FileManager.default.createDirectory(atPath: cloneParent, withIntermediateDirectories: true)
+        let clonePath = (cloneParent as NSString).appendingPathComponent("repo")
+        try await GitRunner().checked(["clone", origin.root, clonePath], in: cloneParent)
+        let git = GitRunner()
+        #expect(try await git.run(["rev-parse", "--verify", "--quiet", "dev^{commit}"], in: clonePath).ok == false)
+
+        let project = Project(name: "clone", rootPath: clonePath, defaultBranch: "main")
+        let wt = try await manager().create(for: .generate(), in: project, base: "dev", slug: "off dev")
+
+        // The worktree was created off origin/dev's tip…
+        #expect(wt.baseSHA == devSHA)
+        #expect(FileManager.default.fileExists(
+            atPath: (wt.path as NSString).appendingPathComponent("ondev.txt")))
+        // …and a local `dev` branch now exists (so a later merge into it also resolves).
+        #expect(try await git.run(["rev-parse", "--verify", "--quiet", "dev^{commit}"], in: clonePath).ok == true)
+    }
+
     @Test func createDedupesSlugOnCollision() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -138,6 +173,25 @@ struct WorktreeManagerTests {
         let status = try await manager.status(of: wt)
         #expect(!status.isDirty)
         #expect(status.ahead == 1)
+    }
+
+    @Test func finalizeFiresOnCommitOnlyWhenItCommits() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "cb")
+
+        // Nothing changed → no commit → the callback (which drives the transcript note)
+        // must not fire, so autoship never logs a "committed" line for a no-op turn.
+        let noop = CallbackFlag()
+        try await manager.finalize(wt, commit: .auto(message: "noop"), onCommit: { await noop.fire() })
+        #expect(await noop.fired == false)
+
+        // A real change commits, so the callback fires exactly once.
+        try repo.write("b.txt", "hi\n", in: wt.path)
+        let real = CallbackFlag()
+        try await manager.finalize(wt, commit: .auto(message: "snapshot"), onCommit: { await real.fire() })
+        #expect(await real.count == 1)
     }
 
     @Test func finalizeManualRejectsDirtyTree() async throws {
@@ -379,6 +433,96 @@ struct WorktreeManagerTests {
         #expect(try await repo.run(["stash", "list"]).stdout.isEmpty)
     }
 
+    @Test func integrateFiresOnStashOnlyWhenTargetDirty() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+
+        // Clean target: nothing is set aside, so the "set aside…" note never fires.
+        let cleanWT = try await manager.create(for: .generate(), in: project, base: "main", slug: "cleantgt")
+        try repo.write("a.txt", "a\n", in: cleanWT.path)
+        try await manager.finalize(cleanWT, commit: .auto(message: "a"))
+        let cleanFlag = CallbackFlag()
+        _ = try await manager.integrate(
+            cleanWT, in: project, into: "main", strategy: .merge, onStash: { await cleanFlag.fire() })
+        #expect(await cleanFlag.fired == false)
+
+        // Dirty target: the stray file is stashed before the merge, so the callback fires.
+        let dirtyWT = try await manager.create(for: .generate(), in: project, base: "main", slug: "dirtytgt")
+        try repo.write("b.txt", "b\n", in: dirtyWT.path)
+        try await manager.finalize(dirtyWT, commit: .auto(message: "b"))
+        try repo.write("scratch.txt", "wip\n")
+        let dirtyFlag = CallbackFlag()
+        _ = try await manager.integrate(
+            dirtyWT, in: project, into: "main", strategy: .merge, onStash: { await dirtyFlag.fire() })
+        #expect(await dirtyFlag.count == 1)
+    }
+
+    // After a clean ship, the session's own branch is brought back in sync with the freshly
+    // updated target — so its next turn starts from what it just shipped (plus any sibling work
+    // that landed in target), not from the stale fork point it would otherwise keep forking off.
+    @Test func integrateResyncsSessionBranchFromTarget() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "resync")
+
+        // The session does its work…
+        try repo.write("mine.txt", "mine\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "mine"))
+
+        // …while a sibling lands an unrelated file straight into main, moving the target ahead
+        // of the session's fork point.
+        try repo.write("theirs.txt", "theirs\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "sibling work"])
+
+        let synced = CallbackFlag()
+        guard case .clean = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .squash, onSync: { await synced.fire() })
+        else {
+            Issue.record("expected clean squash")
+            return
+        }
+
+        // The resync fired once and pulled the sibling's file into the session's own worktree.
+        #expect(await synced.count == 1)
+        #expect(repo.read("theirs.txt", in: wt.path) == "theirs\n")
+        // The session branch now contains main's tip — it's no longer behind what it shipped.
+        let behind = try await repo.run(["rev-list", "--count", "\(wt.branch)..main"], in: wt.path)
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(behind == "0")
+        // Its worktree is left clean and still on its own branch, ready for the next turn.
+        #expect(try await repo.run(["status", "--porcelain"], in: wt.path).stdout.isEmpty)
+        let branch = try await repo.git.checked(["symbolic-ref", "--short", "HEAD"], in: wt.path)
+        #expect(branch == wt.branch)
+    }
+
+    // The resync only fires its note when it actually advances the branch. After a `.rebase`
+    // integration the session branch already *is* the target tip, so there's nothing to pull
+    // back and no spurious "synced…" note is emitted.
+    @Test func integrateDoesNotFireOnSyncWhenBranchAlreadyCurrent() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "noop-sync")
+
+        try repo.write("only.txt", "only\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "only"))
+
+        let synced = CallbackFlag()
+        guard case .clean = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .rebase, onSync: { await synced.fire() })
+        else {
+            Issue.record("expected clean rebase")
+            return
+        }
+        #expect(await synced.fired == false)
+    }
+
     // When the set-aside dirt collides with what was merged (a stray untracked file sharing
     // a merged file's name), the merge still lands cleanly and the user's bytes are retained
     // safely in the stash rather than left as conflict markers in the target tree.
@@ -603,4 +747,11 @@ struct WorktreeParsingTests {
         #expect(Slug.sanitize("résumé café") == "résumé-café")
         #expect(Slug.sanitize("!!!", fallback: "session") == "session")
     }
+}
+
+/// Records how many times a progress callback fired, across actor hops.
+private actor CallbackFlag {
+    private(set) var count = 0
+    var fired: Bool { count > 0 }
+    func fire() { count += 1 }
 }

@@ -131,6 +131,8 @@ public final class AppStore: ConflictArbiter {
     public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
 
     public private(set) var projects: [Project] = []
+    /// Archived projects (hidden from the active list), most-recently-archived first.
+    public private(set) var archivedProjects: [Project] = []
     public private(set) var summaries: [SessionSummary] = []
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
@@ -421,6 +423,21 @@ public final class AppStore: ConflictArbiter {
     /// Recomputed alongside `sessionsWaitingForAccess`.
     public private(set) var deadlockedSessions: Set<SessionID> = []
 
+    /// Recent git operations the in-container interceptor shim observed for Nucleic Control
+    /// sessions, newest-first and capped at `maxInterceptorEvents`. Feeds the Control panel's
+    /// activity section — the ground-truth record of what the agents' own git did (see
+    /// `observeGitOp`/`recordInterceptorEvent`). Control-only: non-control sessions never report.
+    public private(set) var gitInterceptorEvents: [GitInterceptorEvent] = []
+    private let maxInterceptorEvents = 80
+
+    /// Sessions whose current landed work has already been recorded as an agent-performed ship
+    /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
+    /// syncing the parent back in, or a second observed op for the same already-landed work —
+    /// doesn't re-post the "merged" note. Cleared the moment the session edits again (a fresh
+    /// `arbitrate` grant), since new work can land and ship anew. Lives on the `@MainActor` so
+    /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
+    private var agentMergeShippedSessions: Set<SessionID> = []
+
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
@@ -443,7 +460,11 @@ public final class AppStore: ConflictArbiter {
 
     public func loadProjects() async {
         let loaded = (try? await database.loadProjects()) ?? []
-        projects = loaded.sorted { $0.name < $1.name }
+        // Active projects drive the sidebar/pickers; archived ones are kept aside but still
+        // resolvable by id (so a lingering session/todo lookup never comes back empty).
+        projects = loaded.filter { !$0.isArchived }.sorted { $0.name < $1.name }
+        archivedProjects = loaded.filter { $0.isArchived }
+            .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
@@ -522,7 +543,8 @@ public final class AppStore: ConflictArbiter {
             lastError = "“\(existing.name)” already uses that repository."
             return nil
         }
-        let project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
+        var project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
+        if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -589,7 +611,8 @@ public final class AppStore: ConflictArbiter {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let projectName = trimmedName.isEmpty ? folder : trimmedName
         let branch = await cloner.detectDefaultBranch(at: destination)
-        let project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        var project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -645,6 +668,21 @@ public final class AppStore: ConflictArbiter {
             + "Remove manually with: container delete -f \(list)"
     }
 
+    /// Remove Nucleic's shared primary control container once no live, non-archived session
+    /// still needs it. Per-session `teardown` can't reach it (it derives a `nucleic-<short>`
+    /// name), so this runs at the permanent session/project exits (archive, delete, project
+    /// delete) to avoid leaking the shared container for the rest of the app's lifetime. A
+    /// no-op while any control session survives — its bind mounts are stable, so a later
+    /// control session simply recreates it. Launch-time `reconcile` is the backstop.
+    private func reapSharedControlContainerIfUnused() async {
+        guard let containerManager else { return }
+        let stillUsed = summaries.contains { s in
+            !s.archived && controllers[s.id] != nil
+                && (projectsByID[s.projectID]?.usesSharedControlContainer ?? false)
+        }
+        if !stillUsed { await containerManager.teardownShared() }
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
@@ -657,9 +695,37 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Delete a project and everything under it: stop any live sessions, remove
-    /// their worktrees + branches, and drop the records. The user's actual
-    /// repository is never touched — only the `.nucleic/worktrees` checkouts.
+    /// Archive (or unarchive) a project. Archiving hides it from the active list and stops its
+    /// live sessions — shutting down controllers and freeing their sandbox containers, exactly
+    /// like archiving a chat — but leaves every worktree, branch, file, and record in place so
+    /// `setProjectArchived(_:false)` restores it untouched. The on-disk repo is never modified.
+    public func setProjectArchived(_ id: ProjectID, _ archived: Bool) async {
+        guard var project = projectsByID[id] else { return }
+        if archived {
+            // Put the project away: stop its sessions (controllers, observers, locks) and free
+            // their containers, then collapse the open chat/project if it belonged to this one.
+            let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+            await stopSessions(sessions)
+            for session in sessions where openSessionID == session.id { openSessionID = nil }
+            if openProjectID == id { openProjectID = nil }
+        }
+        project.archivedAt = archived ? now() : nil
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+        } catch {
+            lastError = "\(archived ? "Archive" : "Unarchive") project failed: \(error)"
+        }
+        // Archiving a control project may have freed the last user of the shared container.
+        if archived { await reapSharedControlContainerIfUnused() }
+    }
+
+    /// Delete a project and everything under it: stop any live sessions, remove their worktrees
+    /// + branches, and drop the records. For a project added from **outside** Nucleic's control
+    /// filesystem the user's own repository on disk is never touched — only the
+    /// `.nucleic/worktrees` checkouts. For a **Nucleic Control** project (one Nucleic itself
+    /// cloned under `~/.nucleic/control/`), the whole managed directory is Nucleic's to own, so
+    /// it is removed from disk along with the records.
     public func deleteProject(_ id: ProjectID) async {
         guard let project = projectsByID[id] else { return }
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
@@ -694,10 +760,23 @@ public final class AppStore: ConflictArbiter {
         }
         do {
             try await database.deleteProject(id: id)
+            // A Nucleic Control repo lives entirely inside `~/.nucleic/control/` — Nucleic owns
+            // that tree, so deleting the project removes its directory and everything under it
+            // (the `.nucleic/worktrees` checkouts included). Re-check the canonical path is
+            // genuinely under the control base before unlinking, so we can never `rm` a project
+            // the user added from their own folders.
+            if project.isNucleicControlled {
+                let root = GitWorktreeManager.canonical(project.rootPath)
+                if ProjectCloner.isControlled(root) {
+                    try? FileManager.default.removeItem(atPath: root)
+                }
+            }
             await loadProjects()
         } catch {
             lastError = "Delete project failed: \(error)"
         }
+        // Deleting a control project may have removed the last user of the shared container.
+        await reapSharedControlContainerIfUnused()
     }
 
     /// Convert an existing project into a Nucleic-Control repo by safe-moving its tree into
@@ -711,9 +790,100 @@ public final class AppStore: ConflictArbiter {
             lastError = "“\(project.name)” is already a Nucleic Control repo."
             return
         }
+        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        guard ContainerServiceSettings.serviceEnabled else {
+            lastError = "Nucleic Control needs the container service — enable it in "
+                + "Settings → Sandbox first."
+            return
+        }
         try? FileManager.default.createDirectory(
             atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
         await moveProject(id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase))
+    }
+
+    /// Non-destructively convert an existing project into Nucleic Control: *clone* its repo
+    /// into `~/.nucleic/control/` as a fresh managed checkout and register that as a NEW
+    /// project, leaving the original project and its on-disk working copy exactly where they
+    /// are. Unlike `convertProjectToControl` (which moves the tree and deletes the source),
+    /// this is the keep-a-copy path — for a repo the user still works in by hand.
+    ///
+    /// The clone carries the source's full committed history and branches but NOT its
+    /// uncommitted/untracked changes or its `.nucleic/worktrees` session state (git-excluded),
+    /// so the control copy starts clean — the right starting point for a Nucleic-managed repo.
+    /// The clone's `origin` is repointed at the source's upstream (see `adoptUpstreamRemote`).
+    /// Reuses the per-project `moves` lock + progress bar so the sidebar shows the work and a
+    /// second conversion of the same project can't race. Returns the new project, or nil on
+    /// failure (leaving the original untouched and cleaning up any partial clone).
+    @discardableResult
+    public func cloneProjectIntoControl(_ id: ProjectID) async -> Project? {
+        guard moves[id] == nil, let project = projectsByID[id] else { return nil }
+        if project.isNucleicControlled {
+            lastError = "“\(project.name)” is already a Nucleic Control repo."
+            return nil
+        }
+        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        guard ContainerServiceSettings.serviceEnabled else {
+            lastError = "Nucleic Control needs the container service — enable it in "
+                + "Settings → Sandbox first."
+            return nil
+        }
+
+        moves[id] = MoveProgress(fraction: 0, phase: "Preparing…")
+        defer { moves[id] = nil }
+
+        let cloner = ProjectCloner()
+        let relocator = ProjectRelocator()
+        let source = GitWorktreeManager.canonical(project.rootPath)
+        let folder = (source as NSString).lastPathComponent
+        try? FileManager.default.createDirectory(
+            atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
+        let destination = ProjectCloner.uniqueDestination(
+            parent: ProjectCloner.controlBase, folder: folder)
+
+        // Materialize any undownloaded iCloud placeholders first — `git clone` reads the
+        // source's `.git/objects`, which fail to copy if iCloud left them as stubs. This only
+        // downloads/cleans the source (it's never deleted), keeping the convert non-destructive.
+        reportMove(id, 0.10, "Downloading from iCloud…")
+        await relocator.prepareICloud(at: source) { [weak self] frac in
+            Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
+        }
+
+        // Clone the source repo into the control area (off the main actor — a large repo's
+        // clone is slow). A failure cleans up the partial checkout and leaves the original be.
+        reportMove(id, 0.45, "Cloning into Nucleic Control…")
+        do {
+            try await Task.detached { try await cloner.clone(from: source, into: destination) }.value
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Convert to Nucleic Control failed cloning the repo; the original was "
+                + "left untouched. \(error)"
+            return nil
+        }
+        await cloner.adoptUpstreamRemote(fromLocalSource: source, into: destination)
+
+        // Register the clone as a new project, carrying over the user's project-level config
+        // that still applies. The new repo's path puts it under Nucleic Control, so its
+        // `effectiveSandbox` switches the managed-container behavior on automatically.
+        reportMove(id, 0.85, "Registering with Nucleic…")
+        let branch = await cloner.detectDefaultBranch(at: destination)
+        var control = Project(
+            name: project.name, rootPath: destination, defaultBranch: branch, createdAt: now())
+        control.autoShipBranch = project.autoShipBranch
+        control.defaultBackend = project.defaultBackend
+        control.worktreeBase = nil  // managed repo uses the default `.nucleic/worktrees` base
+        control.setupScript = project.setupScript
+        control.setupPolicy = project.setupPolicy
+        control.sandbox = project.sandbox
+        do {
+            try await database.saveProject(control)
+            await loadProjects()
+            return control
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Convert to Nucleic Control failed registering the project; the "
+                + "original was left untouched. \(error)"
+            return nil
+        }
     }
 
     /// Safe-move: relocate a project's repository tree to a new parent directory (e.g.
@@ -726,6 +896,14 @@ public final class AppStore: ConflictArbiter {
     /// The new repo folder keeps the source's folder name: `destParent/<repoFolderName>`.
     public func moveProject(_ id: ProjectID, toParent destParent: URL) async {
         guard moves[id] == nil, let project = projectsByID[id] else { return }
+        // A Nucleic Control project can't be moved — that would relocate it out of
+        // ~/.nucleic/control/ and release it from control, which isn't permitted once a project
+        // is under Nucleic Control. (`convertProjectToControl` moves a NON-control project *into*
+        // control, so this guard never blocks it.)
+        if project.isNucleicControlled {
+            lastError = "“\(project.name)” is a Nucleic Control project and can't be moved or released."
+            return
+        }
         let relocator = ProjectRelocator()
         let oldRoot = GitWorktreeManager.canonical(project.rootPath)
         let folderName = (oldRoot as NSString).lastPathComponent
@@ -837,6 +1015,13 @@ public final class AppStore: ConflictArbiter {
     private func stopSessions(_ sessions: [Session]) async {
         var failedContainers: [String] = []
         for session in sessions {
+            // Release any file locks before the controller goes away. Critical for moveProject:
+            // a move can flip the project out of Nucleic Control (rootPath leaves the control
+            // dir), after which `reconstructLocks` skips it (lockDomain is nil) and would never
+            // re-establish OR clear the control-era locks — stranding a phantom holder. Releasing
+            // here keeps the lock table consistent; if the project is still controlled after the
+            // move, `reconstructLocks` rebuilds the locks from git.
+            await lockManager.releaseAll(session.id)
             if controllers[session.id] != nil {
                 await controllers[session.id]?.shutdown()
                 observers[session.id]?.cancel()
@@ -1312,6 +1497,9 @@ public final class AppStore: ConflictArbiter {
             guard let self else { return .clean }
             return await self.runUpdateOnGrant(sid)
         }
+        await lockManager.setLockEventHandler { [weak self] sid, event in
+            await self?.recordLockEvent(sid, event)
+        }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -1335,12 +1523,36 @@ public final class AppStore: ConflictArbiter {
         guard session.autoShip, !session.archived,
               session.status == .awaitingInput, session.lastTurnDisposition == .completed
         else { return .skipped("session no longer eligible to ship") }
+        // Last-line control gate: a project that lost Nucleic Control while a request sat in
+        // the queue must not merge (autoship is a Control-only capability).
+        guard projectsByID[session.projectID]?.isNucleicControlled == true
+        else { return .skipped("autoship requires Nucleic Control") }
         guard await hasShippableChanges(controller, session) else { return .skipped("nothing to ship") }
 
         do {
             // Reuses the manual-merge path: finalize (commit the worktree) then merge into
-            // the live default-branch tip under the worktree manager's per-repo lock.
-            let result = try await controller.integrate(strategy: request.strategy)
+            // the live default-branch tip under the worktree manager's per-repo lock. The
+            // two closures surface the otherwise-invisible sub-steps as transcript notes,
+            // bracketing the queue's "merging…"/"merged" lines: a `committed` note when
+            // finalize records the worktree's work, and a `set aside` note when a dirty
+            // target checkout had to be stashed so the merge could run on a clean tree.
+            let target = await shipTargetLabel(request.sessionID)
+            let result = try await controller.integrate(
+                strategy: request.strategy,
+                onCommit: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
+                },
+                onStash: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) set aside local changes in \(target) before merging",
+                        icon: "archivebox")
+                },
+                onSync: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) synced this chat's branch from \(target)",
+                        icon: "arrow.triangle.2.circlepath")
+                })
             switch result {
             case .clean(_, let commit):
                 return .merged(commit: commit)
@@ -1388,6 +1600,10 @@ public final class AppStore: ConflictArbiter {
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal", autoshipShipped: true)
             await lockManager.releaseAll(update.sessionID)
+            // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
+            // observed in-container doesn't re-post a duplicate "merged by the agent" note;
+            // cleared when the session edits again (`arbitrate`).
+            agentMergeShippedSessions.insert(update.sessionID)
         case .conflicted(let paths):
             // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
             await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
@@ -1440,7 +1656,15 @@ public final class AppStore: ConflictArbiter {
 
     /// The lock domain for a session: its root tree (`rootRef`), falling back to its parent then
     /// the project default. nil only when nothing resolves (then arbitration fails open).
+    ///
+    /// File locking now applies ONLY to Nucleic Control projects: nil for any non-control
+    /// project, so its sessions never acquire locks (`arbitrate` fails open) and none are
+    /// reconstructed at launch. Rationale — a lock must release when its work *lands* (a `git
+    /// merge`), and the ONLY place Nucleic can observe that merge with certainty is inside the
+    /// control container (the `git` interceptor shim, [[git-event]]). Outside it we couldn't
+    /// reliably unlock, so we don't lock at all rather than strand files.
     private func lockDomain(for session: Session) -> LockDomain? {
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return nil }
         if let root = session.rootRef { return LockDomain(root) }
         if let parent = session.parentRef { return LockDomain(parent) }
         return projectsByID[session.projectID].map { LockDomain($0.defaultBranch.value) }
@@ -1451,6 +1675,29 @@ public final class AppStore: ConflictArbiter {
     private func runUpdateOnGrant(_ id: SessionID) async -> LockUpdateResult {
         guard let controller = controllers[id] else { return .clean }
         return await controller.updateFromParent()
+    }
+
+    /// Surface a lock-lifecycle event (LOCKING §4) in the session's chat log as a muted note, so
+    /// the contention story — waiting on a file, acquiring it, releasing it — is visible in-chat,
+    /// not just in the `LOCKTRACE` os_log. Fed by the `LockManager` hook with the exact paths.
+    private func recordLockEvent(_ sessionID: SessionID, _ event: LockEvent) async {
+        guard let controller = controllers[sessionID] else { return }
+        switch event {
+        case .waiting(let paths):
+            await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass", lockEvent: true)
+        case .acquired(let paths):
+            await controller.note("Lock acquired on \(Self.lockPathList(paths)).", icon: "lock.fill", lockEvent: true)
+        case .released(let paths):
+            await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open", lockEvent: true)
+        }
+    }
+
+    /// Format locked paths for a chat note: up to three repo-relative paths, then a "+N more" tail.
+    private static func lockPathList(_ paths: [String]) -> String {
+        guard !paths.isEmpty else { return "no files" }
+        let shown = paths.prefix(3).joined(separator: ", ")
+        let extra = paths.count - min(paths.count, 3)
+        return extra > 0 ? "\(shown) +\(extra) more" : shown
     }
 
     /// Rebuild the LockManager's held locks at launch (LOCKING §6): every live worktree session
@@ -1484,6 +1731,10 @@ public final class AppStore: ConflictArbiter {
         guard let controller = controllers[sessionID] else { return .noConflict }
         let session = await controller.snapshot.session
         guard let domain = lockDomain(for: session) else { return .noConflict }
+        // The agent is editing again — new work that can land and ship anew. Re-arm the
+        // agent-merge ship note so a later landing of this fresh work is reported (a no-op
+        // sync-merge with no new edits stays deduped).
+        agentMergeShippedSessions.remove(sessionID)
         let candidateFiles = files
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
@@ -1585,6 +1836,84 @@ public final class AppStore: ConflictArbiter {
         deadlockedSessions = await lockManager.deadlockedSessions()
     }
 
+    /// `ConflictArbiter` (LOCKING §4.4): a git op the in-container interceptor shim observed for
+    /// `sessionID`, with certainty. This is the reliable `git merge` signal the file-lock system
+    /// is now built on — and the reason locking applies ONLY to Nucleic Control projects
+    /// (`lockDomain` is nil elsewhere): the control container is the one place Nucleic can see
+    /// the agent's own merge land.
+    ///
+    /// On a successful landing-capable op (merge/commit/rebase/reset/cherry-pick/revert/restore)
+    /// in a control session it (1) kicks `reconcileLocks` immediately so files unlock the moment
+    /// their work lands — content-verified, certain, no 3-second poll lag — and (2) records an
+    /// agent-performed merge that fully landed as an autoship ship (note + shipped marker), so a
+    /// merge the agent did itself reads exactly like one Nucleic shipped. It also (3) appends every
+    /// mutating op (including failures) to `gitInterceptorEvents` for the Control panel's feed.
+    public func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
+        guard let op = GitCommandSummary.classify(argv: argv) else { return }
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        // Record for the Control activity feed: every state-changing op the interceptor saw,
+        // including non-zero exits (a failed merge/commit is itself worth surfacing). Reads
+        // (status/log/diff) the shim shouldn't report anyway are skipped.
+        if op.isMutating {
+            recordInterceptorEvent(sessionID, title: session.title, op: op, exitCode: exitCode)
+        }
+        // The rest is the landing-op fast path for lock release + the autoship shipped marker,
+        // and applies only to ops that actually succeeded.
+        guard exitCode == 0 else { return }
+        // Only ops that can move work toward "landed in the parent" warrant a release check; a
+        // push/fetch/branch/tag/switch changes nothing we lock on. Reconcile is content-based,
+        // so this is purely a fast-path trigger — the periodic poll remains the backstop.
+        let landing: Set<String> = ["merge", "commit", "rebase", "reset", "cherryPick", "revert", "restore"]
+        guard landing.contains(op.kind) else { return }
+        lockLog.notice("LOCKTRACE observed-git session=\(sessionID.rawValue, privacy: .public) op=\(op.kind, privacy: .public)")
+        // Release first: any landing op that makes a held file match the parent unlocks it,
+        // whether the work merged or was discarded (e.g. `git reset --hard`) — either way the
+        // file is no longer contested. But only a genuine MERGE is a *ship*: a reset/restore
+        // that happens to land content discarded the work, so don't falsely mark it shipped.
+        await reconcileLocks()
+        if op.isMerge { await markShippedIfLanded(sessionID) }
+    }
+
+    /// Append an interceptor-observed git op to the Control activity feed — newest-first, capped.
+    private func recordInterceptorEvent(
+        _ sessionID: SessionID, title: String, op: GitCommandSummary.ObservedGitOp, exitCode: Int
+    ) {
+        let event = GitInterceptorEvent(
+            sessionID: sessionID, sessionTitle: title, kind: op.kind, label: op.label,
+            symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+        gitInterceptorEvents.insert(event, at: 0)
+        if gitInterceptorEvents.count > maxInterceptorEvents {
+            gitInterceptorEvents.removeLast(gitInterceptorEvents.count - maxInterceptorEvents)
+        }
+    }
+
+    /// After an agent-performed merge/landing, if the session opted into autoship and its work
+    /// has now fully landed (nothing left to ship — the same footprint check autoship uses),
+    /// surface the autoship "merged" note + shipped marker exactly once per landing. This
+    /// integrates the interceptor with autoship: a merge the AGENT ran (bypassing Nucleic's own
+    /// merge queue) still lights the shipped marker, and `shipIfCompleted`'s empty-footprint
+    /// guard then prevents a redundant autoship merge of the same work.
+    ///
+    /// Dedup uses the MainActor-local `agentMergeShippedSessions` set, NOT `lastEventWasAutoship`
+    /// (which `ingest` clears on every non-note event, so a second merge in the same turn would
+    /// re-fire it). The set's `insert(...).inserted` is a synchronous check-and-set — atomic
+    /// against concurrent git reports — and is the LAST gate before the async note, closing the
+    /// TOCTOU window. It's cleared when the session next edits (`arbitrate`), so genuinely new
+    /// work that lands later ships anew, while a no-op sync-merge after a ship never re-posts.
+    private func markShippedIfLanded(_ sessionID: SessionID) async {
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard session.autoShip, await controller.hasWorktree else { return }
+        guard await !hasShippableChanges(controller, session) else { return }  // hasn't landed yet
+        guard agentMergeShippedSessions.insert(sessionID).inserted else { return }  // already noted (atomic)
+        let target = await shipTargetLabel(sessionID)
+        await controller.note(
+            "\(NoteEvent.autoshipPrefix) merged into \(target) by the agent",
+            icon: "checkmark.seal", autoshipShipped: true)
+    }
+
     /// Event-driven release when a chat finishes its turn (LOCKING §4.4), so a *completed* chat
     /// doesn't keep a lock until the background poll or an archive sweep clears it. A completed
     /// chat is `awaitingInput` + disposition `.completed` — **not** terminal/archived — so the
@@ -1651,6 +1980,51 @@ public final class AppStore: ConflictArbiter {
     public func releaseOpenSessionLocks() async {
         guard let sessionID = openSessionID else { return }
         await forceReleaseLocks(sessionID)
+    }
+
+    /// Everything the sidebar "Control" panel renders, gathered in one MainActor call: the shared
+    /// container's health, the autoship/merge-queue state of each Control session, the file-lock
+    /// queue, and the git-interceptor activity feed. All four are Nucleic-Control-only, so this is
+    /// the one place that aggregates them. The view polls this while the Control pane is open.
+    public func controlSnapshot() async -> ControlSnapshot {
+        // Container health. Resources are config; running/exists is a best-effort runtime probe,
+        // only attempted while the service is on and a manager is wired (else all false).
+        let serviceEnabled = ContainerServiceSettings.serviceEnabled
+        var exists = false, running = false
+        if serviceEnabled, let containerManager {
+            let status = await containerManager.controlContainerStatus()
+            exists = status.exists
+            running = status.running
+        }
+
+        // Walk the live controllers once: count Control sessions and build their autoship entries.
+        let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
+        var activeSessions = 0
+        var autoship: [AutoshipEntry] = []
+        for (id, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
+            activeSessions += 1
+            // Show a session when autoship is armed or the queue has acted on it (so the section
+            // spans armed → queued → merging → landed/failed).
+            if session.autoShip || shipStatuses[id] != nil {
+                autoship.append(AutoshipEntry(
+                    id: id, title: session.title,
+                    target: await shipTargetLabel(id), status: shipStatuses[id]))
+            }
+        }
+        autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+
+        let container = ControlContainerInfo(
+            serviceEnabled: serviceEnabled, exists: exists, running: running,
+            name: ContainerManager.sharedControlContainerName,
+            cpus: ContainerServiceSettings.controlContainerCPUs,
+            memoryGiB: ContainerServiceSettings.controlContainerMemoryGiB,
+            activeSessions: activeSessions, controlProjects: controlProjectIDs.count)
+
+        return ControlSnapshot(
+            container: container, autoship: autoship,
+            locks: await lockQueueSnapshot(), activity: gitInterceptorEvents)
     }
 
     /// A point-in-time snapshot of which sessions hold file locks and which are queued
@@ -1863,7 +2237,9 @@ public final class AppStore: ConflictArbiter {
 
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         // Ship implies auto: a session that ships must run autonomously.
-        let resolvedAutoShip = autoShip ?? defaultAutoShip
+        // Autoship is gated on Nucleic Control — a non-controlled project never births a
+        // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
+        let resolvedAutoShip = (autoShip ?? defaultAutoShip) && project.isNucleicControlled
         let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
@@ -2014,6 +2390,7 @@ public final class AppStore: ConflictArbiter {
             if let name = await containerManager?.teardown(id, waitForActive: false) {
                 reportSandboxCleanupFailures([name])
             }
+            await reapSharedControlContainerIfUnused()
         } else {
             // Unarchiving: if the cleanup sweep reclaimed this chat's worktree while it was
             // archived, re-create it from the preserved branch so the chat is workable again.
@@ -2074,6 +2451,7 @@ public final class AppStore: ConflictArbiter {
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }
         if openSessionID == id { openSessionID = nil }
+        await reapSharedControlContainerIfUnused()
     }
 
     private func mutateOpenSession(_ body: (SessionController) async -> Void) async {
@@ -2269,7 +2647,9 @@ public final class AppStore: ConflictArbiter {
         // A finished turn left the session idle at .awaitingInput; classify (for every
         // session, not just the open one) whether the agent is actually waiting on the
         // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
-        if case .runFinished = event.kind { classifyDisposition(sessionID, controller) }
+        if case .runFinished(let finished) = event.kind {
+            classifyDisposition(sessionID, controller, outcome: finished.outcome)
+        }
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
@@ -2612,7 +2992,9 @@ public final class AppStore: ConflictArbiter {
     /// you" from "the agent finished" and the open session's summary card can switch to
     /// a done recap. Runs off the main loop; the controller ignores a stale
     /// classification if a new turn has since started.
-    private func classifyDisposition(_ sessionID: SessionID, _ controller: SessionController) {
+    private func classifyDisposition(
+        _ sessionID: SessionID, _ controller: SessionController, outcome: RunFinished.Outcome
+    ) {
         let intelligence = self.intelligence
         intelligenceWorkSeq += 1
         classifyTask = Task {
@@ -2630,7 +3012,12 @@ public final class AppStore: ConflictArbiter {
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
-            if disposition == .completed {
+            // Finalize the chat (autoship + free its sandbox/locks) only when the agent both
+            // classified the turn done *and* the run actually completed cleanly. A run that
+            // errored, was interrupted, or hit the turn cap can still leave done-looking prose
+            // the classifier reads as `.completed`; shipping that half-finished work — or
+            // tearing down its sandbox/locks — is exactly the bug this guards against.
+            if disposition == .completed, outcome == .completed {
                 await self.releaseSandboxIfCompleted(sessionID)
                 await self.shipIfCompleted(sessionID)
                 // Release any locks whose work has already landed now that the chat is done, so a
@@ -2649,8 +3036,11 @@ public final class AppStore: ConflictArbiter {
     private func shipIfCompleted(_ sessionID: SessionID) async {
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
+        // Autoship requires Nucleic Control (defense-in-depth: a session whose flag was
+        // persisted true under an older build, or whose project later left the control dir,
+        // must never enqueue a merge here).
         guard session.autoShip, !session.archived,
-              let project = projectsByID[session.projectID]
+              let project = projectsByID[session.projectID], project.isNucleicControlled
         else { return }
         // A worktree-less session runs directly in the project's main checkout on the chosen
         // branch (typically the default branch) — its edits are already on that branch, so
@@ -2664,6 +3054,9 @@ public final class AppStore: ConflictArbiter {
         // follow-up after the work already landed, has an empty footprint; enqueuing it would
         // emit a spurious "merging…" note — the queue emits `.merging` before the integrator
         // can skip — followed by a no-op merge. Re-checked at merge time in `performShip`.
+        // (No shipped-marker backstop here: an empty footprint can't distinguish "the agent
+        // merged its work" from a plain conversational turn, so lighting the marker would
+        // false-positive. The interceptor's direct path is the only signal that a merge ran.)
         guard await hasShippableChanges(controller, session) else { return }
         await mergeQueue.enqueue(ShipRequest(
             sessionID: sessionID, projectID: project.id,

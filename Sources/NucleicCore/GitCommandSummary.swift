@@ -13,6 +13,10 @@ import Foundation
 /// `summary(for:)` returns nil for anything that isn't a recognized git op, so the caller
 /// falls back to showing the command verbatim. A pipeline of several git ops collapses to
 /// its single most salient one (the commit above, not the `cd`, `add`, or `log`).
+///
+/// The command-agnostic lexing (segment splitting, tokenizing, heredocs) lives in
+/// ``ShellLexer``; this type only adds the git-specific subcommand model on top. For a view
+/// that also covers non-git ops (`rm`) across a mixed pipeline, see ``ShellCommandSummary``.
 public enum GitCommandSummary {
     /// A friendly, imperative one-liner for the git operation a command performs, or nil
     /// when the command isn't a git op we recognize. The phrasing matches the approval
@@ -23,6 +27,140 @@ public enum GitCommandSummary {
         // outweighs the `add` that staged it and the `log` that echoed it back.
         guard let op = parsed.ops.max(by: { $0.kind.salience < $1.kind.salience }) else { return nil }
         return label(for: op, heredoc: parsed.firstHeredocBody)
+    }
+
+    // MARK: - Structured block
+
+    /// A shell command decomposed into the git operations it runs, for rendering as a GUI
+    /// element instead of a raw monospaced blob. `commit` carries the parsed commit message
+    /// (subject + body) when the block commits; `steps` lists every recognized git op in run
+    /// order so the pipeline reads as a sequence. Nil from `block(for:)` when no git op is found.
+    public struct Block: Equatable, Sendable {
+        /// A commit's message, split into the subject (first line) and the remaining body
+        /// (which may be empty, and may contain Markdown the renderer formats). `amend` is
+        /// true for `git commit --amend`, so the UI can flag a history rewrite.
+        public struct Commit: Equatable, Sendable {
+            public let subject: String
+            public let body: String
+            public let amend: Bool
+        }
+
+        /// One git op in the pipeline, as a concise verb label plus an SF Symbol name for its
+        /// glyph — the unit a step list renders ("Stage all changes", "Commit", "Show recent
+        /// commits").
+        public struct Step: Equatable, Sendable, Identifiable {
+            public let id: Int
+            public let label: String
+            public let symbol: String
+        }
+
+        public let steps: [Step]
+        public let commit: Commit?
+
+        /// Whether this block is worth rendering as a commit card — it has a commit with a
+        /// non-empty subject (or an amend, which may carry none).
+        public var isCommit: Bool { commit != nil }
+    }
+
+    /// Decomposes a command into its git operations for the GUI, or nil when it contains no
+    /// recognized git op. See ``Block``.
+    public static func block(for command: String) -> Block? {
+        let parsed = parse(command)
+        guard !parsed.ops.isEmpty else { return nil }
+        var steps: [Block.Step] = []
+        var commit: Block.Commit?
+        for (index, op) in parsed.ops.enumerated() {
+            steps.append(Block.Step(id: index, label: stepLabel(for: op), symbol: symbol(for: op.kind)))
+            if op.kind == .commit, commit == nil {
+                commit = commitDetail(op.args, heredoc: parsed.firstHeredocBody)
+            }
+        }
+        return Block(steps: steps, commit: commit)
+    }
+
+    /// A git op observed with certainty from a raw argv — the ground-truth counterpart to
+    /// `summary(for:)` (which heuristically parses a Bash command string). Reported by the
+    /// in-container `git` interceptor shim and classified here so Nucleic detects merges and
+    /// other state changes without guessing.
+    public struct ObservedGitOp: Equatable, Sendable {
+        /// The recognized git subcommand, normalized (`merge`, `commit`, `switchBranch`, …).
+        public let kind: String
+        /// Human one-liner (e.g. "Merge feature/x", "Commit: Fix the bug").
+        public let label: String
+        /// SF Symbol name for the op's glyph, for a GUI step list.
+        public let symbol: String
+        /// How strongly this op defines a command's purpose (see `Kind.salience`) — lets a
+        /// mixed-command pipeline pick the op that matters most across git and non-git ops.
+        public let salience: Int
+        /// True for `git merge` specifically — the op autoship/lock-release care about most.
+        public let isMerge: Bool
+        /// True for ops that change repo/worktree/ref state (vs read-only status/log/diff).
+        public let isMutating: Bool
+    }
+
+    /// Classify a raw git argv — the tokens after `git`, as the interceptor shim reports them
+    /// (it may still include global options like `-C <path>`/`-c <cfg>` before the subcommand).
+    /// Returns nil when it isn't a git subcommand we model.
+    public static func classify(argv: [String]) -> ObservedGitOp? {
+        classify(argv: argv, heredoc: nil)
+    }
+
+    /// As `classify(argv:)`, but threading a heredoc body so a `git commit -F -` reading its
+    /// message from stdin can title itself with the message's subject. Used by
+    /// ``ShellCommandSummary`` when it has already pulled the pipeline's heredoc out.
+    public static func classify(argv: [String], heredoc: String?) -> ObservedGitOp? {
+        guard let op = parseGit(["git"] + argv) else { return nil }
+        return ObservedGitOp(
+            kind: op.kind.rawValue,
+            label: label(for: op, heredoc: heredoc),
+            symbol: symbol(for: op.kind),
+            salience: op.kind.salience,
+            isMerge: op.kind == .merge,
+            isMutating: op.kind.isMutating)
+    }
+
+    /// The concise verb label for a step list — like `label(for:)` but without a commit's
+    /// subject (the subject lives in ``Block/Commit`` and would only duplicate it here).
+    private static func stepLabel(for op: Op) -> String {
+        if op.kind == .commit { return op.args.contains("--amend") ? "Amend commit" : "Commit" }
+        return label(for: op, heredoc: nil)
+    }
+
+    /// The parsed commit message (subject + body) for a commit op, or — for an `--amend`
+    /// with no new message — an amend marker with empty text. Nil for a non-message commit.
+    private static func commitDetail(_ args: [String], heredoc: String?) -> Block.Commit? {
+        let amend = args.contains("--amend")
+        guard let message = commitMessage(args, heredoc: heredoc),
+              let (subject, body) = splitMessage(message) else {
+            return amend ? Block.Commit(subject: "", body: "", amend: true) : nil
+        }
+        return Block.Commit(subject: subject, body: body, amend: amend)
+    }
+
+    /// An SF Symbol name for a git op's glyph in the step list.
+    private static func symbol(for kind: Kind) -> String {
+        switch kind {
+        case .commit: return "checkmark.seal"
+        case .merge: return "arrow.triangle.merge"
+        case .rebase, .cherryPick, .checkout, .switchBranch, .branch: return "arrow.triangle.branch"
+        case .revert, .reset: return "arrow.uturn.backward"
+        case .push: return "arrow.up.circle"
+        case .pull, .fetch, .clone: return "arrow.down.circle"
+        case .tag: return "tag"
+        case .stash: return "tray"
+        case .restore: return "arrow.counterclockwise"
+        case .remove: return "trash"
+        case .move: return "arrow.left.arrow.right"
+        case .add: return "plus.circle"
+        case .initialize: return "sparkles"
+        case .worktree: return "square.split.2x1"
+        case .status: return "info.circle"
+        case .log: return "list.bullet.rectangle"
+        case .diff: return "plusminus"
+        case .show: return "doc.text.magnifyingglass"
+        case .blame: return "person.crop.circle.badge.questionmark"
+        case .revParse: return "number"
+        }
     }
 
     // MARK: - Parsing
@@ -47,7 +185,7 @@ public enum GitCommandSummary {
     private enum Kind: String {
         case commit, merge, rebase, cherryPick, revert, reset, push, pull, fetch, clone
         case checkout, switchBranch, branch, tag, stash, restore, remove, move, add, initialize
-        case status, log, diff, show, blame
+        case worktree, status, log, diff, show, blame, revParse
 
         /// How strongly this op defines the command's purpose. The highest-salience op in a
         /// pipeline wins, so write-class ops (a commit) beat read-class ones (a log/status)
@@ -61,6 +199,7 @@ public enum GitCommandSummary {
             case .pull, .fetch: return 75
             case .clone: return 70
             case .checkout, .switchBranch: return 60
+            case .worktree: return 58
             case .branch, .tag: return 55
             case .stash: return 50
             case .restore, .remove, .move: return 45
@@ -68,6 +207,17 @@ public enum GitCommandSummary {
             case .initialize: return 35
             case .status, .diff, .show, .blame: return 20
             case .log: return 15
+            case .revParse: return 12
+            }
+        }
+
+        /// Whether this op changes repo/worktree/ref state — everything except the pure reads
+        /// (status, log, diff, show, blame, rev-parse). Lets the git-interceptor consumer
+        /// ignore the agent's read-only git without re-deriving intent.
+        var isMutating: Bool {
+            switch self {
+            case .status, .log, .diff, .show, .blame, .revParse: return false
+            default: return true
             }
         }
     }
@@ -96,168 +246,37 @@ public enum GitCommandSummary {
         case "mv": return .move
         case "add": return .add
         case "init": return .initialize
+        case "worktree": return .worktree
         case "status": return .status
         case "log": return .log
         case "diff": return .diff
         case "show": return .show
         case "blame": return .blame
+        case "rev-parse": return .revParse
         default: return nil
         }
     }
 
-    /// Splits the command into segments (on `&&`, `||`, `;`, `|`, and newlines), pulls any
-    /// heredoc bodies out first so their contents can't be mistaken for commands, and parses
-    /// each segment that begins with `git`.
+    /// Splits the command into segments, pulls any heredoc bodies out first so their contents
+    /// can't be mistaken for commands, and parses each segment that begins with `git`. The
+    /// lexing is delegated to ``ShellLexer``.
     private static func parse(_ command: String) -> Parsed {
         var result = Parsed()
-        let (flattened, heredocs) = stripHeredocs(command)
+        let (flattened, heredocs) = ShellLexer.stripHeredocs(command)
         result.firstHeredocBody = heredocs.first
-        for segment in splitSegments(flattened) {
-            let tokens = tokenize(segment)
+        for segment in ShellLexer.splitSegments(flattened) {
+            let tokens = ShellLexer.tokenize(segment)
             guard let op = parseGit(tokens) else { continue }
             result.ops.append(op)
         }
         return result
     }
 
-    /// Removes heredoc bodies from a command, returning the command with each heredoc region
-    /// (the `<<'EOF'` operator through its closing delimiter) elided, plus the captured body
-    /// text of each heredoc in order. This both keeps a heredoc body from being parsed as
-    /// shell and recovers a commit message piped in via `git commit -F -`.
-    ///
-    /// Handles the common forms: `<<EOF`, `<<'EOF'`, `<<"EOF"`, and the indented `<<-EOF`
-    /// (whose closing delimiter may be tab-indented).
-    private static func stripHeredocs(_ command: String) -> (flattened: String, bodies: [String]) {
-        let lines = command.components(separatedBy: "\n")
-        var kept: [String] = []
-        var bodies: [String] = []
-        var index = 0
-        while index < lines.count {
-            let line = lines[index]
-            guard let here = heredocStart(in: line) else {
-                kept.append(line)
-                index += 1
-                continue
-            }
-            // Keep the operator line minus the `<<…DELIM` operator, so a `git commit … <<'EOF'`
-            // still parses as a commit segment.
-            kept.append(here.lineWithoutOperator)
-            // Consume body lines up to the closing delimiter.
-            var body: [String] = []
-            index += 1
-            while index < lines.count {
-                let candidate = here.dashIndented
-                    ? lines[index].trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
-                    : lines[index]
-                if candidate == here.delimiter { index += 1; break }
-                body.append(lines[index])
-                index += 1
-            }
-            bodies.append(body.joined(separator: "\n"))
-        }
-        return (kept.joined(separator: "\n"), bodies)
-    }
-
-    /// A heredoc operator found on a line: its delimiter, whether it's the `<<-` indented
-    /// form, and the line with the `<<…DELIM` operator removed.
-    private struct Heredoc {
-        let delimiter: String
-        let dashIndented: Bool
-        let lineWithoutOperator: String
-    }
-
-    /// Detects a heredoc redirection (`<<EOF`, `<<-'EOF'`, …) in a line and extracts its
-    /// delimiter, or nil when the line opens no heredoc.
-    private static func heredocStart(in line: String) -> Heredoc? {
-        guard let opRange = line.range(of: #"<<-?\s*(['"]?)[A-Za-z_][A-Za-z0-9_]*\1"#,
-                                       options: .regularExpression) else { return nil }
-        let op = String(line[opRange])
-        let dashIndented = op.hasPrefix("<<-")
-        // Strip the leading `<<` / `<<-` and any quotes to recover the bare delimiter word.
-        let delimiter = op
-            .replacingOccurrences(of: "<<-", with: "")
-            .replacingOccurrences(of: "<<", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: " \t'\""))
-        let without = line.replacingCharacters(in: opRange, with: " ")
-        return Heredoc(delimiter: delimiter, dashIndented: dashIndented, lineWithoutOperator: without)
-    }
-
-    /// Splits a (heredoc-stripped) command into individual command segments on the shell
-    /// separators that chain commands — `&&`, `||`, `;`, `|`, and newlines — so each `git`
-    /// invocation in a pipeline is parsed on its own. Separators inside quotes are left alone.
-    private static func splitSegments(_ command: String) -> [String] {
-        var segments: [String] = []
-        var current = ""
-        var quote: Character? = nil
-        let chars = Array(command)
-        var i = 0
-        func flush() {
-            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { segments.append(trimmed) }
-            current = ""
-        }
-        while i < chars.count {
-            let c = chars[i]
-            if let q = quote {
-                current.append(c)
-                if c == q { quote = nil }
-                i += 1
-                continue
-            }
-            switch c {
-            case "'", "\"":
-                quote = c; current.append(c); i += 1
-            case "\n", ";":
-                flush(); i += 1
-            case "&" where i + 1 < chars.count && chars[i + 1] == "&":
-                flush(); i += 2
-            case "|" where i + 1 < chars.count && chars[i + 1] == "|":
-                flush(); i += 2
-            case "|":
-                flush(); i += 1
-            default:
-                current.append(c); i += 1
-            }
-        }
-        flush()
-        return segments
-    }
-
-    /// Splits one command segment into tokens, honoring single and double quotes (the quotes
-    /// themselves are dropped). Enough shell-awareness to read a subcommand, flags, and a
-    /// quoted commit message without a full parser.
-    private static func tokenize(_ segment: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        var quote: Character? = nil
-        var sawChar = false
-        for c in segment {
-            if let q = quote {
-                if c == q { quote = nil } else { current.append(c) }
-                continue
-            }
-            switch c {
-            case "'", "\"":
-                quote = c; sawChar = true
-            case " ", "\t":
-                if sawChar { tokens.append(current); current = ""; sawChar = false }
-            default:
-                current.append(c); sawChar = true
-            }
-        }
-        if sawChar { tokens.append(current) }
-        return tokens
-    }
-
     /// Parses a single tokenized segment into an `Op` when it's a git invocation, skipping a
     /// leading `sudo`/env-style prefix and git's pre-subcommand global options (`-C <path>`,
     /// `-c <cfg>`, `--git-dir=…`). Returns nil for a non-git segment or an unknown subcommand.
     private static func parseGit(_ tokens: [String]) -> Op? {
-        var rest = tokens[...]
-        // Drop a leading `sudo` and any `VAR=value` environment assignments.
-        while let first = rest.first, first == "sudo" || isEnvAssignment(first) {
-            rest = rest.dropFirst()
-        }
+        var rest = ShellLexer.stripLeadingPrefixes(tokens)[...]
         guard let command = rest.first, command == "git" || command.hasSuffix("/git") else { return nil }
         rest = rest.dropFirst()
         // Skip git's global options that precede the subcommand. `-C` and `-c` take a value
@@ -268,11 +287,6 @@ public enum GitCommandSummary {
         }
         guard let sub = rest.first, let kind = kind(forSubcommand: sub) else { return nil }
         return Op(kind: kind, args: Array(rest.dropFirst()))
-    }
-
-    private static func isEnvAssignment(_ token: String) -> Bool {
-        guard let eq = token.firstIndex(of: "="), eq != token.startIndex else { return false }
-        return token[..<eq].allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
     }
 
     // MARK: - Labels
@@ -301,11 +315,13 @@ public enum GitCommandSummary {
         case .move: return "Move files"
         case .add: return addLabel(op.args)
         case .initialize: return "Initialize a git repository"
+        case .worktree: return worktreeLabel(op.args)
         case .status: return "Check git status"
         case .log: return "Show recent commits"
         case .diff: return "Show changes"
         case .show: return "Show a commit"
         case .blame: return "Show file blame"
+        case .revParse: return "Resolve a git revision"
         }
     }
 
@@ -320,16 +336,33 @@ public enum GitCommandSummary {
         return "\(verb): \(subject)"
     }
 
-    /// The commit's subject line: an inline `-m`/`--message` value, otherwise the first
-    /// non-empty line of the heredoc when the commit reads its message from stdin.
+    /// The commit's subject line, clipped for the one-line title: the first line of the
+    /// message from `-m`/`--message` or, for `git commit -F -`, the piped heredoc.
     private static func commitSubject(_ args: [String], heredoc: String?) -> String? {
-        if let inline = flagValue(args, short: "-m", long: "--message") {
-            return clipSubject(firstNonEmptyLine(inline))
-        }
-        if readsMessageFromStdin(args), let heredoc, let line = firstNonEmptyLine(heredoc) {
-            return clipSubject(line)
-        }
+        guard let message = commitMessage(args, heredoc: heredoc),
+              let (subject, _) = splitMessage(message) else { return nil }
+        return clipSubject(subject)
+    }
+
+    /// The raw commit message text: an inline `-m`/`--message` value, or the heredoc body
+    /// when the commit reads its message from stdin (`-F -`). Nil when neither is present.
+    private static func commitMessage(_ args: [String], heredoc: String?) -> String? {
+        if let inline = flagValue(args, short: "-m", long: "--message") { return inline }
+        if readsMessageFromStdin(args), let heredoc { return heredoc }
         return nil
+    }
+
+    /// Splits a commit message into its subject (the first non-empty line, trimmed) and body
+    /// (everything after it, trimmed of surrounding blank lines — interior blanks are kept so
+    /// the renderer can format paragraphs and bullet lists). Nil when the message is blank.
+    private static func splitMessage(_ message: String) -> (subject: String, body: String)? {
+        let lines = message.components(separatedBy: "\n")
+        guard let index = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+        else { return nil }
+        let subject = lines[index].trimmingCharacters(in: .whitespaces)
+        let body = lines[(index + 1)...].joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (subject, body)
     }
 
     /// Whether a `git commit` takes its message from stdin — `-F -`, `--file -`, or
@@ -370,6 +403,25 @@ public enum GitCommandSummary {
         return isDelete ? "Delete branch \(name)" : "Create branch \(name)"
     }
 
+    /// `git worktree <sub>`: a concise phrase per sub-subcommand, naming the path for an
+    /// `add`/`remove` when one is given ("Add worktree at /tmp/x", "List worktrees").
+    private static func worktreeLabel(_ args: [String]) -> String {
+        let operands = positionals(args)
+        guard let sub = operands.first else { return "Manage worktrees" }
+        let target = operands.count >= 2 ? operands[1] : nil
+        switch sub {
+        case "add": return target.map { "Add worktree at \($0)" } ?? "Add a worktree"
+        case "remove": return target.map { "Remove worktree \($0)" } ?? "Remove a worktree"
+        case "move": return "Move a worktree"
+        case "prune": return "Prune worktrees"
+        case "lock": return "Lock a worktree"
+        case "unlock": return "Unlock a worktree"
+        case "repair": return "Repair worktrees"
+        case "list": return "List worktrees"
+        default: return "Manage worktrees"
+        }
+    }
+
     /// "Stage all changes" for `add -A`/`add .`, "Stage <path>" for a single path, else a
     /// plain "Stage changes".
     private static func addLabel(_ args: [String]) -> String {
@@ -393,33 +445,19 @@ public enum GitCommandSummary {
 
     // MARK: - Token helpers
 
+    /// git's value-taking flags — the ones whose following token is a value, not an operand —
+    /// so `positionals` doesn't mistake a message/branch/remote value for a positional.
+    private static let valueFlags: Set<String> = ["-m", "--message", "-F", "--file", "-b", "-B",
+                                                  "-c", "-C", "-u", "--set-upstream", "-t", "--track"]
+
     /// The value of a flag given either as `--flag value` / `-f value` or `--flag=value`.
     private static func flagValue(_ args: [String], short: String, long: String) -> String? {
-        for (i, a) in args.enumerated() {
-            if a == short || a == long, i + 1 < args.count { return args[i + 1] }
-            for prefix in ["\(long)=", "\(short)="] where a.hasPrefix(prefix) {
-                return String(a.dropFirst(prefix.count))
-            }
-        }
-        return nil
+        ShellLexer.flagValue(args, short: short, long: long)
     }
 
-    /// The positional operands of a subcommand: tokens that aren't flags and aren't the value
-    /// consumed by a value-taking flag. Good enough to recover a branch/remote/path operand.
+    /// The positional operands of a git subcommand — tokens that aren't flags or flag values.
     private static func positionals(_ args: [String]) -> [String] {
-        var out: [String] = []
-        var skipNext = false
-        let valueFlags: Set<String> = ["-m", "--message", "-F", "--file", "-b", "-B", "-c", "-C",
-                                       "-u", "--set-upstream", "-t", "--track"]
-        for a in args {
-            if skipNext { skipNext = false; continue }
-            if a.hasPrefix("-") {
-                if valueFlags.contains(a) { skipNext = true }
-                continue
-            }
-            out.append(a)
-        }
-        return out
+        ShellLexer.positionals(args, valueFlags: valueFlags)
     }
 
     /// The first ref-like positional operand (a branch, remote, tag, or repo URL).
@@ -430,12 +468,6 @@ public enum GitCommandSummary {
     private static func repoName(_ url: String) -> String {
         let last = url.split(separator: "/").last.map(String.init) ?? url
         return last.hasSuffix(".git") ? String(last.dropLast(4)) : last
-    }
-
-    private static func firstNonEmptyLine(_ text: String) -> String? {
-        text.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty }
     }
 
     /// A commit subject trimmed to a glanceable length without splitting a word.

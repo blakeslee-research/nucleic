@@ -53,8 +53,9 @@ public actor AFMRequestQueue {
     /// The Private Cloud Compute queue. PCC runs on Apple's servers, not this device, so it
     /// isn't resource-constrained the way the Neural Engine is — many requests can be in flight
     /// at once. Work still routes through a queue so the inspector can show what the cloud is
-    /// generating and what it just finished; this queue simply never makes anything wait (its
-    /// concurrency cap is effectively unbounded), so the requests fire concurrently.
+    /// generating and what it just finished; with an effectively unbounded concurrency cap it
+    /// fires requests concurrently and never makes anything wait — except while frozen for
+    /// inspection, where new requests line up as waiters and resume drains them all at once.
     public static let sharedCloud = AFMRequestQueue(maxConcurrent: .max, isCloud: true)
 
     private let maxConcurrent: Int
@@ -88,6 +89,10 @@ public actor AFMRequestQueue {
         /// When the request finished and gave its slot back; nil while running or waiting.
         /// Set only on entries moved into ``historyEntries``.
         var finishedAt: Date?
+        /// The text the request produced, captured on release for the inspector's expanded
+        /// detail — what the model actually said (the Bash summary line). nil while running or
+        /// waiting, and for work that returns no text (structured triage).
+        var result: String?
     }
     /// Requests currently holding a slot — executing, or just handed one and about to
     /// start. A queued (still-waiting) request is NOT here; it's in `waiters`.
@@ -125,14 +130,21 @@ public actor AFMRequestQueue {
     /// The operation itself runs outside the queue's isolation, so a long generation
     /// never blocks the bookkeeping here — only slot accounting is serialized. `label`
     /// describes the work for the queue inspector (e.g. "Chat name", "Backlog triage").
+    ///
+    /// `resultText`, when given, derives the request's output from its result once it returns
+    /// — for text work (a Bash summary), the model's own reply — and stores it on the request's
+    /// history entry, so the inspector's expanded detail can show what the model produced. A
+    /// nil/blank return leaves the entry with no recorded output.
     public func run<T: Sendable>(
         priority: Priority, label: String = "", detail: String = "",
+        resultText: (@Sendable (T) -> String?)? = nil,
         _ operation: @Sendable () async -> T
     ) async -> T {
         let seq = await acquire(priority: priority, label: label, detail: detail)
+        let result = await operation()
         // Only release a slot we were actually handed — a cancelled waiter never held one.
-        defer { if let seq { release(seq) } }
-        return await operation()
+        if let seq { release(seq, result: resultText?(result)) }
+        return result
     }
 
     /// Like ``run``, but coalesces redundant background work tagged with `coalesceKey` — a
@@ -146,12 +158,14 @@ public actor AFMRequestQueue {
     /// was itself superseded by a newer one before it was handed a slot.
     public func runCoalescing<T: Sendable>(
         priority: Priority, coalesceKey: String, label: String = "", detail: String = "",
+        resultText: (@Sendable (T) -> String?)? = nil,
         _ operation: @Sendable () async -> T
     ) async -> T? {
         guard let seq = await acquire(priority: priority, label: label, detail: detail,
                                       coalesceKey: coalesceKey) else { return nil }
-        defer { release(seq) }
-        return await operation()
+        let result = await operation()
+        release(seq, result: resultText?(result))
+        return result
     }
 
     /// Suspends until a slot is free (immediately if one is). Returns the request's ticket
@@ -222,10 +236,18 @@ public actor AFMRequestQueue {
     /// Frees the slot held by `seq`, then hands it to the highest-priority waiter (or lets
     /// the slot go idle if none wait). Removing then re-adding keeps the running count at
     /// `maxConcurrent` when a waiter is promoted, and drops it by one when none is.
-    private func release(_ seq: UInt64) {
+    ///
+    /// `result`, when non-blank, is recorded on the finished entry before it lands in history
+    /// — so a text request (a Bash summary) carries the model's own output into the inspector's
+    /// expanded detail. Blank/whitespace records nothing.
+    private func release(_ seq: UInt64, result: String? = nil) {
         if let index = runningEntries.firstIndex(where: { $0.seq == seq }) {
             var finished = runningEntries.remove(at: index)
             finished.finishedAt = Date()
+            if let result,
+               !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                finished.result = result
+            }
             historyEntries.append(finished)
             if historyEntries.count > maxHistory {
                 historyEntries.removeFirst(historyEntries.count - maxHistory)
@@ -317,13 +339,16 @@ public actor AFMRequestQueue {
         public let startedAt: Date?
         /// When the request finished; non-nil only for history rows.
         public let finishedAt: Date?
+        /// The text the request produced — the model's reply — shown in the expanded detail
+        /// when a finished row is clicked. nil while running/waiting and for non-text work.
+        public let result: String?
         /// Whether this request ran in Private Cloud Compute rather than on-device — drives
         /// the cloud glyph the merged inspector puts on PCC rows.
         public let isCloud: Bool
 
         public init(id: UInt64, priority: Priority, label: String, detail: String,
                     enqueuedAt: Date, startedAt: Date?, finishedAt: Date? = nil,
-                    isCloud: Bool = false) {
+                    result: String? = nil, isCloud: Bool = false) {
             self.id = id
             self.priority = priority
             self.label = label
@@ -331,6 +356,7 @@ public actor AFMRequestQueue {
             self.enqueuedAt = enqueuedAt
             self.startedAt = startedAt
             self.finishedAt = finishedAt
+            self.result = result
             self.isCloud = isCloud
         }
 
@@ -361,7 +387,7 @@ public actor AFMRequestQueue {
         func request(_ e: Entry) -> Request {
             Request(id: e.seq, priority: e.priority, label: e.label, detail: e.detail,
                     enqueuedAt: e.enqueuedAt, startedAt: e.startedAt, finishedAt: e.finishedAt,
-                    isCloud: isCloud)
+                    result: e.result, isCloud: isCloud)
         }
         let running = runningEntries.map(request)
         let ordered = waiters.map(\.entry).sorted {

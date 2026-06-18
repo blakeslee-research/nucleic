@@ -311,11 +311,17 @@ struct HomeView: View {
             : "Manual approvals: every gated tool in the new chat asks first.")
     }
 
-    /// Autoship for the chat about to be started; defaults to the app-wide setting.
-    private var effectiveShip: Bool { shipOverride ?? store.defaultAutoShip }
+    /// Whether autoship can be enabled for the new chat: only Nucleic Control projects may
+    /// autoship (the hardened, sandboxed path). Mirrors the in-session gate.
+    private var shipAvailable: Bool { selectedProject?.isNucleicControlled == true }
+
+    /// Autoship for the chat about to be started; defaults to the app-wide setting, but is
+    /// clamped off for a non-Control project so the UI never promises a merge Core won't run.
+    private var effectiveShip: Bool { (shipOverride ?? store.defaultAutoShip) && shipAvailable }
 
     private var shipToggle: some View {
         Button {
+            guard shipAvailable else { return }
             shipOverride = !effectiveShip
         } label: {
             Label("Merge", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
@@ -323,9 +329,21 @@ struct HomeView: View {
         }
         .buttonStyle(.bordered)
         .fixedSize()
-        .help(effectiveShip
-            ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the destination branch via the merge queue (keeps Auto on)."
-            : "Autoship off: finished work waits for a manual merge.")
+        .disabled(!shipAvailable)
+        .help(shipAvailable
+            ? (effectiveShip
+                ? "Autoship on: when the new chat's agent finishes, squash-merge its branch into the destination branch via the merge queue (keeps Auto on)."
+                : "Autoship off: finished work waits for a manual merge.")
+            : "Autoship requires Nucleic Control — clone or move this project under Nucleic Control to enable it.")
+        // macOS suppresses .help tooltips on disabled controls, so overlay an enabled,
+        // transparent hit area to carry the explanation when Merge is grayed out off-control.
+        .overlay {
+            if !shipAvailable {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .help("Autoship/automerge is only available for Nucleic Control projects — clone or move this project under Nucleic Control to enable it.")
+            }
+        }
     }
 
     private var branchMenu: some View {

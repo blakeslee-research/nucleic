@@ -1,25 +1,6 @@
 import SwiftUI
 import NucleicCore
 
-/// Mask for the embedded queue panels' capped scroll region: opaque over the body, fading to
-/// clear across the last `fade` points so a row that doesn't fully fit trails off instead of
-/// shearing at the frame edge. `clipped` is false when the content fits within the cap (the
-/// list isn't scrollable), in which case it stays fully opaque — no point dimming a short list.
-struct BottomFadeMask: View {
-    var clipped: Bool
-    var fade: CGFloat = 22
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Color.black
-            if clipped {
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: fade)
-            }
-        }
-    }
-}
-
 /// A lightweight, main-actor observable that polls the on-device model queue so the
 /// toolbar can show a glanceable "is the model busy" indicator without every view
 /// having to poll the actor itself. The queue is an actor (not observable), so a small
@@ -45,14 +26,19 @@ final class AFMActivityMonitor {
     /// Anything running, queued, or frozen — drives whether the toolbar indicator lights up.
     var hasActivity: Bool { running > 0 || waiting > 0 || frozen }
 
-    /// Freeze or resume the queue. Flips `frozen` synchronously so the snowflake/glow update
-    /// this frame, then pushes it to the actor (which actually pauses slot hand-off). This
-    /// monitor is the only thing that ever changes the actor's freeze, so the two never drift
-    /// — which is why the poll below doesn't reconcile `frozen` and a section switch can't
-    /// drop it.
+    /// Freeze or resume both queues. Flips `frozen` synchronously so the snowflake/glow update
+    /// this frame, then pushes it to both actors (which actually pause slot hand-off). Freezing
+    /// the cloud queue lines its requests up as waiters instead of firing them, so the merged
+    /// inspector holds still; resuming drains them all at once (its cap is unbounded). This
+    /// monitor is the only thing that ever changes either actor's freeze, so the three never
+    /// drift — which is why the poll below doesn't reconcile `frozen` and a section switch
+    /// can't drop it.
     func setFrozen(_ value: Bool) {
         frozen = value
-        Task { await AFMRequestQueue.shared.setFrozen(value) }
+        Task {
+            await AFMRequestQueue.shared.setFrozen(value)
+            await AFMRequestQueue.sharedCloud.setFrozen(value)
+        }
     }
 
     /// Drives the poll loop for as long as the hosting view's `.task` is alive; cancels
@@ -83,12 +69,9 @@ final class AFMActivityMonitor {
 /// processing) and how long it's been running or waiting. Polls while shown, since the
 /// actor isn't observable; the loop cancels when the mode switches away.
 struct SidebarIntelligencePanel: View {
-    /// When `true`, the panel is rendered as a single row inside the sidebar's main List
-    /// (above the project tree): it sizes to its content rather than filling the column.
-    var embedded = false
-    /// Embedded cap for the card chunk (eight recent-session cards' worth). The cards scroll
-    /// within this; below it the chunk shrinks to fit so there's no empty space.
-    var maxHeight: CGFloat?
+    /// Cap for the card list — eight session cards, matching the Recents section. The pane
+    /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
+    let bodyHeight: CGFloat
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
@@ -106,9 +89,9 @@ struct SidebarIntelligencePanel: View {
     @State private var frozenAt: Date?
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
+        SidebarPane(icon: "sparkles", summary: footerSummary, maxBodyHeight: bodyHeight) {
+            freezeButton
+        } content: {
             // A ticking `now` so the "running for…" / "waiting…" timers advance smoothly
             // between polls (the poll only refreshes the queue contents). Frozen, we pin
             // `now` to the freeze instant so the counters hold still too.
@@ -116,7 +99,6 @@ struct SidebarIntelligencePanel: View {
                 content(now: frozenAt ?? context.date)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: .top)
         .task { await poll() }
     }
 
@@ -138,8 +120,8 @@ struct SidebarIntelligencePanel: View {
     /// Merges the on-device and cloud queues into one view for the inspector: running sorted
     /// oldest-first, waiting in release order (priority then arrival), history most-recent
     /// first and bounded. Each request keeps its `isCloud` flag, so the rows can mark PCC work.
-    /// The freeze flag reflects the on-device queue — the cloud queue is never frozen, since it
-    /// fires immediately and has no waiting line to hold still.
+    /// Both queues freeze together (see `AFMActivityMonitor/setFrozen(_:)`), so either flag
+    /// reflects the paused state.
     private static func mergedSnapshot() async -> AFMRequestQueue.Snapshot {
         let onDevice = await AFMRequestQueue.shared.snapshot()
         let cloud = await AFMRequestQueue.sharedCloud.snapshot()
@@ -152,23 +134,10 @@ struct SidebarIntelligencePanel: View {
             .sorted { ($0.finishedAt ?? .distantPast) > ($1.finishedAt ?? .distantPast) }
             .prefix(50))
         return AFMRequestQueue.Snapshot(running: running, waiting: waiting, history: history,
-                                        frozen: onDevice.frozen)
+                                        frozen: onDevice.frozen || cloud.frozen)
     }
 
     // MARK: Header
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "sparkles")
-                .font(.caption).foregroundStyle(palette.accent)
-            Text(footerSummary).font(.caption).foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            freezeButton
-        }
-        // Embedded, align with the session rows' content inset (8) so the cards below run
-        // nearly the full column width instead of sitting in a narrow inset stripe.
-        .padding(.horizontal, embedded ? 8 : 12).padding(.vertical, 10)
-    }
 
     /// Pauses (and resumes) the on-device model queue so the user can read what's lined up
     /// without rows being released and shuffling underneath them. Highlighted while frozen.
@@ -187,7 +156,7 @@ struct SidebarIntelligencePanel: View {
         }
         .buttonStyle(.plain)
         .help(afm.frozen
-            ? "Resume on-device model processing"
+            ? "Resume model processing"
             : "Pause processing so you can inspect the queue without it moving")
     }
 
@@ -202,12 +171,12 @@ struct SidebarIntelligencePanel: View {
     @ViewBuilder
     private func content(now: Date) -> some View {
         if !loaded {
-            centered { ProgressView() }
+            SidebarPanePlaceholder { ProgressView() }
         } else if snapshot.isEmpty && snapshot.history.isEmpty {
-            centered {
+            SidebarPanePlaceholder {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
-                        .font(embedded ? .title : .largeTitle).foregroundStyle(.secondary)
+                        .font(.title).foregroundStyle(.secondary)
                     Text("Queue is idle").font(.headline)
                     Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
                         + "the on-device or Private Cloud Compute model. Nothing is running right now.")
@@ -217,8 +186,7 @@ struct SidebarIntelligencePanel: View {
                 }
             }
         } else {
-            // Extra top padding sets the card chunk off from the header above it.
-            let rows = VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 16) {
                 if !snapshot.running.isEmpty {
                     section("Running") {
                         ForEach(snapshot.running, id: \.traceID) { request in
@@ -241,37 +209,8 @@ struct SidebarIntelligencePanel: View {
                     }
                 }
             }
-            .padding(.top, 16).padding(.bottom, 12).padding(.horizontal, embedded ? 8 : 12)
-            cappedScroll(rows)
-        }
-    }
-
-    /// Wrap the card chunk so that, when embedded with a cap, it scrolls within `maxHeight`
-    /// but shrinks to fit when shorter (no empty space); otherwise it scrolls freely.
-    ///
-    /// `ViewThatFits` decides shrink-vs-scroll at layout time, so the height is correct on the
-    /// first render. The earlier version measured the content via a `GeometryReader` and fed it
-    /// back into an explicit `.frame(height:)`, which only settles a frame *after* the row first
-    /// appears — and inside the sidebar `List` that left the row stuck at its initial (half)
-    /// height until a mode switch rebuilt it and forced a fresh measurement.
-    @ViewBuilder
-    private func cappedScroll(_ rows: some View) -> some View {
-        if embedded, let maxH = maxHeight {
-            ViewThatFits(in: .vertical) {
-                // Short enough to show whole: size to content, no scroll, no empty space.
-                rows
-                // Taller than the cap: scroll within `maxH`. The bottom row hard-clips at the
-                // frame edge, so soften it with a short fade so partial rows trail off instead
-                // of shearing.
-                ScrollView { rows }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .mask(BottomFadeMask(clipped: true))
-            }
-            .frame(maxHeight: maxH)
-        } else if embedded {
-            rows
-        } else {
-            ScrollView { rows }
+            // No top inset — the header provides the standard gap below the divider.
+            .padding(.bottom, 12).padding(.horizontal, 8)
         }
     }
 
@@ -296,12 +235,6 @@ struct SidebarIntelligencePanel: View {
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             body()
         }
-    }
-
-    private func centered(@ViewBuilder _ body: () -> some View) -> some View {
-        VStack { Spacer(); body(); Spacer() }
-            .frame(maxWidth: .infinity, minHeight: embedded ? 120 : 180)
-            .padding(16)
     }
 
     private var footerSummary: String {
@@ -416,6 +349,25 @@ private struct AFMRequestRow: View {
             .frame(maxHeight: 120)
             .padding(8)
             .background(AppTheme.background, in: .rect(cornerRadius: 6))
+
+            // What the model produced — shown once the request finishes and recorded a text
+            // output (a Bash summary line). Absent while it's still running, and for structured
+            // work that returns no text.
+            if let output = outputText {
+                Text("Output")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                ScrollView {
+                    Text(output)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 120)
+                .padding(8)
+                .background(AppTheme.background, in: .rect(cornerRadius: 6))
+            }
         }
         .padding(.top, 2)
     }
@@ -470,6 +422,15 @@ private struct AFMRequestRow: View {
     private var detailText: String {
         let trimmed = request.detail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "No prompt detail for this request." }
+        return trimmed.count > 1500 ? String(trimmed.prefix(1500)) + "…" : trimmed
+    }
+
+    /// The model's reply for a finished request, clamped like the prompt box. nil when the
+    /// request produced no text (still running, or structured work) so the Output section
+    /// stays hidden.
+    private var outputText: String? {
+        guard let trimmed = request.result?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
         return trimmed.count > 1500 ? String(trimmed.prefix(1500)) + "…" : trimmed
     }
 

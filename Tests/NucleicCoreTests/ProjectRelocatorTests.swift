@@ -178,4 +178,70 @@ struct AppStoreMoveTests {
         #expect(store.lastError != nil)
         #expect(store.project(project.id)?.rootPath == repo.root)  // unchanged
     }
+
+    @Test func moveRejectsNucleicControlProject() async throws {
+        // Once a project is under Nucleic Control it can't be moved/released.
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        #expect(project.isNucleicControlled)
+
+        let destParent = (repo.container as NSString).appendingPathComponent("out")
+        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
+        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+
+        #expect(store.lastError != nil)
+        // Untouched — still controlled at its original location.
+        #expect(store.project(project.id)?.rootPath == repo.root)
+        #expect(store.project(project.id)?.isNucleicControlled == true)
+    }
+
+    @Test func cloneIntoControlKeepsOriginalAndRegistersControlCopy() async throws {
+        let repo = try await GitTestRepo()  // a normal, non-controlled project
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        // Nucleic Control requires the container service; enable it for the duration and
+        // restore the prior value afterward (the suite is `.serialized`).
+        let key = ContainerServiceSettings.serviceEnabledKey
+        let prior = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer {
+            if let prior { UserDefaults.standard.set(prior, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        #expect(!project.isNucleicControlled)
+
+        let control = try #require(await store.cloneProjectIntoControl(project.id))
+        // The clone lands in the real ~/.nucleic/control/ base (not under repo.container, so
+        // repo.cleanup() won't reach it) — remove it explicitly.
+        defer { try? FileManager.default.removeItem(atPath: control.rootPath) }
+        await waitFor { !store.moving }
+        #expect(store.lastError == nil)
+
+        // The new project is a separate, Nucleic-controlled copy under the control base, and a
+        // valid git repo.
+        #expect(control.id != project.id)
+        #expect(control.isNucleicControlled)
+        #expect(ProjectCloner.isControlled(control.rootPath))
+        let top = try await GitRunner().run(["rev-parse", "--show-toplevel"], in: control.rootPath)
+        #expect(top.ok)
+        #expect(FileManager.default.fileExists(
+            atPath: (control.rootPath as NSString).appendingPathComponent("README.md")))
+
+        // Non-destructive: the original project and its on-disk working copy are untouched.
+        let original = try #require(store.project(project.id))
+        #expect(original.rootPath == repo.root)
+        #expect(!original.isNucleicControlled)
+        #expect(FileManager.default.fileExists(atPath: GitWorktreeManager.canonical(repo.root)))
+
+        // Both projects are registered.
+        #expect(store.project(project.id) != nil)
+        #expect(store.project(control.id) != nil)
+    }
 }

@@ -122,13 +122,27 @@ Flip the **Ship** toggle and a session merges its own branch into your default b
 its work is genuinely done — model-gated (it only fires when the agent says it's finished, never
 mid-task). A merge queue serializes merges per branch and always merges against the live tip, so
 parallel agents never clobber each other; a conflict cleanly stops and asks for a human instead of
-blindly retrying. Hands-off when you want it, safe by construction.
+blindly retrying. Hands-off when you want it, safe by construction. Autoship requires **Nucleic
+Control** on the project (see below) — the hardened, sandboxed path — so unattended merges only run
+where Nucleic manages the repo and observes git directly.
+
+### ⭐ Nucleic Control — repos Nucleic manages end to end
+A **Nucleic Control** project is one Nucleic clones and owns under `~/.nucleic/control/` — out of
+iCloud and away from manual edits. Control projects get the hardened treatment by default:
+- **Sandboxed project-wide.** Their sessions run in Nucleic's single **primary** managed container
+  (one shared container across control projects), so agents run contained, not loose on your machine.
+  (A future per-session-container mode is reserved; control projects share the primary one for now.)
+  Sandboxing still respects the app-wide container service switch — with it off, sessions run on the host.
+- **Git observed with certainty.** Inside a control container a `git` interceptor shim sits ahead of
+  real git on PATH: it runs git transparently and reports each mutating op back to Nucleic, so merges
+  and other git operations are detected as events, not guessed from command text.
+- **Autoship-eligible.** Only control projects can turn on Autoship.
 
 ### ⭐ Per-session sandbox containers
-Each session can run inside its own isolated sandbox container (built on Apple's native
-`container` runtime), with its own filesystem view and controlled network. Containers spin up per
-session, idle out when nothing's running, and get cleaned up on session end — so agents run
-contained, not loose on your machine.
+Outside Nucleic Control, any project can opt a session into its own isolated sandbox container (built
+on Apple's native `container` runtime), with its own filesystem view and controlled network.
+Per-session containers spin up per session, idle out when nothing's running, and get cleaned up on
+session end. (Control projects instead share Nucleic's primary container — see above.)
 
 ### ⭐ Idea inbox (capture now, dispatch later)
 Hit **Cmd-T** to jot down an idea while your other agents are busy. Nucleic keeps a triaged inbox

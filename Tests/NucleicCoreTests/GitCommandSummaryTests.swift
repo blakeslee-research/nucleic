@@ -89,6 +89,18 @@ import Testing
                 == "Clone repo")
     }
 
+    @Test func worktreeAndRevParse() {
+        #expect(
+            GitCommandSummary.summary(for: "git worktree add --detach /tmp/x HEAD")
+                == "Add worktree at /tmp/x")
+        #expect(GitCommandSummary.summary(for: "git worktree remove /tmp/x") == "Remove worktree /tmp/x")
+        #expect(GitCommandSummary.summary(for: "git worktree list") == "List worktrees")
+        #expect(GitCommandSummary.summary(for: "git rev-parse HEAD") == "Resolve a git revision")
+        // `worktree add` mutates repo state; `rev-parse` is a pure read.
+        #expect(GitCommandSummary.classify(argv: ["worktree", "add", "/tmp/x"])?.isMutating == true)
+        #expect(GitCommandSummary.classify(argv: ["rev-parse", "HEAD"])?.isMutating == false)
+    }
+
     /// Global pre-subcommand options (`-C <path>`, `-c k=v`) are skipped to find the verb.
     @Test func globalOptionsSkipped() {
         #expect(
@@ -120,6 +132,58 @@ import Testing
     /// `sudo` and leading env assignments don't hide the git op.
     @Test func leadingPrefixesIgnored() {
         #expect(GitCommandSummary.summary(for: "GIT_EDITOR=true git commit --amend") == "Amend commit")
+    }
+
+    // MARK: - Structured block
+
+    @Test func blockParsesCommitSubjectAndBody() {
+        let command = """
+            cd "/Users/me/proj" && git add -A && git commit -q -F - <<'EOF'
+            Nucleic: Unify sidebar panes + fix queue-pane height
+
+            Extract a shared design pattern for the three swappable sidebar panes
+            into SidebarPane.swift.
+
+            - Recents keeps its hard cap of 8.
+            - Intelligence and Interlock shrink to fit.
+            EOF
+            echo "=== committed ===" && git log --oneline -1 | cat
+            """
+        let block = GitCommandSummary.block(for: command)
+        #expect(block != nil)
+        #expect(block?.isCommit == true)
+        #expect(block?.commit?.subject == "Nucleic: Unify sidebar panes + fix queue-pane height")
+        #expect(block?.commit?.amend == false)
+        // The body keeps its paragraphs and bullet list for the Markdown renderer.
+        #expect(block?.commit?.body.contains("Extract a shared design pattern") == true)
+        #expect(block?.commit?.body.contains("- Recents keeps its hard cap of 8.") == true)
+        // The steps cover every git op in run order — add, commit, log — with concise labels.
+        #expect(block?.steps.map(\.label) == ["Stage all changes", "Commit", "Show recent commits"])
+    }
+
+    @Test func blockInlineMessageHasNoBody() {
+        let block = GitCommandSummary.block(for: #"git commit -m "Fix the login crash""#)
+        #expect(block?.commit?.subject == "Fix the login crash")
+        #expect(block?.commit?.body == "")
+        #expect(block?.steps.map(\.label) == ["Commit"])
+    }
+
+    @Test func blockAmendIsFlagged() {
+        let block = GitCommandSummary.block(for: "git commit --amend --no-edit")
+        #expect(block?.commit?.amend == true)
+        #expect(block?.steps.map(\.label) == ["Amend commit"])
+    }
+
+    /// A non-commit pipeline still parses into steps, but isn't a commit card.
+    @Test func blockWithoutCommitIsNotACommitCard() {
+        let block = GitCommandSummary.block(for: "git add -A && git push origin main")
+        #expect(block?.isCommit == false)
+        #expect(block?.commit == nil)
+        #expect(block?.steps.map(\.label) == ["Stage all changes", "Push to origin/main"])
+    }
+
+    @Test func blockNonGitReturnsNil() {
+        #expect(GitCommandSummary.block(for: "swift build && swift test") == nil)
     }
 
     /// The approval title routes git ops through the summary while leaving other commands

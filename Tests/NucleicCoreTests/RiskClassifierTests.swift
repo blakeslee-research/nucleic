@@ -30,9 +30,14 @@ import Testing
     }
 
     @Test func titles() {
+        // A bare command shows verbatim, but a recognized `rm` reads as a friendly,
+        // destructiveness-flagged phrase (see ``ShellCommandSummary``).
+        #expect(
+            RiskClassifier.title(toolName: "Bash", input: ["command": "make build"])
+                == "Run: make build")
         #expect(
             RiskClassifier.title(toolName: "Bash", input: ["command": "rm -rf build/"])
-                == "Run: rm -rf build/")
+                == "Delete build/ (recursive, forced)")
         #expect(
             RiskClassifier.title(toolName: "Edit", input: ["file_path": "/src/main.swift"])
                 == "Edit: /src/main.swift")

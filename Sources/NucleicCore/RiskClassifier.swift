@@ -58,10 +58,12 @@ public enum RiskClassifier {
         switch toolName {
         case "Bash":
             if let command = input["command"]?.stringValue {
-                // A git operation reads as a friendly phrase ("Commit: …", "Push to
-                // origin/main") rather than the raw pipeline; anything else shows verbatim.
-                if let git = GitCommandSummary.summary(for: command) {
-                    return truncated(git)
+                // A recognized op reads as a friendly phrase ("Commit: …", "Push to
+                // origin/main", "Delete build/ (recursive, forced)") rather than the raw
+                // pipeline — the most salient `rm`/`git` op across the chain. Anything else
+                // shows verbatim.
+                if let summary = ShellCommandSummary.summary(for: command) {
+                    return truncated(summary)
                 }
                 return "Run: \(truncated(command))"
             }

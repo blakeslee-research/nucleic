@@ -102,4 +102,5 @@ private final class StubArbiter: ConflictArbiter {
     func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution {
         resolution
     }
+    func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
 }

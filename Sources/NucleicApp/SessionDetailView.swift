@@ -29,6 +29,7 @@ struct SessionDetailView: View {
     /// overriding the at-bottom gate.
     @State private var scrollToBottomRequest = 0
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
+    @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
@@ -137,6 +138,12 @@ struct SessionDetailView: View {
                 }
                 Button { Task { await store.refreshOpenStatus() } } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                if let session, let project = store.project(session.projectID) {
+                    BuildRunControls(
+                        project: project,
+                        workingDirectory: session.worktreePath,
+                        compact: true)
                 }
                 Menu {
                     Section("Merge into \(targetBranch)") {
@@ -302,6 +309,10 @@ struct SessionDetailView: View {
     private var shipControl: some View {
         let on = session?.autoShip ?? false
         let project = session.flatMap { store.project($0.projectID) }
+        // Autoship is a Nucleic Control capability. Enabling it is blocked off-control; a
+        // stale "on" (persisted before this gate, or a project that left control) can still
+        // be turned off, so only disable the toggle when off-control AND currently off.
+        let controlled = project?.isNucleicControlled == true
         let inherited = project?.resolvedAutoShipBranch.value ?? "main"
         let override = session?.shipBranch
         let current = (override?.isEmpty == false) ? override! : inherited
@@ -316,9 +327,21 @@ struct SessionDetailView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(on
-                ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
-                : "Autoship off: finished work waits for a manual merge.")
+            .disabled(!controlled && !on)
+            .help(!controlled
+                ? "Autoship requires Nucleic Control — clone or move this project under Nucleic Control to enable it."
+                : (on
+                    ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
+                    : "Autoship off: finished work waits for a manual merge."))
+            // macOS suppresses .help tooltips on disabled controls, so overlay an enabled,
+            // transparent hit area to carry the explanation when Merge is grayed out off-control.
+            .overlay {
+                if !controlled && !on {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .help("Autoship/automerge is only available for Nucleic Control projects — clone or move this project under Nucleic Control to enable it.")
+                }
+            }
 
             if on {
                 Divider().frame(height: 16)
@@ -546,8 +569,10 @@ struct SessionDetailView: View {
     /// The live, coalesced transcript: streaming deltas merged into single rows so
     /// thoughts, tool calls, and assistant text show as they're produced.
     private var displayItems: [TranscriptItem] {
-        let items = TranscriptProjection.items(store.openTranscript)
-        return showDebugLines ? items : items.filter { !$0.isDebug }
+        var items = TranscriptProjection.items(store.openTranscript)
+        if !showDebugLines { items = items.filter { !$0.isDebug } }
+        if !showLockEvents { items = items.filter { !$0.isLockEvent } }
+        return items
     }
 
     /// True once the agent's first turn has completed. The summary card stays hidden
@@ -1122,6 +1147,31 @@ struct ApprovalBar: View {
         RiskClassifier.detail(toolName: request.toolName, input: request.input)
     }
 
+    /// A git commit pipeline, when this request is one — rendered as a structured card
+    /// (subject + body + steps) instead of a raw command blob. Nil for any other command.
+    private var gitBlock: GitCommandSummary.Block? {
+        guard request.toolName == "Bash",
+              let command = request.input["command"]?.stringValue,
+              let block = GitCommandSummary.block(for: command), block.isCommit
+        else { return nil }
+        return block
+    }
+
+    /// A non-commit `rm`/`git` pipeline, when this request is one — rendered as a step list
+    /// (with destructive deletes flagged) instead of a raw command blob. Nil when a commit
+    /// card already covers it, or when there's nothing worth a card: a single non-destructive
+    /// op reads fine in the title, so a card is shown only for a multi-step pipeline or any
+    /// destructive delete.
+    private var shellBlock: ShellCommandSummary.Block? {
+        guard gitBlock == nil,
+              request.toolName == "Bash",
+              let command = request.input["command"]?.stringValue,
+              let block = ShellCommandSummary.block(for: command),
+              block.steps.count >= 2 || block.steps.contains(where: { $0.destructive })
+        else { return nil }
+        return block
+    }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -1130,7 +1180,10 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(request.title)
+                    // A commit headline / step list lives in the card below, so when one shows
+                    // the title row just states the gate; everything else shows its own
+                    // one-line summary.
+                    Text(gitBlock == nil && shellBlock == nil ? request.title : "Permission requested")
                         .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1140,12 +1193,20 @@ struct ApprovalBar: View {
                 }
                 Spacer(minLength: 0)
             }
-            // Full, untruncated content in a monospaced block — the command wraps and
-            // the box fits its content, only scrolling vertically once the content is
-            // genuinely tall, so the user can always see exactly what they are granting
-            // without a giant half-empty box. Shown only when it adds detail beyond the
-            // title (a short command the title already shows in full needs no echo).
-            if !detail.isEmpty, !request.title.contains(detail) {
+            if let gitBlock {
+                // The whole git pipeline as a GUI element; the literal command stays one tap
+                // away under "Show command" so the user can still verify exactly what's granted.
+                GitBlockCard(block: gitBlock, rawCommand: detail, tint: palette.attention)
+            } else if let shellBlock {
+                // A mixed `rm`/`git` pipeline as a step list, destructive deletes flagged; the
+                // literal command stays one tap away under "Show command".
+                CommandStepsCard(block: shellBlock, rawCommand: detail, tint: palette.attention)
+            } else if !detail.isEmpty, !request.title.contains(detail) {
+                // Full, untruncated content in a monospaced block — the command wraps and
+                // the box fits its content, only scrolling vertically once the content is
+                // genuinely tall, so the user can always see exactly what they are granting
+                // without a giant half-empty box. Shown only when it adds detail beyond the
+                // title (a short command the title already shows in full needs no echo).
                 ApprovalDetailBox(text: detail)
             }
             HStack(spacing: 8) {

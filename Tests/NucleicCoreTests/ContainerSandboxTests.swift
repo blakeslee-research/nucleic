@@ -112,6 +112,127 @@ struct ContainerSandboxTests {
         #expect(ProjectSandbox(enabled: true, image: "x:2").resolvedImage == "x:2")
     }
 
+    /// The shared primary control container's name must never be mistaken for a per-session
+    /// container — otherwise the orphan-reconcile parser would reap it, or a per-session
+    /// `teardown` (which computes a `nucleic-<short>` name) would remove it out from under
+    /// other live control sessions.
+    @Test func sharedControlContainerNameIsReconcileSafe() {
+        let runtime = ContainerRuntime()
+        #expect(ContainerManager.sharedControlContainerName == "nucleic-control")
+        #expect(!ContainerRuntime.isContainerName(ContainerManager.sharedControlContainerName))
+        let output = """
+            ID    IMAGE             STATE     NAME
+            abc   nucleic-sandbox   running   nucleic-control
+            def   nucleic-sandbox   running   nucleic-abc12345
+            """
+        #expect(Set(runtime.parseContainerNames(output)) == ["nucleic-abc12345"])
+    }
+
+    // MARK: - Nucleic Control sandbox defaulting
+
+    private func controlProject(perSession: Bool = false, sandbox: ProjectSandbox? = nil) -> Project {
+        Project(
+            name: "ctl",
+            rootPath: (ProjectCloner.controlBase as NSString).appendingPathComponent("repo"),
+            defaultBranch: "main",
+            sandbox: sandbox ?? (perSession ? ProjectSandbox(perSessionContainers: true) : nil))
+    }
+
+    @Test func controlProjectsAreSandboxedProjectWideByDefault() {
+        // No stored sandbox → still effectively sandboxed (project-wide).
+        let bare = controlProject()
+        #expect(bare.effectiveSandbox?.enabled == true)
+        #expect(bare.usesSharedControlContainer)
+
+        // A stored-but-disabled sandbox is still forced on for a control project.
+        let disabled = controlProject(sandbox: ProjectSandbox(enabled: false, idleTimeoutSeconds: 600))
+        #expect(disabled.effectiveSandbox?.enabled == true)
+        #expect(disabled.effectiveSandbox?.idleTimeoutSeconds == 600)  // other fields carry through
+
+        // Opting into per-session containers keeps it sandboxed but off the shared container.
+        let perSession = controlProject(perSession: true)
+        #expect(perSession.effectiveSandbox?.enabled == true)
+        #expect(!perSession.usesSharedControlContainer)
+    }
+
+    @Test func nonControlProjectsKeepExplicitSandboxOptIn() {
+        let plain = Project(name: "p", rootPath: "/repos/plain", defaultBranch: "main")
+        #expect(plain.effectiveSandbox == nil)
+        #expect(!plain.usesSharedControlContainer)
+
+        let opted = Project(
+            name: "p", rootPath: "/repos/plain", defaultBranch: "main",
+            sandbox: ProjectSandbox(enabled: true))
+        #expect(opted.effectiveSandbox?.enabled == true)
+        // A non-control project's sandbox is per-session, never the shared control container.
+        #expect(!opted.usesSharedControlContainer)
+    }
+
+    @Test func perSessionContainersRoundTripsAndLegacyDefaultsFalse() {
+        let sandbox = ProjectSandbox(enabled: true, perSessionContainers: true)
+        let data = try! JSONEncoder().encode(sandbox)
+        #expect(try! JSONDecoder().decode(ProjectSandbox.self, from: data).perSessionContainers == true)
+
+        // Rows persisted before the field decode with the default (false), not a dropped blob.
+        let legacy = Data(#"{"enabled":true,"idleTimeoutSeconds":900,"allowHostExec":false}"#.utf8)
+        let decoded = try! JSONDecoder().decode(ProjectSandbox.self, from: legacy)
+        #expect(decoded.enabled == true)
+        #expect(decoded.perSessionContainers == false)
+    }
+
+    // MARK: - container resource limits (CPUs / memory)
+
+    @Test func containerResourceDefaultsAndSpecClamping() {
+        // Two pools: the shared control container is more generous than a per-session one.
+        #expect(ContainerServiceSettings.defaultContainerCPUs == 4)
+        #expect(ContainerServiceSettings.defaultContainerMemoryGiB == 4)
+        #expect(ContainerServiceSettings.defaultControlContainerCPUs == 8)
+        #expect(ContainerServiceSettings.defaultControlContainerMemoryGiB == 8)
+
+        // ContainerSpec floors cpus/memory at 1 so a bad/zero setting can't produce an invalid
+        // `--cpus 0` / `--memory 0g`.
+        let clamped = ContainerSpec(
+            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 0, memoryGiB: -3)
+        #expect(clamped.cpus == 1)
+        #expect(clamped.memoryGiB == 1)
+
+        let configured = ContainerSpec(
+            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 8, memoryGiB: 16)
+        #expect(configured.cpus == 8)
+        #expect(configured.memoryGiB == 16)
+
+        // Spec defaults track the app-wide defaults.
+        let defaulted = ContainerSpec(
+            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            claudeHomeStaging: "/s", claudeHomeWritable: "/cw")
+        #expect(defaulted.cpus == ContainerServiceSettings.defaultContainerCPUs)
+        #expect(defaulted.memoryGiB == ContainerServiceSettings.defaultContainerMemoryGiB)
+    }
+
+    // MARK: - git interceptor op classification
+
+    @Test func gitInterceptorClassifiesOpsWithCertainty() {
+        // A merge is recognized as such — the canonical "detect merges with certainty" case.
+        let merge = GitCommandSummary.classify(argv: ["merge", "--no-ff", "feature/x"])
+        #expect(merge?.isMerge == true)
+        #expect(merge?.isMutating == true)
+        #expect(merge?.label == "Merge feature/x")
+
+        // Global options before the subcommand are skipped (commit is mutating, not a merge).
+        let commit = GitCommandSummary.classify(argv: ["-C", "/repo", "commit", "-m", "msg"])
+        #expect(commit?.isMerge == false)
+        #expect(commit?.isMutating == true)
+
+        // Read-only ops are recognized but flagged non-mutating, so consumers can ignore them.
+        #expect(GitCommandSummary.classify(argv: ["status"])?.isMutating == false)
+        #expect(GitCommandSummary.classify(argv: ["log", "--oneline"])?.isMutating == false)
+
+        // Not a git subcommand we model → nil.
+        #expect(GitCommandSummary.classify(argv: ["frobnicate"]) == nil)
+    }
+
     // MARK: - approval MCP URL host rewrite
 
     @Test func mcpConfigRewritesHostForContainerGateway() {

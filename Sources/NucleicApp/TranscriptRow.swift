@@ -10,6 +10,9 @@ enum TranscriptDisplay {
     /// model where eligible; when `false`, they stay the deterministic heuristic merge.
     /// (Consecutive calls coalesce into one block and merge by tool either way.)
     static let summarizeToolCallsKey = "nucleic.summarizeToolCalls"
+    /// When `true` (default), file-lock lifecycle notes (waiting/acquired/released) show in
+    /// the transcript; when `false`, they're hidden to keep the chat focused on the agent's work.
+    static let showLockEventsKey = "nucleic.showLockEvents"
 
     /// Which tool-call families the AI rewrites when summarization is on (Bash only, or
     /// every non-Read family). Read is always a plain deterministic merge.
@@ -70,10 +73,25 @@ struct TranscriptRow: View {
     private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool) -> some View {
         if let card = answeredQuestionCard(call: call, result: result) {
             card
+        } else if let card = gitCommitCard(call: call, result: result) {
+            card
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
                         worktreeRoot: store.openSession?.worktreePath)
         }
+    }
+
+    /// A git commit pipeline renders as the same structured card the approval shows — subject,
+    /// body, and steps — rather than the raw "Bash <command>" row. The literal command stays
+    /// reachable under the card's "Show command", and a trailing `git log` result (the new
+    /// hash) shows beneath it. Nil for any non-commit Bash call, which keeps the normal row.
+    private func gitCommitCard(call: ToolCall, result: ToolResult?) -> GitBlockCard? {
+        guard call.name == "Bash",
+              let command = call.input["command"]?.stringValue,
+              let block = GitCommandSummary.block(for: command), block.isCommit
+        else { return nil }
+        let output = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
+        return GitBlockCard(block: block, rawCommand: command, output: output)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's

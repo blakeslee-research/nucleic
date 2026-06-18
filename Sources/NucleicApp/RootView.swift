@@ -20,6 +20,8 @@ struct RootView: View {
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
+    /// The project whose "Convert to Nucleic Control…" sheet is open (nil = none).
+    @State private var convertingProject: Project?
     /// Global panel-layout state (left/right/bottom panels around the chat), shared
     /// by every open chat. Created here so it outlives navigation between sessions.
     @State private var panels = PanelLayoutStore()
@@ -38,6 +40,8 @@ struct RootView: View {
     /// Projects whose "Archived" group is expanded. Tracked here (rather than a
     /// `DisclosureGroup`) so the chevron aligns with the session rows' leading edge.
     @State private var expandedArchive: Set<Project.ID> = []
+    /// Whether the "Archived Projects" group at the bottom of the sidebar is expanded.
+    @State private var archivedProjectsExpanded = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -45,26 +49,20 @@ struct RootView: View {
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var palette: AppPalette {
-        AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard)
+        // Lavender accent only while operating inside a Nucleic Control project; teal otherwise.
+        let controlled = store.contextProjectID
+            .flatMap { store.project($0)?.isNucleicControlled } ?? false
+        return AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
+                               controlled: controlled)
     }
 
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
             VStack(spacing: 0) {
-                // The mode switcher sits just above the swappable section (recents / AI /
-                // Interlock) in the sidebar body — detached from the main controls up in the
-                // window toolbar. Below it, the list: that swappable region over the project tree.
-                SidebarModeSwitcher(
-                    mode: sidebarMode,
-                    afmActive: afmActivity.hasActivity,
-                    afmWaiting: afmActivity.waiting,
-                    afmFrozen: afmActivity.frozen,
-                    deadlocked: !store.deadlockedSessions.isEmpty
-                ) { selectMode($0) }
-                    // Match the session rows' content inset (8 — see `SessionRow` and the
-                    // embedded queue panels) so the bar's edges line up with everything below.
-                    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                // The mode switcher leads the sidebar list (recents / AI / Control) as its
+                // first row, so it scrolls away with the content rather than staying pinned
+                // above it. It used to sit here in the VStack, outside the List's scroll.
                 sidebarList
             }
             .background(AppTheme.sidebar)
@@ -176,6 +174,7 @@ struct RootView: View {
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
+            .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
         }
         // Pin the unified toolbar's glass so it always renders its material. Left to the
         // automatic scroll-edge behavior it intermittently dropped to a flat, unblurred
@@ -229,7 +228,11 @@ struct RootView: View {
             }
             Button("Cancel", role: .cancel) { deletingProject = nil }
         } message: {
-            Text("Removes the project and all its chats, worktrees, and branches. Your repository itself is not affected.")
+            if deletingProject?.isNucleicControlled == true {
+                Text("Removes the project and all its chats, worktrees, and branches. Because this is a Nucleic Control project, its files are permanently deleted from disk.")
+            } else {
+                Text("Removes the project and all its chats, worktrees, and branches. Your repository itself is not affected.")
+            }
         }
     }
 
@@ -266,31 +269,41 @@ struct RootView: View {
     private var topModeSection: some View {
         switch sidebarMode {
         case .recents:
-            // Lead with a status header, the way the AI and Interlock panels open with
+            // Lead with a status header, the way the AI and Control panels open with
             // their own one-line summary (running/idle, lock counts) and a divider. Here
             // it's a glanceable rollup of the recent chats — how many there are, how many
             // are working, how many are waiting on you — so the space above the list
             // carries information instead of sitting blank.
             let recents = store.recentSummaries()
             recentsHeader(recents)
+                // The queue panes carry the divider's lower gap inside their single row; the
+                // Recents header is its own list row, so its divider reads tighter against the
+                // first session below. Add the matching gap explicitly.
+                .padding(.bottom, 8)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             // "Recents" pins the most-recently-active chats across every project, each
             // tagged with its project name (see `recentsRow`), so the user lands back on
             // what they were doing without hunting per-project.
-            ForEach(recents) { summary in
+            // Key these rows by a Recents-specific identity, NOT the raw `SessionID`.
+            // A recent session also appears under its own project further down this
+            // same `List`, so sharing `id` across both rows is a duplicate-ID bug:
+            // SwiftUI reuses one row's content for the other, which is why the
+            // project-name subtext would drop out of Recents or bleed onto the
+            // in-project row. The distinct id keeps the two rows independent.
+            ForEach(recents, id: \.recentsRowID) { summary in
                 recentsRow(summary)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         case .intelligence:
-            SidebarIntelligencePanel(embedded: true, maxHeight: sectionMaxHeight)
+            SidebarIntelligencePanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .transition(.move(edge: .top).combined(with: .opacity))
-        case .locks:
-            SidebarLockPanel(embedded: true, maxHeight: sectionMaxHeight)
+        case .control:
+            SidebarControlPanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -309,7 +322,25 @@ struct RootView: View {
         // capsule in the *system* accent color (a saturated blue), which `.tint`
         // cannot override and which drowns out each row's status dot and icons.
         List {
+            // The mode switcher rides as the list's first row (rather than pinned in the VStack
+            // above) so it scrolls away with the content. Match the session rows' content inset
+            // (8 — see `SessionRow` and the embedded queue panels) so the bar's edges line up
+            // with everything below.
+            SidebarModeSwitcher(
+                mode: sidebarMode,
+                afmActive: afmActivity.hasActivity,
+                afmWaiting: afmActivity.waiting,
+                afmFrozen: afmActivity.frozen,
+                deadlocked: !store.deadlockedSessions.isEmpty
+            ) { selectMode($0) }
+                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             // Only this leading region changes with the mode; everything below is constant.
+            // No dedicated spacer below the pane area — a separate list row added the list's own
+            // inter-row spacing above and below it, which (with the project header's top inset)
+            // read far too tall. The first project header's top inset carries the separation.
             topModeSection
             if store.projects.isEmpty {
                 Text("Add a project to begin").foregroundStyle(.secondary)
@@ -348,6 +379,21 @@ struct RootView: View {
                                 .disabled(isMoving)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
+                    }
+                }
+            }
+            if !store.archivedProjects.isEmpty {
+                archivedProjectsHeader(count: store.archivedProjects.count)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                if archivedProjectsExpanded {
+                    ForEach(store.archivedProjects) { project in
+                        archivedProjectRow(project)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
             }
@@ -422,7 +468,14 @@ struct RootView: View {
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(move == nil ? .primary : .secondary)
                             .textCase(nil)
-                        if project.sandbox?.enabled == true {
+                        // Nucleic Control projects show an atom where a plain sandboxed project
+                        // shows the shield.
+                        if project.isNucleicControlled {
+                            Image(systemName: "atom")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                                .help("\(project.name) is a Nucleic Control project")
+                        } else if project.sandbox?.enabled == true {
                             Image(systemName: "shield.lefthalf.filled")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(palette.accent)
@@ -443,7 +496,17 @@ struct RootView: View {
                         renameProjectDraft = project.name
                         renamingProject = project
                     }
+                    // A controlled repo is already under ~/.nucleic/control/ and can't be moved
+                    // or released, so offer the conversion only for non-controlled projects.
+                    if !project.isNucleicControlled {
+                        Button("Convert to Nucleic Control…") {
+                            convertingProject = project
+                        }
+                    }
                     Divider()
+                    Button("Archive Project") {
+                        Task { await store.setProjectArchived(project.id, true) }
+                    }
                     Button("Delete Project…", role: .destructive) {
                         deletingProject = project
                     }
@@ -512,25 +575,68 @@ struct RootView: View {
         .padding(.vertical, 4)
     }
 
-    /// The Recents mode's status header — the analogue of the AI / Interlock panels'
+    /// Collapsible header for the "Archived Projects" group pinned at the bottom of the
+    /// sidebar — mirrors the per-project archived-chats disclosure (`archivedHeader`).
+    @ViewBuilder
+    private func archivedProjectsHeader(count: Int) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) { archivedProjectsExpanded.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(archivedProjectsExpanded ? 90 : 0))
+                    .frame(width: 8, alignment: .leading)
+                Text("Archived Projects (\(count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+    }
+
+    /// A dimmed row for an archived project: its name (plus the control atom), with a
+    /// context menu to restore it or delete it outright.
+    @ViewBuilder
+    private func archivedProjectRow(_ project: Project) -> some View {
+        HStack(spacing: 4) {
+            Text(project.name)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+                .textCase(nil)
+            if project.isNucleicControlled {
+                Image(systemName: "atom")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .padding(.vertical, 3)
+        .opacity(0.8)
+        .contextMenu {
+            Button("Unarchive Project") {
+                Task { await store.setProjectArchived(project.id, false) }
+            }
+            Divider()
+            Button("Delete Project…", role: .destructive) {
+                deletingProject = project
+            }
+        }
+    }
+
+    /// The Recents mode's status header — the analogue of the AI / Control panels'
     /// summary line: a clock glyph, a terse rollup of the recent chats, and a divider
     /// so the header reads apart from the rows beneath it.
     @ViewBuilder
     private func recentsHeader(_ recents: [SessionSummary]) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "clock")
-                    .font(.caption).foregroundStyle(palette.accent)
-                Text(recentsSummary(recents))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-            }
-            // Align with the session rows' content inset (8), matching the queue panels'
-            // embedded headers so the line sits over the rows, not in a narrow stripe.
-            .padding(.horizontal, 8).padding(.vertical, 10)
-            Divider()
-        }
+        // Same header chrome as the AI / Control panes (see `SidebarPane`); Recents has no
+        // trailing control, and its rows flow into the list below rather than into a scroll.
+        SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
     }
 
     /// Terse, glanceable summary of the recent chats — the count of chats active in the
@@ -615,6 +721,15 @@ struct RootView: View {
                 .tint(.gray)
             }
     }
+}
+
+private extension SessionSummary {
+    /// List-row identity for the cross-project "Recents" section. The same session
+    /// also has a row under its own project in the *same* `List`; keying both by the
+    /// raw `SessionID` is a duplicate-ID bug (SwiftUI merges/reuses the rows). The
+    /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
+    /// stays put and never leaks onto the in-project row.
+    var recentsRowID: String { "recents-\(id.rawValue)" }
 }
 
 struct SessionRow: View {

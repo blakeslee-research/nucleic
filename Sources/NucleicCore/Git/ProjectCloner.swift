@@ -82,4 +82,21 @@ public struct ProjectCloner: Sendable {
         guard let name, !name.isEmpty, name != "HEAD" else { return GitRef("main") }
         return GitRef(name)
     }
+
+    /// After cloning one local repo into another (the non-destructive "convert to control"
+    /// path), point the clone's `origin` at the *source's* upstream rather than the local
+    /// source path that `git clone <localPath>` records — so the managed copy fetches/pushes to
+    /// the real remote, matching a clone made directly from the URL. Best-effort: if the source
+    /// has no `origin` remote, the clone's `origin` (the local source path) is removed instead,
+    /// so it isn't left pointing at a directory the user may later move or delete. The clone
+    /// keeps all of the source's commits regardless — `git clone` already copied them.
+    public func adoptUpstreamRemote(fromLocalSource source: String, into clone: String) async {
+        let upstream = (try? await git.checked(["remote", "get-url", "origin"], in: source))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let upstream, !upstream.isEmpty {
+            _ = try? await git.run(["remote", "set-url", "origin", upstream], in: clone)
+        } else {
+            _ = try? await git.run(["remote", "remove", "origin"], in: clone)
+        }
+    }
 }

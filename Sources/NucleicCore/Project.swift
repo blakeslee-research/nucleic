@@ -33,9 +33,18 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     public var idleTimeoutSeconds: Int
     /// Allow the sandboxed agent to build and run executables on the *host* machine via the
     /// `host_exec` MCP tool, escaping the Linux container (e.g. to compile/run a macOS binary
-    /// the container can't). Off by default; every host command is approval-gated and is
-    /// never auto-approved (HOST_EXEC). Only meaningful when `enabled` is true.
+    /// the container can't). On by default for newly configured sandboxes; every host command
+    /// is approval-gated and is never auto-approved (HOST_EXEC). Only meaningful when `enabled`
+    /// is true. (Sandboxes persisted before this field existed still decode to `false` below.)
     public var allowHostExec: Bool
+
+    /// Per-session sandbox containers. When false (the default), a Nucleic Control project's
+    /// sessions all share Nucleic's single **primary** managed container; when true, each
+    /// session gets its own container (today's per-session model). The choice is fixed at
+    /// project creation. NOT YET USER-SETTABLE — surfaced as a disabled placeholder toggle in
+    /// a control project's Settings; the creation-time migration that lets a project opt into
+    /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
+    public var perSessionContainers: Bool
 
     /// The bundled default image tag, used when `image` is nil.
     public static let defaultImage = "nucleic-sandbox:latest"
@@ -45,17 +54,19 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
         enabled: Bool = false,
         image: String? = nil,
         idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds,
-        allowHostExec: Bool = false
+        allowHostExec: Bool = true,
+        perSessionContainers: Bool = false
     ) {
         self.enabled = enabled
         self.image = image
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.allowHostExec = allowHostExec
+        self.perSessionContainers = perSessionContainers
     }
 
-    // Tolerant decode: rows persisted before `allowHostExec` existed decode with the
-    // default rather than failing the whole blob — the store decodes sandbox config with
-    // `try?`, so a strict miss would silently drop the entire sandbox config.
+    // Tolerant decode: rows persisted before `allowHostExec` / `perSessionContainers` existed
+    // decode with the default rather than failing the whole blob — the store decodes sandbox
+    // config with `try?`, so a strict miss would silently drop the entire sandbox config.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
@@ -64,12 +75,92 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
             ?? ProjectSandbox.defaultIdleTimeoutSeconds
         allowHostExec = try c.decodeIfPresent(Bool.self, forKey: .allowHostExec) ?? false
+        perSessionContainers =
+            try c.decodeIfPresent(Bool.self, forKey: .perSessionContainers) ?? false
     }
 
     /// The image actually used to run containers (resolved override or bundled default).
     public var resolvedImage: String {
         if let image, !image.trimmingCharacters(in: .whitespaces).isEmpty { return image }
         return ProjectSandbox.defaultImage
+    }
+}
+
+/// App-wide container preferences, persisted in `UserDefaults`. These gate and seed the
+/// *per-project* `ProjectSandbox` config above — they never sandbox sessions on their own.
+/// Surfaced in Settings → General; read here so `NucleicCore` (e.g. `SessionController`,
+/// `AppStore`) and the SwiftUI layer agree on the same keys.
+public enum ContainerServiceSettings {
+    /// Master switch. Off → the per-project "run sessions in a sandbox container" option is
+    /// unavailable and no session runs in a container, regardless of its stored setting.
+    /// Turning it on only enables the *ability* to opt a project in; it does not sandbox
+    /// anything by itself. Off by default — the container runtime adds 2+ GB of memory
+    /// overhead per running session.
+    public static let serviceEnabledKey = "nucleic.container.serviceEnabled"
+
+    /// When on, newly added projects start with sandboxing enabled. Only takes effect while
+    /// the container service (above) is also on. Off by default.
+    public static let sandboxByDefaultKey = "nucleic.container.sandboxByDefault"
+
+    /// When on, newly *cloned* projects default to Nucleic Control (cloned under
+    /// `~/.nucleic/control/`, managed by Nucleic — shared sandbox, git interceptor,
+    /// autoship-eligible). Off by default. The Add-Project sheet seeds its Nucleic Control
+    /// switch from this.
+    public static let controlByDefaultKey = "nucleic.container.controlByDefault"
+
+    /// CPU count and memory (GiB) for Nucleic container VMs, split into two pools: the shared
+    /// primary Nucleic Control container serves *every* control session at once (so it wants
+    /// more), while a per-session container serves one. Applied via `container run --cpus N
+    /// --memory Ng`; `0`/unset → the sensible defaults. (`container`'s own defaults are 4 / 1 GiB.)
+    public static let controlContainerCPUsKey = "nucleic.container.control.cpus"
+    public static let controlContainerMemoryGiBKey = "nucleic.container.control.memoryGiB"
+    public static let sessionContainerCPUsKey = "nucleic.container.session.cpus"
+    public static let sessionContainerMemoryGiBKey = "nucleic.container.session.memoryGiB"
+    /// Per-session defaults (one session per VM) — also the `ContainerSpec` fallback.
+    public static let defaultContainerCPUs = 4
+    public static let defaultContainerMemoryGiB = 4
+    /// Shared primary control-container defaults (serves every control session) — more generous.
+    public static let defaultControlContainerCPUs = 8
+    public static let defaultControlContainerMemoryGiB = 8
+
+    /// Whether the container service is enabled app-wide.
+    public static var serviceEnabled: Bool {
+        UserDefaults.standard.bool(forKey: serviceEnabledKey)
+    }
+
+    /// Whether new projects should default to sandboxing on. Only meaningful — and only
+    /// reported true — while the container service is enabled.
+    public static var sandboxByDefault: Bool {
+        serviceEnabled && UserDefaults.standard.bool(forKey: sandboxByDefaultKey)
+    }
+
+    /// Whether newly cloned projects default to Nucleic Control. Nucleic Control requires the
+    /// container service (its whole point is the shared sandbox container + git interceptor), so
+    /// this is only reported true while the service is on.
+    public static var controlByDefault: Bool {
+        serviceEnabled && UserDefaults.standard.bool(forKey: controlByDefaultKey)
+    }
+
+    /// A stored integer for `key`, clamped to ≥ 1, falling back when unset/invalid.
+    private static func resource(_ key: String, default fallback: Int) -> Int {
+        let v = UserDefaults.standard.integer(forKey: key)
+        return v > 0 ? v : fallback
+    }
+
+    /// CPUs / memory (GiB) for the shared primary Nucleic Control container.
+    public static var controlContainerCPUs: Int {
+        resource(controlContainerCPUsKey, default: defaultControlContainerCPUs)
+    }
+    public static var controlContainerMemoryGiB: Int {
+        resource(controlContainerMemoryGiBKey, default: defaultControlContainerMemoryGiB)
+    }
+
+    /// CPUs / memory (GiB) for a per-session container.
+    public static var sessionContainerCPUs: Int {
+        resource(sessionContainerCPUsKey, default: defaultContainerCPUs)
+    }
+    public static var sessionContainerMemoryGiB: Int {
+        resource(sessionContainerMemoryGiBKey, default: defaultContainerMemoryGiB)
     }
 }
 
@@ -92,6 +183,10 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// Execution-sandbox settings. `nil` → sessions run on the host (default).
     public var sandbox: ProjectSandbox?
     public var createdAt: Date
+    /// When the project was archived, or `nil` if it's active. Archiving hides the project
+    /// from the active list and stops its live sessions, but leaves all files and records in
+    /// place so it can be restored (see `AppStore.setProjectArchived`).
+    public var archivedAt: Date?
 
     public init(
         id: ProjectID = .generate(),
@@ -104,7 +199,8 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         setupScript: String? = nil,
         setupPolicy: SetupPolicy = .block,
         sandbox: ProjectSandbox? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        archivedAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -117,7 +213,11 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.setupPolicy = setupPolicy
         self.sandbox = sandbox
         self.createdAt = createdAt
+        self.archivedAt = archivedAt
     }
+
+    /// Whether this project is currently archived (hidden from the active list).
+    public var isArchived: Bool { archivedAt != nil }
 
     /// The branch autoship merges this project's sessions into, resolved: the configured
     /// `autoShipBranch` if set, else the project root repo's `defaultBranch`.
@@ -128,6 +228,34 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// edits. Derived from `rootPath`, so a move into/out of the control dir flips it.
     public var isNucleicControlled: Bool {
         ProjectCloner.isControlled(rootPath)
+    }
+
+    /// The sandbox config that actually governs this project's sessions, resolving the Nucleic
+    /// Control default: a **controlled** project is sandboxed project-wide by default — even
+    /// with no stored `sandbox`, and even if a stored one is disabled — so it always runs in
+    /// Nucleic's managed container (its `image`/`idleTimeout`/`perSessionContainers` carry
+    /// through when set). A non-controlled project keeps the explicit opt-in: its stored
+    /// `sandbox` when enabled, else `nil` (host-spawned).
+    ///
+    /// This is the single source of truth both the spawn gate (`SessionController`) and the
+    /// teardown paths (`AppStore`) read, so they can't drift. It is still **subordinate to**
+    /// the app-wide `ContainerServiceSettings.serviceEnabled` master switch, which callers
+    /// check first — so with the container service off, even a control project runs on the host.
+    public var effectiveSandbox: ProjectSandbox? {
+        if isNucleicControlled {
+            var s = sandbox ?? ProjectSandbox()
+            s.enabled = true
+            return s
+        }
+        if let sandbox, sandbox.enabled { return sandbox }
+        return nil
+    }
+
+    /// Whether this project's sandboxed sessions share Nucleic's single **primary** managed
+    /// container rather than each getting their own. True only for a Nucleic Control project
+    /// that hasn't opted into per-session containers — the default for control projects.
+    public var usesSharedControlContainer: Bool {
+        isNucleicControlled && !(effectiveSandbox?.perSessionContainers ?? false)
     }
 
     /// `<repoSlug>` used in the worktree path and branch derivation.

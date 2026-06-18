@@ -114,65 +114,143 @@ public actor SessionController {
     /// autoship has any branch to land.
     public var hasWorktree: Bool { worktree != nil }
 
-    /// Host build/run opt-in (HOST_EXEC): only when the project's sandbox is enabled AND host
-    /// execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
+    /// Host build/run opt-in (HOST_EXEC): only when the project is effectively sandboxed AND
+    /// host execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
     private var allowsHostExec: Bool {
-        guard let sandbox = project?.sandbox, sandbox.enabled else { return false }
+        guard ContainerServiceSettings.serviceEnabled else { return false }
+        guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
         return sandbox.allowHostExec
     }
 
-    /// Build the sandbox `ContainerSpec` for this session when its project opts in;
-    /// `nil` → run `claude` on the host (default). Mounts the repo root and the worktree
-    /// base at identical paths (so git-worktree links + the cwd-hash resolve), the host
-    /// `~/.claude` read-only into a staging path, and a per-session writable claude-home.
+    /// Build the sandbox `ContainerSpec` for this session when its project is effectively
+    /// sandboxed; `nil` → run `claude` on the host (default).
+    ///
+    /// Two container models, chosen by `Project.usesSharedControlContainer`:
+    ///  • **Shared primary container** (Nucleic Control, no per-session opt-in): one container
+    ///    for all such projects. Mounts the whole control base (every control repo + its
+    ///    worktrees live under it) and the sessions dir (per-session claude-homes) at identical
+    ///    canonical paths; `HOME` points at this session's own claude-home inside the mounted
+    ///    sessions dir. Always uses the bundled default image (it serves many projects).
+    ///  • **Per-session container** (non-control sandbox, or a future per-session opt-in):
+    ///    today's model — mounts the repo root + worktree base + a per-session claude-home at
+    ///    `/root/.claude`, honoring the project's image override.
+    ///
+    /// The per-session writable claude-home is seeded host-side (template copy on first use,
+    /// credentials refreshed each turn) so both models share one code path. Git worktree links
+    /// and the cwd-hash resolve because every host path is mounted at its identical canonical
+    /// path (git stores symlink-resolved absolute paths, e.g. `/private/tmp/...`).
     private func containerSpec() -> ContainerSpec? {
-        guard let project, let sandbox = project.sandbox, sandbox.enabled else { return nil }
+        // The app-wide service switch gates everything (respected even for Nucleic Control):
+        // with it off, sessions run on the host regardless of the project's sandbox state.
+        guard ContainerServiceSettings.serviceEnabled else { return nil }
+        guard let project, let sandbox = project.effectiveSandbox, sandbox.enabled else { return nil }
 
-        // Canonicalize so container paths match what git recorded in the worktree's `.git`
-        // gitdir link (git stores symlink-resolved absolute paths, e.g. `/private/tmp/...`);
-        // otherwise git inside the container can't find the repo.
         let canon = GitWorktreeManager.canonical
-        let rootPath = canon(project.rootPath)
-        let worktreeBase = canon(project.resolvedWorktreeBase)
+        let shared = project.usesSharedControlContainer
+        // Nucleic Control containers get the `git` interceptor shim (observe agent git ops
+        // with certainty); a plain manually-sandboxed project does not.
+        let installGitInterceptor = project.isNucleicControlled
 
-        let stagingPath = "/nucleic/host-claude"
-        let writablePath = "/root/.claude"
-        let writableHost = canon(((session.transcriptPath as NSString).deletingLastPathComponent
-            as NSString).appendingPathComponent("claude-home"))
+        // Per-session writable claude-home (sibling of the session's transcript), seeded
+        // host-side: copy the user's ~/.claude as a template the first time, and refresh the
+        // login credentials every turn. On macOS the Claude Code login (OAuth) lives in the
+        // Keychain, not a file, so it must be exported as `.credentials.json` (the file claude
+        // reads on Linux) or the containerized claude reports "Not logged in". Never touches
+        // the host's real ~/.claude.
+        let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
+        let writableHost = canon((sessionDir as NSString).appendingPathComponent("claude-home"))
+        let isNewHome = !FileManager.default.fileExists(atPath: writableHost)
         try? FileManager.default.createDirectory(
             atPath: writableHost, withIntermediateDirectories: true)
-
-        // On macOS the Claude Code login (OAuth) lives in the Keychain, not in a file, so
-        // the read-only ~/.claude mount carries no credentials into the Linux container —
-        // claude would report "Not logged in". Export the Keychain item into the writable
-        // claude-home as `.credentials.json` (the file claude reads on Linux), refreshed
-        // each turn so a rotated token stays valid. Never touches the host's real creds.
+        if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
         Self.exportLoginCredentials(into: writableHost)
 
-        var mounts: [ContainerSpec.Mount] = [
-            .init(host: rootPath, container: rootPath, readOnly: false),
-            .init(host: worktreeBase, container: worktreeBase, readOnly: false),
-            .init(host: writableHost, container: writablePath, readOnly: false),
-        ]
-        let hostClaude = canon((NSHomeDirectory() as NSString).appendingPathComponent(".claude"))
-        if FileManager.default.fileExists(atPath: hostClaude) {
-            mounts.append(.init(host: hostClaude, container: stagingPath, readOnly: true))
-        }
-
-        var env: [String: String] = ["HOME": "/root"]
+        let stagingPath = "/nucleic/host-claude"
+        var mounts: [ContainerSpec.Mount] = []
+        var env: [String: String] = [:]
         if let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] {
             env["ANTHROPIC_API_KEY"] = key
         }
 
+        let name: String
+        let image: String
+        let writablePath: String
+        // Two resource pools: the shared control container serves every control session at once
+        // (more generous); a per-session container serves one.
+        let cpus: Int
+        let memoryGiB: Int
+        if shared {
+            let controlBase = canon(ProjectCloner.controlBase)
+            try? FileManager.default.createDirectory(
+                atPath: controlBase, withIntermediateDirectories: true)
+            let sessionsDir = canon((sessionDir as NSString).deletingLastPathComponent)
+            mounts.append(.init(host: controlBase, container: controlBase, readOnly: false))
+            mounts.append(.init(host: sessionsDir, container: sessionsDir, readOnly: false))
+            // A control project normally keeps its worktrees under the control base (covered by
+            // the mount above). But a custom worktreeBase override can point outside it — mount
+            // that too, or the session's workdir would be missing inside the container.
+            let worktreeBase = canon(project.resolvedWorktreeBase)
+            if worktreeBase != controlBase && !worktreeBase.hasPrefix(controlBase + "/") {
+                mounts.append(.init(host: worktreeBase, container: worktreeBase, readOnly: false))
+            }
+            // The sessions dir is mounted at its identical path, so the writable claude-home is
+            // visible inside the container at the very same path. The shared container's default
+            // HOME is `/root` (shared across sessions; where the one-time git seed lives), so
+            // point claude at THIS session's private claude-home via CLAUDE_CONFIG_DIR — that
+            // governs its settings, credentials, and `projects/` transcripts (which
+            // `locateNativeTranscript` reads back from `<claude-home>/projects`).
+            writablePath = writableHost
+            env["HOME"] = "/root"
+            env["CLAUDE_CONFIG_DIR"] = writableHost
+            name = ContainerManager.sharedControlContainerName
+            image = ProjectSandbox.defaultImage
+            cpus = ContainerServiceSettings.controlContainerCPUs
+            memoryGiB = ContainerServiceSettings.controlContainerMemoryGiB
+        } else {
+            let rootPath = canon(project.rootPath)
+            let worktreeBase = canon(project.resolvedWorktreeBase)
+            writablePath = "/root/.claude"
+            mounts.append(.init(host: rootPath, container: rootPath, readOnly: false))
+            mounts.append(.init(host: worktreeBase, container: worktreeBase, readOnly: false))
+            mounts.append(.init(host: writableHost, container: writablePath, readOnly: false))
+            env["HOME"] = "/root"
+            name = ContainerManager.containerName(for: session.id)
+            image = sandbox.resolvedImage
+            cpus = ContainerServiceSettings.sessionContainerCPUs
+            memoryGiB = ContainerServiceSettings.sessionContainerMemoryGiB
+        }
+
         return ContainerSpec(
-            name: ContainerManager.containerName(for: session.id),
-            image: sandbox.resolvedImage,
+            name: name,
+            image: image,
             mounts: mounts,
             workdir: canon(worktreePath),
             env: env,
             idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
             claudeHomeStaging: stagingPath,
-            claudeHomeWritable: writablePath)
+            claudeHomeWritable: writablePath,
+            installGitInterceptor: installGitInterceptor,
+            cpus: cpus,
+            memoryGiB: memoryGiB)
+    }
+
+    /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a
+    /// template, so the containerized `claude` starts from the user's config (settings,
+    /// plugins) while keeping a writable HOME it can persist session/transcript files into —
+    /// the host `~/.claude` is never mutated. Best-effort and only on first use of a home
+    /// (later turns skip it, preserving the container's accumulated session state). The
+    /// per-session subdirs (`projects/`, `todos/`, `statsig/`) are skipped to keep the copy
+    /// small and avoid leaking other projects' transcripts into the sandbox.
+    private static func seedClaudeHomeTemplate(into claudeHome: String) {
+        let fm = FileManager.default
+        let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
+        guard let entries = try? fm.contentsOfDirectory(atPath: source) else { return }
+        let skip: Set<String> = ["projects", "todos", "statsig", "shell-snapshots", ".credentials.json"]
+        for entry in entries where !skip.contains(entry) {
+            let from = (source as NSString).appendingPathComponent(entry)
+            let to = (claudeHome as NSString).appendingPathComponent(entry)
+            try? fm.copyItem(atPath: from, toPath: to)
+        }
     }
 
     /// Export the macOS Keychain Claude Code login into `<claudeHome>/.credentials.json`
@@ -405,7 +483,10 @@ public actor SessionController {
         let canon = GitWorktreeManager.canonical
 
         var homes: [String] = []
-        if let project, let sandbox = project.sandbox, sandbox.enabled {
+        // A sandboxed session (shared or per-session container) writes its native transcript
+        // into the per-session claude-home — the same effective-sandbox gate the spawn path uses.
+        if ContainerServiceSettings.serviceEnabled,
+           let sandbox = project?.effectiveSandbox, sandbox.enabled {
             let claudeHome = canon(
                 ((session.transcriptPath as NSString).deletingLastPathComponent as NSString)
                     .appendingPathComponent("claude-home"))
@@ -564,7 +645,15 @@ public actor SessionController {
     /// Toggle autoship. Enabling it also enables `auto` (shipping implies autonomous
     /// approval). Disabling leaves `auto` as-is. Enabling clears any prior failure
     /// marker — the user is opting back in, so the "needs attention" icon goes away.
+    ///
+    /// Autoship is gated on Nucleic Control: a session may only *enable* autoship when its
+    /// project is Nucleic-controlled (the hardened, sandboxed, Nucleic-managed path).
+    /// Enabling on a non-controlled project is a no-op here — the single runtime chokepoint
+    /// that backs every enable surface — so the UI gate and this guard can't drift. Disabling
+    /// always works (so a flag persisted true from an older build, or before a project moved
+    /// out of control, can still be cleared).
     public func setAutoShip(_ autoShip: Bool) async {
+        if autoShip, project?.isNucleicControlled != true { return }
         session.autoShip = autoShip
         if autoShip {
             session.auto = true
@@ -708,14 +797,18 @@ public actor SessionController {
     /// Finalize (commit) then land the session's branch into its ship destination. The hub
     /// the macOS "Integrate" flow and autoship both call (UX_MACOS).
     public func integrate(
-        strategy: IntegrationStrategy, commit: CommitOption? = nil
+        strategy: IntegrationStrategy, commit: CommitOption? = nil,
+        onCommit: (@Sendable () async -> Void)? = nil,
+        onStash: (@Sendable () async -> Void)? = nil,
+        onSync: (@Sendable () async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let (manager, worktree) = try gitContext()
         guard let project else { throw BackendError.unsupported("no project configured") }
         let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
-        try await manager.finalize(worktree, commit: commitOption)
+        try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
         return try await manager.integrate(
-            worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil)
+            worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
+            onStash: onStash, onSync: onSync)
     }
 
     /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
@@ -730,8 +823,8 @@ public actor SessionController {
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
     /// git action from the header). Appears in the chat as a muted note and is
     /// persisted/broadcast like any other event; never changes lifecycle state.
-    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false) async {
-        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped))))
+    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false, lockEvent: Bool = false) async {
+        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped, lockEvent: lockEvent))))
     }
 
     public func discard(force: Bool) async throws {

@@ -33,6 +33,17 @@ public enum LockUpdateResult: Sendable, Equatable {
     case conflicted([String])
 }
 
+/// A lock-lifecycle moment the host can surface in a session's chat log (the same trio the
+/// `LOCKTRACE` os_log records, but in-chat). Paths are repo-relative and sorted.
+public enum LockEvent: Sendable, Equatable {
+    /// Queued — blocked waiting for these paths, which another session holds.
+    case waiting([String])
+    /// Newly granted these paths — the session now holds them and may edit.
+    case acquired([String])
+    /// Released these paths.
+    case released([String])
+}
+
 /// A point-in-time view of one domain's holders and waiters, for the UI (LOCKING §8). Raw
 /// (session ids + paths); the host enriches it with titles into a `LockQueueSnapshot`.
 public struct DomainLockState: Sendable, Equatable {
@@ -78,11 +89,23 @@ public actor LockManager {
     /// Update-on-grant collaborator (LOCKING §4.5): merge the parent into a granted waiter's
     /// worktree. Unset ⇒ grants resume immediately (pure mechanics, for unit tests).
     private var updateOnGrant: (@Sendable (SessionID) async -> LockUpdateResult)?
+    /// Host hook to record lock-lifecycle events in a session's chat log. Unset ⇒ no logging
+    /// (the default for unit tests). Fired fire-and-forget so it never blocks the lock table.
+    private var onLockEvent: (@Sendable (SessionID, LockEvent) async -> Void)?
 
     public init() {}
 
     public func setReapCheck(_ f: @escaping @Sendable (SessionID) async -> Bool) { reapCheck = f }
     public func setUpdateOnGrant(_ f: @escaping @Sendable (SessionID) async -> LockUpdateResult) { updateOnGrant = f }
+    public func setLockEventHandler(_ f: @escaping @Sendable (SessionID, LockEvent) async -> Void) { onLockEvent = f }
+
+    /// Surface a lock-lifecycle event to the host without suspending the actor: spawned as an
+    /// actor-isolated task so it runs after the current mutation, never interleaving an `await`
+    /// into a critical section (the table stays consistent and a release can't be missed).
+    private func emitLockEvent(_ session: SessionID, _ event: LockEvent) {
+        guard let onLockEvent else { return }
+        Task { await onLockEvent(session, event) }
+    }
 
     // MARK: State (LOCKING §4.1)
 
@@ -128,6 +151,7 @@ public actor LockManager {
         if isFree(needed, in: domain, for: session) {
             grant(needed, to: session, in: domain)
             lockLog.info("LOCKTRACE acquire granted session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) files=\(needed.sorted().joined(separator: ","), privacy: .public)")
+            emitLockEvent(session, .acquired(needed.sorted()))
             return .granted
         }
         lockLog.info("LOCKTRACE acquire queued session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) delta=\(needed.sorted().joined(separator: ","), privacy: .public)")
@@ -135,6 +159,7 @@ public actor LockManager {
             queues[domain, default: []].append(
                 Waiter(session: session, domain: domain, delta: needed, continuation: cont))
             signalActivity()  // a waiter now exists — keep the reconcile loop alive to grant it
+            emitLockEvent(session, .waiting(needed.sorted()))  // logged after enqueue, never before
         }
     }
 
@@ -157,6 +182,7 @@ public actor LockManager {
         for k in dropped { holderOf[k] = nil; remaining.remove(k) }
         heldBySession[session] = remaining.isEmpty ? nil : remaining
         lockLog.notice("LOCKTRACE release session=\(session.rawValue, privacy: .public) paths=\(dropped.map(\.path).sorted().joined(separator: ","), privacy: .public) remaining=\(remaining.count)")
+        emitLockEvent(session, .released(dropped.map(\.path).sorted()))
         for d in Set(dropped.map(\.domain)) { await poll(d) }
     }
 
@@ -168,6 +194,7 @@ public actor LockManager {
             lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) paths=\(keys.map(\.path).sorted().joined(separator: ","), privacy: .public)")
             for k in keys { holderOf[k] = nil; domains.insert(k.domain) }
             heldBySession[session] = nil
+            emitLockEvent(session, .released(keys.map(\.path).sorted()))
         } else {
             lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) held-nothing")
         }
@@ -204,6 +231,8 @@ public actor LockManager {
         let granted = grantReadyWaiters(in: domain)
         for w in granted {
             let outcome = await completeGrant(w.session)
+            // It now holds its delta — `.granted` or kept-on-update-conflict (LOCKING §4.5).
+            emitLockEvent(w.session, .acquired(w.delta.sorted()))
             w.continuation.resume(returning: outcome)
         }
     }

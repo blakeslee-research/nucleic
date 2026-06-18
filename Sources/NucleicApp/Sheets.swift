@@ -14,15 +14,22 @@ struct AddProjectSheet: View {
     @State private var path = ""
     @State private var gitURL = ""
     @State private var defaultBranch = "main"
-    @State private var nucleicControl = false
+    // Seeded from the app-wide "Enable Nucleic Control on all projects" default (which is itself
+    // gated on the container service). Only takes effect when cloning (`controlActive` gates on
+    // `cloneMode`); the user can still flip it per clone.
+    @State private var nucleicControl = ContainerServiceSettings.controlByDefault
+
+    /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
     /// A git URL was entered → we clone instead of registering an on-disk path.
     private var cloneMode: Bool {
         !gitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Control only applies to clones; it's force-off (and disabled) without a URL.
-    private var controlActive: Bool { cloneMode && nucleicControl }
+    /// Control only applies to clones and requires the container service; it's force-off (and
+    /// disabled) without a URL or with the service off.
+    private var controlActive: Bool { cloneMode && nucleicControl && containerServiceEnabled }
 
     /// Preview of where a controlled clone lands, so the user sees the managed location.
     private var controlDestination: String {
@@ -49,7 +56,13 @@ struct AddProjectSheet: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .disabled(!cloneMode)
+            .disabled(!cloneMode || !containerServiceEnabled)
+
+            if cloneMode && !containerServiceEnabled {
+                Text("Nucleic Control needs the container service — turn it on in "
+                    + "Settings → Sandbox.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             if controlActive {
                 Text("Destination: \(controlDestination)")
@@ -134,12 +147,21 @@ struct ProjectSettingsSheet: View {
     @State private var allowHostExec: Bool
     @State private var showMove = false
 
+    /// App-wide gate: the per-project sandbox controls are only available when the container
+    /// service is enabled in Settings → General.
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
+    /// Nucleic Control projects are sandboxed project-wide by default (in Nucleic's shared
+    /// primary container), so the sandbox toggle is forced on and locked.
+    private var controlled: Bool { project.isNucleicControlled }
+
     init(project: Project) {
         self.project = project
         _defaultBranch = State(initialValue: project.defaultBranch.value)
         _autoShipBranch = State(initialValue: project.autoShipBranch?.value ?? "")
         let sandbox = project.sandbox ?? ProjectSandbox()
-        _sandboxEnabled = State(initialValue: sandbox.enabled)
+        // A control project is always sandboxed (project-wide), regardless of any stored flag.
+        _sandboxEnabled = State(initialValue: project.isNucleicControlled || sandbox.enabled)
         _image = State(initialValue: sandbox.image ?? "")
         _idleMinutes = State(initialValue: max(1, sandbox.idleTimeoutSeconds / 60))
         _allowHostExec = State(initialValue: sandbox.allowHostExec)
@@ -184,16 +206,47 @@ struct ProjectSettingsSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                // Control projects are sandboxed project-wide; the toggle is forced on + locked.
+                .disabled(!containerServiceEnabled || controlled)
 
-                if sandboxEnabled {
-                    Divider()
-                    HStack {
-                        Text("Image")
-                        TextField(ProjectSandbox.defaultImage, text: $image)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    Text("Leave blank to use the bundled default image (built on first use).")
+                if controlled {
+                    // Nucleic Control: sandboxed project-wide in Nucleic's shared primary
+                    // container, plus a grayed-out placeholder for the future per-session option.
+                    Text("This project is sandboxed by Nucleic Control — its sessions run in "
+                        + "Nucleic's primary managed container. Still respects the container "
+                        + "service in Settings → General (off ⇒ sessions run on the host).")
                         .font(.caption).foregroundStyle(.secondary)
+
+                    Divider()
+                    Toggle(isOn: .constant(project.sandbox?.perSessionContainers ?? false)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Per-session sandboxing")
+                            Text("Give each session its own container instead of the shared "
+                                + "primary one. Chosen at project creation; not yet available.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(true)
+                } else if !containerServiceEnabled {
+                    Text("Turn on the container service in Settings → General to enable "
+                        + "sandboxing for this project.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                if sandboxEnabled && containerServiceEnabled {
+                    Divider()
+                    // The shared primary control container always uses the bundled default
+                    // image (it serves many projects), so the per-project image override only
+                    // applies to non-control (per-session) sandboxes.
+                    if !controlled {
+                        HStack {
+                            Text("Image")
+                            TextField(ProjectSandbox.defaultImage, text: $image)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Text("Leave blank to use the bundled default image (built on first use).")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Stepper(
                         "Stop container after \(idleMinutes) min idle",
                         value: $idleMinutes, in: 1...240)
@@ -232,11 +285,16 @@ struct ProjectSettingsSheet: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
-                    Button("Move…") { showMove = true }
+                    // A Nucleic Control repo can't be moved — moving it would release it from
+                    // control, which isn't allowed once a project is under Nucleic Control.
+                    if !project.isNucleicControlled {
+                        Button("Move…") { showMove = true }
+                    }
                 }
                 Text(project.isNucleicControlled
-                    ? "This repo is managed by Nucleic under ~/.nucleic/control/ — outside "
-                        + "iCloud and your own folders. Move it out to hand control back."
+                    ? "This repo is permanently managed by Nucleic under ~/.nucleic/control/ — "
+                        + "outside iCloud and your own folders. A Nucleic Control project can't "
+                        + "be moved or released."
                     : "Relocate this repo to a new folder — e.g. out of iCloud, or into "
                         + "Nucleic Control. Live chats pause and resume automatically; the "
                         + "original is removed only after the move is verified.")
@@ -278,10 +336,15 @@ struct ProjectSettingsSheet: View {
         updated.autoShipBranch = (ship.isEmpty || ship == updated.defaultBranch.value) ? nil : GitRef(ship)
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
-            enabled: sandboxEnabled,
-            image: trimmed.isEmpty ? nil : trimmed,
+            // A control project is sandboxed project-wide regardless, but persist `enabled` so
+            // the stored model matches the locked-on UI; its image is ignored (the shared
+            // primary container always uses the default), so don't persist a stray override.
+            enabled: controlled || sandboxEnabled,
+            image: (controlled || trimmed.isEmpty) ? nil : trimmed,
             idleTimeoutSeconds: idleMinutes * 60,
-            allowHostExec: allowHostExec)
+            allowHostExec: allowHostExec,
+            // Per-session containers aren't user-settable yet; preserve any existing choice.
+            perSessionContainers: project.sandbox?.perSessionContainers ?? false)
         await store.updateProject(updated)
         dismiss()
     }
@@ -301,6 +364,9 @@ struct MoveProjectSheet: View {
     /// Move into `~/.nucleic/control/` instead of a chosen folder — converts the repo to a
     /// Nucleic-Control repo via the same safe-move machinery.
     @State private var convertToControl = false
+
+    /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
     private var folderName: String { (project.rootPath as NSString).lastPathComponent }
     private var alreadyControlled: Bool { project.isNucleicControlled }
@@ -333,6 +399,12 @@ struct MoveProjectSheet: View {
                             + "of iCloud, so it isn't edited or synced behind your back.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                }
+                .disabled(!containerServiceEnabled)
+                if !containerServiceEnabled {
+                    Text("Nucleic Control needs the container service — turn it on in "
+                        + "Settings → Sandbox.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             if !convertToControl {
@@ -376,6 +448,93 @@ struct MoveProjectSheet: View {
         } else {
             let parent = URL(fileURLWithPath: expandedParent)
             Task { await store.moveProject(project.id, toParent: parent) }
+        }
+        dismiss()
+    }
+}
+
+/// Convert a non-controlled project into a Nucleic Control repo, the direct entry point from
+/// the project's context menu. Offers the two migration modes: **keep a copy** (clone into
+/// `~/.nucleic/control/`, leaving the user's original in place — the default) or **move**
+/// (relocate the tree into control and delete the original). Both run in the background and
+/// surface their lock + progress on the sidebar; the sheet closes immediately.
+struct ConvertToControlSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    let project: Project
+
+    /// Keep the original working copy (clone into control) vs move the tree into control
+    /// (destructive — removes the original). Defaults to the non-destructive keep-a-copy.
+    @State private var keepOriginal = true
+
+    /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
+    private var resolvedPath: String {
+        let folder = (project.rootPath as NSString).lastPathComponent
+        return (ProjectCloner.controlBase as NSString).appendingPathComponent(folder)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Convert to Nucleic Control").font(.title2).bold()
+                Text("Bring “\(project.name)” under Nucleic Control — managed in "
+                    + "~/.nucleic/control/, kept out of iCloud and away from manual edits, so it "
+                    + "can use the shared sandbox container, the git interceptor, and autoship.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Picker("Migration mode", selection: $keepOriginal) {
+                Text("Keep my copy").tag(true)
+                Text("Move it in").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Text(keepOriginal
+                ? "Clones the repo into Nucleic Control and leaves your original folder exactly "
+                    + "where it is. The managed copy starts from your committed history; "
+                    + "uncommitted changes stay in your original. Best if you still edit this "
+                    + "repo by hand."
+                : "Relocates the whole repository — including any uncommitted work — into Nucleic "
+                    + "Control, then removes the original once the move is verified. Live chats "
+                    + "pause and resume automatically.")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text("New location: \(resolvedPath)")
+                .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(2).truncationMode(.middle)
+
+            if !containerServiceEnabled {
+                Text("Nucleic Control needs the container service — turn it on in "
+                    + "Settings → Sandbox.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Convert") { convert() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!containerServiceEnabled)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    /// Kick the chosen conversion off in the background and close immediately — progress and
+    /// the project lock are surfaced in the sidebar, so there's nothing to wait on here.
+    private func convert() {
+        let id = project.id
+        if keepOriginal {
+            Task { await store.cloneProjectIntoControl(id) }
+        } else {
+            Task { await store.convertProjectToControl(id) }
         }
         dismiss()
     }

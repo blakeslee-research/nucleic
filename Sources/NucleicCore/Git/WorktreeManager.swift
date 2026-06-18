@@ -137,8 +137,8 @@ public protocol WorktreeManaging: Sendable {
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
     func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath]
-    func finalize(_ worktree: Worktree, commit: CommitOption) async throws
-    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?) async throws -> IntegrationResult
+    func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
+    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?) async throws -> IntegrationResult
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
@@ -178,7 +178,18 @@ public actor GitWorktreeManager: WorktreeManaging {
             try await initializeRepo(at: root, branch: base.value)
         }
 
-        let baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        var baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        if !baseResult.ok, !base.value.contains("/"),
+           let remoteRef = await remoteTrackingRef(for: base.value, in: root) {
+            // The base exists only as a remote-tracking branch — a fresh clone (e.g. a Nucleic
+            // Control repo) has just its checked-out default branch as a local ref; every other
+            // branch is only `origin/<name>`. Materialize a local branch tracking the remote so
+            // this worktree's base resolves AND a later merge/autoship into the same branch
+            // (also a local-ref op) works. Best-effort: re-resolve regardless of the result, so
+            // a concurrent create that already made the branch still proceeds.
+            _ = try? await git.run(["branch", "--track", base.value, remoteRef], in: root)
+            baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        }
         guard baseResult.ok else {
             throw GitError.baseResolutionFailed(ref: base.value, stderr: baseResult.stderr)
         }
@@ -202,6 +213,26 @@ public actor GitWorktreeManager: WorktreeManaging {
                 command: "git worktree add \(path)", status: add.status, stderr: add.stderr)
         }
         return Worktree(sessionID: session, path: path, branch: branch, baseSHA: baseSHA, createdAt: now())
+    }
+
+    /// The remote-tracking ref (e.g. `origin/dev`) for a bare branch `name`, or nil if no remote
+    /// has it. Tries `origin` first (the usual case for a clone), then any other remote. Used to
+    /// recover a base branch that exists only remotely in a fresh clone.
+    private func remoteTrackingRef(for name: String, in root: String) async -> String? {
+        var remotes = ["origin"]
+        if let listed = try? await git.run(["remote"], in: root), listed.ok {
+            for r in listed.stdout.split(whereSeparator: \.isNewline).map(String.init)
+            where !r.isEmpty && !remotes.contains(r) {
+                remotes.append(r)
+            }
+        }
+        for remote in remotes {
+            let ref = "\(remote)/\(name)"
+            if (try? await git.run(["rev-parse", "--verify", "--quiet", "\(ref)^{commit}"], in: root))?.ok == true {
+                return ref
+            }
+        }
+        return nil
     }
 
     /// Initializes a fresh git repo at `root` on `branch` and seeds an empty commit so
@@ -399,13 +430,17 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     // MARK: finalize
 
-    public func finalize(_ worktree: Worktree, commit: CommitOption) async throws {
+    public func finalize(
+        _ worktree: Worktree, commit: CommitOption,
+        onCommit: (@Sendable () async -> Void)? = nil
+    ) async throws {
         switch commit {
         case .auto(let message):
             try await git.checked(["add", "-A"], in: worktree.path)
             let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
             if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
                 try await git.checked(["commit", "-m", message], in: worktree.path)
+                await onCommit?()
             }
         case .manual:
             let porcelain = try await git.checked(["status", "--porcelain"], in: worktree.path)
@@ -419,7 +454,9 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     public func integrate(
         _ worktree: Worktree, in project: Project, into target: GitRef,
-        strategy: IntegrationStrategy, message: String? = nil
+        strategy: IntegrationStrategy, message: String? = nil,
+        onStash: (@Sendable () async -> Void)? = nil,
+        onSync: (@Sendable () async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let root = project.rootPath
         let commitMessage = message ?? "Merge \(worktree.branch) into \(target.value)"
@@ -447,6 +484,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         // tree, then restore it. A stash is fully recoverable, so nothing the user had is
         // ever lost (WORKTREE_MANAGER §6.2).
         let stashedDirt = try await stashDirt(in: mergeDir, label: target.value)
+        if stashedDirt { await onStash?() }
 
         // Restore the set-aside dirt — or, if it collides with what we merged, retain it
         // safely in the stash. Called on exactly one exit path per run (clean merge, conflict,
@@ -513,6 +551,11 @@ public actor GitWorktreeManager: WorktreeManaging {
 
             let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
             await restoreDirt()
+            // The session's work now lives in `target`, but the session's own branch still
+            // forks from the pre-merge base — so its next turn would start out of date with
+            // (and behind) what it just shipped. Pull the freshly-updated target back into the
+            // session branch in its own worktree so it stays in sync for future edits.
+            await resyncBranch(worktree, with: target, onSync: onSync)
             return .clean(mergedInto: target, commit: head)
         } catch {
             await restoreDirt()
@@ -532,6 +575,32 @@ public actor GitWorktreeManager: WorktreeManaging {
              "-m", "nucleic-autoship: set aside \(label) changes before merge"],
             in: cwd)
         return true
+    }
+
+    /// After a clean integration, merge the freshly-updated `target` back into the session's
+    /// own branch *in its worktree* so the session stays current for future edits — otherwise
+    /// its branch keeps forking from the old base and immediately reads as behind what it just
+    /// shipped (and any sibling work that landed in target meanwhile).
+    ///
+    /// Best-effort: the ship has already succeeded, so this must never fail it. If the resync
+    /// conflicts (a sibling session landed overlapping work in target between this session's
+    /// fork point and now), abort it and leave the branch exactly as it was for the user to
+    /// reconcile on the next turn. `onSync` fires only when the resync actually advanced the
+    /// branch, so a no-op (already up to date — e.g. after a `.rebase`/`.merge` integration)
+    /// emits no note. The worktree is clean here: `finalize` committed its work and the squash
+    /// merge ran in the target's checkout, not this one.
+    private func resyncBranch(
+        _ worktree: Worktree, with target: GitRef,
+        onSync: (@Sendable () async -> Void)?
+    ) async {
+        let before = try? await git.run(["rev-parse", "HEAD"], in: worktree.path)
+        let merge = try? await git.run(["merge", "--no-edit", target.value], in: worktree.path)
+        guard merge?.ok == true else {
+            _ = try? await git.run(["merge", "--abort"], in: worktree.path)
+            return
+        }
+        let after = try? await git.run(["rev-parse", "HEAD"], in: worktree.path)
+        if let before, let after, before.stdout != after.stdout { await onSync?() }
     }
 
     // MARK: PR
