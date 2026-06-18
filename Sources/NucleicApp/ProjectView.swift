@@ -87,6 +87,7 @@ struct ProjectView: View {
                         .help("Sessions run in a sandbox container")
                 }
                 Spacer()
+                BuildRunControls(project: project)
                 Button {
                     showingSettings = true
                 } label: {
