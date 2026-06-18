@@ -25,16 +25,20 @@ public struct DashboardStats: Sendable, Equatable {
 /// progress event (a phase change, a download-backlog shrink, or the copy destination growing).
 /// Surfaced in the sidebar as a progress bar + liveness/"Moving" indicator beside the project
 /// name. `updatedAt` lets the UI tell a live-but-slow move from a genuinely stalled one: when it
-/// stops advancing for a while, the move is flagged stalled (and offers Cancel).
+/// stops advancing for a while, the move is flagged stalled (and offers Cancel). `canceling` is
+/// set once the user has asked to cancel — the UI then shows a calm "Canceling…" state instead of
+/// the stall alarm, since an in-flight uninterruptible step may take a moment to wind down.
 public struct MoveProgress: Sendable, Equatable {
     public var fraction: Double
     public var phase: String
     public var updatedAt: Date
+    public var canceling: Bool
 
-    public init(fraction: Double, phase: String, updatedAt: Date = Date()) {
+    public init(fraction: Double, phase: String, updatedAt: Date = Date(), canceling: Bool = false) {
         self.fraction = fraction
         self.phase = phase
         self.updatedAt = updatedAt
+        self.canceling = canceling
     }
 }
 
@@ -253,6 +257,11 @@ public final class AppStore: ConflictArbiter {
     /// long iCloud download phase (where moves most often appear stuck) bails promptly.
     private var moveTasks: [ProjectID: @Sendable () -> Void] = [:]
 
+    /// The Smart Move diagnostics logger for each in-flight move/convert (only writing when the
+    /// "Smart Move logging" setting is on; otherwise a no-op). Held here so `cancelMove` can note
+    /// the cancel and the orchestration can trace + finish it. See `MoveLog`.
+    private var moveLogs: [ProjectID: MoveLog] = [:]
+
     /// True while any project is being moved. Kept for callers that only need to know a
     /// move is in flight (e.g. tests waiting for completion).
     public var moving: Bool { !moves.isEmpty }
@@ -266,16 +275,30 @@ public final class AppStore: ConflictArbiter {
     /// in place. No-op if `id` isn't moving.
     public func cancelMove(_ id: ProjectID) {
         guard let cancel = moveTasks[id] else { return }
-        if moves[id] != nil { reportMove(id, moves[id]?.fraction ?? 0, "Canceling…") }
+        moveLogs[id]?.line("cancel requested by user at "
+            + "\(Int((moves[id]?.fraction ?? 0) * 100))% (\(moves[id]?.phase ?? "?"))")
+        if let current = moves[id] {
+            // Flag canceling so the UI shows a calm "Canceling…" rather than the stall alarm while
+            // an in-flight step winds down, and stamp `updatedAt` fresh so it isn't already "stale".
+            moves[id] = MoveProgress(
+                fraction: current.fraction, phase: "Canceling…", updatedAt: now(), canceling: true)
+        }
         cancel()
     }
 
     /// Record a phase + completion for the in-flight move of `id` (no-op once the move
     /// has finished and been cleared, so late async callbacks can't resurrect it). Stamps
-    /// `updatedAt` so the UI's stall detector sees this as a fresh, real progress event.
+    /// `updatedAt` so the UI's stall detector sees this as a fresh, real progress event. Once the
+    /// user has asked to cancel, the `canceling` flag (and its "Canceling…" label) is sticky — a
+    /// late heartbeat mustn't flip the UI back to a normal working state.
     private func reportMove(_ id: ProjectID, _ fraction: Double, _ phase: String) {
-        guard moves[id] != nil else { return }
-        moves[id] = MoveProgress(fraction: fraction, phase: phase, updatedAt: now())
+        guard let current = moves[id] else { return }
+        if current.canceling {
+            moves[id] = MoveProgress(
+                fraction: fraction, phase: "Canceling…", updatedAt: now(), canceling: true)
+        } else {
+            moves[id] = MoveProgress(fraction: fraction, phase: phase, updatedAt: now())
+        }
     }
 
     /// Watch a copy/clone `dest` grow while the (opaque, uninterruptible) bulk copy runs, easing
@@ -283,7 +306,7 @@ public final class AppStore: ConflictArbiter {
     /// *only* on growth, a wedged copy goes quiet and the UI flags it stalled. Returns a task the
     /// caller cancels once the copy finishes. The size walk runs off the main actor.
     private func startCopyHeartbeat(
-        _ id: ProjectID, dest: String, band: ClosedRange<Double>
+        _ id: ProjectID, dest: String, band: ClosedRange<Double>, log: MoveLog?
     ) -> Task<Void, Never> {
         Task { [weak self] in
             var lastSize: Int64 = -1
@@ -297,6 +320,9 @@ public final class AppStore: ConflictArbiter {
                     let current = self.moves[id]?.fraction ?? band.lowerBound
                     let next = min(band.upperBound, current + (band.upperBound - current) * 0.2)
                     self.reportMove(id, next, self.moves[id]?.phase ?? "Copying files…")
+                    log?.line("copy heartbeat: destination grew to "
+                        + "\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) "
+                        + "(\(Int(next * 100))%)")
                 }
             }
         }
@@ -874,21 +900,26 @@ public final class AppStore: ConflictArbiter {
             return nil
         }
 
+        let log = MoveLog(label: "convert \(project.name)")
+        log.line("convert-to-control requested for \(project.rootPath)")
+        moveLogs[id] = log
         moves[id] = MoveProgress(fraction: 0, phase: "Preparing…", updatedAt: now())
-        let task = Task { await self.runCloneIntoControl(id, project: project) }
+        let task = Task { await self.runCloneIntoControl(id, project: project, log: log) }
         moveTasks[id] = { task.cancel() }
         let result = await task.value
         moveTasks[id] = nil
         moves[id] = nil
+        log.finish(result != nil ? "converted to \(result!.rootPath)" : (lastError ?? "failed/canceled"))
+        moveLogs[id] = nil
         return result
     }
 
     /// The body of `cloneProjectIntoControl`, run inside a tracked, cancellable task so
     /// `cancelMove` can stop it. On cancellation it removes any partial clone and leaves the
     /// original untouched (the convert is non-destructive either way).
-    private func runCloneIntoControl(_ id: ProjectID, project: Project) async -> Project? {
+    private func runCloneIntoControl(_ id: ProjectID, project: Project, log: MoveLog) async -> Project? {
         let cloner = ProjectCloner()
-        let relocator = ProjectRelocator()
+        let relocator = ProjectRelocator(log: log)
         let source = GitWorktreeManager.canonical(project.rootPath)
         let folder = (source as NSString).lastPathComponent
         try? FileManager.default.createDirectory(
@@ -904,21 +935,24 @@ public final class AppStore: ConflictArbiter {
         let gitDir = (source as NSString).appendingPathComponent(".git")
         let prepRoot = FileManager.default.fileExists(atPath: gitDir) ? gitDir : source
         reportMove(id, 0.10, "Downloading from iCloud…")
+        log.line("phase: Downloading from iCloud (prep root \(prepRoot))")
         await relocator.prepareICloud(at: prepRoot) { [weak self] frac in
             Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
         }
-        if Task.isCancelled { lastError = "Convert canceled — the original is unchanged."; return nil }
+        if Task.isCancelled { log.line("cancelled before clone"); lastError = "Convert canceled — the original is unchanged."; return nil }
 
         // Clone the source repo into the control area (off the main actor — a large repo's clone
         // is slow). A heartbeat watches the destination grow for real progress + liveness. A
         // failure (or cancel) cleans up the partial checkout and leaves the original be.
         reportMove(id, 0.45, "Cloning into Nucleic Control…")
-        let heartbeat = startCopyHeartbeat(id, dest: destination, band: 0.45...0.82)
+        log.line("phase: Cloning into \(destination)")
+        let heartbeat = startCopyHeartbeat(id, dest: destination, band: 0.45...0.82, log: log)
         do {
             try await Task.detached { try await cloner.clone(from: source, into: destination) }.value
         } catch {
             heartbeat.cancel()
             try? FileManager.default.removeItem(atPath: destination)
+            log.line("clone failed: \(error)")
             lastError = "Convert to Nucleic Control failed cloning the repo; the original was "
                 + "left untouched. \(error)"
             return nil
@@ -926,15 +960,18 @@ public final class AppStore: ConflictArbiter {
         heartbeat.cancel()
         if Task.isCancelled {
             try? FileManager.default.removeItem(atPath: destination)
+            log.line("cancelled after clone; removed partial checkout")
             lastError = "Convert canceled — the original is unchanged."
             return nil
         }
+        log.line("clone complete; adopting upstream remote")
         await cloner.adoptUpstreamRemote(fromLocalSource: source, into: destination)
 
         // Register the clone as a new project, carrying over the user's project-level config
         // that still applies. The new repo's path puts it under Nucleic Control, so its
         // `effectiveSandbox` switches the managed-container behavior on automatically.
         reportMove(id, 0.85, "Registering with Nucleic…")
+        log.line("phase: Registering with Nucleic")
         let branch = await cloner.detectDefaultBranch(at: destination)
         var control = Project(
             name: project.name, rootPath: destination, defaultBranch: branch, createdAt: now())
@@ -947,9 +984,11 @@ public final class AppStore: ConflictArbiter {
         do {
             try await database.saveProject(control)
             await loadProjects()
+            log.line("registered control project at \(destination)")
             return control
         } catch {
             try? FileManager.default.removeItem(atPath: destination)
+            log.line("register failed: \(error)")
             lastError = "Convert to Nucleic Control failed registering the project; the "
                 + "original was left untouched. \(error)"
             return nil
@@ -996,12 +1035,17 @@ public final class AppStore: ConflictArbiter {
             return
         }
 
+        let log = MoveLog(label: "move \(project.name)")
+        log.line("move requested: \(oldRoot) → \(newRoot)")
+        moveLogs[id] = log
         moves[id] = MoveProgress(fraction: 0, phase: "Preparing…", updatedAt: now())
-        let task = Task { await self.runMove(id, project: project, oldRoot: oldRoot, newRoot: newRoot) }
+        let task = Task { await self.runMove(id, project: project, oldRoot: oldRoot, newRoot: newRoot, log: log) }
         moveTasks[id] = { task.cancel() }
         await task.value
         moveTasks[id] = nil
         moves[id] = nil
+        log.finish(lastError == nil ? "moved to \(newRoot)" : (lastError ?? "failed/canceled"))
+        moveLogs[id] = nil
     }
 
     /// The body of `moveProject`, run inside a tracked, cancellable task so `cancelMove` can stop
@@ -1009,27 +1053,31 @@ public final class AppStore: ConflictArbiter {
     /// paths are persisted the move has effectively committed, so it runs to completion past that
     /// point. Any cancel/failure before commit removes the partial copy and rebuilds the
     /// controllers at the untouched source.
-    private func runMove(_ id: ProjectID, project: Project, oldRoot: String, newRoot: String) async {
-        let relocator = ProjectRelocator()
+    private func runMove(_ id: ProjectID, project: Project, oldRoot: String, newRoot: String, log: MoveLog) async {
+        let relocator = ProjectRelocator(log: log)
 
         // 1. Stop the project's live sessions (leave their worktrees on disk — they move
         //    with the tree). Capture the real linked worktrees from the still-valid source.
         reportMove(id, 0.05, "Pausing chats…")
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        log.line("phase: Pausing \(sessions.count) chat(s)")
         await stopSessions(sessions)
         let oldWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
         let newWorktrees = oldWorktrees.map {
             ProjectRelocator.rewrite(path: $0, oldRoot: oldRoot, newRoot: newRoot)
         }
+        log.line("linked worktrees: \(oldWorktrees.count)")
 
         // 2. Make the iCloud source safe to copy (download placeholders, drop conflicts).
         //    Materializing placeholders is the long pole on an iCloud tree, so thread its
         //    completion through to the progress bar (occupies the 0.10–0.45 band).
         reportMove(id, 0.10, "Downloading from iCloud…")
+        log.line("phase: Downloading from iCloud (source \(oldRoot))")
         await relocator.prepareICloud(at: oldRoot) { [weak self] frac in
             Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
         }
         if Task.isCancelled {
+            log.line("cancelled before copy; restoring sessions")
             await loadSessions()
             lastError = "Move canceled — the original is unchanged."
             return
@@ -1040,13 +1088,15 @@ public final class AppStore: ConflictArbiter {
         //    Nucleic stays responsive while the project is locked. A heartbeat watches the
         //    destination grow so the bar advances on real bytes (and goes quiet if it wedges).
         reportMove(id, 0.45, "Copying files…")
-        let heartbeat = startCopyHeartbeat(id, dest: newRoot, band: 0.45...0.72)
+        log.line("phase: Copying files → \(newRoot)")
+        let heartbeat = startCopyHeartbeat(id, dest: newRoot, band: 0.45...0.72, log: log)
         do {
             try await Task.detached { try relocator.copyTree(from: oldRoot, to: newRoot) }.value
         } catch {
             heartbeat.cancel()
             try? await Task.detached { try relocator.remove(newRoot) }.value  // clean up the partial copy
             await loadSessions()            // rebuild controllers at the untouched source
+            log.line("copy failed: \(error)")
             lastError = "Move failed; the original was left untouched. \(error)"
             return
         }
@@ -1054,22 +1104,27 @@ public final class AppStore: ConflictArbiter {
         if Task.isCancelled {
             try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
+            log.line("cancelled after copy; removed partial copy at \(newRoot)")
             lastError = "Move canceled — the original is unchanged."
             return
         }
+        log.line("copy complete")
         do {
             reportMove(id, 0.75, "Repairing git worktrees…")
+            log.line("phase: Repairing + verifying git worktrees")
             try await relocator.repairGit(newRoot: newRoot, worktreePaths: newWorktrees)
             try await relocator.verify(newRoot: newRoot, worktreePaths: newWorktrees)
         } catch {
             try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
+            log.line("repair/verify failed: \(error)")
             lastError = "Move failed; the original was left untouched. \(error)"
             return
         }
 
         // 4. Rewrite the stored paths (source still intact, so a save failure is recoverable).
         reportMove(id, 0.85, "Updating Nucleic…")
+        log.line("phase: Updating Nucleic (rewriting stored paths)")
         var moved = project
         moved.rootPath = newRoot
         if let base = moved.worktreeBase {
@@ -1080,6 +1135,7 @@ public final class AppStore: ConflictArbiter {
         } catch {
             try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
+            log.line("save failed: \(error)")
             lastError = "Move failed saving the project; the original was left untouched. \(error)"
             return
         }
@@ -1099,15 +1155,19 @@ public final class AppStore: ConflictArbiter {
 
         // 6. Reload from the rewritten DB and rebuild controllers at the new location.
         reportMove(id, 0.92, "Finishing up…")
+        log.line("phase: Finishing up (reloading projects + sessions)")
         await loadProjects()
         await loadSessions()
 
         // 7. The new copy is live — remove the iCloud source. If this fails the move still
         //    succeeded (Nucleic points at the new copy); just tell the user to clean up.
         reportMove(id, 0.97, "Cleaning up the original…")
+        log.line("phase: Cleaning up the original at \(oldRoot)")
         do {
             try await Task.detached { try relocator.remove(oldRoot) }.value
+            log.line("removed original source")
         } catch {
+            log.line("could not remove original: \(error)")
             lastError = "Moved to \(newRoot), but the original at \(oldRoot) couldn't be "
                 + "removed: \(error.localizedDescription). Delete it manually."
         }

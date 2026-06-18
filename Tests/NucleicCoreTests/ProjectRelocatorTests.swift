@@ -89,6 +89,97 @@ struct ProjectRelocatorTests {
         #expect(filled > empty)  // the copy-progress heartbeat relies on this growing as bytes land
     }
 
+    // MARK: - pending-placeholder classification (pure)
+
+    @Test func classifyPendingTreatsUnreadableItemsAsIdleNotErrored() {
+        // The download loop only gives up *fast* when every pending item is errored. Items whose
+        // iCloud state can't be read (here: plain non-existent / non-ubiquitous URLs) must count as
+        // idle, never as errors, so a normal tree doesn't get bailed out prematurely.
+        let urls = [URL(fileURLWithPath: "/tmp/nope-\(UUID().uuidString)/a.txt"),
+                    URL(fileURLWithPath: "/tmp/nope-\(UUID().uuidString)/b.txt")]
+        let status = ProjectRelocator.classifyPending(urls)
+        #expect(status.errored == 0)
+        #expect(status.downloading + status.idle == urls.count)
+        #expect(status.firstErrors.isEmpty)
+    }
+
+    // MARK: - download-loop decision (pure: monotonic progress + oscillation-proof bail)
+
+    /// Run a sequence of (pending, errored) ticks through `downloadStep`, threading state, and
+    /// return the reports emitted and the elapsed time at which it bailed (nil if it never did).
+    private func runDownload(_ ticks: [(pending: Int, errored: Int)], total: Int,
+                             holdout: Double = 30, allErrored: Double = 6, tick: Double = 0.5)
+        -> (reports: [Double], bailedAt: Double?) {
+        var best = Int.max, last = -1.0, idle = 0.0, elapsed = 0.0
+        var reports: [Double] = []
+        for t in ticks {
+            let step = ProjectRelocator.downloadStep(
+                pending: t.pending, total: total, errored: t.errored,
+                bestBacklog: best, lastReported: last, idleSeconds: idle,
+                tick: tick, holdoutBailSeconds: holdout, allErroredBailSeconds: allErrored)
+            best = step.bestBacklog; last = step.lastReported; idle = step.idleSeconds
+            elapsed += tick
+            if let r = step.report { reports.append(r) }
+            if step.bail { return (reports, elapsed) }
+        }
+        return (reports, nil)
+    }
+
+    @Test func downloadStepReportsNeverRegressOrGoNegative() {
+        // Backlog grows past the frozen total (iCloud re-evicting / creating stubs) and bounces:
+        // every emitted fraction must stay in 0...1 and never decrease.
+        let (reports, _) = runDownload(
+            [(10, 0), (3, 0), (5, 0), (12, 0), (4, 0), (2, 0)].map { ($0.0, $0.1) }, total: 10)
+        #expect(reports.allSatisfy { $0 >= 0 && $0 <= 1 })
+        #expect(zip(reports, reports.dropFirst()).allSatisfy { $0 <= $1 })   // monotonic non-decreasing
+    }
+
+    @Test func downloadStepBailsOnOscillatingBacklog() {
+        // 3,2,3,2,… never reaches a new low after the first 2, so idle must accrue and the loop must
+        // bail near the 30s holdout window — not spin to the 60s ceiling (the old previous-tick bug).
+        let ticks = (0..<200).map { (pending: $0 % 2 == 0 ? 3 : 2, errored: 0) }
+        let (_, bailedAt) = runDownload(ticks, total: 5)
+        #expect(bailedAt != nil)
+        #expect((bailedAt ?? .infinity) <= 32)
+    }
+
+    @Test func downloadStepBailsFastWhenAllErrored() {
+        // Every pending stub is errored → it'll never download → bail within the short window.
+        let ticks = Array(repeating: (pending: 4, errored: 4), count: 200)
+        let (_, bailedAt) = runDownload(ticks, total: 4)
+        #expect(bailedAt != nil)
+        #expect((bailedAt ?? .infinity) <= 7)
+    }
+
+    @Test func downloadStepNeverFalseBailsOnSteadyProgress() {
+        // A backlog draining 10→1 reaches a new low every tick, so idle stays 0 and it never bails.
+        let ticks = (1...10).reversed().map { (pending: $0, errored: 0) }
+        let (reports, bailedAt) = runDownload(ticks, total: 10)
+        #expect(bailedAt == nil)
+        #expect((reports.last ?? 0) >= 0.9)   // approached completion
+    }
+
+    @Test func prepareICloudThreadsThroughTheMoveLog() async throws {
+        // A relocator handed a (temp-dir) MoveLog traces its iCloud prep — proving the logger is
+        // wired through the prep path the move pipeline relies on.
+        let logDir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-movelog-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = MoveLog(label: "test", directory: URL(fileURLWithPath: logDir), enabled: true)
+        let work = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-prep-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: work) }
+
+        let relocator = ProjectRelocator(log: log)
+        await relocator.prepareICloud(at: work)   // no placeholders on a plain temp dir — returns fast
+        log.finish("done")
+
+        let contents = try String(contentsOf: try #require(log.fileURL), encoding: .utf8)
+        #expect(contents.contains("iCloud prep: starting"))
+        #expect(contents.contains("[test]"))
+    }
+
     // MARK: - copy + repair + verify on a real worktree
 
     @Test func movePreservesLinkedWorktree() async throws {
