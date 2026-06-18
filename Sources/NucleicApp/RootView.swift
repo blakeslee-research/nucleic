@@ -453,10 +453,15 @@ struct RootView: View {
     /// so neither button clips. Above the 320 `minWidth` to leave a comfortable margin.
     private let narrowSidebarThreshold: CGFloat = 360
 
+    /// A move with no real progress (no phase change / download-shrink / copy-growth) for this
+    /// long is shown as stalled — long enough that a slow-but-working step doesn't false-trip it.
+    private let moveStallSeconds: TimeInterval = 12
+
     @ViewBuilder
     private func projectHeader(_ project: Project) -> some View {
         // While a project's repo is relocating it's locked: its open/new-chat buttons are
-        // disabled and the name dims, with a progress bar + "Moving…" indicator below.
+        // disabled and the name dims, with a "Moving, this may take a while…" tag to the right of
+        // the name and a progress bar + liveness/stall indicator + Cancel below.
         let move = store.moveProgress(of: project.id)
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -481,9 +486,19 @@ struct RootView: View {
                                 .foregroundStyle(palette.accent)
                                 .help("\(project.name) runs sessions in a sandbox container")
                         }
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                        // While moving, a "this may take a while" tag sits to the right of the
+                        // name (and badge) in place of the open-chevron, since the project's
+                        // locked and can't be opened.
+                        if move == nil {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            Text("Moving, this may take a while…")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.accent)
+                                .lineLimit(1)
+                        }
                         Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
@@ -524,18 +539,38 @@ struct RootView: View {
                 .help("New chat in \(project.name)")
             }
             if let move {
-                VStack(alignment: .leading, spacing: 2) {
-                    ProgressView(value: move.fraction)
-                        .progressViewStyle(.linear)
-                        .controlSize(.small)
-                    HStack(spacing: 4) {
-                        Text("Moving…")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.accent)
-                        Text(move.phase)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                // Re-check liveness every second (independent of progress events): if no real
+                // progress has landed for `moveStallSeconds`, flag the move as stalled — the bar
+                // turns amber and a "Not progressing" badge replaces the working spinner, so a
+                // genuinely wedged move reads apart from a slow-but-working one. Cancel is always
+                // offered while a move is in flight.
+                TimelineView(.periodic(from: .now, by: 2)) { context in
+                    let stalled = context.date.timeIntervalSince(move.updatedAt) > moveStallSeconds
+                    VStack(alignment: .leading, spacing: 2) {
+                        ProgressView(value: move.fraction)
+                            .progressViewStyle(.linear)
+                            .controlSize(.small)
+                            .tint(stalled ? palette.attention : palette.accent)
+                        HStack(spacing: 5) {
+                            if stalled {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(palette.attention)
+                                Text("Not progressing")
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(palette.attention)
+                            } else {
+                                ProgressView().controlSize(.mini)  // spinning ⇒ actively working
+                            }
+                            Text(move.phase)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button("Cancel") { store.cancelMove(project.id) }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                                .help("Stop this move and leave the original where it is")
+                        }
+                        .font(.caption2)
                     }
                 }
                 .padding(.trailing, 6)
