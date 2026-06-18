@@ -33,8 +33,9 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     public var idleTimeoutSeconds: Int
     /// Allow the sandboxed agent to build and run executables on the *host* machine via the
     /// `host_exec` MCP tool, escaping the Linux container (e.g. to compile/run a macOS binary
-    /// the container can't). Off by default; every host command is approval-gated and is
-    /// never auto-approved (HOST_EXEC). Only meaningful when `enabled` is true.
+    /// the container can't). On by default for newly configured sandboxes; every host command
+    /// is approval-gated and is never auto-approved (HOST_EXEC). Only meaningful when `enabled`
+    /// is true. (Sandboxes persisted before this field existed still decode to `false` below.)
     public var allowHostExec: Bool
 
     /// Per-session sandbox containers. When false (the default), a Nucleic Control project's
@@ -53,7 +54,7 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
         enabled: Bool = false,
         image: String? = nil,
         idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds,
-        allowHostExec: Bool = false,
+        allowHostExec: Bool = true,
         perSessionContainers: Bool = false
     ) {
         self.enabled = enabled
