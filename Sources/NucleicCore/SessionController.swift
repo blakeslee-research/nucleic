@@ -164,6 +164,7 @@ public actor SessionController {
             atPath: writableHost, withIntermediateDirectories: true)
         if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
         Self.exportLoginCredentials(into: writableHost)
+        Self.ensureClaudeConfigFile(into: writableHost)
 
         let stagingPath = "/nucleic/host-claude"
         var mounts: [ContainerSpec.Mount] = []
@@ -194,13 +195,12 @@ public actor SessionController {
                 mounts.append(.init(host: worktreeBase, container: worktreeBase, readOnly: false))
             }
             // The sessions dir is mounted at its identical path, so the writable claude-home is
-            // visible inside the container at the very same path. The shared container's default
-            // HOME is `/root` (shared across sessions; where the one-time git seed lives), so
-            // point claude at THIS session's private claude-home via CLAUDE_CONFIG_DIR — that
-            // governs its settings, credentials, and `projects/` transcripts (which
-            // `locateNativeTranscript` reads back from `<claude-home>/projects`).
+            // visible inside the container at the very same path. Point claude at THIS session's
+            // private claude-home via CLAUDE_CONFIG_DIR — that governs its settings, credentials,
+            // and `projects/` transcripts (which `locateNativeTranscript` reads back from
+            // `<claude-home>/projects`). HOME is set to the same dir below: the agent runs non-root
+            // (the host uid), so `/root` is not writable — its `$HOME` must be a dir it owns.
             writablePath = writableHost
-            env["HOME"] = "/root"
             env["CLAUDE_CONFIG_DIR"] = writableHost
             name = ContainerManager.sharedControlContainerName
             image = ProjectSandbox.defaultImage
@@ -209,16 +209,30 @@ public actor SessionController {
         } else {
             let rootPath = canon(project.rootPath)
             let worktreeBase = canon(project.resolvedWorktreeBase)
-            writablePath = "/root/.claude"
+            // Mount the writable claude-home at its identical host path (NOT under `/root`): the
+            // agent runs non-root, and `/root` is mode 0700 — a claude-home under it would be
+            // unreachable. At the host path it's owned by (and traversable for) the host uid the
+            // agent runs as. Point both CLAUDE_CONFIG_DIR and HOME there.
+            writablePath = writableHost
             mounts.append(.init(host: rootPath, container: rootPath, readOnly: false))
             mounts.append(.init(host: worktreeBase, container: worktreeBase, readOnly: false))
-            mounts.append(.init(host: writableHost, container: writablePath, readOnly: false))
-            env["HOME"] = "/root"
+            mounts.append(.init(host: writableHost, container: writableHost, readOnly: false))
+            env["CLAUDE_CONFIG_DIR"] = writablePath
             name = ContainerManager.containerName(for: session.id)
             image = sandbox.resolvedImage
             cpus = ContainerServiceSettings.sessionContainerCPUs
             memoryGiB = ContainerServiceSettings.sessionContainerMemoryGiB
         }
+
+        // Run the agent as the *host* user (not container root), so it owns the bind-mounted
+        // repo/worktree/claude-home (Apple's `container` maps the host owner onto the mounts) while
+        // the root-installed instrumentation — the git + command shims, the bash tracer,
+        // `/etc/gitconfig` — stays read-only to it. `$HOME` therefore must be a dir the agent owns:
+        // the writable claude-home, not `/root`. If the app itself runs as root (uid 0) this is a
+        // no-op (can't drop below root, and the mounts are root-owned anyway).
+        env["HOME"] = writablePath
+        let hostUID = Int(getuid())
+        let hostGID = Int(getgid())
 
         return ContainerSpec(
             name: name,
@@ -231,7 +245,9 @@ public actor SessionController {
             claudeHomeWritable: writablePath,
             installGitInterceptor: installGitInterceptor,
             cpus: cpus,
-            memoryGiB: memoryGiB)
+            memoryGiB: memoryGiB,
+            runAsUID: hostUID,
+            runAsGID: hostGID)
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a
@@ -251,6 +267,37 @@ public actor SessionController {
             let to = (claudeHome as NSString).appendingPathComponent(entry)
             try? fm.copyItem(atPath: from, toPath: to)
         }
+    }
+
+    /// Ensure `<claudeHome>/.claude.json` exists — the top-level config file Claude Code reads
+    /// from `CLAUDE_CONFIG_DIR`. The template seed copies the *contents* of `~/.claude/`, but
+    /// `.claude.json` is a sibling of that directory (`~/.claude.json`), so it never lands in the
+    /// per-session home. A Nucleic Control session points claude at the home via
+    /// `CLAUDE_CONFIG_DIR`, and claude then exits 1 with "Claude configuration file not found":
+    /// it auto-creates this file at the default `$HOME/.claude.json`, but errors when an explicit
+    /// config dir lacks it. Seed it from the host's own `~/.claude.json` so onboarding/account
+    /// state carries over, minus the per-cwd `projects` map (large, and would leak other
+    /// projects' prompt history into the sandbox — claude recreates it). Written only when
+    /// absent, so it never clobbers the config claude maintains across turns, and self-heals a
+    /// home created before this seed existed. Best-effort, host-side, 0600 (carries account info).
+    private static func ensureClaudeConfigFile(into claudeHome: String) {
+        let dest = (claudeHome as NSString).appendingPathComponent(".claude.json")
+        guard !FileManager.default.fileExists(atPath: dest) else { return }
+        let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude.json")
+        let payload = claudeConfigSeed(fromHostConfig: try? Data(contentsOf: URL(fileURLWithPath: source)))
+        guard (try? payload.write(to: URL(fileURLWithPath: dest))) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest)
+    }
+
+    /// The seed contents for a sandbox `.claude.json`, derived from the host's config `data`:
+    /// the host config minus its per-cwd `projects` map, or a minimal valid config (onboarding
+    /// marked complete) when there's no readable/parseable host file. Pure + testable.
+    static func claudeConfigSeed(fromHostConfig data: Data?) -> Data {
+        if let data, var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            object.removeValue(forKey: "projects")
+            if let trimmed = try? JSONSerialization.data(withJSONObject: object) { return trimmed }
+        }
+        return Data(#"{"hasCompletedOnboarding":true}"#.utf8)
     }
 
     /// Export the macOS Keychain Claude Code login into `<claudeHome>/.credentials.json`

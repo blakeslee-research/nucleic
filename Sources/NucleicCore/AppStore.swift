@@ -502,6 +502,13 @@ public final class AppStore: ConflictArbiter {
     public private(set) var gitInterceptorEvents: [GitInterceptorEvent] = []
     private let maxInterceptorEvents = 80
 
+    /// Recent ordinary (non-git) commands the in-container interceptor observed for Nucleic Control
+    /// sessions — `grep`/`cat`/`find`/`npm`/… — newest-first and capped at `maxCommandEvents`. Feeds
+    /// the Control panel's command section (see `observeCommand`). Control-only: non-control sessions
+    /// never report. This feed is chattier than git's, so it's capped higher.
+    public private(set) var commandInterceptorEvents: [CommandInterceptorEvent] = []
+    private let maxCommandEvents = 250
+
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
     /// syncing the parent back in, or a second observed op for the same already-landed work —
@@ -2053,6 +2060,53 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// `ConflictArbiter`: a non-git command the in-container interceptor observed for `sessionID`
+    /// (a shim report carrying argv + capped output, or a bash-tracer report carrying a raw command
+    /// line + metadata). Classifies it with ``CommandSummary`` and — for Nucleic Control sessions
+    /// only — records it into the command-activity feed (newest-first, capped) and the `CMDTRACE`
+    /// log. Purely observational: unlike `observeGitOp` it never touches locks or autoship.
+    public func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async {
+        let observed: CommandSummary.ObservedCommand?
+        if !call.argv.isEmpty {
+            observed = CommandSummary.classify(argv: call.argv)
+        } else if let line = call.commandLine, !line.isEmpty {
+            observed = CommandSummary.classify(commandLine: line)
+        } else {
+            observed = nil
+        }
+        guard let op = observed else { return }
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+
+        let preview = Self.outputPreview(stdout: call.stdout, stderr: call.stderr)
+        let event = CommandInterceptorEvent(
+            sessionID: sessionID, sessionTitle: session.title, command: op.command,
+            category: op.category, label: op.label, symbol: op.symbol, isMutating: op.isMutating,
+            exitCode: call.exitCode, durationMs: call.durationMs, outputPreview: preview,
+            source: call.source == .shim ? .shim : .tracer, at: now())
+        commandInterceptorEvents.insert(event, at: 0)
+        if commandInterceptorEvents.count > maxCommandEvents {
+            commandInterceptorEvents.removeLast(commandInterceptorEvents.count - maxCommandEvents)
+        }
+        commandLog.notice(
+            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
+    }
+
+    /// A single-line, length-capped preview of a command's captured output for the feed's
+    /// secondary line: the first non-empty line of stdout, or of stderr when stdout was empty.
+    private static func outputPreview(stdout: String, stderr: String, max: Int = 120) -> String {
+        func firstLine(_ s: String) -> String? {
+            for raw in s.split(separator: "\n", omittingEmptySubsequences: false) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if !line.isEmpty { return line }
+            }
+            return nil
+        }
+        guard let line = firstLine(stdout) ?? firstLine(stderr) else { return "" }
+        return line.count <= max ? line : String(line.prefix(max - 1)) + "…"
+    }
+
     /// After an agent-performed merge/landing, if the session opted into autoship and its work
     /// has now fully landed (nothing left to ship — the same footprint check autoship uses),
     /// surface the autoship "merged" note + shipped marker exactly once per landing. This
@@ -2188,7 +2242,10 @@ public final class AppStore: ConflictArbiter {
 
         return ControlSnapshot(
             container: container, autoship: autoship,
-            locks: await lockQueueSnapshot(), activity: gitInterceptorEvents)
+            locks: await lockQueueSnapshot(), activity: gitInterceptorEvents,
+            // The store keeps a deeper history (for the log), but the panel only renders the recent
+            // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
+            commands: Array(commandInterceptorEvents.prefix(80)))
     }
 
     /// A point-in-time snapshot of which sessions hold file locks and which are queued

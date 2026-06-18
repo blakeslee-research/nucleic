@@ -129,16 +129,65 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A ground-truth report of one ordinary (non-git) command the in-container interceptor
+    /// observed — from the output-capturing shim (`source == .shim`, carrying argv + a capped
+    /// stdout/stderr head) or the bash command tracer (`source == .tracer`, a raw command line +
+    /// metadata only). Delivered over `POST /command-event`. One HTTP request may carry many
+    /// (the tracer batches a whole Bash tool call), so the route fans out to one call each.
+    public struct CommandReportCall: Sendable {
+        public enum Source: String, Sendable { case shim, tracer }
+        /// The resolved command name (shim), or nil when only a raw command line is available
+        /// (tracer) — the consumer derives it by tokenizing `commandLine`.
+        public let command: String?
+        /// Full argv (shim), or empty when only `commandLine` is available (tracer).
+        public let argv: [String]
+        /// The raw command line (tracer), or nil (shim).
+        public let commandLine: String?
+        public let cwd: String
+        public let exitCode: Int
+        /// Wall-clock duration in milliseconds, when the reporter measured it.
+        public let durationMs: Int?
+        /// Capped head of stdout / stderr (shim only; empty for the tracer).
+        public let stdout: String
+        public let stderr: String
+        /// True when stdout/stderr exceeded the capture cap (shim).
+        public let truncated: Bool
+        public let source: Source
+        public let sessionID: String?
+
+        public init(
+            command: String?, argv: [String], commandLine: String?, cwd: String, exitCode: Int,
+            durationMs: Int?, stdout: String, stderr: String, truncated: Bool, source: Source,
+            sessionID: String?
+        ) {
+            self.command = command
+            self.argv = argv
+            self.commandLine = commandLine
+            self.cwd = cwd
+            self.exitCode = exitCode
+            self.durationMs = durationMs
+            self.stdout = stdout
+            self.stderr = stderr
+            self.truncated = truncated
+            self.source = source
+            self.sessionID = sessionID
+        }
+    }
+
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
+    /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
+    public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
     public static let gitEventPath = "/git-event"
+    /// The dedicated POST path the non-git command shims + bash tracer report to.
+    public static let commandEventPath = CommandInterceptor.eventPath
 
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
@@ -157,6 +206,7 @@ public actor MCPApprovalServer {
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
+    private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
     public private(set) var port: UInt16 = 0
@@ -210,6 +260,7 @@ public actor MCPApprovalServer {
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
         gitReportHandlers.removeAll()
+        commandReportHandlers.removeAll()
     }
 
     public func register(token: String, handler: @escaping Handler) {
@@ -233,11 +284,17 @@ public actor MCPApprovalServer {
         gitReportHandlers[token] = handler
     }
 
+    /// Register the per-session non-git command report handler (`POST /command-event`).
+    public func registerCommandReport(token: String, handler: @escaping CommandReportHandler) {
+        commandReportHandlers[token] = handler
+    }
+
     public func unregister(token: String) {
         handlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
+        commandReportHandlers.removeValue(forKey: token)
     }
 
     /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
@@ -303,9 +360,18 @@ public actor MCPApprovalServer {
         let body: Data
     }
 
+    /// Hard ceiling on a single request's bytes (headers + body). The only clients are our own
+    /// in-container shims/tracer over loopback/VM-gateway, but a compromised agent shares the
+    /// per-session token, so cap the buffer to bound memory: a request that grows past this drops
+    /// the connection rather than letting an attacker stream gigabytes into `Data`. Generous enough
+    /// for a full command-event batch (capped at the source too) plus the largest MCP payload.
+    static let maxRequestBytes = 4 * 1024 * 1024
+
     private func nextRequest(on connection: NWConnection, buffer: inout Data) async -> HTTPRequest? {
         while true {
             if let request = Self.parseRequest(from: &buffer) { return request }
+            // Bound memory: an over-long request (or a lying Content-Length) drops the connection.
+            if buffer.count > Self.maxRequestBytes { return nil }
             do {
                 guard let chunk = try await receiveChunk(connection) else { return nil }
                 buffer.append(chunk)
@@ -391,6 +457,10 @@ public actor MCPApprovalServer {
         // The `git` interceptor shim posts here (not JSON-RPC). Route it before MCP dispatch.
         if request.path == Self.gitEventPath {
             return handleGitEvent(request)
+        }
+        // The non-git command shims + bash tracer post here (not JSON-RPC).
+        if request.path == Self.commandEventPath {
+            return handleCommandEvent(request)
         }
 
         let authorization = request.headers["authorization"] ?? ""
@@ -564,6 +634,57 @@ public actor MCPApprovalServer {
                 sessionID: message["sessionId"]?.stringValue))
         }
         return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Handle a `POST /command-event` from the non-git command interceptor: bearer-token gated
+    /// like `/git-event`. Two body shapes, both fanned out to one `CommandReportCall` per command:
+    ///
+    ///   * shim — `{type:"command", command, argv, cwd, exitCode, durationMs, stdout, stderr,
+    ///     truncated, sessionId}` — one rich, output-carrying report.
+    ///   * tracer — `{type:"command-batch", sessionId, events:[{line, cwd, exitCode, durationMs}]}`
+    ///     — a batch of metadata-only reports for a whole Bash tool call.
+    ///
+    /// Fire-and-forget: handlers return immediately. Always 202s a known token (even on a malformed
+    /// body) so the shim/tracer never retry or stall; 401s an unknown one.
+    private func handleCommandEvent(_ request: HTTPRequest) -> HTTPResponse {
+        let authorization = request.headers["authorization"] ?? ""
+        let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+        guard let handler = commandReportHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        if let message = try? JSONValue(parsing: request.body) {
+            for call in Self.parseCommandReports(message) { handler(call) }
+        }
+        return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Decode a `/command-event` body into zero or more `CommandReportCall`s. A `command-batch`
+    /// (tracer) yields one per `events[]` entry; anything else is treated as a single shim report.
+    static func parseCommandReports(_ message: JSONValue) -> [CommandReportCall] {
+        let sessionID = message["sessionId"]?.stringValue
+        if message["type"]?.stringValue == "command-batch" {
+            return (message["events"]?.arrayValue ?? []).map { event in
+                CommandReportCall(
+                    command: nil, argv: [], commandLine: event["line"]?.stringValue ?? "",
+                    cwd: event["cwd"]?.stringValue ?? "",
+                    exitCode: event["exitCode"]?.intValue ?? 0,
+                    durationMs: event["durationMs"]?.intValue,
+                    stdout: "", stderr: "", truncated: false, source: .tracer, sessionID: sessionID)
+            }
+        }
+        let argv = (message["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
+        return [CommandReportCall(
+            command: message["command"]?.stringValue, argv: argv,
+            commandLine: message["commandLine"]?.stringValue,
+            cwd: message["cwd"]?.stringValue ?? "",
+            exitCode: message["exitCode"]?.intValue ?? 0,
+            durationMs: message["durationMs"]?.intValue,
+            stdout: message["stdout"]?.stringValue ?? "",
+            stderr: message["stderr"]?.stringValue ?? "",
+            truncated: message["truncated"]?.boolValue ?? false,
+            source: .shim, sessionID: sessionID)]
     }
 
     /// A successful `tools/call` result wrapping `text` in a single MCP text content block.

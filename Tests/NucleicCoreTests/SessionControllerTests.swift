@@ -849,6 +849,39 @@ private final class GatedTurnBackend: AgentBackend, @unchecked Sendable {
     }
 }
 
+@Suite("SessionController — sandbox .claude.json seed")
+struct ClaudeConfigSeedTests {
+    private func object(_ data: Data) throws -> [String: Any] {
+        try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    @Test func dropsProjectsButKeepsTheRestOfTheHostConfig() throws {
+        // A control session points claude at the per-session home via CLAUDE_CONFIG_DIR, which
+        // needs a `.claude.json`. The seed carries the host config (onboarding/account) but drops
+        // the per-cwd `projects` map (large + would leak other projects' prompt history).
+        let host = try JSONSerialization.data(withJSONObject: [
+            "hasCompletedOnboarding": true,
+            "oauthAccount": ["emailAddress": "user@example.com"],
+            "numStartups": 42,
+            "projects": ["/Users/x/secret-repo": ["history": ["my private prompt"]]],
+        ])
+        let seed = try object(SessionController.claudeConfigSeed(fromHostConfig: host))
+        #expect(seed["projects"] == nil)
+        #expect(seed["hasCompletedOnboarding"] as? Bool == true)
+        #expect(seed["numStartups"] as? Int == 42)
+        #expect((seed["oauthAccount"] as? [String: Any])?["emailAddress"] as? String == "user@example.com")
+    }
+
+    @Test func fallsBackToAMinimalValidConfigWhenHostFileIsUnreadable() throws {
+        // No host file (nil) or unparseable bytes → a minimal valid config that still satisfies
+        // claude and skips onboarding, rather than a missing/garbage file.
+        for data in [Data?.none, Data("not json".utf8)] {
+            let seed = try object(SessionController.claudeConfigSeed(fromHostConfig: data))
+            #expect(seed["hasCompletedOnboarding"] as? Bool == true)
+        }
+    }
+}
+
 /// Minimal thread-safe box for capturing a value across the test's concurrent tasks.
 final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
