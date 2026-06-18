@@ -1012,6 +1012,10 @@ struct AppStoreTests {
         await store.observeGitOp(sessionID: doer, argv: ["merge", "made"], exitCode: 0)
         #expect(await arbitration.value == .proceed)
         #expect(store.sessionsWaitingForAccess.isEmpty)
+        // `doer` never armed autoship, so an ordinary agent `git merge` must NOT conjure an
+        // autoship ship status (which would put it in the Control panel's autoship list as
+        // "Shipped"). The recovery write only applies to sessions participating in autoship.
+        #expect(store.shipStatuses[doer] == nil)
     }
 
     @Test func agentMergeDoesNotDoublePostShippedNote() async throws {
@@ -1060,6 +1064,12 @@ struct AppStoreTests {
         await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
         await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
         #expect(mergedNotes() == 1)
+        // The ship status stays `.merged` for this armed session — the agent-merge recovery
+        // reflects a landing without clobbering the queue's existing `.merged`.
+        guard case .merged = store.shipStatuses[landed] else {
+            Issue.record("expected shipStatuses[landed] == .merged, got \(String(describing: store.shipStatuses[landed]))")
+            return
+        }
     }
 
     @Test func observeGitOpRecordsInterceptorEventForControlSessions() async throws {

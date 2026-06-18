@@ -193,11 +193,15 @@ struct SidebarControlPanel: View {
         case .merging:
             return ("arrow.triangle.merge", palette.accent, "Merging → \(e.target)…")
         case .merged(let commit):
-            return ("checkmark.seal.fill", palette.success, "Shipped → \(e.target) · \(commit.prefix(7))")
+            // Commit is empty for an agent-performed merge observed in-container (no SHA on hand);
+            // omit the "· <sha>" suffix in that case.
+            let sha = commit.isEmpty ? "" : " · \(commit.prefix(7))"
+            return ("checkmark.seal.fill", palette.success, "Shipped → \(e.target)\(sha)")
         case .conflicted(let paths):
             let list = paths.prefix(2).joined(separator: ", ")
             let more = paths.count > 2 ? "…" : ""
-            return ("exclamationmark.triangle.fill", palette.attention, "Conflict in \(list)\(more) — autoship off")
+            return ("exclamationmark.triangle.fill", palette.attention,
+                "Conflict in \(list)\(more) — needs attention (still armed)")
         case .failed(let reason):
             return ("exclamationmark.triangle.fill", palette.attention, "Failed — \(reason)")
         case .skipped:
