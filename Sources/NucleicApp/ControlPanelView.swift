@@ -117,8 +117,7 @@ struct SidebarControlPanel: View {
     }
 
     private var quietNote: some View {
-        Text("No autoship, file locks, or git activity yet. Control sessions show their merges, "
-            + "locks, and ships here as they happen.")
+        Text("No autoship, file locks, or git activity yet.")
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)
