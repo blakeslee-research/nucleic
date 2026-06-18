@@ -20,6 +20,8 @@ struct RootView: View {
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
+    /// The project whose "Convert to Nucleic Control…" sheet is open (nil = none).
+    @State private var convertingProject: Project?
     /// Global panel-layout state (left/right/bottom panels around the chat), shared
     /// by every open chat. Created here so it outlives navigation between sessions.
     @State private var panels = PanelLayoutStore()
@@ -166,6 +168,7 @@ struct RootView: View {
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
+            .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
         }
         // Pin the unified toolbar's glass so it always renders its material. Left to the
         // automatic scroll-edge behavior it intermittently dropped to a flat, unblurred
@@ -467,6 +470,13 @@ struct RootView: View {
                     Button("Rename…") {
                         renameProjectDraft = project.name
                         renamingProject = project
+                    }
+                    // A controlled repo is already under ~/.nucleic/control/ and can't be moved
+                    // or released, so offer the conversion only for non-controlled projects.
+                    if !project.isNucleicControlled {
+                        Button("Convert to Nucleic Control…") {
+                            convertingProject = project
+                        }
                     }
                     Divider()
                     Button("Delete Project…", role: .destructive) {
