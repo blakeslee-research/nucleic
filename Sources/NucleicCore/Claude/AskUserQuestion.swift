@@ -91,12 +91,25 @@ public enum AskUserQuestion {
     }
 
     /// The answer recorded for `question` in `resultText`, or nil when absent: locate
-    /// `"<question>"="` and read up to the next `"`.
+    /// `"<question>"="` and read up to the *closing* quote of the value.
+    ///
+    /// The CLI echoes a free-text "Other" answer verbatim, so the value can itself contain a
+    /// `"` (`Use the "fast" path`). Stopping at the first inner quote would cut the answer off,
+    /// so we take the closing quote to be the one followed by the CLI's separator (`, ` before
+    /// the next answer) or terminator (`.` before the trailing sentence, or end of string) —
+    /// the quotes that wrap an option label never appear in that position.
     private static func answer(in resultText: String, question: String) -> String? {
         guard let opened = resultText.range(of: "\"\(question)\"=\"") else { return nil }
         let rest = resultText[opened.upperBound...]
-        guard let close = rest.firstIndex(of: "\"") else { return nil }
-        return String(rest[..<close])
+        var searchStart = rest.startIndex
+        while let close = rest[searchStart...].firstIndex(of: "\"") {
+            let tail = rest[rest.index(after: close)...]
+            if tail.isEmpty || tail.hasPrefix(", ") || tail.hasPrefix(".") {
+                return String(rest[..<close])
+            }
+            searchStart = rest.index(after: close)
+        }
+        return nil
     }
 
     /// Split a recorded answer back into the individual option labels the user picked. The CLI
