@@ -54,6 +54,41 @@ struct ProjectRelocatorTests {
         #expect(urls.map(\.lastPathComponent) == ["foo.txt"])
     }
 
+    @Test func placeholderRealURLsSkipsStaleStubsWithDownloadedContent() throws {
+        // A `.icloud` stub whose real file already exists is a stale leftover (the content is
+        // downloaded) — counting it as pending made the download phase spin with nothing to do,
+        // the "stuck at ~50% even though everything is Keep Downloaded" bug.
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-icloud-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        // Genuinely undownloaded: only the hidden stub is on disk.
+        try Data().write(to: URL(fileURLWithPath:
+            (dir as NSString).appendingPathComponent(".pending.txt.icloud")))
+        // Stale stub: the real file is already present alongside it, so it must be ignored.
+        try Data().write(to: URL(fileURLWithPath:
+            (dir as NSString).appendingPathComponent(".done.txt.icloud")))
+        try "real".write(toFile: (dir as NSString).appendingPathComponent("done.txt"),
+                         atomically: true, encoding: .utf8)
+
+        let names = ProjectRelocator.placeholderRealURLs(under: dir).map(\.lastPathComponent)
+        #expect(names == ["pending.txt"])
+    }
+
+    @Test func directoryAllocatedSizeGrowsWithContents() throws {
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-size-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let empty = ProjectRelocator.directoryAllocatedSize(dir)
+        try Data(repeating: 0x7F, count: 256_000).write(
+            to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("blob.bin")))
+        let filled = ProjectRelocator.directoryAllocatedSize(dir)
+        #expect(filled > empty)  // the copy-progress heartbeat relies on this growing as bytes land
+    }
+
     // MARK: - copy + repair + verify on a real worktree
 
     @Test func movePreservesLinkedWorktree() async throws {
@@ -159,6 +194,31 @@ struct AppStoreMoveTests {
         // Source is gone; new location is a valid repo.
         #expect(!FileManager.default.fileExists(atPath: GitWorktreeManager.canonical(repo.root)))
         let top = try await GitRunner().run(["rev-parse", "--show-toplevel"], in: newRoot)
+        #expect(top.ok)
+    }
+
+    @Test func cancelMoveLeavesTheProjectOnAValidRepo() async throws {
+        // Cancelling a move must never leave a half-state: the project still points at a real,
+        // valid git repo afterward (the original, if the cancel rolled the move back; or the new
+        // copy, if it had already committed), and `moving` clears.
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        let destParent = (repo.container as NSString).appendingPathComponent("canceldest")
+        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
+
+        async let moved: Void = store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
+        await Task.yield()                 // let the move register its task before we cancel
+        store.cancelMove(project.id)        // racy by design — may land mid-move or after it commits
+        await moved
+        await waitFor { !store.moving }
+
+        let p = try #require(store.project(project.id))
+        #expect(FileManager.default.fileExists(atPath: p.rootPath))
+        let top = try await GitRunner().run(["rev-parse", "--show-toplevel"], in: p.rootPath)
         #expect(top.ok)
     }
 
