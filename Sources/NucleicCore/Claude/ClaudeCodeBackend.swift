@@ -336,7 +336,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 }
                 spec = sandbox.execProcessSpec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable] + args)
+                    argv: [configuration.executable] + args,
+                    uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
                 spec = ProcessSpec(
                     executable: configuration.executable,
