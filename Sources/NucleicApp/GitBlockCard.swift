@@ -20,8 +20,6 @@ struct GitBlockCard: View {
     /// The card's accent — `attention` in a pending approval, `accent` in the transcript.
     var tint: Color? = nil
 
-    @State private var showCommand = false
-
     private var accent: Color { tint ?? palette.accent }
 
     var body: some View {
@@ -29,7 +27,9 @@ struct GitBlockCard: View {
             if let commit = block.commit { commitSection(commit) }
             if block.steps.count > 1 { stepList }
             if let output, !output.isEmpty { outputRow(output) }
-            if let rawCommand, !rawCommand.isEmpty { commandDisclosure(rawCommand) }
+            if let rawCommand, !rawCommand.isEmpty {
+                CommandDisclosure(command: rawCommand, accent: accent)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -97,34 +97,4 @@ struct GitBlockCard: View {
         }
     }
 
-    /// A disclosure that reveals the literal command — so the structured card never hides
-    /// what's actually being run.
-    private func commandDisclosure(_ command: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { showCommand.toggle() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .rotationEffect(.degrees(showCommand ? 90 : 0))
-                    Text(showCommand ? "Hide command" : "Show command")
-                        .font(.caption.weight(.medium))
-                }
-                .foregroundStyle(accent)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if showCommand {
-                Text(command)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(accent.opacity(0.05), in: .rect(cornerRadius: 6))
-            }
-        }
-    }
 }
