@@ -45,7 +45,11 @@ struct RootView: View {
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var palette: AppPalette {
-        AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard)
+        // Lavender accent only while operating inside a Nucleic Control project; teal otherwise.
+        let controlled = store.contextProjectID
+            .flatMap { store.project($0)?.isNucleicControlled } ?? false
+        return AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
+                               controlled: controlled)
     }
 
     var body: some View {

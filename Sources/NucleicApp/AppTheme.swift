@@ -167,17 +167,32 @@ struct AppPalette: Equatable {
     var frozen: Color
     var activityBase: Color
 
-    static func make(_ mode: ColorVisionMode) -> AppPalette {
+    static func make(_ mode: ColorVisionMode, controlled: Bool = false) -> AppPalette {
         // Cached so the resolved (dark-softened) colors keep a stable identity
         // across re-renders — the palette is recomputed every `body`, and the
         // appearance-aware colors below would otherwise compare unequal each time.
+        let base: AppPalette
         switch mode {
-        case .standard: return standard
-        case .deuteranopia: return deuteranopia
-        case .protanopia: return protanopia
-        case .tritanopia: return tritanopia
+        case .standard: base = standard
+        case .deuteranopia: base = deuteranopia
+        case .protanopia: base = protanopia
+        case .tritanopia: base = tritanopia
         }
+        // Nucleic Control projects get the lavender/purple accent as a "this is a controlled
+        // workspace" cue; every other project keeps the teal accent. Only the standard palette
+        // swaps — the color-vision palettes keep their accent tuned for distinguishability
+        // (and tritanopia's is already violet).
+        guard controlled, mode == .standard else { return base }
+        var controlledPalette = base
+        controlledPalette.accent = controlAccent
+        return controlledPalette
     }
+
+    /// The lavender/purple accent shown only inside Nucleic Control projects (standard
+    /// color-vision mode). Appearance-aware like the rest of the palette: a deep violet in
+    /// light (white labels ~5.4:1), nightSoftened to a calmer lavender in dark. Cached so the
+    /// resolved color keeps a stable identity across the per-`body` palette rebuilds.
+    private static let controlAccent = nightSoft(Color(red: 0.45, green: 0.32, blue: 0.82))
 
     private static let standard = base(.standard).nightSoftened()
     private static let deuteranopia = base(.deuteranopia).nightSoftened()
@@ -189,7 +204,7 @@ struct AppPalette: Equatable {
         switch mode {
         case .standard:
             AppPalette(
-                accent: Color(red: 0.45, green: 0.32, blue: 0.82),     // lavender/purple — ~5.4:1 on white text (nightSoftened gives the dark-mode shade)
+                accent: Color(red: 0.04, green: 0.52, blue: 0.50),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
                 active: Color(red: 0.20, green: 0.55, blue: 0.95),      // blue
                 attention: Color(red: 1.00, green: 0.65, blue: 0.15),  // amber
