@@ -56,6 +56,16 @@ struct RootView: View {
                                controlled: controlled)
     }
 
+    /// The accent palette for a *specific* project's sidebar rows: lavender for a Nucleic
+    /// Control project, teal for every other project. The sidebar lists many projects at once,
+    /// so its rows can't inherit the globally-active project's `palette` (which would paint
+    /// non-control projects lavender whenever a Control project is open) — each project's header
+    /// and session rows resolve their own accent from their own control status.
+    private func palette(for project: Project) -> AppPalette {
+        AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
+                        controlled: project.isNucleicControlled)
+    }
+
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
@@ -354,7 +364,12 @@ struct RootView: View {
                 // While the project's repo is relocating, lock the whole block: its
                 // sessions gray out and stop responding to taps/swipes.
                 let isMoving = store.moveProgress(of: project.id) != nil
+                // Each project's rows carry their own accent (lavender only for Control
+                // projects) rather than inheriting the globally-active project's palette, so a
+                // non-control project's icons stay teal even while a Control project is open.
+                let pal = palette(for: project)
                 projectHeader(project)
+                    .environment(\.appPalette, pal)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -364,6 +379,7 @@ struct RootView: View {
                 }
                 ForEach(sessions) { summary in
                     sessionRow(summary)
+                        .environment(\.appPalette, pal)
                         .opacity(isMoving ? 0.45 : 1)
                         .disabled(isMoving)
                 }
@@ -375,7 +391,9 @@ struct RootView: View {
                         .listRowSeparator(.hidden)
                     if expandedArchive.contains(project.id) {
                         ForEach(archived) { summary in
-                            sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
+                            sessionRow(summary)
+                                .environment(\.appPalette, pal)
+                                .opacity(isMoving ? 0.45 : 0.7)
                                 .disabled(isMoving)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
@@ -463,6 +481,10 @@ struct RootView: View {
         // disabled and the name dims, with a "Moving, this may take a while…" tag to the right of
         // the name and a progress bar + liveness/stall indicator + Cancel below.
         let move = store.moveProgress(of: project.id)
+        // This project's own accent (lavender only if it's a Control project) — not the
+        // globally-active project's, so a non-control project keeps teal even while a Control
+        // project is open.
+        let pal = palette(for: project)
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Button {
@@ -483,7 +505,7 @@ struct RootView: View {
                         } else if project.sandbox?.enabled == true {
                             Image(systemName: "shield.lefthalf.filled")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.accent)
+                                .foregroundStyle(pal.accent)
                                 .help("\(project.name) runs sessions in a sandbox container")
                         }
                         // While moving, a "this may take a while" tag sits to the right of the
@@ -496,7 +518,7 @@ struct RootView: View {
                         } else {
                             Text("Moving, this may take a while…")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.accent)
+                                .foregroundStyle(pal.accent)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
@@ -550,14 +572,14 @@ struct RootView: View {
                         ProgressView(value: move.fraction)
                             .progressViewStyle(.linear)
                             .controlSize(.small)
-                            .tint(stalled ? palette.attention : palette.accent)
+                            .tint(stalled ? pal.attention : pal.accent)
                         HStack(spacing: 5) {
                             if stalled {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(palette.attention)
+                                    .foregroundStyle(pal.attention)
                                 Text("Not progressing")
                                     .fontWeight(.semibold)
-                                    .foregroundStyle(palette.attention)
+                                    .foregroundStyle(pal.attention)
                             } else {
                                 ProgressView().controlSize(.mini)  // spinning ⇒ actively working
                             }
@@ -697,7 +719,11 @@ struct RootView: View {
     /// its project name as subtext and carrying its own tap/context/swipe handlers.
     @ViewBuilder
     private func recentsRow(_ summary: SessionSummary) -> some View {
-        sessionRow(summary, projectName: store.project(summary.projectID)?.name)
+        let project = store.project(summary.projectID)
+        sessionRow(summary, projectName: project?.name)
+            // Tag the row with its own project's accent so a recent chat from a non-control
+            // project stays teal even when the open project is a Control one.
+            .environment(\.appPalette, project.map(palette(for:)) ?? palette)
     }
 
     @ViewBuilder
