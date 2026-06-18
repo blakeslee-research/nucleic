@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Shared design pattern for the three swappable sidebar panes — Recents, Intelligence (AI),
-// and Interlock (locks) — so they read and render identically. Each pane opens with a
+// and Control — so they read and render identically. Each pane opens with a
 // one-line summary header (an accent glyph, a terse status line, and an optional trailing
 // control) over a divider, then a body of cards.
 //
@@ -60,7 +60,7 @@ extension SidebarPaneHeader where Trailing == EmptyView {
     }
 }
 
-/// A queue pane (Intelligence, Interlock): the shared header over a body that **shrinks to fit**
+/// A queue pane (Intelligence, Control): the shared header over a body that **shrinks to fit**
 /// its content and scrolls within `maxBodyHeight` (eight session-card heights, matching Recents)
 /// once the content is taller. Idle/few-card panes stay compact; busy ones cap and scroll, with
 /// a bottom fade.

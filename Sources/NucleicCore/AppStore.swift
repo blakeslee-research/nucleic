@@ -423,6 +423,13 @@ public final class AppStore: ConflictArbiter {
     /// Recomputed alongside `sessionsWaitingForAccess`.
     public private(set) var deadlockedSessions: Set<SessionID> = []
 
+    /// Recent git operations the in-container interceptor shim observed for Nucleic Control
+    /// sessions, newest-first and capped at `maxInterceptorEvents`. Feeds the Control panel's
+    /// activity section — the ground-truth record of what the agents' own git did (see
+    /// `observeGitOp`/`recordInterceptorEvent`). Control-only: non-control sessions never report.
+    public private(set) var gitInterceptorEvents: [GitInterceptorEvent] = []
+    private let maxInterceptorEvents = 80
+
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
     /// syncing the parent back in, or a second observed op for the same already-landed work —
@@ -1839,17 +1846,27 @@ public final class AppStore: ConflictArbiter {
     /// in a control session it (1) kicks `reconcileLocks` immediately so files unlock the moment
     /// their work lands — content-verified, certain, no 3-second poll lag — and (2) records an
     /// agent-performed merge that fully landed as an autoship ship (note + shipped marker), so a
-    /// merge the agent did itself reads exactly like one Nucleic shipped.
+    /// merge the agent did itself reads exactly like one Nucleic shipped. It also (3) appends every
+    /// mutating op (including failures) to `gitInterceptorEvents` for the Control panel's feed.
     public func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
-        guard exitCode == 0, let op = GitCommandSummary.classify(argv: argv) else { return }
+        guard let op = GitCommandSummary.classify(argv: argv) else { return }
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        // Record for the Control activity feed: every state-changing op the interceptor saw,
+        // including non-zero exits (a failed merge/commit is itself worth surfacing). Reads
+        // (status/log/diff) the shim shouldn't report anyway are skipped.
+        if op.isMutating {
+            recordInterceptorEvent(sessionID, title: session.title, op: op, exitCode: exitCode)
+        }
+        // The rest is the landing-op fast path for lock release + the autoship shipped marker,
+        // and applies only to ops that actually succeeded.
+        guard exitCode == 0 else { return }
         // Only ops that can move work toward "landed in the parent" warrant a release check; a
         // push/fetch/branch/tag/switch changes nothing we lock on. Reconcile is content-based,
         // so this is purely a fast-path trigger — the periodic poll remains the backstop.
         let landing: Set<String> = ["merge", "commit", "rebase", "reset", "cherryPick", "revert", "restore"]
         guard landing.contains(op.kind) else { return }
-        guard let controller = controllers[sessionID],
-              projectsByID[await controller.snapshot.session.projectID]?.isNucleicControlled == true
-        else { return }
         lockLog.notice("LOCKTRACE observed-git session=\(sessionID.rawValue, privacy: .public) op=\(op.kind, privacy: .public)")
         // Release first: any landing op that makes a held file match the parent unlocks it,
         // whether the work merged or was discarded (e.g. `git reset --hard`) — either way the
@@ -1857,6 +1874,19 @@ public final class AppStore: ConflictArbiter {
         // that happens to land content discarded the work, so don't falsely mark it shipped.
         await reconcileLocks()
         if op.isMerge { await markShippedIfLanded(sessionID) }
+    }
+
+    /// Append an interceptor-observed git op to the Control activity feed — newest-first, capped.
+    private func recordInterceptorEvent(
+        _ sessionID: SessionID, title: String, op: GitCommandSummary.ObservedGitOp, exitCode: Int
+    ) {
+        let event = GitInterceptorEvent(
+            sessionID: sessionID, sessionTitle: title, kind: op.kind, label: op.label,
+            symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+        gitInterceptorEvents.insert(event, at: 0)
+        if gitInterceptorEvents.count > maxInterceptorEvents {
+            gitInterceptorEvents.removeLast(gitInterceptorEvents.count - maxInterceptorEvents)
+        }
     }
 
     /// After an agent-performed merge/landing, if the session opted into autoship and its work
@@ -1950,6 +1980,51 @@ public final class AppStore: ConflictArbiter {
     public func releaseOpenSessionLocks() async {
         guard let sessionID = openSessionID else { return }
         await forceReleaseLocks(sessionID)
+    }
+
+    /// Everything the sidebar "Control" panel renders, gathered in one MainActor call: the shared
+    /// container's health, the autoship/merge-queue state of each Control session, the file-lock
+    /// queue, and the git-interceptor activity feed. All four are Nucleic-Control-only, so this is
+    /// the one place that aggregates them. The view polls this while the Control pane is open.
+    public func controlSnapshot() async -> ControlSnapshot {
+        // Container health. Resources are config; running/exists is a best-effort runtime probe,
+        // only attempted while the service is on and a manager is wired (else all false).
+        let serviceEnabled = ContainerServiceSettings.serviceEnabled
+        var exists = false, running = false
+        if serviceEnabled, let containerManager {
+            let status = await containerManager.controlContainerStatus()
+            exists = status.exists
+            running = status.running
+        }
+
+        // Walk the live controllers once: count Control sessions and build their autoship entries.
+        let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
+        var activeSessions = 0
+        var autoship: [AutoshipEntry] = []
+        for (id, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
+            activeSessions += 1
+            // Show a session when autoship is armed or the queue has acted on it (so the section
+            // spans armed → queued → merging → landed/failed).
+            if session.autoShip || shipStatuses[id] != nil {
+                autoship.append(AutoshipEntry(
+                    id: id, title: session.title,
+                    target: await shipTargetLabel(id), status: shipStatuses[id]))
+            }
+        }
+        autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+
+        let container = ControlContainerInfo(
+            serviceEnabled: serviceEnabled, exists: exists, running: running,
+            name: ContainerManager.sharedControlContainerName,
+            cpus: ContainerServiceSettings.controlContainerCPUs,
+            memoryGiB: ContainerServiceSettings.controlContainerMemoryGiB,
+            activeSessions: activeSessions, controlProjects: controlProjectIDs.count)
+
+        return ControlSnapshot(
+            container: container, autoship: autoship,
+            locks: await lockQueueSnapshot(), activity: gitInterceptorEvents)
     }
 
     /// A point-in-time snapshot of which sessions hold file locks and which are queued
