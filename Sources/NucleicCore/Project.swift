@@ -90,6 +90,17 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
 /// *per-project* `ProjectSandbox` config above — they never sandbox sessions on their own.
 /// Surfaced in Settings → General; read here so `NucleicCore` (e.g. `SessionController`,
 /// `AppStore`) and the SwiftUI layer agree on the same keys.
+/// How a Nucleic Control container session authenticates `claude`.
+public enum ControlAuthMode: String, CaseIterable, Sendable {
+    /// Reuse the host's Claude subscription login — the macOS Keychain OAuth credentials,
+    /// exported into the per-session claude-home as `.credentials.json`. The default.
+    case oauth
+    /// Use a user-supplied Anthropic API key (stored in the Keychain via `ControlAPIKeyStore`),
+    /// forwarded as `ANTHROPIC_API_KEY`. For when the host OAuth login doesn't work in the
+    /// container, or the user would rather bill an API key.
+    case apiKey
+}
+
 public enum ContainerServiceSettings {
     /// Master switch. Off → the per-project "run sessions in a sandbox container" option is
     /// unavailable and no session runs in a container, regardless of its stored setting.
@@ -161,6 +172,16 @@ public enum ContainerServiceSettings {
     }
     public static var sessionContainerMemoryGiB: Int {
         resource(sessionContainerMemoryGiBKey, default: defaultContainerMemoryGiB)
+    }
+
+    /// How Nucleic Control container sessions authenticate `claude` — the host subscription
+    /// login (OAuth, default) or a user-supplied API key (`ControlAPIKeyStore`). App-wide for
+    /// now; a per-project override is planned (see the hint in project settings).
+    public static let controlAuthModeKey = "nucleic.container.control.authMode"
+
+    public static var controlAuthMode: ControlAuthMode {
+        ControlAuthMode(rawValue: UserDefaults.standard.string(forKey: controlAuthModeKey) ?? "")
+            ?? .oauth
     }
 }
 

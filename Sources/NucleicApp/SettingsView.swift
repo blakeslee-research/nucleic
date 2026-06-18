@@ -201,6 +201,12 @@ private struct ControlSettingsTab: View {
     private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
     @AppStorage(ContainerServiceSettings.controlContainerMemoryGiBKey)
     private var controlMemoryGiB = ContainerServiceSettings.defaultControlContainerMemoryGiB
+    @AppStorage(ContainerServiceSettings.controlAuthModeKey)
+    private var authMode = ControlAuthMode.oauth.rawValue
+    /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
+    @State private var apiKeyDraft = ""
+    /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
+    @State private var keySaved = ControlAPIKeyStore.hasKey
 
     var body: some View {
         Form {
@@ -227,6 +233,47 @@ private struct ControlSettingsTab: View {
                      + "off for an individual clone, or convert a project later from its "
                      + "settings. Requires the container service (Sandbox tab).")
                     .settingsCaption()
+            }
+
+            Section("Container authentication") {
+                Picker("Authenticate Claude with", selection: $authMode) {
+                    Text("Claude subscription (OAuth)").tag(ControlAuthMode.oauth.rawValue)
+                    Text("Anthropic API key").tag(ControlAuthMode.apiKey.rawValue)
+                }
+                .disabled(!containerServiceEnabled)
+                Text("How sessions in the shared Nucleic Control container sign Claude in. "
+                     + "“Claude subscription” reuses your host login; switch to “Anthropic API "
+                     + "key” if that login won’t authenticate in the container, or to bill an API "
+                     + "key instead.")
+                    .settingsCaption()
+
+                if authMode == ControlAuthMode.apiKey.rawValue {
+                    SecureField("sk-ant-…", text: $apiKeyDraft)
+                        .disabled(!containerServiceEnabled)
+                    HStack(spacing: 10) {
+                        Button("Save Key") {
+                            if ControlAPIKeyStore.save(apiKeyDraft) { keySaved = ControlAPIKeyStore.hasKey }
+                            apiKeyDraft = ""
+                        }
+                        .disabled(!containerServiceEnabled
+                                  || apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if keySaved {
+                            Button("Clear", role: .destructive) {
+                                ControlAPIKeyStore.clear()
+                                keySaved = false
+                            }
+                            Label("Key saved", systemImage: "checkmark.seal.fill")
+                                .foregroundStyle(.green).font(.caption)
+                        }
+                    }
+                    Text(keySaved
+                         ? "Stored in your macOS Keychain (never on disk or in a config file) and "
+                           + "passed as ANTHROPIC_API_KEY inside the container. Enter a new key "
+                           + "above to replace it."
+                         : "Enter an Anthropic API key (console.anthropic.com). Stored in your "
+                           + "macOS Keychain — never written to disk or a config file.")
+                        .settingsCaption()
+                }
             }
 
             Section("Nucleic Control container") {

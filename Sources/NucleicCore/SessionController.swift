@@ -207,6 +207,14 @@ public actor SessionController {
             // (the host uid), so `/root` is not writable — its `$HOME` must be a dir it owns.
             writablePath = writableHost
             env["CLAUDE_CONFIG_DIR"] = writableHost
+            // Control container auth: by default reuse the host OAuth login (the
+            // `.credentials.json` seeded above). If the user chose API-key auth for Control and
+            // saved a key, forward it — claude prefers ANTHROPIC_API_KEY over OAuth, so it takes
+            // over cleanly. (Blank/missing key → fall back to OAuth.)
+            if ContainerServiceSettings.controlAuthMode == .apiKey,
+               let apiKey = ControlAPIKeyStore.load() {
+                env["ANTHROPIC_API_KEY"] = apiKey
+            }
             name = ContainerManager.sharedControlContainerName
             image = ProjectSandbox.defaultImage
             cpus = ContainerServiceSettings.controlContainerCPUs
