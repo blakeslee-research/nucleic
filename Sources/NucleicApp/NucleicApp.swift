@@ -12,6 +12,15 @@ struct NucleicApp: App {
     @State private var store: AppStore
 
     init() {
+        // A GUI-launched app inherits the launchd environment, which here carries a *blank*
+        // ANTHROPIC_API_KEY. Claude Code prefers ANTHROPIC_API_KEY over the OAuth login, so every
+        // claude session — host-spawned (which inherits this whole environment) and sandboxed
+        // alike — would attempt empty API-key auth and 401. Purge a blank key before anything
+        // spawns; a real key is left intact for users who actually authenticate that way.
+        if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]) {
+            unsetenv("ANTHROPIC_API_KEY")
+        }
+
         // Show a Dock icon + foreground window when launched from the terminal.
         NSApplication.shared.setActivationPolicy(.regular)
 
