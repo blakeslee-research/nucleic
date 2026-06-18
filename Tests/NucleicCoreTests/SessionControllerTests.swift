@@ -882,6 +882,20 @@ struct ClaudeConfigSeedTests {
     }
 }
 
+@Suite("SessionController — blank ANTHROPIC_API_KEY")
+struct BlankAPIKeyTests {
+    @Test func treatsEmptyOrWhitespaceAsBlankButKeepsRealKeys() {
+        // A present-but-blank key (e.g. inherited empty from launchd) must be dropped — claude
+        // prefers ANTHROPIC_API_KEY over OAuth and would 401 on an empty one.
+        #expect(SessionController.isBlankAPIKey(""))
+        #expect(SessionController.isBlankAPIKey("   "))
+        #expect(SessionController.isBlankAPIKey("\n\t "))
+        // Unset (nil) isn't blank — there's nothing to forward — and a real key is kept.
+        #expect(!SessionController.isBlankAPIKey(nil))
+        #expect(!SessionController.isBlankAPIKey("sk-ant-api03-xyz"))
+    }
+}
+
 /// Minimal thread-safe box for capturing a value across the test's concurrent tasks.
 final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
