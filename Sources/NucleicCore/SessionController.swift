@@ -122,6 +122,56 @@ public actor SessionController {
         return sandbox.allowHostExec
     }
 
+    /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
+    /// uses, minus the side effects of building the spec). When false the agent runs on the host
+    /// and already has the full toolchain, so no build-environment guidance is needed.
+    private var isSandboxed: Bool {
+        guard ContainerServiceSettings.serviceEnabled else { return false }
+        guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
+        return true
+    }
+
+    /// System-prompt guidance appended to a sandboxed run so the agent knows how to build, run,
+    /// and test in the container — and, critically, that the Swift/Xcode toolchain is NOT in the
+    /// container but on the host, reachable via `host_exec`. Without it an agent that tries
+    /// `swift build` just hits "command not found" with no idea the host escape hatch exists.
+    /// `nil` for host runs (toolchain already present).
+    private var environmentSystemPrompt: String? {
+        guard isSandboxed else { return nil }
+        return Self.sandboxBuildGuidance(allowHostExec: allowsHostExec)
+    }
+
+    /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
+    /// unit-tested without standing up a full controller. Describes the container's own toolchain
+    /// (Node/npm, Python/pip, make/gcc — see the sandbox image in `ContainerRuntime`) and routes
+    /// Swift/macOS builds to the host via `host_exec` when that's permitted.
+    static func sandboxBuildGuidance(allowHostExec: Bool) -> String {
+        let base = """
+            Build environment: you are running inside a Linux container sandbox, not on the macOS \
+            host. The container has Node/npm, Python 3 (python3/pip), and a C/C++ toolchain \
+            (make, gcc, g++) — use these to build and test JavaScript, Python, and C/C++ code \
+            directly. It does NOT have the Swift or Xcode toolchain installed.
+            """
+        if allowHostExec {
+            return base + " " + """
+                To build, compile, run, or test a Swift package or macOS app, use the `host_exec` \
+                tool — it runs a shell command on the macOS host (in this session's worktree) \
+                where Swift and Xcode live; each call is approval-gated. For example, build and \
+                test with `host_exec` running `swift build` / `swift test` (or the project's \
+                Makefile targets, e.g. `make` / `make test`, which themselves invoke swift). Do \
+                NOT run `swift`, `xcodebuild`, or swift-backed `make` targets directly in the \
+                container — those tools are not installed there and will fail with "command not \
+                found".
+                """
+        }
+        return base + " " + """
+            Host execution is disabled for this session, so the Swift/Xcode toolchain is \
+            unavailable: Swift packages and macOS apps cannot be built, run, or tested here. Do \
+            not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
+            task requires building or running a Swift/macOS target, say so rather than guessing.
+            """
+    }
+
     /// Build the sandbox `ContainerSpec` for this session when its project is effectively
     /// sandboxed; `nil` → run `claude` on the host (default).
     ///
@@ -298,7 +348,8 @@ public actor SessionController {
             autoApprove: session.auto,
             approvalPolicy: .interactive,
             container: containerSpec(),
-            allowHostExec: allowsHostExec)
+            allowHostExec: allowsHostExec,
+            appendSystemPrompt: environmentSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
 
@@ -313,7 +364,8 @@ public actor SessionController {
             backendSessionID: backendSessionID,
             worktree: worktreePath,
             container: containerSpec(),
-            allowHostExec: allowsHostExec)
+            allowHostExec: allowsHostExec,
+            appendSystemPrompt: environmentSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
 
@@ -409,7 +461,8 @@ public actor SessionController {
                 sessionID: session.id, backendSessionID: backendSessionID,
                 worktree: worktreePath, prompt: input,
                 model: session.model, effort: session.effort, autoApprove: session.auto,
-                container: container, allowHostExec: allowsHostExec)
+                container: container, allowHostExec: allowsHostExec,
+                appendSystemPrompt: environmentSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
             // No turn has run yet → this message starts the session.
@@ -417,7 +470,8 @@ public actor SessionController {
                 sessionID: session.id, worktree: worktreePath, prompt: input,
                 model: session.model, effort: session.effort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
-                container: container, allowHostExec: allowsHostExec)
+                container: container, allowHostExec: allowsHostExec,
+                appendSystemPrompt: environmentSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }
     }

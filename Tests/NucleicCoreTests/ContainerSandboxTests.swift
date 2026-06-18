@@ -233,6 +233,30 @@ struct ContainerSandboxTests {
         #expect(GitCommandSummary.classify(argv: ["frobnicate"]) == nil)
     }
 
+    // MARK: - sandbox build-environment guidance
+
+    /// With host-exec available the guidance must (a) state the container lacks the Swift/Xcode
+    /// toolchain and (b) route Swift/macOS builds to the `host_exec` tool — otherwise an agent
+    /// runs `swift build` in the container and only learns "command not found".
+    @Test func sandboxBuildGuidanceRoutesSwiftToHostWhenHostExecAllowed() {
+        let text = SessionController.sandboxBuildGuidance(allowHostExec: true)
+        #expect(text.contains("host_exec"))
+        #expect(text.contains("Swift"))
+        #expect(text.contains("swift build"))
+        // The in-container toolchain is advertised so non-Swift work stays in the sandbox.
+        #expect(text.contains("Node/npm"))
+        #expect(text.contains("make"))
+    }
+
+    /// Without host-exec there is no way to reach the host toolchain, so the guidance must say
+    /// Swift/macOS targets can't be built here rather than point at a tool that isn't exposed.
+    @Test func sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec() {
+        let text = SessionController.sandboxBuildGuidance(allowHostExec: false)
+        #expect(!text.contains("host_exec"))
+        #expect(text.contains("cannot be built"))
+        #expect(text.contains("Node/npm"))
+    }
+
     // MARK: - approval MCP URL host rewrite
 
     @Test func mcpConfigRewritesHostForContainerGateway() {
