@@ -46,8 +46,12 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
     public var perSessionContainers: Bool
 
-    /// The bundled default image tag, used when `image` is nil.
-    public static let defaultImage = "nucleic-sandbox:latest"
+    /// The bundled default image tag, used when `image` is nil. The tag is **content-versioned**:
+    /// `ensureDefaultImage()` skips the build whenever an image with this exact tag already exists,
+    /// so bump the version suffix whenever the embedded Dockerfile in `ContainerRuntime` changes —
+    /// otherwise installs that already built the previous image keep the stale toolchain. (`v2`
+    /// added the cross-language build tools: build-essential/make, python3/pip.)
+    public static let defaultImage = "nucleic-sandbox:v2"
     public static let defaultIdleTimeoutSeconds = 900
 
     public init(

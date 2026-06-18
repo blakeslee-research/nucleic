@@ -81,7 +81,11 @@ public actor ContainerRuntime {
         _ = try await run(["build", "--tag", reference, context.path])
     }
 
-    /// Default image: a Node base with git + the Claude Code CLI preinstalled.
+    /// Default image: a Node base with git, a basic build toolchain, and the Claude Code CLI
+    /// preinstalled. The Swift toolchain is deliberately absent — Swift builds/runs happen on the
+    /// host (via host-exec), not in the sandbox — but agents still need the common cross-language
+    /// build tools (`make`/`gcc`/`g++` from build-essential, `python3`/`pip`, plus the base
+    /// image's `node`/`npm`) to build and test most repos in-container.
     private func writeDefaultBuildContext() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-sandbox-build-\(UUID().uuidString)")
@@ -89,7 +93,10 @@ public actor ContainerRuntime {
         let dockerfile = """
             FROM node:22-bookworm-slim
             RUN apt-get update \
-                && apt-get install -y --no-install-recommends git ca-certificates iproute2 \
+                && apt-get install -y --no-install-recommends \
+                    git ca-certificates iproute2 \
+                    build-essential make pkg-config \
+                    python3 python3-pip python3-venv \
                 && rm -rf /var/lib/apt/lists/*
             RUN npm install -g @anthropic-ai/claude-code
             WORKDIR /workspace
