@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import NucleicCore
 
 /// App settings, organized into focused tabs so the panel stays legible as the
@@ -77,6 +78,7 @@ private struct GeneralSettingsTab: View {
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
+    @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
 
     var body: some View {
         Form {
@@ -92,6 +94,26 @@ private struct GeneralSettingsTab: View {
                      ? "Triage badges read as opportunities: Max Impact, High Impact, Worthwhile, Someday."
                      : "Triage badges use the classic severity words: Critical, High, Medium, Low.")
                     .settingsCaption()
+            }
+
+            Section("Diagnostics") {
+                Toggle("Smart Move logging", isOn: $smartMoveLogging)
+                Text("Writes a detailed trace of each project move and Convert to Nucleic Control "
+                     + "(every phase, the iCloud download backlog, copy progress, cancellations and "
+                     + "errors) to a log file, so a slow or stuck move can be examined afterward. "
+                     + "Turn this on before reproducing a problem move.")
+                    .settingsCaption()
+                Button("Reveal Log in Finder") {
+                    let url = MoveDiagnostics.logFileURL
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        try? FileManager.default.createDirectory(
+                            at: MoveDiagnostics.supportDirectory, withIntermediateDirectories: true)
+                        NSWorkspace.shared.activateFileViewerSelecting([MoveDiagnostics.supportDirectory])
+                    }
+                }
+                .controlSize(.small)
             }
 
             Section("Singularity preparation") {
