@@ -727,7 +727,10 @@ public actor SessionController {
         session.autoShip = autoShip
         if autoShip {
             session.auto = true
+            // Re-arming is an explicit "I've handled it": clear both the hard-failure marker
+            // and any pending merge-conflict flag so the chat starts clean.
             session.autoShipFailed = false
+            session.autoShipConflict = false
         }
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
@@ -764,6 +767,28 @@ public actor SessionController {
     public func clearAutoShipFailed() async {
         guard session.autoShipFailed else { return }
         session.autoShipFailed = false
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Record that an autoship merge hit a *conflict* while autoship stays ARMED: set the
+    /// sticky conflict marker (drives the same sidebar "needs attention" icon as
+    /// `autoShipFailed`) but leave `autoShip` on, so the branch is left intact and the work
+    /// re-ships on the next clean merge. Bumps `updatedAt` so the conflict surfaces in the
+    /// sidebar's ordering, mirroring `markAutoShipFailed`. Distinct from a hard error, which
+    /// disarms via `markAutoShipFailed`.
+    public func markAutoShipConflict() async {
+        session.autoShipConflict = true
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Clear the sticky autoship-conflict marker because the work finally landed (the merge
+    /// queue's next merge, or the agent's own merge observed in-container). Like
+    /// `clearAutoShipFailed`, this is a recovery/view-state change and deliberately does not
+    /// bump `updatedAt`. A no-op when the marker isn't set.
+    public func clearAutoShipConflict() async {
+        guard session.autoShipConflict else { return }
+        session.autoShipConflict = false
         try? await metadataStore?.saveSession(session)
     }
 

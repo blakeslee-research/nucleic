@@ -397,9 +397,18 @@ struct SessionDetailView: View {
     /// Live autoship status for the open session (from the merge queue), as a header pill.
     @ViewBuilder private var shipStatusPill: some View {
         if let id = session?.id, let status = store.shipStatuses[id], let (text, icon) = shipStatusLabel(status) {
+            // A conflict/failure is shown in the attention color so it reads as "needs
+            // attention" — a conflict no longer turns autoship off, so the Merge toggle stays
+            // on and this pill is the prominent in-header flag. Other statuses stay muted.
+            let needsAttention: Bool = {
+                switch status {
+                case .conflicted, .failed: return true
+                default: return false
+                }
+            }()
             Label(text, systemImage: icon)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(needsAttention ? palette.attention : .secondary)
                 .help("Autoship status")
         }
     }

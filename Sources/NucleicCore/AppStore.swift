@@ -63,10 +63,14 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// with nothing since) — drives the sidebar's autoship icon. See
     /// `Session.lastEventWasAutoship`.
     public var lastEventWasAutoship: Bool
-    /// Autoship disabled itself on a failure (conflict/error) and the user hasn't yet
-    /// seen it — drives the sidebar's "autoship needs attention" icon. Cleared on
-    /// re-enable or on opening the chat. See `Session.autoShipFailed`.
+    /// Autoship disabled itself on a hard failure and the user hasn't yet seen it — drives
+    /// the sidebar's "autoship needs attention" icon. Cleared on re-enable or on opening the
+    /// chat. See `Session.autoShipFailed`.
     public var autoShipFailed: Bool
+    /// Autoship hit a merge *conflict* but stayed armed — drives the same sidebar "needs
+    /// attention" icon, without implying autoship is off. Cleared when the work lands or the
+    /// user re-arms. See `Session.autoShipConflict`.
+    public var autoShipConflict: Bool
     public var createdAt: Date
     public var updatedAt: Date
     /// When the user last sent a message here; drives the sidebar's ordering. Falls
@@ -88,6 +92,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.unseenCompletion = session.unseenCompletion
         self.lastEventWasAutoship = session.lastEventWasAutoship
         self.autoShipFailed = session.autoShipFailed
+        self.autoShipConflict = session.autoShipConflict
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
         self.lastUserMessageAt = session.lastUserMessageAt
@@ -1775,22 +1780,26 @@ public final class AppStore: ConflictArbiter {
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
             // cleared when the session edits again (`arbitrate`).
             agentMergeShippedSessions.insert(update.sessionID)
+            // A successful merge resolves any flagged conflict — drop the sticky marker so the
+            // sidebar's "needs attention" icon clears now that the work landed.
+            await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
         case .conflicted(let paths):
-            // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
-            await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
+            // A conflict does NOT turn autoship off — leave it armed so the work re-ships on the
+            // next clean merge — but flag it prominently: a sticky marker (sidebar icon), an
+            // in-chat note, and the header/Control-panel ship status (set to `.conflicted` at the
+            // top of this method). The branch is left intact; the merge is simply not applied.
+            await mutateSession(update.sessionID) { await $0.markAutoShipConflict() }
             let who = await shipErrorLabel(update.sessionID)
             let list = paths.prefix(3).joined(separator: ", ")
             let more = paths.count > 3 ? "…" : ""
             await controller?.note(
-                "\(NoteEvent.autoshipPrefix) merge conflict in \(list)\(more) — "
-                    + "branch left intact, autoship turned off.",
+                "\(NoteEvent.autoshipPrefix) merge conflict in \(list)\(more) — branch left "
+                    + "intact. Autoship stays armed; resolve the conflict and it ships on the "
+                    + "next merge.",
                 icon: "exclamationmark.triangle")
-            lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). "
-                + "Branch left intact; autoship turned off for this chat."
+            lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). Branch left "
+                + "intact; autoship is still armed and needs attention."
             lastErrorSessionID = update.sessionID
-            // If the user already has this chat open, the failure note is right there — no
-            // need for the sidebar icon, so retire it immediately.
-            await clearAutoShipFailedSeen(update.sessionID)
         case .failed(let reason):
             await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
             let who = await shipErrorLabel(update.sessionID)
@@ -2107,24 +2116,48 @@ public final class AppStore: ConflictArbiter {
         return line.count <= max ? line : String(line.prefix(max - 1)) + "…"
     }
 
-    /// After an agent-performed merge/landing, if the session opted into autoship and its work
-    /// has now fully landed (nothing left to ship — the same footprint check autoship uses),
-    /// surface the autoship "merged" note + shipped marker exactly once per landing. This
-    /// integrates the interceptor with autoship: a merge the AGENT ran (bypassing Nucleic's own
-    /// merge queue) still lights the shipped marker, and `shipIfCompleted`'s empty-footprint
-    /// guard then prevents a redundant autoship merge of the same work.
+    /// After an agent-performed merge/landing, if this session's work has now fully landed
+    /// (nothing left to ship — the same footprint check autoship uses), recover the autoship UI
+    /// and — when autoship is armed — surface the "merged by the agent" note + shipped marker
+    /// exactly once per landing. This integrates the interceptor with autoship: a merge the
+    /// AGENT ran (bypassing Nucleic's own merge queue) still reflects in the UI, and
+    /// `shipIfCompleted`'s empty-footprint guard then prevents a redundant autoship merge of the
+    /// same work.
     ///
-    /// Dedup uses the MainActor-local `agentMergeShippedSessions` set, NOT `lastEventWasAutoship`
-    /// (which `ingest` clears on every non-note event, so a second merge in the same turn would
-    /// re-fire it). The set's `insert(...).inserted` is a synchronous check-and-set — atomic
-    /// against concurrent git reports — and is the LAST gate before the async note, closing the
-    /// TOCTOU window. It's cleared when the session next edits (`arbitrate`), so genuinely new
-    /// work that lands later ships anew, while a no-op sync-merge after a ship never re-posts.
+    /// Two parts, deliberately split around the `autoShip` guard:
+    ///   1. **Recovery (runs whenever the work landed, armed or not).** Clear any sticky
+    ///      `autoShipConflict` and set the live ship status to `.merged`. This is the fix for a
+    ///      stuck conflict: when an earlier autoship attempt conflicted and the agent then
+    ///      resolved + merged by hand, the Control panel/header pill (which read `shipStatuses`)
+    ///      and the sidebar conflict icon must drop the stale conflict — even if the session was
+    ///      somehow disarmed in between. It never clobbers an existing `.merged`.
+    ///   2. **Note (armed only, once per landing).** Dedup uses the MainActor-local
+    ///      `agentMergeShippedSessions` set, NOT `lastEventWasAutoship` (which `ingest` clears on
+    ///      every non-note event). `insert(...).inserted` is a synchronous check-and-set — atomic
+    ///      against concurrent git reports — and the LAST gate before the async note. It's cleared
+    ///      when the session next edits (`arbitrate`), so genuinely new work that lands later
+    ///      ships anew, while a no-op sync-merge after a ship never re-posts.
     private func markShippedIfLanded(_ sessionID: SessionID) async {
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
-        guard session.autoShip, await controller.hasWorktree else { return }
+        guard await controller.hasWorktree else { return }
         guard await !hasShippableChanges(controller, session) else { return }  // hasn't landed yet
+        // 1. Recovery — reflect the landing in the live ship status (so a stuck `.conflicted` in
+        //    the Control panel / header pill recovers) and clear a flagged conflict. Only touch
+        //    ship status for a session that actually participates in autoship — armed now, or
+        //    already carrying a status (e.g. a `.conflicted` left by an earlier attempt). This
+        //    keeps an ordinary `git merge` in a NON-autoship chat (syncing from the target) from
+        //    conjuring a spurious "Shipped" entry in the autoship panel. Never clobbers `.merged`.
+        if session.autoShip || shipStatuses[sessionID] != nil {
+            if case .merged = shipStatuses[sessionID] {} else {
+                shipStatuses[sessionID] = .merged(commit: "")
+            }
+        }
+        if session.autoShipConflict {
+            await mutateSession(sessionID) { await $0.clearAutoShipConflict() }
+        }
+        // 2. Note + shipped marker — only while autoship is armed, and only once per landing.
+        guard session.autoShip else { return }
         guard agentMergeShippedSessions.insert(sessionID).inserted else { return }  // already noted (atomic)
         let target = await shipTargetLabel(sessionID)
         await controller.note(

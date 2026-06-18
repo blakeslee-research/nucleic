@@ -101,9 +101,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
-    /// Set once the user chooses "Proceed Anyway" on a conflict this run, so subsequent edits
-    /// in the same turn don't re-prompt for the same overridden conflict.
-    private var conflictOverridden = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
     /// only an explicit user choice does. Persists across turns (actor lives for the session).
@@ -200,7 +197,6 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
-        self.conflictOverridden = false
 
         do {
             // 0. Sandbox: if this run is containerized, bring the per-session container up
@@ -475,7 +471,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         // overlaps another active agent's work. Runs ahead of the always-rule cache so an
         // "always allow" rule can't slip a conflicting edit past.
         let editPaths = RiskClassifier.editedPaths(toolName: call.toolName, input: call.input)
-        if let conflictCoordinator, !editPaths.isEmpty, !conflictOverridden {
+        if let conflictCoordinator, !editPaths.isEmpty {
+            // Arbitrate EVERY edit-class call so each touched file acquires its own lock — not
+            // just the first edit of the turn. (A prior per-turn `conflictOverridden` latch
+            // suppressed arbitration after the first grant, leaving every later file unlocked
+            // and free for a parallel session to edit, which surfaced as autoship merge
+            // conflicts.) Re-arbitrating is cheap: a file this session already holds re-grants
+            // instantly via the LockManager fast-path, and a contended file correctly blocks.
             let resolution = await conflictCoordinator.arbitrate(
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths)
             switch resolution {
@@ -487,10 +489,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and the user cancelled "
                         + "it. Stop now and do not edit.")
-            case .proceed:
-                // User chose to override; don't re-prompt for further edits this turn.
-                conflictOverridden = true
-            case .noConflict:
+            case .proceed, .noConflict:
+                // Lock granted (or nothing to lock) — let the edit through.
                 break
             }
         }
