@@ -160,7 +160,8 @@ private struct SandboxSettingsTab: View {
                 Text("Resources for a container dedicated to one session (non-control sandboxed "
                      + "projects). Resource changes take effect for containers created after the "
                      + "change; a running container keeps its resources until recreated (the "
-                     + "shared container is rebuilt on the next app launch).")
+                     + "shared container is rebuilt on the next app launch). Requires the "
+                     + "container service.")
                     .settingsCaption()
             }
         }
@@ -202,7 +203,7 @@ private struct ControlSettingsTab: View {
                     .disabled(!containerServiceEnabled)
                 Text("New projects you clone default to Nucleic Control. You can still flip it "
                      + "off for an individual clone, or convert a project later from its "
-                     + "settings.")
+                     + "settings. Requires the container service (Sandbox tab).")
                     .settingsCaption()
             }
 
@@ -214,7 +215,7 @@ private struct ControlSettingsTab: View {
                 Text("Resources for the one shared container that serves every Nucleic Control "
                      + "session at once — more generous by default. Takes effect for containers "
                      + "created after the change (the shared container is rebuilt on the next "
-                     + "app launch).")
+                     + "app launch). Requires the container service.")
                     .settingsCaption()
             }
         }

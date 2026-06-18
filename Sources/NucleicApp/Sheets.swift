@@ -146,9 +146,12 @@ struct ProjectSettingsSheet: View {
     @State private var idleMinutes: Int
     @State private var allowHostExec: Bool
     @State private var showMove = false
+    /// Drives the "Convert to Nucleic Control" confirmation popup (the conversion is permanent —
+    /// a Control project can't be released — so it always asks first).
+    @State private var confirmingConvert = false
 
     /// App-wide gate: the per-project sandbox controls are only available when the container
-    /// service is enabled in Settings → General.
+    /// service is enabled in Settings → Sandbox.
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
     /// Nucleic Control projects are sandboxed project-wide by default (in Nucleic's shared
@@ -214,7 +217,7 @@ struct ProjectSettingsSheet: View {
                     // container, plus a grayed-out placeholder for the future per-session option.
                     Text("This project is sandboxed by Nucleic Control — its sessions run in "
                         + "Nucleic's primary managed container. Still respects the container "
-                        + "service in Settings → General (off ⇒ sessions run on the host).")
+                        + "service in Settings → Sandbox (off ⇒ sessions run on the host).")
                         .font(.caption).foregroundStyle(.secondary)
 
                     Divider()
@@ -228,7 +231,7 @@ struct ProjectSettingsSheet: View {
                     }
                     .disabled(true)
                 } else if !containerServiceEnabled {
-                    Text("Turn on the container service in Settings → General to enable "
+                    Text("Turn on the container service in Settings → Sandbox to enable "
                         + "sandboxing for this project.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -285,9 +288,11 @@ struct ProjectSettingsSheet: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
-                    // A Nucleic Control repo can't be moved — moving it would release it from
-                    // control, which isn't allowed once a project is under Nucleic Control.
+                    // A Nucleic Control repo can't be moved or converted — both are permanent
+                    // once a project is under Nucleic Control, so these only show off-control.
                     if !project.isNucleicControlled {
+                        Button("Convert to Nucleic Control…") { confirmingConvert = true }
+                            .disabled(!containerServiceEnabled)
                         Button("Move…") { showMove = true }
                     }
                 }
@@ -295,10 +300,15 @@ struct ProjectSettingsSheet: View {
                     ? "This repo is permanently managed by Nucleic under ~/.nucleic/control/ — "
                         + "outside iCloud and your own folders. A Nucleic Control project can't "
                         + "be moved or released."
-                    : "Relocate this repo to a new folder — e.g. out of iCloud, or into "
-                        + "Nucleic Control. Live chats pause and resume automatically; the "
-                        + "original is removed only after the move is verified.")
+                    : "Relocate this repo to a new folder — e.g. out of iCloud — or bring it "
+                        + "permanently under Nucleic Control. Live chats pause and resume "
+                        + "automatically; an original is removed only after the move is verified.")
                     .font(.caption).foregroundStyle(.secondary)
+                if !project.isNucleicControlled && !containerServiceEnabled {
+                    Text("Converting to Nucleic Control needs the container service — turn it on "
+                        + "in Settings → Sandbox.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             .padding(14)
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
@@ -315,6 +325,29 @@ struct ProjectSettingsSheet: View {
         .padding(20)
         .frame(width: 480)
         .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
+        .confirmationDialog(
+            "Convert “\(project.name)” to Nucleic Control?",
+            isPresented: $confirmingConvert, titleVisibility: .visible
+        ) {
+            Button("Keep a Copy & Convert") {
+                Task { await store.cloneProjectIntoControl(project.id) }
+                dismiss()
+            }
+            Button("Move Repo In & Convert", role: .destructive) {
+                Task { await store.convertProjectToControl(project.id) }
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently brings the project under Nucleic Control — managed in "
+                + "~/.nucleic/control/, out of iCloud, using the shared sandbox container, the "
+                + "git interceptor, and autoship. It can't be undone: a Nucleic Control project "
+                + "can't be released or moved back.\n\n"
+                + "“Keep a Copy” clones it into Control and leaves your original folder exactly "
+                + "where it is. “Move Repo In” relocates the whole repo (including uncommitted "
+                + "work) and removes the original once the move is verified. Either way runs in "
+                + "the background; the project is locked until it finishes.")
+        }
     }
 
     /// Placeholder for the autoship-branch field: the default branch (resolved live from the
@@ -361,26 +394,15 @@ struct MoveProjectSheet: View {
     let project: Project
 
     @State private var destParent = ""
-    /// Move into `~/.nucleic/control/` instead of a chosen folder — converts the repo to a
-    /// Nucleic-Control repo via the same safe-move machinery.
-    @State private var convertToControl = false
-
-    /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
     private var folderName: String { (project.rootPath as NSString).lastPathComponent }
-    private var alreadyControlled: Bool { project.isNucleicControlled }
     /// The typed destination with a leading `~` expanded to the home directory;
     /// `URL(fileURLWithPath:)` does not do this for us.
     private var expandedParent: String { (destParent as NSString).expandingTildeInPath }
-    private var controlResolvedPath: String {
-        (ProjectCloner.controlBase as NSString).appendingPathComponent(folderName)
-    }
     private var resolvedPath: String {
-        if convertToControl { return controlResolvedPath }
-        return destParent.isEmpty ? "" : (expandedParent as NSString).appendingPathComponent(folderName)
+        destParent.isEmpty ? "" : (expandedParent as NSString).appendingPathComponent(folderName)
     }
-    private var canMove: Bool { convertToControl || !destParent.isEmpty }
+    private var canMove: Bool { !destParent.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -391,27 +413,9 @@ struct MoveProjectSheet: View {
                 + "background — you can keep using Nucleic; “\(project.name)” is locked "
                 + "until it finishes.")
                 .font(.caption).foregroundStyle(.secondary)
-            if !alreadyControlled {
-                Toggle(isOn: $convertToControl) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Convert to Nucleic Control")
-                        Text("Move into ~/.nucleic/control/ — managed by Nucleic and kept out "
-                            + "of iCloud, so it isn't edited or synced behind your back.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(!containerServiceEnabled)
-                if !containerServiceEnabled {
-                    Text("Nucleic Control needs the container service — turn it on in "
-                        + "Settings → Sandbox.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if !convertToControl {
-                HStack {
-                    TextField("Destination folder", text: $destParent)
-                    Button("Choose…") { chooseFolder() }
-                }
+            HStack {
+                TextField("Destination folder", text: $destParent)
+                Button("Choose…") { chooseFolder() }
             }
             if !resolvedPath.isEmpty {
                 Text("New location: \(resolvedPath)")
@@ -443,12 +447,8 @@ struct MoveProjectSheet: View {
     /// Kick the move off in the background and close the sheet immediately — progress and
     /// the project lock are surfaced in the sidebar, so there's nothing to wait on here.
     private func move() {
-        if convertToControl {
-            Task { await store.convertProjectToControl(project.id) }
-        } else {
-            let parent = URL(fileURLWithPath: expandedParent)
-            Task { await store.moveProject(project.id, toParent: parent) }
-        }
+        let parent = URL(fileURLWithPath: expandedParent)
+        Task { await store.moveProject(project.id, toParent: parent) }
         dismiss()
     }
 }
