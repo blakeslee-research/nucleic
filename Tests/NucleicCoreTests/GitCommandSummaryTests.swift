@@ -89,6 +89,18 @@ import Testing
                 == "Clone repo")
     }
 
+    @Test func worktreeAndRevParse() {
+        #expect(
+            GitCommandSummary.summary(for: "git worktree add --detach /tmp/x HEAD")
+                == "Add worktree at /tmp/x")
+        #expect(GitCommandSummary.summary(for: "git worktree remove /tmp/x") == "Remove worktree /tmp/x")
+        #expect(GitCommandSummary.summary(for: "git worktree list") == "List worktrees")
+        #expect(GitCommandSummary.summary(for: "git rev-parse HEAD") == "Resolve a git revision")
+        // `worktree add` mutates repo state; `rev-parse` is a pure read.
+        #expect(GitCommandSummary.classify(argv: ["worktree", "add", "/tmp/x"])?.isMutating == true)
+        #expect(GitCommandSummary.classify(argv: ["rev-parse", "HEAD"])?.isMutating == false)
+    }
+
     /// Global pre-subcommand options (`-C <path>`, `-c k=v`) are skipped to find the verb.
     @Test func globalOptionsSkipped() {
         #expect(

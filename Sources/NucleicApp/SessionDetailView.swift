@@ -1157,6 +1157,21 @@ struct ApprovalBar: View {
         return block
     }
 
+    /// A non-commit `rm`/`git` pipeline, when this request is one — rendered as a step list
+    /// (with destructive deletes flagged) instead of a raw command blob. Nil when a commit
+    /// card already covers it, or when there's nothing worth a card: a single non-destructive
+    /// op reads fine in the title, so a card is shown only for a multi-step pipeline or any
+    /// destructive delete.
+    private var shellBlock: ShellCommandSummary.Block? {
+        guard gitBlock == nil,
+              request.toolName == "Bash",
+              let command = request.input["command"]?.stringValue,
+              let block = ShellCommandSummary.block(for: command),
+              block.steps.count >= 2 || block.steps.contains(where: { $0.destructive })
+        else { return nil }
+        return block
+    }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -1165,9 +1180,10 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
-                    // A git commit's headline lives in the card below, so the title row just
-                    // states the gate; everything else shows its own one-line summary.
-                    Text(gitBlock == nil ? request.title : "Permission requested")
+                    // A commit headline / step list lives in the card below, so when one shows
+                    // the title row just states the gate; everything else shows its own
+                    // one-line summary.
+                    Text(gitBlock == nil && shellBlock == nil ? request.title : "Permission requested")
                         .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1181,6 +1197,10 @@ struct ApprovalBar: View {
                 // The whole git pipeline as a GUI element; the literal command stays one tap
                 // away under "Show command" so the user can still verify exactly what's granted.
                 GitBlockCard(block: gitBlock, rawCommand: detail, tint: palette.attention)
+            } else if let shellBlock {
+                // A mixed `rm`/`git` pipeline as a step list, destructive deletes flagged; the
+                // literal command stays one tap away under "Show command".
+                CommandStepsCard(block: shellBlock, rawCommand: detail, tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
