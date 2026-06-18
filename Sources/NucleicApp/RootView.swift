@@ -40,6 +40,8 @@ struct RootView: View {
     /// Projects whose "Archived" group is expanded. Tracked here (rather than a
     /// `DisclosureGroup`) so the chevron aligns with the session rows' leading edge.
     @State private var expandedArchive: Set<Project.ID> = []
+    /// Whether the "Archived Projects" group at the bottom of the sidebar is expanded.
+    @State private var archivedProjectsExpanded = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -222,7 +224,11 @@ struct RootView: View {
             }
             Button("Cancel", role: .cancel) { deletingProject = nil }
         } message: {
-            Text("Removes the project and all its chats, worktrees, and branches. Your repository itself is not affected.")
+            if deletingProject?.isNucleicControlled == true {
+                Text("Removes the project and all its chats, worktrees, and branches. Because this is a Nucleic Control project, its files are permanently deleted from disk.")
+            } else {
+                Text("Removes the project and all its chats, worktrees, and branches. Your repository itself is not affected.")
+            }
         }
     }
 
@@ -372,6 +378,21 @@ struct RootView: View {
                     }
                 }
             }
+            if !store.archivedProjects.isEmpty {
+                archivedProjectsHeader(count: store.archivedProjects.count)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                if archivedProjectsExpanded {
+                    ForEach(store.archivedProjects) { project in
+                        archivedProjectRow(project)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+            }
         }
         // Pin the sidebar list style: the List used to be the split view's column root
         // (which applied `.sidebar` automatically), but nesting it under the mode switcher
@@ -479,6 +500,9 @@ struct RootView: View {
                         }
                     }
                     Divider()
+                    Button("Archive Project") {
+                        Task { await store.setProjectArchived(project.id, true) }
+                    }
                     Button("Delete Project…", role: .destructive) {
                         deletingProject = project
                     }
@@ -545,6 +569,60 @@ struct RootView: View {
         }
         .buttonStyle(.plain)
         .padding(.vertical, 4)
+    }
+
+    /// Collapsible header for the "Archived Projects" group pinned at the bottom of the
+    /// sidebar — mirrors the per-project archived-chats disclosure (`archivedHeader`).
+    @ViewBuilder
+    private func archivedProjectsHeader(count: Int) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) { archivedProjectsExpanded.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(archivedProjectsExpanded ? 90 : 0))
+                    .frame(width: 8, alignment: .leading)
+                Text("Archived Projects (\(count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+    }
+
+    /// A dimmed row for an archived project: its name (plus the control atom), with a
+    /// context menu to restore it or delete it outright.
+    @ViewBuilder
+    private func archivedProjectRow(_ project: Project) -> some View {
+        HStack(spacing: 4) {
+            Text(project.name)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+                .textCase(nil)
+            if project.isNucleicControlled {
+                Image(systemName: "atom")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .padding(.vertical, 3)
+        .opacity(0.8)
+        .contextMenu {
+            Button("Unarchive Project") {
+                Task { await store.setProjectArchived(project.id, false) }
+            }
+            Divider()
+            Button("Delete Project…", role: .destructive) {
+                deletingProject = project
+            }
+        }
     }
 
     /// The Recents mode's status header — the analogue of the AI / Interlock panels'

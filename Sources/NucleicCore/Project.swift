@@ -183,6 +183,10 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// Execution-sandbox settings. `nil` → sessions run on the host (default).
     public var sandbox: ProjectSandbox?
     public var createdAt: Date
+    /// When the project was archived, or `nil` if it's active. Archiving hides the project
+    /// from the active list and stops its live sessions, but leaves all files and records in
+    /// place so it can be restored (see `AppStore.setProjectArchived`).
+    public var archivedAt: Date?
 
     public init(
         id: ProjectID = .generate(),
@@ -195,7 +199,8 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         setupScript: String? = nil,
         setupPolicy: SetupPolicy = .block,
         sandbox: ProjectSandbox? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        archivedAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -208,7 +213,11 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.setupPolicy = setupPolicy
         self.sandbox = sandbox
         self.createdAt = createdAt
+        self.archivedAt = archivedAt
     }
+
+    /// Whether this project is currently archived (hidden from the active list).
+    public var isArchived: Bool { archivedAt != nil }
 
     /// The branch autoship merges this project's sessions into, resolved: the configured
     /// `autoShipBranch` if set, else the project root repo's `defaultBranch`.

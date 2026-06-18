@@ -153,6 +153,10 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // Per-session autoship destination override; NULL → inherit the project's.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN ship_branch TEXT;")
         }
+        migrator.registerMigration("v18-project-archived") { db in
+            // When the project was archived; NULL → active.
+            try db.execute(sql: "ALTER TABLE project ADD COLUMN archived_at DATETIME;")
+        }
         return migrator
     }
 
@@ -283,6 +287,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var setup_policy: String
     var sandbox_config: String?
     var created_at: Date
+    var archived_at: Date?
 
     init(_ p: Project) {
         id = p.id.rawValue
@@ -298,6 +303,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             (try? JSONEncoder().encode(sandbox)).map { String(decoding: $0, as: UTF8.self) }
         }
         created_at = p.createdAt
+        archived_at = p.archivedAt
     }
 
     func toProject() -> Project {
@@ -314,7 +320,8 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             sandbox: sandbox_config.flatMap { json in
                 try? JSONDecoder().decode(ProjectSandbox.self, from: Data(json.utf8))
             },
-            createdAt: created_at)
+            createdAt: created_at,
+            archivedAt: archived_at)
     }
 }
 

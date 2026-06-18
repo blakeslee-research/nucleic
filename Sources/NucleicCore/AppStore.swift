@@ -131,6 +131,8 @@ public final class AppStore: ConflictArbiter {
     public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
 
     public private(set) var projects: [Project] = []
+    /// Archived projects (hidden from the active list), most-recently-archived first.
+    public private(set) var archivedProjects: [Project] = []
     public private(set) var summaries: [SessionSummary] = []
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
@@ -451,7 +453,11 @@ public final class AppStore: ConflictArbiter {
 
     public func loadProjects() async {
         let loaded = (try? await database.loadProjects()) ?? []
-        projects = loaded.sorted { $0.name < $1.name }
+        // Active projects drive the sidebar/pickers; archived ones are kept aside but still
+        // resolvable by id (so a lingering session/todo lookup never comes back empty).
+        projects = loaded.filter { !$0.isArchived }.sorted { $0.name < $1.name }
+        archivedProjects = loaded.filter { $0.isArchived }
+            .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
@@ -682,9 +688,37 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Delete a project and everything under it: stop any live sessions, remove
-    /// their worktrees + branches, and drop the records. The user's actual
-    /// repository is never touched — only the `.nucleic/worktrees` checkouts.
+    /// Archive (or unarchive) a project. Archiving hides it from the active list and stops its
+    /// live sessions — shutting down controllers and freeing their sandbox containers, exactly
+    /// like archiving a chat — but leaves every worktree, branch, file, and record in place so
+    /// `setProjectArchived(_:false)` restores it untouched. The on-disk repo is never modified.
+    public func setProjectArchived(_ id: ProjectID, _ archived: Bool) async {
+        guard var project = projectsByID[id] else { return }
+        if archived {
+            // Put the project away: stop its sessions (controllers, observers, locks) and free
+            // their containers, then collapse the open chat/project if it belonged to this one.
+            let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+            await stopSessions(sessions)
+            for session in sessions where openSessionID == session.id { openSessionID = nil }
+            if openProjectID == id { openProjectID = nil }
+        }
+        project.archivedAt = archived ? now() : nil
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+        } catch {
+            lastError = "\(archived ? "Archive" : "Unarchive") project failed: \(error)"
+        }
+        // Archiving a control project may have freed the last user of the shared container.
+        if archived { await reapSharedControlContainerIfUnused() }
+    }
+
+    /// Delete a project and everything under it: stop any live sessions, remove their worktrees
+    /// + branches, and drop the records. For a project added from **outside** Nucleic's control
+    /// filesystem the user's own repository on disk is never touched — only the
+    /// `.nucleic/worktrees` checkouts. For a **Nucleic Control** project (one Nucleic itself
+    /// cloned under `~/.nucleic/control/`), the whole managed directory is Nucleic's to own, so
+    /// it is removed from disk along with the records.
     public func deleteProject(_ id: ProjectID) async {
         guard let project = projectsByID[id] else { return }
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
@@ -719,6 +753,17 @@ public final class AppStore: ConflictArbiter {
         }
         do {
             try await database.deleteProject(id: id)
+            // A Nucleic Control repo lives entirely inside `~/.nucleic/control/` — Nucleic owns
+            // that tree, so deleting the project removes its directory and everything under it
+            // (the `.nucleic/worktrees` checkouts included). Re-check the canonical path is
+            // genuinely under the control base before unlinking, so we can never `rm` a project
+            // the user added from their own folders.
+            if project.isNucleicControlled {
+                let root = GitWorktreeManager.canonical(project.rootPath)
+                if ProjectCloner.isControlled(root) {
+                    try? FileManager.default.removeItem(atPath: root)
+                }
+            }
             await loadProjects()
         } catch {
             lastError = "Delete project failed: \(error)"
