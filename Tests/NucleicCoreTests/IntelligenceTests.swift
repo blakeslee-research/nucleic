@@ -120,6 +120,19 @@ struct IntelligenceTests {
         #expect(HeuristicSummary.terminated("") == "")
     }
 
+    @Test func joinBashSummariesStripsPerItemPeriods() {
+        // Per-command gists that each end in a period must not strand "a., b." mid-list;
+        // the single terminating period is added later by `terminated`, not here.
+        let line = HeuristicSummary.joinBashSummaries(["Built the app.", "Ran the tests."])
+        #expect(line == "Ran Built the app, Ran the tests")
+        #expect(HeuristicSummary.terminated(line) == "Ran Built the app, Ran the tests.")
+        // A lone gist's period is stripped too, leaving the final period to `terminated`.
+        #expect(HeuristicSummary.joinBashSummaries(["Staged the change."]) == "Ran Staged the change")
+        // A meaningful "?" or ellipsis on an item is preserved — only "." is dropped.
+        #expect(HeuristicSummary.joinBashSummaries(["Checked the state?", "Tidied up."])
+                == "Ran Checked the state?, Tidied up")
+    }
+
     @Test func filePathBodySplitsFileFamilyLines() {
         // File-family lines split into verb + path so the path can be styled apart.
         #expect(HeuristicSummary.filePathBody(of: "Read A.swift")?.verb == "Read")

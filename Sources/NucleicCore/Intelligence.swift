@@ -640,10 +640,21 @@ public enum HeuristicSummary {
         }
     }
 
-    /// A plain "a, b, c +N more" list, capped at four items.
+    /// A plain "a, b, c +N more" list, capped at four items. A trailing period is trimmed
+    /// from each item so the inter-item commas don't inherit stray "a., b." dots — the one
+    /// terminating period is added once, at the end of the whole line, by `terminated`.
     private static func clipList(_ items: [String]) -> String {
         let more = items.count > 4 ? " +\(items.count - 4) more" : ""
-        return items.prefix(4).joined(separator: ", ") + more
+        let trimmed = items.prefix(4).map(stripTrailingPeriod)
+        return trimmed.joined(separator: ", ") + more
+    }
+
+    /// Drops trailing period(s) from one list item. Only `.` is stripped — a meaningful
+    /// `?`, `!`, or ellipsis on an item is left intact.
+    private static func stripTrailingPeriod(_ item: String) -> String {
+        var out = item
+        while out.hasSuffix(".") { out.removeLast() }
+        return out
     }
 
     /// The deterministic merge of a Bash block's per-command gists into one "Ran a, b, c"
