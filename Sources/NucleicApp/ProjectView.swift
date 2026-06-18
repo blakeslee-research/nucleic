@@ -101,11 +101,15 @@ struct ProjectView: View {
                 .buttonStyle(.borderedProminent)
             }
             HStack(spacing: 6) {
-                Image(systemName: "folder")
-                Text(project.rootPath)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text("·")
+                // Nucleic Control projects hide the on-disk path; the project lives behind the
+                // control bundle, so the local path isn't meaningful to surface here.
+                if !project.isNucleicControlled {
+                    Image(systemName: "folder")
+                    Text(project.rootPath)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("·")
+                }
                 Image(systemName: "arrow.triangle.branch")
                 Text(project.defaultBranch.value)
             }
