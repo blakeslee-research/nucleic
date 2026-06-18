@@ -69,6 +69,76 @@ import Testing
         #expect(try await postGitEvent(body, port: port, token: "wrong") == 401)
     }
 
+    /// POST to the dedicated `/command-event` route the non-git interceptor reports to.
+    func postCommandEvent(_ body: JSONValue, port: UInt16, token: String?) async throws -> Int {
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(port)\(MCPApprovalServer.commandEventPath)")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try body.encodedData()
+        let (_, response) = try await URLSession.shared.data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode ?? -1
+    }
+
+    @Test func commandEventRouteRecordsShimAndBatchAndRejectsBadToken() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        actor Captured {
+            private(set) var calls: [MCPApprovalServer.CommandReportCall] = []
+            func record(_ c: MCPApprovalServer.CommandReportCall) { calls.append(c) }
+        }
+        let captured = Captured()
+        await server.registerCommandReport(token: "ctok") { call in
+            Task { await captured.record(call) }
+        }
+
+        // A single shim report carries argv + capped output and is fanned out to one call.
+        let shim = JSONValue.object([
+            "type": .string("command"), "source": .string("shim"),
+            "command": .string("grep"),
+            "argv": .array([.string("grep"), .string("-rn"), .string("TODO")]),
+            "cwd": .string("/repo"), "exitCode": .number(0), "durationMs": .number(12),
+            "stdout": .string("src/a.swift:3:// TODO\n"), "stderr": .string(""),
+            "truncated": .bool(false), "sessionId": .string("s1"),
+        ])
+        #expect(try await postCommandEvent(shim, port: port, token: "ctok") == 202)
+
+        // A tracer batch fans out to one call per event.
+        let batch = JSONValue.object([
+            "type": .string("command-batch"), "source": .string("tracer"),
+            "sessionId": .string("s1"),
+            "events": .array([
+                .object(["line": .string("npm install"), "cwd": .string("/repo"),
+                         "exitCode": .number(0), "durationMs": .number(900)]),
+                .object(["line": .string("make build"), "cwd": .string("/repo"),
+                         "exitCode": .number(2), "durationMs": .number(1500)]),
+            ]),
+        ])
+        #expect(try await postCommandEvent(batch, port: port, token: "ctok") == 202)
+
+        var tries = 0
+        while await captured.calls.count < 3 && tries < 200 {
+            try await Task.sleep(for: .milliseconds(10)); tries += 1
+        }
+        let calls = await captured.calls
+        #expect(calls.count == 3)
+        let shimCall = try #require(calls.first { $0.source == .shim })
+        #expect(shimCall.argv == ["grep", "-rn", "TODO"])
+        #expect(shimCall.stdout.contains("TODO"))
+        #expect(shimCall.durationMs == 12)
+        let tracerCalls = calls.filter { $0.source == .tracer }
+        #expect(tracerCalls.count == 2)
+        #expect(tracerCalls.contains { $0.commandLine == "make build" && $0.exitCode == 2 })
+
+        // An unknown bearer token is rejected.
+        #expect(try await postCommandEvent(shim, port: port, token: "wrong") == 401)
+    }
+
     @Test func fullHandshakeAndApprovalCall() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

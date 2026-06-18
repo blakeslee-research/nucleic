@@ -91,6 +91,16 @@ public struct ContainerSpec: Sendable, Equatable {
     public let cpus: Int
     /// Memory for the container VM in GiB (`container run --memory Ng`).
     public let memoryGiB: Int
+    /// UID the agent (`claude` + its subprocesses) runs as inside the container, via
+    /// `container exec --user`. `nil` → root (uid 0). Set to the *host* uid for a sandboxed
+    /// session so the agent owns the bind-mounted repo/worktree/claude-home (Apple's `container`
+    /// maps the host owner onto the mounts) while the root-installed instrumentation (the git +
+    /// command shims, the bash tracer, `/etc/gitconfig`) stays read-only to it — the agent can run
+    /// it but not tamper with it. The container's own root process (`sleep infinity`) and the
+    /// admin execs that install the instrumentation still run as root; only the agent drops down.
+    public let runAsUID: Int?
+    /// GID paired with `runAsUID` (the host gid). `nil` → root's group.
+    public let runAsGID: Int?
 
     public init(
         name: String,
@@ -103,7 +113,9 @@ public struct ContainerSpec: Sendable, Equatable {
         claudeHomeWritable: String,
         installGitInterceptor: Bool = false,
         cpus: Int = ContainerServiceSettings.defaultContainerCPUs,
-        memoryGiB: Int = ContainerServiceSettings.defaultContainerMemoryGiB
+        memoryGiB: Int = ContainerServiceSettings.defaultContainerMemoryGiB,
+        runAsUID: Int? = nil,
+        runAsGID: Int? = nil
     ) {
         self.name = name
         self.image = image
@@ -116,6 +128,8 @@ public struct ContainerSpec: Sendable, Equatable {
         self.installGitInterceptor = installGitInterceptor
         self.cpus = max(1, cpus)
         self.memoryGiB = max(1, memoryGiB)
+        self.runAsUID = runAsUID
+        self.runAsGID = runAsGID
     }
 }
 
