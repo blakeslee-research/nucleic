@@ -1062,6 +1062,74 @@ struct AppStoreTests {
         #expect(mergedNotes() == 1)
     }
 
+    @Test func observeGitOpRecordsInterceptorEventForControlSessions() async throws {
+        // Every mutating op the interceptor reports for a Control session lands in the activity
+        // feed, newest-first, including non-zero exits (a failed op is itself worth surfacing).
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let s = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        await store.observeGitOp(sessionID: s, argv: ["commit", "-m", "Fix the bug"], exitCode: 0)
+        #expect(store.gitInterceptorEvents.count == 1)
+        let first = try #require(store.gitInterceptorEvents.first)
+        #expect(first.kind == "commit")
+        #expect(first.sessionID == s)
+        #expect(first.sessionTitle == "doer")
+        #expect(first.succeeded)
+
+        // A failed op is recorded too, and ends up newest-first ahead of the commit.
+        await store.observeGitOp(sessionID: s, argv: ["merge", "feature"], exitCode: 1)
+        #expect(store.gitInterceptorEvents.count == 2)
+        #expect(store.gitInterceptorEvents.first?.kind == "merge")
+        #expect(store.gitInterceptorEvents.first?.succeeded == false)
+
+        // A read-only op the shim wouldn't normally report is not fed even if it arrives.
+        await store.observeGitOp(sessionID: s, argv: ["status"], exitCode: 0)
+        #expect(store.gitInterceptorEvents.count == 2)
+    }
+
+    @Test func observeGitOpIgnoresNonControlSessions() async throws {
+        // Locking + the activity feed are Control-only: a non-control session's git ops are
+        // dropped entirely (the interceptor isn't even installed in non-control containers).
+        let repo = try await GitTestRepo()  // not a Nucleic Control repo
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let s = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        await store.observeGitOp(sessionID: s, argv: ["commit", "-m", "x"], exitCode: 0)
+        #expect(store.gitInterceptorEvents.isEmpty)
+    }
+
+    @Test func controlSnapshotAggregatesControlState() async throws {
+        // The Control panel's one aggregator call gathers container counts, autoship entries, and
+        // the activity feed for the Nucleic Control subsystem.
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let s = try await store.createSession(
+            in: project, title: "ship me", prompt: "go", useWorktree: true, autoShip: true)
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        await store.observeGitOp(sessionID: s, argv: ["commit", "-m", "work"], exitCode: 0)
+
+        let snap = await store.controlSnapshot()
+        // No container manager is wired in tests, so the runtime probe is skipped (all false),
+        // but the session/project counts come from the store's own state.
+        #expect(snap.container.controlProjects == 1)
+        #expect(snap.container.activeSessions >= 1)
+        #expect(!snap.container.running)
+        // The autoship-armed session appears (membership holds whether armed or already acted on).
+        #expect(snap.autoship.contains { $0.id == s })
+        // The observed commit is in the activity feed.
+        #expect(snap.activity.contains { $0.kind == "commit" && $0.sessionID == s })
+    }
+
     /// Liveness regression (LOCKING §4.4): the release-reconcile driver must keep detecting
     /// landings across the lock system going fully idle. A lone holder (no waiter forcing the loop
     /// alive) acquires, its work lands by an agent-style merge, and the driver releases it with an

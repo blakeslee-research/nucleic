@@ -103,6 +103,15 @@ public actor ContainerManager {
         await runtime.remove(name: name)
     }
 
+    /// Health of the shared Nucleic Control container, for the Control panel. Best-effort: a
+    /// running probe (`exec true`) first — the common case, one CLI call — falling back to an
+    /// existence check only when it isn't running.
+    public func controlContainerStatus() async -> (exists: Bool, running: Bool) {
+        let name = Self.sharedControlContainerName
+        if await runtime.isRunning(name) { return (true, true) }
+        return (await runtime.containerExists(name), false)
+    }
+
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
     /// turn can't block cleanup forever). Awaiting releases the actor, letting `finished`
     /// run and decrement the count.

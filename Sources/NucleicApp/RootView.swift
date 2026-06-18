@@ -60,7 +60,7 @@ struct RootView: View {
         @Bindable var store = store
         NavigationSplitView {
             VStack(spacing: 0) {
-                // The mode switcher leads the sidebar list (recents / AI / Interlock) as its
+                // The mode switcher leads the sidebar list (recents / AI / Control) as its
                 // first row, so it scrolls away with the content rather than staying pinned
                 // above it. It used to sit here in the VStack, outside the List's scroll.
                 sidebarList
@@ -269,7 +269,7 @@ struct RootView: View {
     private var topModeSection: some View {
         switch sidebarMode {
         case .recents:
-            // Lead with a status header, the way the AI and Interlock panels open with
+            // Lead with a status header, the way the AI and Control panels open with
             // their own one-line summary (running/idle, lock counts) and a divider. Here
             // it's a glanceable rollup of the recent chats — how many there are, how many
             // are working, how many are waiting on you — so the space above the list
@@ -302,8 +302,8 @@ struct RootView: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .transition(.move(edge: .top).combined(with: .opacity))
-        case .locks:
-            SidebarLockPanel(bodyHeight: sectionMaxHeight)
+        case .control:
+            SidebarControlPanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -629,12 +629,12 @@ struct RootView: View {
         }
     }
 
-    /// The Recents mode's status header — the analogue of the AI / Interlock panels'
+    /// The Recents mode's status header — the analogue of the AI / Control panels'
     /// summary line: a clock glyph, a terse rollup of the recent chats, and a divider
     /// so the header reads apart from the rows beneath it.
     @ViewBuilder
     private func recentsHeader(_ recents: [SessionSummary]) -> some View {
-        // Same header chrome as the AI / Interlock panes (see `SidebarPane`); Recents has no
+        // Same header chrome as the AI / Control panes (see `SidebarPane`); Recents has no
         // trailing control, and its rows flow into the list below rather than into a scroll.
         SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
     }

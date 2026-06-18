@@ -270,6 +270,12 @@ public actor ContainerRuntime {
         (try? await run(["inspect", name])) != nil
     }
 
+    /// True if the named container is currently running — `exec … true` only succeeds on a
+    /// running container (the same probe `ensureRunning` leads with). Best-effort.
+    public func isRunning(_ name: String) async -> Bool {
+        (try? await run(["exec", name, "true"])) != nil
+    }
+
     /// All container names known to the runtime (running or stopped). Best-effort; an
     /// empty list on error so reconcile never throws.
     public func list() async -> [String] {
