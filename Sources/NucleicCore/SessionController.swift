@@ -169,7 +169,12 @@ public actor SessionController {
         let stagingPath = "/nucleic/host-claude"
         var mounts: [ContainerSpec.Mount] = []
         var env: [String: String] = [:]
-        if let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] {
+        // Forward a real API key (API-key auth), but NOT a present-but-blank one. A blank
+        // ANTHROPIC_API_KEY inherited from the launchd environment would otherwise reach claude,
+        // which prefers it over the OAuth credentials and then fails auth with 401 (see
+        // `isBlankAPIKey`). The app also purges a blank key from its own environment at launch
+        // (covering host-spawned sessions); this is the matching guard for the container.
+        if let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"], !Self.isBlankAPIKey(key) {
             env["ANTHROPIC_API_KEY"] = key
         }
 
@@ -202,6 +207,14 @@ public actor SessionController {
             // (the host uid), so `/root` is not writable — its `$HOME` must be a dir it owns.
             writablePath = writableHost
             env["CLAUDE_CONFIG_DIR"] = writableHost
+            // Control container auth: by default reuse the host OAuth login (the
+            // `.credentials.json` seeded above). If the user chose API-key auth for Control and
+            // saved a key, forward it — claude prefers ANTHROPIC_API_KEY over OAuth, so it takes
+            // over cleanly. (Blank/missing key → fall back to OAuth.)
+            if ContainerServiceSettings.controlAuthMode == .apiKey,
+               let apiKey = ControlAPIKeyStore.load() {
+                env["ANTHROPIC_API_KEY"] = apiKey
+            }
             name = ContainerManager.sharedControlContainerName
             image = ProjectSandbox.defaultImage
             cpus = ContainerServiceSettings.controlContainerCPUs
@@ -298,6 +311,16 @@ public actor SessionController {
             if let trimmed = try? JSONSerialization.data(withJSONObject: object) { return trimmed }
         }
         return Data(#"{"hasCompletedOnboarding":true}"#.utf8)
+    }
+
+    /// True when `value` is a present-but-blank `ANTHROPIC_API_KEY` — e.g. an empty var inherited
+    /// from the launchd environment of a GUI-launched app. Claude Code prefers `ANTHROPIC_API_KEY`
+    /// over the OAuth `.credentials.json`, so forwarding a blank one makes it attempt empty
+    /// API-key auth and fail with "401 Invalid authentication credentials", overriding a perfectly
+    /// good subscription login. nil (unset) is not blank — there's simply nothing to forward.
+    public static func isBlankAPIKey(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Export the macOS Keychain Claude Code login into `<claudeHome>/.credentials.json`

@@ -882,6 +882,41 @@ struct ClaudeConfigSeedTests {
     }
 }
 
+@Suite("ContainerServiceSettings — control auth mode", .serialized)
+struct ControlAuthModeTests {
+    @Test func defaultsToOAuthAndParsesStoredValue() {
+        let key = ContainerServiceSettings.controlAuthModeKey
+        let prior = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let prior { UserDefaults.standard.set(prior, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(ContainerServiceSettings.controlAuthMode == .oauth)  // unset → OAuth
+
+        UserDefaults.standard.set(ControlAuthMode.apiKey.rawValue, forKey: key)
+        #expect(ContainerServiceSettings.controlAuthMode == .apiKey)
+
+        UserDefaults.standard.set("nonsense", forKey: key)
+        #expect(ContainerServiceSettings.controlAuthMode == .oauth)  // unknown → OAuth
+    }
+}
+
+@Suite("SessionController — blank ANTHROPIC_API_KEY")
+struct BlankAPIKeyTests {
+    @Test func treatsEmptyOrWhitespaceAsBlankButKeepsRealKeys() {
+        // A present-but-blank key (e.g. inherited empty from launchd) must be dropped — claude
+        // prefers ANTHROPIC_API_KEY over OAuth and would 401 on an empty one.
+        #expect(SessionController.isBlankAPIKey(""))
+        #expect(SessionController.isBlankAPIKey("   "))
+        #expect(SessionController.isBlankAPIKey("\n\t "))
+        // Unset (nil) isn't blank — there's nothing to forward — and a real key is kept.
+        #expect(!SessionController.isBlankAPIKey(nil))
+        #expect(!SessionController.isBlankAPIKey("sk-ant-api03-xyz"))
+    }
+}
+
 /// Minimal thread-safe box for capturing a value across the test's concurrent tasks.
 final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
