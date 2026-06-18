@@ -131,6 +131,8 @@ public final class AppStore: ConflictArbiter {
     public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
 
     public private(set) var projects: [Project] = []
+    /// Archived projects (hidden from the active list), most-recently-archived first.
+    public private(set) var archivedProjects: [Project] = []
     public private(set) var summaries: [SessionSummary] = []
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
@@ -451,7 +453,11 @@ public final class AppStore: ConflictArbiter {
 
     public func loadProjects() async {
         let loaded = (try? await database.loadProjects()) ?? []
-        projects = loaded.sorted { $0.name < $1.name }
+        // Active projects drive the sidebar/pickers; archived ones are kept aside but still
+        // resolvable by id (so a lingering session/todo lookup never comes back empty).
+        projects = loaded.filter { !$0.isArchived }.sorted { $0.name < $1.name }
+        archivedProjects = loaded.filter { $0.isArchived }
+            .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
@@ -682,9 +688,37 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Delete a project and everything under it: stop any live sessions, remove
-    /// their worktrees + branches, and drop the records. The user's actual
-    /// repository is never touched — only the `.nucleic/worktrees` checkouts.
+    /// Archive (or unarchive) a project. Archiving hides it from the active list and stops its
+    /// live sessions — shutting down controllers and freeing their sandbox containers, exactly
+    /// like archiving a chat — but leaves every worktree, branch, file, and record in place so
+    /// `setProjectArchived(_:false)` restores it untouched. The on-disk repo is never modified.
+    public func setProjectArchived(_ id: ProjectID, _ archived: Bool) async {
+        guard var project = projectsByID[id] else { return }
+        if archived {
+            // Put the project away: stop its sessions (controllers, observers, locks) and free
+            // their containers, then collapse the open chat/project if it belonged to this one.
+            let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+            await stopSessions(sessions)
+            for session in sessions where openSessionID == session.id { openSessionID = nil }
+            if openProjectID == id { openProjectID = nil }
+        }
+        project.archivedAt = archived ? now() : nil
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+        } catch {
+            lastError = "\(archived ? "Archive" : "Unarchive") project failed: \(error)"
+        }
+        // Archiving a control project may have freed the last user of the shared container.
+        if archived { await reapSharedControlContainerIfUnused() }
+    }
+
+    /// Delete a project and everything under it: stop any live sessions, remove their worktrees
+    /// + branches, and drop the records. For a project added from **outside** Nucleic's control
+    /// filesystem the user's own repository on disk is never touched — only the
+    /// `.nucleic/worktrees` checkouts. For a **Nucleic Control** project (one Nucleic itself
+    /// cloned under `~/.nucleic/control/`), the whole managed directory is Nucleic's to own, so
+    /// it is removed from disk along with the records.
     public func deleteProject(_ id: ProjectID) async {
         guard let project = projectsByID[id] else { return }
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
@@ -719,6 +753,17 @@ public final class AppStore: ConflictArbiter {
         }
         do {
             try await database.deleteProject(id: id)
+            // A Nucleic Control repo lives entirely inside `~/.nucleic/control/` — Nucleic owns
+            // that tree, so deleting the project removes its directory and everything under it
+            // (the `.nucleic/worktrees` checkouts included). Re-check the canonical path is
+            // genuinely under the control base before unlinking, so we can never `rm` a project
+            // the user added from their own folders.
+            if project.isNucleicControlled {
+                let root = GitWorktreeManager.canonical(project.rootPath)
+                if ProjectCloner.isControlled(root) {
+                    try? FileManager.default.removeItem(atPath: root)
+                }
+            }
             await loadProjects()
         } catch {
             lastError = "Delete project failed: \(error)"
@@ -747,6 +792,91 @@ public final class AppStore: ConflictArbiter {
         try? FileManager.default.createDirectory(
             atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
         await moveProject(id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase))
+    }
+
+    /// Non-destructively convert an existing project into Nucleic Control: *clone* its repo
+    /// into `~/.nucleic/control/` as a fresh managed checkout and register that as a NEW
+    /// project, leaving the original project and its on-disk working copy exactly where they
+    /// are. Unlike `convertProjectToControl` (which moves the tree and deletes the source),
+    /// this is the keep-a-copy path — for a repo the user still works in by hand.
+    ///
+    /// The clone carries the source's full committed history and branches but NOT its
+    /// uncommitted/untracked changes or its `.nucleic/worktrees` session state (git-excluded),
+    /// so the control copy starts clean — the right starting point for a Nucleic-managed repo.
+    /// The clone's `origin` is repointed at the source's upstream (see `adoptUpstreamRemote`).
+    /// Reuses the per-project `moves` lock + progress bar so the sidebar shows the work and a
+    /// second conversion of the same project can't race. Returns the new project, or nil on
+    /// failure (leaving the original untouched and cleaning up any partial clone).
+    @discardableResult
+    public func cloneProjectIntoControl(_ id: ProjectID) async -> Project? {
+        guard moves[id] == nil, let project = projectsByID[id] else { return nil }
+        if project.isNucleicControlled {
+            lastError = "“\(project.name)” is already a Nucleic Control repo."
+            return nil
+        }
+        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        guard ContainerServiceSettings.serviceEnabled else {
+            lastError = "Nucleic Control needs the container service — enable it in "
+                + "Settings → Sandbox first."
+            return nil
+        }
+
+        moves[id] = MoveProgress(fraction: 0, phase: "Preparing…")
+        defer { moves[id] = nil }
+
+        let cloner = ProjectCloner()
+        let relocator = ProjectRelocator()
+        let source = GitWorktreeManager.canonical(project.rootPath)
+        let folder = (source as NSString).lastPathComponent
+        try? FileManager.default.createDirectory(
+            atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
+        let destination = ProjectCloner.uniqueDestination(
+            parent: ProjectCloner.controlBase, folder: folder)
+
+        // Materialize any undownloaded iCloud placeholders first — `git clone` reads the
+        // source's `.git/objects`, which fail to copy if iCloud left them as stubs. This only
+        // downloads/cleans the source (it's never deleted), keeping the convert non-destructive.
+        reportMove(id, 0.10, "Downloading from iCloud…")
+        await relocator.prepareICloud(at: source) { [weak self] frac in
+            Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
+        }
+
+        // Clone the source repo into the control area (off the main actor — a large repo's
+        // clone is slow). A failure cleans up the partial checkout and leaves the original be.
+        reportMove(id, 0.45, "Cloning into Nucleic Control…")
+        do {
+            try await Task.detached { try await cloner.clone(from: source, into: destination) }.value
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Convert to Nucleic Control failed cloning the repo; the original was "
+                + "left untouched. \(error)"
+            return nil
+        }
+        await cloner.adoptUpstreamRemote(fromLocalSource: source, into: destination)
+
+        // Register the clone as a new project, carrying over the user's project-level config
+        // that still applies. The new repo's path puts it under Nucleic Control, so its
+        // `effectiveSandbox` switches the managed-container behavior on automatically.
+        reportMove(id, 0.85, "Registering with Nucleic…")
+        let branch = await cloner.detectDefaultBranch(at: destination)
+        var control = Project(
+            name: project.name, rootPath: destination, defaultBranch: branch, createdAt: now())
+        control.autoShipBranch = project.autoShipBranch
+        control.defaultBackend = project.defaultBackend
+        control.worktreeBase = nil  // managed repo uses the default `.nucleic/worktrees` base
+        control.setupScript = project.setupScript
+        control.setupPolicy = project.setupPolicy
+        control.sandbox = project.sandbox
+        do {
+            try await database.saveProject(control)
+            await loadProjects()
+            return control
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Convert to Nucleic Control failed registering the project; the "
+                + "original was left untouched. \(error)"
+            return nil
+        }
     }
 
     /// Safe-move: relocate a project's repository tree to a new parent directory (e.g.

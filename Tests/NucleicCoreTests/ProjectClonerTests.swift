@@ -74,4 +74,48 @@ struct ProjectClonerTests {
         let branch = await cloner.detectDefaultBranch(at: destination)
         #expect(branch.value == "trunk")
     }
+
+    // MARK: - adoptUpstreamRemote (real local clone)
+
+    @Test func adoptUpstreamRemoteRepointsCloneOriginAtSourceUpstream() async throws {
+        let source = try await GitTestRepo()
+        defer { source.cleanup() }
+        // Give the source an upstream `origin` (a fake URL is enough — we never fetch it).
+        try await source.run(["remote", "add", "origin", "https://example.com/org/repo.git"])
+
+        let destDir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-adopt-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: destDir) }
+        let clone = (destDir as NSString).appendingPathComponent("clone")
+
+        let cloner = ProjectCloner()
+        try await cloner.clone(from: source.root, into: clone)
+        // A local clone records `origin` = the source path; adoption repoints it upstream.
+        await cloner.adoptUpstreamRemote(fromLocalSource: source.root, into: clone)
+
+        let originURL = try await source.git.checked(["remote", "get-url", "origin"], in: clone)
+        #expect(originURL == "https://example.com/org/repo.git")
+    }
+
+    @Test func adoptUpstreamRemoteRemovesOriginWhenSourceHasNoUpstream() async throws {
+        let source = try await GitTestRepo()  // no `origin` remote
+        defer { source.cleanup() }
+
+        let destDir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-adopt-none-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: destDir) }
+        let clone = (destDir as NSString).appendingPathComponent("clone")
+
+        let cloner = ProjectCloner()
+        try await cloner.clone(from: source.root, into: clone)
+        await cloner.adoptUpstreamRemote(fromLocalSource: source.root, into: clone)
+
+        // With no upstream to adopt, the clone's local-path `origin` is removed rather than
+        // left pointing at a directory the user may move or delete.
+        let remotes = try await source.git.checked(["remote"], in: clone)
+        #expect(remotes.isEmpty)
+        // The clone still carries the source's committed history.
+        #expect(FileManager.default.fileExists(
+            atPath: (clone as NSString).appendingPathComponent("README.md")))
+    }
 }

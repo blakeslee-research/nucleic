@@ -452,3 +452,90 @@ struct MoveProjectSheet: View {
         dismiss()
     }
 }
+
+/// Convert a non-controlled project into a Nucleic Control repo, the direct entry point from
+/// the project's context menu. Offers the two migration modes: **keep a copy** (clone into
+/// `~/.nucleic/control/`, leaving the user's original in place — the default) or **move**
+/// (relocate the tree into control and delete the original). Both run in the background and
+/// surface their lock + progress on the sidebar; the sheet closes immediately.
+struct ConvertToControlSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    let project: Project
+
+    /// Keep the original working copy (clone into control) vs move the tree into control
+    /// (destructive — removes the original). Defaults to the non-destructive keep-a-copy.
+    @State private var keepOriginal = true
+
+    /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
+    private var resolvedPath: String {
+        let folder = (project.rootPath as NSString).lastPathComponent
+        return (ProjectCloner.controlBase as NSString).appendingPathComponent(folder)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Convert to Nucleic Control").font(.title2).bold()
+                Text("Bring “\(project.name)” under Nucleic Control — managed in "
+                    + "~/.nucleic/control/, kept out of iCloud and away from manual edits, so it "
+                    + "can use the shared sandbox container, the git interceptor, and autoship.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Picker("Migration mode", selection: $keepOriginal) {
+                Text("Keep my copy").tag(true)
+                Text("Move it in").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Text(keepOriginal
+                ? "Clones the repo into Nucleic Control and leaves your original folder exactly "
+                    + "where it is. The managed copy starts from your committed history; "
+                    + "uncommitted changes stay in your original. Best if you still edit this "
+                    + "repo by hand."
+                : "Relocates the whole repository — including any uncommitted work — into Nucleic "
+                    + "Control, then removes the original once the move is verified. Live chats "
+                    + "pause and resume automatically.")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text("New location: \(resolvedPath)")
+                .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(2).truncationMode(.middle)
+
+            if !containerServiceEnabled {
+                Text("Nucleic Control needs the container service — turn it on in "
+                    + "Settings → Sandbox.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Convert") { convert() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!containerServiceEnabled)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    /// Kick the chosen conversion off in the background and close immediately — progress and
+    /// the project lock are surfaced in the sidebar, so there's nothing to wait on here.
+    private func convert() {
+        let id = project.id
+        if keepOriginal {
+            Task { await store.cloneProjectIntoControl(id) }
+        } else {
+            Task { await store.convertProjectToControl(id) }
+        }
+        dismiss()
+    }
+}

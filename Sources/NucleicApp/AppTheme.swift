@@ -204,7 +204,7 @@ struct AppPalette: Equatable {
         switch mode {
         case .standard:
             AppPalette(
-                accent: Color(red: 0.04, green: 0.52, blue: 0.50),     // deep teal — 4.5:1 on white text
+                accent: Color(red: 0.45, green: 0.32, blue: 0.82),     // lavender/purple — ~5.4:1 on white text (nightSoftened gives the dark-mode shade)
                 neutral: .gray,
                 active: Color(red: 0.20, green: 0.55, blue: 0.95),      // blue
                 attention: Color(red: 1.00, green: 0.65, blue: 0.15),  // amber
