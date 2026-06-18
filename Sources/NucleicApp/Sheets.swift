@@ -291,7 +291,8 @@ struct ProjectSettingsSheet: View {
                     // A Nucleic Control repo can't be moved or converted — both are permanent
                     // once a project is under Nucleic Control, so these only show off-control.
                     if !project.isNucleicControlled {
-                        Button("Convert to Nucleic Control…") { confirmingConvert = true }
+                        Button("Enable Nucleic Control…") { confirmingConvert = true }
+                            .fixedSize()
                             .disabled(!containerServiceEnabled)
                         Button("Move…") { showMove = true }
                     }
