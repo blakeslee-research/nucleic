@@ -139,6 +139,9 @@ public actor ContainerRuntime {
             script += "; mkdir -p /usr/local/bin"
                 + " && printf %s \(shellQuote(b64)) | base64 -d > /usr/local/bin/git"
                 + " && chmod 0755 /usr/local/bin/git"
+            // The non-git half: the output-capturing command shims + the bash command tracer
+            // (CommandInterceptor) — the same Control-only gate as the git shim.
+            script += "; " + CommandInterceptor.installScript()
         }
         _ = try? await run(["exec", spec.name, "sh", "-c", script])
     }

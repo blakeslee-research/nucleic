@@ -250,6 +250,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await approvalServer.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
                 }
+                // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
+                // under the same gate/token — every command the agent's shell ran, for the GUI feed
+                // and logs. Also fire-and-forget so a report never blocks the agent.
+                await approvalServer.registerCommandReport(token: token) { [weak self] call in
+                    Task { await self?.handleCommandReport(call) }
+                }
             }
             let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
 
@@ -320,6 +326,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                     env["NUCLEIC_GIT_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.gitEventPath)"
                     env["NUCLEIC_GIT_HOOK_TOKEN"] = token
                     env["NUCLEIC_SESSION_ID"] = run.sessionID.rawValue
+                    // The non-git command interceptor: where the shims + tracer report, the shared
+                    // hook token, the list of shimmed commands (so the tracer skips them), and
+                    // BASH_ENV pointing at the tracer so every bash subprocess sources it.
+                    env["NUCLEIC_CMD_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.commandEventPath)"
+                    env["NUCLEIC_HOOK_TOKEN"] = token
+                    env["NUCLEIC_SHIMMED"] = CommandInterceptor.shimmedCommands.joined(separator: ",")
+                    env["BASH_ENV"] = CommandInterceptor.traceScriptPath
                 }
                 spec = sandbox.execProcessSpec(
                     name: name, workdir: cspec.workdir, env: env,
@@ -646,6 +659,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeGitOp(
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Forward a non-git command the interceptor reported (shim or bash tracer) to the host via
+    /// the shared `ConflictCoordinator` — the same seam `handleGitReport` uses. `AppStore` owns the
+    /// semantics: classify, gate to Nucleic Control sessions, and record into the command-activity
+    /// feed + structured log. Best-effort: dropped when there's no coordinator (pipeline tests).
+    private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).

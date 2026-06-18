@@ -44,6 +44,66 @@ public struct GitInterceptorEvent: Identifiable, Sendable, Equatable {
     }
 }
 
+/// One ordinary (non-git) command the in-container interceptor observed for a Nucleic Control
+/// session — `grep`, `cat`, `find`, `npm`, … — recorded for the Control panel's command feed and
+/// the structured log. Reported by the command-interceptor shim (rich: argv + capped output) or
+/// the bash command tracer (metadata only), classified by ``CommandSummary``. Newest-first and
+/// capped, so the feed shows the ground truth of what the agent's shell actually ran.
+public struct CommandInterceptorEvent: Identifiable, Sendable, Equatable {
+    /// How the op was observed: the output-capturing shim, or the lightweight bash tracer.
+    public enum Source: String, Sendable, Equatable {
+        case shim     // the per-command Node shim — carries capped stdout/stderr
+        case tracer   // the bash BASH_ENV tracer — metadata only (line/cwd/exit/duration)
+    }
+
+    public let id: UUID
+    public let sessionID: SessionID
+    public let sessionTitle: String
+    /// The resolved command name (`grep`, `cat`, `npm`, …).
+    public let command: String
+    /// Coarse bucket from ``CommandSummary`` (`read`, `search`, `list`, `text`, `fs`, `delete`,
+    /// `build`, `run`, `network`, `archive`, `info`, `other`) — for grouping/coloring.
+    public let category: String
+    /// Human one-liner (e.g. `Search for "TODO"`, `Read main.swift`).
+    public let label: String
+    /// SF Symbol for the op's glyph (shared with the feed row rendering).
+    public let symbol: String
+    /// True for filesystem writes/deletes the UI may want to emphasize.
+    public let isMutating: Bool
+    /// The real command's exit code (0 = succeeded). A non-zero op is shown as failed.
+    public let exitCode: Int
+    /// Wall-clock duration of the command, when the reporter measured it (nil = unknown).
+    public let durationMs: Int?
+    /// A capped, single-line preview of the command's output (first non-empty line of stdout, or
+    /// stderr when stdout was empty), for the feed's secondary line. Empty when none was captured
+    /// (the tracer captures no output).
+    public let outputPreview: String
+    public let source: Source
+    public let at: Date
+
+    public var succeeded: Bool { exitCode == 0 }
+
+    public init(
+        id: UUID = UUID(), sessionID: SessionID, sessionTitle: String, command: String,
+        category: String, label: String, symbol: String, isMutating: Bool, exitCode: Int,
+        durationMs: Int?, outputPreview: String, source: Source, at: Date
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.sessionTitle = sessionTitle
+        self.command = command
+        self.category = category
+        self.label = label
+        self.symbol = symbol
+        self.isMutating = isMutating
+        self.exitCode = exitCode
+        self.durationMs = durationMs
+        self.outputPreview = outputPreview
+        self.source = source
+        self.at = at
+    }
+}
+
 /// The autoship state of one Nucleic Control session, for the Control panel. A session appears
 /// when it has autoship armed (`Session.autoShip`) or the merge queue has acted on it (a non-nil
 /// `status`), so the section reads as "armed → in-flight → landed/failed".
@@ -103,14 +163,18 @@ public struct ControlSnapshot: Sendable, Equatable {
     public let autoship: [AutoshipEntry]
     public let locks: LockQueueSnapshot
     public let activity: [GitInterceptorEvent]
+    /// The non-git command feed: `grep`/`cat`/`find`/`npm`/… the interceptor observed, newest-first.
+    public let commands: [CommandInterceptorEvent]
 
     public init(
         container: ControlContainerInfo, autoship: [AutoshipEntry],
-        locks: LockQueueSnapshot, activity: [GitInterceptorEvent]
+        locks: LockQueueSnapshot, activity: [GitInterceptorEvent],
+        commands: [CommandInterceptorEvent] = []
     ) {
         self.container = container
         self.autoship = autoship
         self.locks = locks
         self.activity = activity
+        self.commands = commands
     }
 }
