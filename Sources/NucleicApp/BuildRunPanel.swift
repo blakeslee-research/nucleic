@@ -8,27 +8,39 @@ extension BuildRunCommand.Kind {
     var systemImage: String { self == .build ? "hammer" : "play.fill" }
 }
 
-/// Build / Run buttons for the project header. Detects candidate commands from the
-/// project's manifests (Makefile, package.json, Package.swift, …) and runs the chosen
-/// one on the host, streaming output into a console sheet. Renders nothing for a kind
-/// with no detected commands; a single command is a plain button, several become a menu.
+/// Build / Run buttons. Detects candidate commands from the manifests in the working
+/// directory (Makefile, package.json, Package.swift, …) and runs the chosen one on the
+/// host, streaming output into a console sheet. Renders nothing for a kind with no
+/// detected commands; a single command is a plain button, several become a menu.
+///
+/// Used in two places: the project header (`compact == false`, bordered buttons over the
+/// project root) and the open session's toolbar (`compact == true`, toolbar-styled buttons
+/// over the session's worktree).
 struct BuildRunControls: View {
     let project: Project
+    /// Where to detect manifests and run commands. Defaults to the project root; a session
+    /// passes its worktree path so build/run act on that chat's working copy.
+    var workingDirectory: String? = nil
+    /// Toolbar styling: drop the explicit `.bordered` chrome so the buttons adopt the
+    /// surrounding toolbar's look.
+    var compact = false
 
     @State private var commands: [BuildRunCommand] = []
     @State private var running: BuildRunCommand?
 
+    private var cwd: String { workingDirectory ?? project.rootPath }
+
     var body: some View {
-        HStack(spacing: 8) {
+        Group {
             control(for: .build)
             control(for: .run)
         }
-        .task(id: project.id) {
-            let path = project.rootPath
+        .task(id: cwd) {
+            let path = cwd
             commands = await Task.detached { BuildRunDetector.detect(in: path) }.value
         }
         .sheet(item: $running) { command in
-            BuildRunConsoleView(command: command, cwd: project.rootPath)
+            BuildRunConsoleView(command: command, cwd: cwd)
         }
     }
 
@@ -36,22 +48,32 @@ struct BuildRunControls: View {
     private func control(for kind: BuildRunCommand.Kind) -> some View {
         let items = commands.filter { $0.kind == kind }
         if items.count == 1 {
-            Button { running = items[0] } label: {
-                Label(kind.title, systemImage: kind.systemImage)
-            }
-            .buttonStyle(.bordered)
-            .help(items[0].label)
-        } else if items.count > 1 {
-            Menu {
-                ForEach(items) { command in
-                    Button(command.label) { running = command }
+            applyStyle(
+                Button { running = items[0] } label: {
+                    Label(kind.title, systemImage: kind.systemImage)
                 }
-            } label: {
-                Label(kind.title, systemImage: kind.systemImage)
-            }
-            .menuStyle(.button)
-            .buttonStyle(.bordered)
-            .fixedSize()
+                .help(items[0].label))
+        } else if items.count > 1 {
+            applyStyle(
+                Menu {
+                    ForEach(items) { command in
+                        Button(command.label) { running = command }
+                    }
+                } label: {
+                    Label(kind.title, systemImage: kind.systemImage)
+                }
+                .menuStyle(.button))
+        }
+    }
+
+    /// In the header, give the control a bordered look and intrinsic width; in a toolbar,
+    /// leave it bare so it matches the neighboring toolbar items.
+    @ViewBuilder
+    private func applyStyle(_ control: some View) -> some View {
+        if compact {
+            control
+        } else {
+            control.buttonStyle(.bordered).fixedSize()
         }
     }
 }

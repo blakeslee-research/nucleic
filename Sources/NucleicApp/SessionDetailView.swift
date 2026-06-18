@@ -139,6 +139,12 @@ struct SessionDetailView: View {
                 Button { Task { await store.refreshOpenStatus() } } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                if let session, let project = store.project(session.projectID) {
+                    BuildRunControls(
+                        project: project,
+                        workingDirectory: session.worktreePath,
+                        compact: true)
+                }
                 Menu {
                     Section("Merge into \(targetBranch)") {
                         Button("Squash & merge") { Task { await integrate(.squash) } }
