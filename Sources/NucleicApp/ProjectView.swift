@@ -101,25 +101,27 @@ struct ProjectView: View {
                 .buttonStyle(.borderedProminent)
             }
             HStack(spacing: 6) {
-                // Nucleic Control projects hide the on-disk path; the project lives behind the
-                // control bundle, so the local path isn't meaningful to surface here.
-                if !project.isNucleicControlled {
+                // The leading slot swaps between the on-disk path and the "Nucleic Control
+                // active" marker — Control replaces the path (the project lives behind the
+                // control bundle, so the local path isn't meaningful) while the branch stays
+                // pinned to the right of the row either way. Each keeps its own styling: the
+                // path stays plain gray caption, the marker stays bold lavender.
+                if project.isNucleicControlled {
+                    Text("Nucleic Control active")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                } else {
                     Image(systemName: "folder")
                     Text(project.rootPath)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text("·")
                 }
+                Text("·")
                 Image(systemName: "arrow.triangle.branch")
                 Text(project.defaultBranch.value)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            if project.isNucleicControlled {
-                Text("Nucleic Control active")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
-            }
         }
     }
 
