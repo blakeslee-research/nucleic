@@ -77,6 +77,49 @@ struct ContainerSandboxTests {
         #expect(names == ["nucleic-abc12345", "nucleic-def67890"])
     }
 
+    // MARK: - image-list parsing (stale-image prune)
+
+    @Test func parseSandboxImageReferencesHandlesCombinedAndSplitColumns() {
+        let runtime = ContainerRuntime()
+
+        // Combined `name:tag` reference column — only nucleic-sandbox entries are picked.
+        let combined = """
+            NAME                   TAG    SIZE
+            nucleic-sandbox:v2     v2     1.2GB
+            nucleic-sandbox:v3     v3     1.3GB
+            node:22-bookworm-slim  -      300MB
+            """
+        #expect(Set(runtime.parseSandboxImageReferences(combined))
+            == ["nucleic-sandbox:v2", "nucleic-sandbox:v3"])
+
+        // Split `NAME TAG` columns — reconstructed into `name:tag`, header row ignored.
+        let split = """
+            NAME             TAG
+            nucleic-sandbox  v2
+            nucleic-sandbox  v3
+            ubuntu           latest
+            """
+        #expect(Set(runtime.parseSandboxImageReferences(split))
+            == ["nucleic-sandbox:v2", "nucleic-sandbox:v3"])
+    }
+
+    @Test func pruneTargetsOnlySupersededSandboxImages() {
+        let runtime = ContainerRuntime()
+        // Whatever the current default tag is, it must never be in the to-prune set; older
+        // versions must be.
+        let current = ProjectSandbox.defaultImage  // e.g. "nucleic-sandbox:v3"
+        let output = """
+            NAME                 TAG
+            nucleic-sandbox:v2   v2
+            \(current)           x
+            other-image:latest   latest
+            """
+        let refs = Set(runtime.parseSandboxImageReferences(output))
+        let toPrune = refs.filter { $0 != current }
+        #expect(toPrune == ["nucleic-sandbox:v2"])
+        #expect(refs.contains(current))
+    }
+
     // MARK: - stable naming
 
     @Test func containerNameDerivesFromSessionShortID() {

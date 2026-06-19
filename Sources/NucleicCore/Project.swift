@@ -50,8 +50,11 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// `ensureDefaultImage()` skips the build whenever an image with this exact tag already exists,
     /// so bump the version suffix whenever the embedded Dockerfile in `ContainerRuntime` changes —
     /// otherwise installs that already built the previous image keep the stale toolchain. (`v2`
-    /// added the cross-language build tools: build-essential/make, python3/pip.)
-    public static let defaultImage = "nucleic-sandbox:v2"
+    /// added the cross-language build tools: build-essential/make, python3/pip. `v3` added the
+    /// GitHub CLI `gh` plus `curl`.) Bumping it is what makes a relaunch pick up Dockerfile
+    /// changes: the new tag doesn't exist yet, so the next session builds it fresh and launch-time
+    /// reconcile prunes the superseded image.
+    public static let defaultImage = "nucleic-sandbox:v3"
     public static let defaultIdleTimeoutSeconds = 900
 
     public init(

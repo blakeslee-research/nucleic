@@ -247,6 +247,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await approvalServer.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
                 }
+                // The sibling `gh` shim reports agentic GitHub actions (PR/release/API) to
+                // `POST /gh-event`. Same fire-and-forget contract as the git report.
+                await approvalServer.registerGhReport(token: token) { [weak self] call in
+                    Task { await self?.handleGhReport(call) }
+                }
                 // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
                 // under the same gate/token — every command the agent's shell ran, for the GUI feed
                 // and logs. Also fire-and-forget so a report never blocks the agent.
@@ -322,6 +327,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 if cspec.installGitInterceptor {
                     env["NUCLEIC_GIT_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.gitEventPath)"
                     env["NUCLEIC_GIT_HOOK_TOKEN"] = token
+                    // Sibling `gh` shim reports to the same server, different route + token reuse.
+                    env["NUCLEIC_GH_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.ghEventPath)"
+                    env["NUCLEIC_GH_HOOK_TOKEN"] = token
                     env["NUCLEIC_SESSION_ID"] = run.sessionID.rawValue
                     // The non-git command interceptor: where the shims + tracer report, the shared
                     // hook token, the list of shimmed commands (so the tracer skips them), and
@@ -660,6 +668,16 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeGitOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Forward a ground-truth `gh` action reported by the in-container interceptor shim to the host
+    /// via the shared `ConflictCoordinator` — the same seam as `handleGitReport`. `AppStore` records
+    /// the agentic GitHub action (open/merge a PR, cut a release, …) in the Control activity feed.
+    /// Best-effort: dropped when there's no coordinator (pipeline tests).
+    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGhOp(
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
     }
 

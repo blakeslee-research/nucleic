@@ -176,6 +176,11 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// moment work lands — the certain `git merge` signal the content poll only approximated —
     /// and to record an agent-performed merge as an autoship ship. No-op outside Nucleic Control.
     @MainActor func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async
+    /// A ground-truth `gh` action the in-container interceptor shim observed for `sessionID` (the
+    /// tokens after `gh`, plus its exit code). The arbiter records the agentic GitHub action
+    /// (open/merge a PR, cut a release, write the API, …) for the Control activity feed. No-op
+    /// outside Nucleic Control.
+    @MainActor func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async
     /// A ground-truth non-git command the in-container interceptor observed for `sessionID` (a
     /// shim or bash-tracer report). The arbiter classifies it and records it into the command
     /// activity feed + structured log. No-op outside Nucleic Control.

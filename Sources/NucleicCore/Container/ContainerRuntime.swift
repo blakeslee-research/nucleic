@@ -81,22 +81,34 @@ public actor ContainerRuntime {
         _ = try await run(["build", "--tag", reference, context.path])
     }
 
-    /// Default image: a Node base with git, a basic build toolchain, and the Claude Code CLI
-    /// preinstalled. The Swift toolchain is deliberately absent — Swift builds/runs happen on the
-    /// host (via host-exec), not in the sandbox — but agents still need the common cross-language
-    /// build tools (`make`/`gcc`/`g++` from build-essential, `python3`/`pip`, plus the base
-    /// image's `node`/`npm`) to build and test most repos in-container.
+    /// Default image: a Node base with git, the GitHub CLI (`gh`), a basic build toolchain, and
+    /// the Claude Code CLI preinstalled. The Swift toolchain is deliberately absent — Swift
+    /// builds/runs happen on the host (via host-exec), not in the sandbox — but agents still need
+    /// the common cross-language build tools (`make`/`gcc`/`g++` from build-essential,
+    /// `python3`/`pip`, plus the base image's `node`/`npm`) to build and test most repos
+    /// in-container. `gh` is installed from GitHub's official apt repository so the agent can open
+    /// PRs and call the GitHub API in-sandbox (authenticated via the injected `GITHUB_TOKEN`).
     private func writeDefaultBuildContext() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-sandbox-build-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Each `\`-terminated line is a Swift line-continuation: the newline is elided, so the
+        // whole `apt-get` block compiles to a single shell line (one Docker `RUN`).
         let dockerfile = """
             FROM node:22-bookworm-slim
             RUN apt-get update \
                 && apt-get install -y --no-install-recommends \
-                    git ca-certificates iproute2 \
+                    git ca-certificates curl iproute2 \
                     build-essential make pkg-config \
                     python3 python3-pip python3-venv \
+                && mkdir -p -m 755 /etc/apt/keyrings \
+                && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+                    -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+                && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+                && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+                    > /etc/apt/sources.list.d/github-cli.list \
+                && apt-get update \
+                && apt-get install -y --no-install-recommends gh \
                 && rm -rf /var/lib/apt/lists/*
             RUN npm install -g @anthropic-ai/claude-code
             WORKDIR /workspace
@@ -104,6 +116,41 @@ public actor ContainerRuntime {
         try dockerfile.write(
             to: dir.appendingPathComponent("Dockerfile"), atomically: true, encoding: .utf8)
         return dir
+    }
+
+    /// Delete a local image by reference. Best-effort; returns `true` if it's gone afterward
+    /// (including when it never existed). Used to force a rebuild (Settings → Control →
+    /// "Force re-creation") and to prune superseded image versions on launch.
+    @discardableResult
+    public func removeImage(_ reference: String) async -> Bool {
+        // Tolerate either spelling of the delete verb across `container` versions.
+        _ = try? await run(["image", "delete", reference])
+        if await imageExists(reference) { _ = try? await run(["image", "rm", reference]) }
+        return await !imageExists(reference)
+    }
+
+    /// Remove the bundled default image so the next session rebuilds it from the current
+    /// Dockerfile. Best-effort.
+    public func removeDefaultImage() async {
+        _ = await removeImage(ProjectSandbox.defaultImage)
+    }
+
+    /// Remove any `nucleic-sandbox:*` images other than the current `ProjectSandbox.defaultImage`
+    /// — the superseded versions left behind when the bundled image tag is bumped (e.g. `v2` after
+    /// an update to `v3`). Best-effort; called from launch-time reconcile so a relaunch leaves only
+    /// the current image on disk. Never touches the current tag or non-Nucleic images.
+    public func pruneObsoleteDefaultImages() async {
+        let current = ProjectSandbox.defaultImage
+        for reference in await listSandboxImages() where reference != current {
+            _ = await removeImage(reference)
+        }
+    }
+
+    /// `nucleic-sandbox:<tag>` references known to the runtime. Best-effort; empty on error so
+    /// reconcile never throws.
+    public func listSandboxImages() async -> [String] {
+        guard let out = try? await run(["image", "list"]) else { return [] }
+        return parseSandboxImageReferences(out.stdout)
     }
 
     // MARK: - Lifecycle
@@ -132,9 +179,9 @@ public actor ContainerRuntime {
     /// One-time per-container setup. Marks the bind-mounted repo(s) as a git "safe directory" —
     /// the container runs as root (uid 0) while the host files are owned by the user, which
     /// otherwise trips git's dubious-ownership guard and breaks every `git` call — and, for a
-    /// Nucleic Control container, installs the `git` interceptor shim ahead of real git on
-    /// PATH. (The writable claude-home is now seeded host-side, so no in-container copy.)
-    /// Best-effort.
+    /// Nucleic Control container, installs the `git` and `gh` interceptor shims ahead of the real
+    /// binaries on PATH. (The writable claude-home is now seeded host-side, so no in-container
+    /// copy.) Best-effort.
     private func seedClaudeHome(_ spec: ContainerSpec) async throws {
         // Use `--system` (/etc/gitconfig) rather than `--global` (~/.gitconfig): it is read
         // regardless of `$HOME`, so the dubious-ownership guard stays disabled even if an agent
@@ -150,16 +197,25 @@ public actor ContainerRuntime {
                 + " || echo 'nucleic:x:\(uid):\(gid):Nucleic Agent:/tmp:/bin/bash' >> /etc/passwd 2>/dev/null || true"
         }
         if spec.installGitInterceptor {
-            // base64-pipe the multi-line Node shim in so its source needs no shell escaping.
-            let b64 = Data(Self.gitInterceptorSource.utf8).base64EncodedString()
+            // Nucleic Control containers get both interceptor shims at `/usr/local/bin` (which
+            // precedes `/usr/bin` on PATH): `git` (merge/commit detection) and `gh` (PR/release/API
+            // actions). base64-pipe each multi-line Node source in so it needs no shell escaping.
             script += "; mkdir -p /usr/local/bin"
-                + " && printf %s \(shellQuote(b64)) | base64 -d > /usr/local/bin/git"
-                + " && chmod 0755 /usr/local/bin/git"
+            script += installShimSnippet(Self.gitInterceptorSource, at: "/usr/local/bin/git")
+            script += installShimSnippet(Self.ghInterceptorSource, at: "/usr/local/bin/gh")
             // The non-git half: the output-capturing command shims + the bash command tracer
-            // (CommandInterceptor) — the same Control-only gate as the git shim.
+            // (CommandInterceptor) — the same Control-only gate as the git/gh shims.
             script += "; " + CommandInterceptor.installScript()
         }
         _ = try? await run(["exec", spec.name, "sh", "-c", script])
+    }
+
+    /// A `&& …` shell fragment that decodes a base64'd shim source to `path` and makes it
+    /// executable. Centralized so the `git` and `gh` shims install identically.
+    private func installShimSnippet(_ source: String, at path: String) -> String {
+        let b64 = Data(source.utf8).base64EncodedString()
+        return " && printf %s \(shellQuote(b64)) | base64 -d > \(path)"
+            + " && chmod 0755 \(path)"
     }
 
     /// Source of the `git` interceptor shim installed at `/usr/local/bin/git` (which precedes
@@ -219,6 +275,79 @@ public actor ContainerRuntime {
             hostname: target.hostname,
             port: target.port,
             path: target.pathname || '/git-event',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + token,
+              'Content-Length': Buffer.byteLength(body),
+            },
+            timeout: 1500,
+          }, function (res) { res.resume(); res.on('end', finish); res.on('error', finish); });
+          req.on('error', finish);
+          req.on('timeout', function () { req.destroy(); finish(); });
+          req.end(body);
+        }
+        """#
+
+    /// Source of the `gh` interceptor shim installed at `/usr/local/bin/gh` (ahead of `/usr/bin/gh`
+    /// on PATH) in Nucleic Control containers. The structural twin of `gitInterceptorSource`: it
+    /// runs real `gh` transparently (stdio inherited, exit status preserved), then — for the
+    /// agentic-action nouns (`pr`, `issue`, `release`, `repo`, `api`, …) — reports the invocation to
+    /// the host via the per-session callback (`NUCLEIC_GH_HOOK_URL`, `NUCLEIC_GH_HOOK_TOKEN`,
+    /// `NUCLEIC_SESSION_ID`). The host re-classifies argv authoritatively (`GhCommandSummary`),
+    /// dropping reads; reporting is strictly best-effort and never blocks or alters the gh call.
+    /// If real `gh` is missing it exits 127 rather than masking the failure with the shim's own 0.
+    nonisolated static let ghInterceptorSource = #"""
+        #!/usr/bin/env node
+        'use strict';
+        // Nucleic gh interceptor. See ContainerRuntime.ghInterceptorSource.
+        const { spawnSync } = require('child_process');
+        const http = require('http');
+
+        const REAL_GH = process.env.NUCLEIC_REAL_GH || '/usr/bin/gh';
+        const args = process.argv.slice(2);
+
+        const result = spawnSync(REAL_GH, args, { stdio: 'inherit' });
+        // A spawn error (e.g. real gh absent) must not be reported as success.
+        const code = (result.status != null) ? result.status : (result.error ? 127 : (result.signal ? 1 : 0));
+
+        let done = false;
+        function finish() { if (done) return; done = true; process.exit(code); }
+
+        // The first non-flag token is gh's noun (`pr`, `issue`, …); gh has no value-taking global
+        // flags before it. The host decides verb-level mutating-vs-read.
+        function firstNoun(a) {
+          for (let i = 0; i < a.length; i++) {
+            if (a[i].charAt(0) === '-') continue;
+            return a[i];
+          }
+          return null;
+        }
+
+        // Report only the nouns that can carry an agentic action; the host (GhCommandSummary)
+        // drops the read verbs (list/view/status) within them.
+        const REPORTABLE = new Set([
+          'pr','issue','release','repo','gist','workflow','run','secret','variable','label',
+          'cache','ssh-key','gpg-key','api',
+        ]);
+
+        const url = process.env.NUCLEIC_GH_HOOK_URL;
+        const token = process.env.NUCLEIC_GH_HOOK_TOKEN;
+        const noun = firstNoun(args);
+        let target = null;
+        if (url) { try { target = new URL(url); } catch (e) { target = null; } }
+
+        if (!token || !target || !noun || !REPORTABLE.has(noun)) {
+          finish();
+        } else {
+          const body = JSON.stringify({
+            argv: args, cwd: process.cwd(), exitCode: code,
+            subcommand: noun, sessionId: process.env.NUCLEIC_SESSION_ID || null,
+          });
+          const req = http.request({
+            hostname: target.hostname,
+            port: target.port,
+            path: target.pathname || '/gh-event',
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -330,6 +459,28 @@ public actor ContainerRuntime {
             }
         }
         return Array(names)
+    }
+
+    /// Pull `nucleic-sandbox:<tag>` references out of `container image list` output. Defensive
+    /// about the column layout: handles both a combined `nucleic-sandbox:v3` reference token and a
+    /// split `NAME TAG` layout (a bare `nucleic-sandbox` followed by its tag) by reconstructing
+    /// `name:tag`. Only ever yields `nucleic-sandbox:*`, so a misparse can't target another image.
+    nonisolated func parseSandboxImageReferences(_ output: String) -> [String] {
+        let name = "nucleic-sandbox"
+        var refs: Set<String> = []
+        for line in output.split(separator: "\n") {
+            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            for (i, token) in tokens.enumerated() {
+                if token.hasPrefix(name + ":") {
+                    refs.insert(token)
+                } else if token == name, i + 1 < tokens.count {
+                    let tag = tokens[i + 1]
+                    // Guard against a header row ("NAME TAG …") producing `nucleic-sandbox:TAG`.
+                    if tag.lowercased() != "tag" { refs.insert("\(name):\(tag)") }
+                }
+            }
+        }
+        return Array(refs)
     }
 
     /// True for a `nucleic-<8 lowercase-hex>` container name.

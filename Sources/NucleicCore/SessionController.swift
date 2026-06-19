@@ -297,6 +297,14 @@ public actor SessionController {
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
 
+        // App-level GitHub credentials: write the configured token / SSH key into this session's
+        // bind-mounted claude-home and point the container's git/ssh at it (the files live in
+        // `writableHost`, visible inside the container at `writablePath`). No-op when unset.
+        env.merge(
+            GitHubCredentialProvisioner.provision(
+                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+        ) { _, new in new }
+
         return ContainerSpec(
             name: name,
             image: image,

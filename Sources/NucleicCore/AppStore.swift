@@ -767,6 +767,16 @@ public final class AppStore: ConflictArbiter {
         if !stillUsed { await containerManager.teardownShared() }
     }
 
+    /// Force-rebuild the shared Nucleic Control sandbox (Settings → Control → "Force re-creation"):
+    /// delete the shared container and the bundled image so the next control session rebuilds the
+    /// image from the current Dockerfile and recreates the container. No-op when the container
+    /// service is off or no manager is wired. A control session mid-turn will lose its container
+    /// and must retry, so this is a deliberate user action, not automatic.
+    public func recreateControlSandbox() async {
+        guard let containerManager else { return }
+        await containerManager.recreateShared()
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
@@ -2056,13 +2066,35 @@ public final class AppStore: ConflictArbiter {
         if op.isMerge { await markShippedIfLanded(sessionID) }
     }
 
+    /// A ground-truth `gh` action reported by the in-container interceptor shim (same seam as
+    /// `observeGitOp`). Records the agentic GitHub action — open/merge a PR, cut a release, write
+    /// the API — in the Control activity feed, including failed attempts (a non-zero exit is itself
+    /// worth surfacing). Reads (list/view/status) classify to nil and are skipped. No-op outside
+    /// Nucleic Control. Unlike git ops there is no local lock/ship side effect: a remote PR merge
+    /// doesn't land local content, so this purely observes.
+    public func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
+        guard let op = GhCommandSummary.classify(argv: argv) else { return }
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        let event = GitInterceptorEvent(
+            sessionID: sessionID, sessionTitle: session.title, tool: .gh, kind: op.kind,
+            label: op.label, symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+        appendInterceptorEvent(event)
+    }
+
     /// Append an interceptor-observed git op to the Control activity feed — newest-first, capped.
     private func recordInterceptorEvent(
         _ sessionID: SessionID, title: String, op: GitCommandSummary.ObservedGitOp, exitCode: Int
     ) {
-        let event = GitInterceptorEvent(
-            sessionID: sessionID, sessionTitle: title, kind: op.kind, label: op.label,
-            symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+        appendInterceptorEvent(GitInterceptorEvent(
+            sessionID: sessionID, sessionTitle: title, tool: .git, kind: op.kind, label: op.label,
+            symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now()))
+    }
+
+    /// Insert an interceptor event newest-first and trim the feed to its cap. Shared by the `git`
+    /// and `gh` recorders.
+    private func appendInterceptorEvent(_ event: GitInterceptorEvent) {
         gitInterceptorEvents.insert(event, at: 0)
         if gitInterceptorEvents.count > maxInterceptorEvents {
             gitInterceptorEvents.removeLast(gitInterceptorEvents.count - maxInterceptorEvents)

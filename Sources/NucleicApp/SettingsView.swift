@@ -186,8 +186,166 @@ private struct SandboxSettingsTab: View {
                      + "container service.")
                     .settingsCaption()
             }
+
+            GitHubAccessSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// App-level GitHub credentials injected into every sandboxed session so the agent's `git`
+/// and `gh` can reach GitHub (clone/fetch/push private repos, open PRs). One choice for all
+/// sandboxes — per-session containers and the shared Nucleic Control container alike. The
+/// secret lives in the login Keychain (via `GitHubCredentialStore`), never in UserDefaults;
+/// only the mode and the sign-commits flag are plain preferences.
+private struct GitHubAccessSection: View {
+    @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
+    @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
+    @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
+    @AppStorage(GitHubCredentialSettings.gitForceSSHKey) private var gitForceSSH = false
+
+    /// Draft input for the secret being entered; never pre-filled from the Keychain (we don't
+    /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
+    @State private var tokenDraft = ""
+    @State private var keyDraft = ""
+    @State private var tokenStored = false
+    @State private var keyStored = false
+    /// A validation complaint about the pasted SSH key (not a real private key, or encrypted).
+    @State private var keyWarning: String?
+
+    private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
+
+    var body: some View {
+        Section("GitHub access in sandboxes") {
+            Picker("Authentication", selection: $modeRaw) {
+                Text("None").tag(GitHubAuthMode.none.rawValue)
+                Text("Token (HTTPS)").tag(GitHubAuthMode.token.rawValue)
+                Text("SSH key").tag(GitHubAuthMode.ssh.rawValue)
+            }
+            Text("Gives a sandboxed agent's git and gh access to GitHub — cloning, fetching, "
+                 + "pushing private repos, and opening PRs. Applies to every sandboxed session, "
+                 + "including Nucleic Control. The secret is kept in your login Keychain.")
+                .settingsCaption()
+
+            switch mode {
+            case .none:
+                EmptyView()
+            case .token:
+                tokenControls
+            case .ssh:
+                sshControls
+            }
+        }
+        .onAppear { refreshStoredFlags() }
+    }
+
+    // MARK: Token
+
+    @ViewBuilder private var tokenControls: some View {
+        tokenEntry(caption: "A fine-grained or classic PAT with repo access. Injected as the "
+                   + "github.com git credential and as GITHUB_TOKEN for gh.")
+    }
+
+    /// Save/clear UI for the stored PAT, with a context-specific `caption`. Backed by the one
+    /// Keychain token slot, so the same secret serves token mode (git + gh) and SSH mode (gh API).
+    @ViewBuilder private func tokenEntry(caption: String) -> some View {
+        if tokenStored {
+            storedRow(label: "Token saved") {
+                GitHubCredentialStore.deleteToken()
+                refreshStoredFlags()
+            }
+        } else {
+            SecureField("Personal access token", text: $tokenDraft)
+            Button("Save token") {
+                GitHubCredentialStore.saveToken(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                tokenDraft = ""
+                refreshStoredFlags()
+            }
+            .disabled(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        Text(caption).settingsCaption()
+    }
+
+    // MARK: SSH
+
+    @ViewBuilder private var sshControls: some View {
+        if keyStored {
+            storedRow(label: "SSH key saved") {
+                GitHubCredentialStore.deleteSSHPrivateKey()
+                refreshStoredFlags()
+            }
+        } else {
+            TextEditor(text: $keyDraft)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 90)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
+            if let keyWarning {
+                Label(keyWarning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Button("Save SSH key") { saveSSHKey() }
+                .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        Text("An OpenSSH private key (e.g. ed25519) registered with GitHub. Must be "
+             + "passphrase-free so the sandbox can use it non-interactively.")
+            .settingsCaption()
+
+        Toggle("Sign commits with this SSH key", isOn: $signCommits)
+        Text("Configures git in the sandbox to SSH-sign commits and tags with this key "
+             + "(gpg.format=ssh, commit.gpgsign=true). Add the key as a signing key on GitHub "
+             + "to get a “Verified” badge.")
+            .settingsCaption()
+
+        Toggle("Force gh to use SSH", isOn: $ghForceSSH)
+        Text("Sets the GitHub CLI's git_protocol to ssh in the sandbox, so gh's git operations "
+             + "(clone, checkout, the push in gh pr create) go over this key instead of HTTPS.")
+            .settingsCaption()
+
+        Toggle("Restrict git to SSH for GitHub", isOn: $gitForceSSH)
+        Text("Rewrites https://github.com/ remotes to SSH in the sandbox, so even an HTTPS-cloned "
+             + "repo pushes and fetches over this key.")
+            .settingsCaption()
+
+        Text("API token for gh (optional)")
+            .font(.callout.weight(.medium))
+        tokenEntry(caption: "gh authenticates its API (e.g. the metadata side of gh pr create) "
+                   + "with a token, not SSH — add a PAT here to let gh's API work while git stays "
+                   + "on SSH. Set as GITHUB_TOKEN; git never reads it.")
+    }
+
+    private func saveSSHKey() {
+        let key = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.contains("PRIVATE KEY") else {
+            keyWarning = "That doesn't look like an OpenSSH private key (expected a "
+                + "“-----BEGIN … PRIVATE KEY-----” block)."
+            return
+        }
+        if key.contains("ENCRYPTED") {
+            keyWarning = "This key is passphrase-protected; the sandbox can't unlock it "
+                + "non-interactively. Provide an unencrypted key."
+            return
+        }
+        keyWarning = nil
+        GitHubCredentialStore.saveSSHPrivateKey(key)
+        keyDraft = ""
+        refreshStoredFlags()
+    }
+
+    // MARK: Helpers
+
+    @ViewBuilder private func storedRow(label: String, clear: @escaping () -> Void) -> some View {
+        HStack {
+            Label(label, systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Spacer()
+            Button("Clear", role: .destructive, action: clear)
+        }
+    }
+
+    private func refreshStoredFlags() {
+        tokenStored = !(GitHubCredentialStore.loadToken() ?? "").isEmpty
+        keyStored = !(GitHubCredentialStore.loadSSHPrivateKey() ?? "").isEmpty
     }
 }
 
@@ -195,6 +353,8 @@ private struct SandboxSettingsTab: View {
 /// (shared sandbox container, the `git` interceptor, autoship-eligible). Requires the container
 /// service (Sandbox tab).
 private struct ControlSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
     @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
@@ -207,6 +367,9 @@ private struct ControlSettingsTab: View {
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
     @State private var keySaved = ControlAPIKeyStore.hasKey
+
+    /// True while a force-recreation is in flight, to disable the button and show progress.
+    @State private var recreating = false
 
     var body: some View {
         Form {
@@ -285,6 +448,27 @@ private struct ControlSettingsTab: View {
                      + "session at once — more generous by default. Takes effect for containers "
                      + "created after the change (the shared container is rebuilt on the next "
                      + "app launch). Requires the container service.")
+                    .settingsCaption()
+            }
+
+            Section("Maintenance") {
+                Button(role: .destructive) {
+                    recreating = true
+                    Task {
+                        await store.recreateControlSandbox()
+                        recreating = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if recreating { ProgressView().controlSize(.small) }
+                        Text(recreating ? "Re-creating…" : "Force re-creation")
+                    }
+                }
+                .disabled(!containerServiceEnabled || recreating)
+                Text("Deletes the shared Nucleic Control container and its sandbox image, then "
+                     + "rebuilds both from scratch on the next Control session — use this to pick "
+                     + "up a new toolchain or recover a wedged container. A Control session that's "
+                     + "mid-turn will lose its container and need to retry.")
                     .settingsCaption()
             }
         }

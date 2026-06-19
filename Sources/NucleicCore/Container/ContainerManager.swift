@@ -136,6 +136,24 @@ public actor ContainerManager {
             await runtime.remove(name: name)
         }
         await runtime.remove(name: Self.sharedControlContainerName)
+        // Drop image versions superseded by a bundled-image bump (e.g. an old `nucleic-sandbox:v2`
+        // after updating to `v3`) so a relaunch leaves only the current image; the next session
+        // rebuilds it on demand. The current tag is preserved (rebuilt only if missing).
+        await runtime.pruneObsoleteDefaultImages()
+    }
+
+    /// Force a fresh shared Nucleic Control sandbox: stop and remove the shared container and
+    /// delete the bundled default image, so the next control session rebuilds the image from the
+    /// current Dockerfile and recreates the container. Unconditional (ignores the busy ref-count)
+    /// — it's a deliberate "rebuild now" from Settings; a control session mid-turn will have its
+    /// container yanked and must retry. Returns once teardown + image delete complete.
+    public func recreateShared() async {
+        let name = Self.sharedControlContainerName
+        cancelIdleTimer(name)
+        active[name] = nil
+        idleTimeouts[name] = nil
+        await runtime.remove(name: name)
+        await runtime.removeDefaultImage()
     }
 
     // MARK: - Idle timer

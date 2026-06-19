@@ -129,6 +129,24 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A ground-truth report from the in-container `gh` interceptor shim — the agentic GitHub
+    /// action the agent ran (argv + cwd + exit code). Same shape and `POST /gh-event` transport as
+    /// `GitReportCall`; the host classifies it via `GhCommandSummary`.
+    public struct GhReportCall: Sendable {
+        public let argv: [String]
+        public let cwd: String
+        public let exitCode: Int
+        public let subcommand: String?
+        public let sessionID: String?
+        public init(argv: [String], cwd: String, exitCode: Int, subcommand: String?, sessionID: String?) {
+            self.argv = argv
+            self.cwd = cwd
+            self.exitCode = exitCode
+            self.subcommand = subcommand
+            self.sessionID = sessionID
+        }
+    }
+
     /// A ground-truth report of one ordinary (non-git) command the in-container interceptor
     /// observed — from the output-capturing shim (`source == .shim`, carrying argv + a capped
     /// stdout/stderr head) or the bash command tracer (`source == .tracer`, a raw command line +
@@ -180,12 +198,16 @@ public actor MCPApprovalServer {
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
+    /// As `GitReportHandler`, for the `gh` interceptor's `POST /gh-event`.
+    public typealias GhReportHandler = @Sendable (GhReportCall) -> Void
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
     public static let gitEventPath = "/git-event"
+    /// The dedicated POST path the `gh` interceptor shim reports to (sibling of `gitEventPath`).
+    public static let ghEventPath = "/gh-event"
     /// The dedicated POST path the non-git command shims + bash tracer report to.
     public static let commandEventPath = CommandInterceptor.eventPath
 
@@ -206,6 +228,7 @@ public actor MCPApprovalServer {
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
+    private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
@@ -260,6 +283,7 @@ public actor MCPApprovalServer {
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
         gitReportHandlers.removeAll()
+        ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
     }
 
@@ -284,6 +308,12 @@ public actor MCPApprovalServer {
         gitReportHandlers[token] = handler
     }
 
+    /// Register the per-session `gh` interceptor report handler under the same bearer token.
+    /// Called for the `POST /gh-event` route the in-container shim uses.
+    public func registerGhReport(token: String, handler: @escaping GhReportHandler) {
+        ghReportHandlers[token] = handler
+    }
+
     /// Register the per-session non-git command report handler (`POST /command-event`).
     public func registerCommandReport(token: String, handler: @escaping CommandReportHandler) {
         commandReportHandlers[token] = handler
@@ -294,6 +324,7 @@ public actor MCPApprovalServer {
         conflictHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
+        ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
     }
 
@@ -454,9 +485,12 @@ public actor MCPApprovalServer {
                 status: 405, statusText: "Method Not Allowed", contentType: nil, body: Data())
         }
 
-        // The `git` interceptor shim posts here (not JSON-RPC). Route it before MCP dispatch.
+        // The `git` / `gh` interceptor shims post here (not JSON-RPC). Route before MCP dispatch.
         if request.path == Self.gitEventPath {
             return handleGitEvent(request)
+        }
+        if request.path == Self.ghEventPath {
+            return handleGhEvent(request)
         }
         // The non-git command shims + bash tracer post here (not JSON-RPC).
         if request.path == Self.commandEventPath {
@@ -627,6 +661,29 @@ public actor MCPApprovalServer {
         if let message = try? JSONValue(parsing: request.body) {
             let argv = (message["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
             handler(GitReportCall(
+                argv: argv,
+                cwd: message["cwd"]?.stringValue ?? "",
+                exitCode: message["exitCode"]?.intValue ?? 0,
+                subcommand: message["subcommand"]?.stringValue,
+                sessionID: message["sessionId"]?.stringValue))
+        }
+        return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Handle a `POST /gh-event` from the in-container `gh` interceptor shim — the exact twin of
+    /// `handleGitEvent`: bearer-token gated, plain JSON `{argv, cwd, exitCode, subcommand,
+    /// sessionId}`, fire-and-forget (202 on any known-token body, 401 on an unknown token).
+    private func handleGhEvent(_ request: HTTPRequest) -> HTTPResponse {
+        let authorization = request.headers["authorization"] ?? ""
+        let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+        guard let handler = ghReportHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        if let message = try? JSONValue(parsing: request.body) {
+            let argv = (message["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
+            handler(GhReportCall(
                 argv: argv,
                 cwd: message["cwd"]?.stringValue ?? "",
                 exitCode: message["exitCode"]?.intValue ?? 0,

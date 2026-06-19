@@ -103,5 +103,6 @@ private final class StubArbiter: ConflictArbiter {
         resolution
     }
     func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
+    func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
     func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async {}
 }

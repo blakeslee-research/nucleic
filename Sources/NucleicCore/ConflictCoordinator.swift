@@ -30,6 +30,11 @@ public actor ConflictCoordinator {
         await arbiter?.observeGitOp(sessionID: sessionID, argv: argv, exitCode: exitCode)
     }
 
+    /// Forward a `gh` action the interceptor shim observed to the arbiter. Best-effort, as above.
+    public func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
+        await arbiter?.observeGhOp(sessionID: sessionID, argv: argv, exitCode: exitCode)
+    }
+
     /// Forward a non-git command the interceptor observed to the arbiter. Best-effort: dropped
     /// when no arbiter is attached (tests / early startup).
     public func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async {
