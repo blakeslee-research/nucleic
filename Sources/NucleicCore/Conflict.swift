@@ -65,6 +65,22 @@ public enum ConflictResolution: String, Sendable, Equatable {
     case proceed
 }
 
+/// What `arbitrate` returns: the conflict/lock `resolution`, plus an optional `refreshNotice`.
+///
+/// `refreshNotice` is set when the lock was granted but update-on-grant pulled a parent change into a
+/// file this edit targets (LOCKING §4.5) — the worktree on disk is fresh, but the agent's in-context
+/// view is stale (it read the file before the lock). The backend blocks this one edit with the notice
+/// (the scoped diff + a re-issue instruction) so the agent re-grounds; the lock is held, so its retry
+/// proceeds. Riding alongside `.proceed` keeps the existing `ConflictResolution` contract intact.
+public struct ArbitrationOutcome: Sendable, Equatable {
+    public let resolution: ConflictResolution
+    public let refreshNotice: String?
+    public init(_ resolution: ConflictResolution, refreshNotice: String? = nil) {
+        self.resolution = resolution
+        self.refreshNotice = refreshNotice
+    }
+}
+
 /// The user's button choice in the conflict prompt (maps to a `ConflictResolution`).
 public enum ConflictChoice: Sendable, Equatable {
     case `defer`
@@ -170,7 +186,7 @@ public struct LockQueueSnapshot: Sendable, Equatable {
 /// The seam the backend's `check_conflict` handler calls. `AppStore` (which alone
 /// knows every session) conforms; the shared `ConflictCoordinator` forwards to it.
 public protocol ConflictArbiter: AnyObject, Sendable {
-    @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution
+    @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome
     /// A ground-truth git op the in-container interceptor shim observed for `sessionID` (the
     /// tokens after `git`, plus its exit code). The arbiter uses it to release file locks the
     /// moment work lands — the certain `git merge` signal the content poll only approximated —

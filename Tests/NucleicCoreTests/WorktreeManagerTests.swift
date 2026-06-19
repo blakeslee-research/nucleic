@@ -747,6 +747,92 @@ struct WorktreeParsingTests {
         #expect(Slug.sanitize("résumé café") == "résumé-café")
         #expect(Slug.sanitize("!!!", fallback: "session") == "session")
     }
+
+    // MARK: update-on-grant — re-ground detection (LOCKING §4.5)
+
+    /// Advance `main` by rewriting `file` and committing it in the repo root.
+    private func advanceMain(_ repo: GitTestRepo, _ file: String, _ contents: String) async throws {
+        try repo.write(file, contents)
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "advance \(file)"])
+    }
+
+    /// When the parent hasn't advanced past the worktree, update-on-grant is a no-op (`.clean`).
+    @Test func updateFromParentSkipsWhenParentNotAdvanced() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let mgr = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let wt = try await mgr.create(for: .generate(), in: repo.project(), base: "main", slug: "borrow")
+        let update = try await mgr.updateFromParent(wt, parentRef: "main", requestedFiles: ["made.txt"])
+        #expect(update == .clean)
+    }
+
+    /// The parent moved a requested file after the fork: it's detected with a scoped diff, and the
+    /// clean merge refreshes the worktree on disk.
+    @Test func updateFromParentDetectsMovedRequestedFile() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let mgr = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        try await advanceMain(repo, "made.txt", "v1\n")            // seed made.txt on main
+        let wt = try await mgr.create(for: .generate(), in: repo.project(), base: "main", slug: "borrow")
+        try await advanceMain(repo, "made.txt", "v2\n")            // parent advances it after the fork
+
+        let update = try await mgr.updateFromParent(wt, parentRef: "main", requestedFiles: ["made.txt"])
+        #expect(update.conflicts.isEmpty)
+        #expect(update.changedFiles == ["made.txt"])
+        #expect(update.diff.contains("v2"))
+        #expect(repo.read("made.txt", in: wt.path) == "v2\n")      // worktree refreshed (clean merge)
+    }
+
+    /// Detection is scoped to the requested files: a parent move to a file the agent isn't editing
+    /// is not reported, even though the merge still brings it into the worktree.
+    @Test func updateFromParentScopesToRequestedFiles() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let mgr = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        try await advanceMain(repo, "made.txt", "v1\n")
+        try await advanceMain(repo, "other.txt", "o1\n")
+        let wt = try await mgr.create(for: .generate(), in: repo.project(), base: "main", slug: "borrow")
+        try await advanceMain(repo, "made.txt", "v2\n")
+        try await advanceMain(repo, "other.txt", "o2\n")
+
+        let update = try await mgr.updateFromParent(wt, parentRef: "main", requestedFiles: ["made.txt"])
+        #expect(update.changedFiles == ["made.txt"])              // other.txt moved too, but isn't requested
+        #expect(!update.diff.contains("o2"))
+    }
+
+    /// The key dirty-tree case: the agent has an uncommitted edit to an unrelated file the parent
+    /// also advanced, so `git merge` refuses — but the commit-to-commit detection still reports the
+    /// moved requested file, so the agent is re-grounded anyway.
+    @Test func updateFromParentDirtyTreeStillReportsMovement() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let mgr = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        try await advanceMain(repo, "made.txt", "v1\n")
+        try await advanceMain(repo, "dirty.txt", "d1\n")
+        let wt = try await mgr.create(for: .generate(), in: repo.project(), base: "main", slug: "borrow")
+        try await advanceMain(repo, "made.txt", "v2\n")
+        try await advanceMain(repo, "dirty.txt", "d2\n")
+        try repo.write("dirty.txt", "local edit\n", in: wt.path)  // uncommitted → merge refuses
+
+        let update = try await mgr.updateFromParent(wt, parentRef: "main", requestedFiles: ["made.txt"])
+        #expect(update.conflicts.isEmpty)
+        #expect(update.changedFiles == ["made.txt"])
+        #expect(update.diff.contains("v2"))
+        #expect(repo.read("made.txt", in: wt.path) == "v1\n")      // merge refused, worktree NOT refreshed
+    }
+
+    /// A bad/missing parent ref fails open to `.clean` — never throws or blocks (e.g. an orphaned
+    /// cascade child whose parent branch is gone).
+    @Test func updateFromParentMissingParentRefFailsOpen() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let mgr = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let wt = try await mgr.create(for: .generate(), in: repo.project(), base: "main", slug: "borrow")
+        let update = try await mgr.updateFromParent(
+            wt, parentRef: "no-such-branch", requestedFiles: ["made.txt"])
+        #expect(update == .clean)
+    }
 }
 
 /// Records how many times a progress callback fired, across actor hops.

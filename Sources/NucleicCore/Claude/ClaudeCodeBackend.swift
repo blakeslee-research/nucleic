@@ -225,9 +225,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             if let conflictCoordinator {
                 let sid = run.sessionID
                 await approvalServer.registerConflict(token: token) { call in
-                    let resolution = await conflictCoordinator.arbitrate(
+                    // `check_conflict` is the agent's pre-edit probe — the lock for these files isn't
+                    // held yet, so update-on-grant hasn't run and `refreshNotice` is moot here; pass
+                    // the resolution through (the re-ground notice rides the actual-edit gate below).
+                    let outcome = await conflictCoordinator.arbitrate(
                         sessionID: sid, task: call.task, files: call.files)
-                    return MCPApprovalServer.ConflictReply(resolution: resolution)
+                    return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
                 }
             }
             // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
@@ -487,9 +490,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // and free for a parallel session to edit, which surfaced as autoship merge
             // conflicts.) Re-arbitrating is cheap: a file this session already holds re-grants
             // instantly via the LockManager fast-path, and a contended file correctly blocks.
-            let resolution = await conflictCoordinator.arbitrate(
+            let outcome = await conflictCoordinator.arbitrate(
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths)
-            switch resolution {
+            switch outcome.resolution {
             case .deferred:
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and was added to the "
@@ -499,7 +502,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                     "This edit conflicts with another active Nucleic agent and the user cancelled "
                         + "it. Stop now and do not edit.")
             case .proceed, .noConflict:
-                // Lock granted (or nothing to lock) — let the edit through.
+                // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a
+                // file this edit targets, block THIS edit once with the re-ground notice (the scoped
+                // diff) so the agent re-issues against fresh content; the lock is held, so the retry
+                // re-grants instantly (no merge) and proceeds (LOCKING §4.5). Otherwise let it through.
+                if let notice = outcome.refreshNotice { return .deny(message: notice) }
                 break
             }
         }

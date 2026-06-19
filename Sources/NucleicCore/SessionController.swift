@@ -968,13 +968,19 @@ public actor SessionController {
             onStash: onStash, onSync: onSync)
     }
 
-    /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
-    /// the latest before proceeding. `.clean` when up to date, merged cleanly, or worktree-less;
-    /// `.conflicted` (lock kept, session paused) on a real merge conflict.
-    func updateFromParent() async -> LockUpdateResult {
+    /// Update-on-grant (LOCKING §4.5): bring the session's worktree up to its parent so it sees the
+    /// latest before proceeding, scoped to `requestedFiles` (the files it's acquiring). `.clean` when
+    /// up to date, merged cleanly with none of those files touched, or worktree-less; `.changed`
+    /// (lock kept) when the parent moved one of them — the host re-grounds the agent; `.conflicted`
+    /// (lock kept, session paused) on a real merge conflict.
+    func updateFromParent(requestedFiles: [String]) async -> LockUpdateResult {
         guard let (manager, worktree) = try? gitContext(), let project else { return .clean }
-        let conflicts = (try? await manager.updateFromParent(worktree, parentRef: parentTarget(project))) ?? []
-        return conflicts.isEmpty ? .clean : .conflicted(conflicts.map(\.path))
+        guard let update = try? await manager.updateFromParent(
+            worktree, parentRef: parentTarget(project), requestedFiles: requestedFiles)
+        else { return .clean }
+        if !update.conflicts.isEmpty { return .conflicted(update.conflicts.map(\.path)) }
+        if update.changedFiles.isEmpty { return .clean }
+        return .changed(files: update.changedFiles, diff: update.diff)
     }
 
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered

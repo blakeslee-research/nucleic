@@ -817,7 +817,7 @@ struct AppStoreTests {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
-        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
 
         // The asker's check_conflict auto-queues: made.txt is held by the doer.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
@@ -831,7 +831,7 @@ struct AppStoreTests {
             return
         }
 
-        #expect(await arbitration.value == .proceed)
+        #expect(await arbitration.value.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
@@ -850,7 +850,7 @@ struct AppStoreTests {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
-        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
 
         // The asker's check_conflict auto-queues behind the held lock.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
@@ -859,7 +859,7 @@ struct AppStoreTests {
         // The doer's lock persists (no merge). Force-releasing it grants the waiter.
         await store.forceReleaseLocks(doer)
 
-        #expect(await arbitration.value == .proceed)
+        #expect(await arbitration.value.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
@@ -879,7 +879,7 @@ struct AppStoreTests {
         }
 
         // The doer acquires made.txt; the snapshot shows it as the holder, no waiters yet.
-        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
         let held = await store.lockQueueSnapshot()
         let madeHeld = held.files.first { $0.path == "made.txt" }
         #expect(madeHeld?.holders.contains { $0.sessionID == doer } == true)
@@ -917,7 +917,7 @@ struct AppStoreTests {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
-        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
 
         // The asker's check_conflict auto-queues behind the held lock.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
@@ -926,7 +926,7 @@ struct AppStoreTests {
         // Archiving the doer releases its lock (via the reconcile poll), granting the waiter.
         await store.setSessionArchived(doer, true)
 
-        #expect(await arbitration.value == .proceed)
+        #expect(await arbitration.value.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
@@ -948,7 +948,7 @@ struct AppStoreTests {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
-        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
 
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
@@ -960,7 +960,7 @@ struct AppStoreTests {
         try FileManager.default.removeItem(atPath: (worktree as NSString).appendingPathComponent("made.txt"))
 
         // The reconcile poll detects the file landed and grants the waiter — no mediated merge ran.
-        #expect(await arbitration.value == .proceed)
+        #expect(await arbitration.value.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
@@ -977,7 +977,7 @@ struct AppStoreTests {
 
         let s = try await store.createSession(in: project, title: "s", prompt: "go")
         await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
-        #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]) == .noConflict)
+        #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]).resolution == .noConflict)
         #expect(await store.lockQueueSnapshot().files.isEmpty)
     }
 
@@ -997,7 +997,7 @@ struct AppStoreTests {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
-        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]) == .proceed)
+        #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
@@ -1010,7 +1010,7 @@ struct AppStoreTests {
         // The interceptor reports the agent's merge → the held-but-landed lock releases at once,
         // granting the waiter — the poll never fired.
         await store.observeGitOp(sessionID: doer, argv: ["merge", "made"], exitCode: 0)
-        #expect(await arbitration.value == .proceed)
+        #expect(await arbitration.value.resolution == .proceed)
         #expect(store.sessionsWaitingForAccess.isEmpty)
         // `doer` never armed autoship, so an ordinary agent `git merge` must NOT conjure an
         // autoship ship status (which would put it in the Control panel's autoship list as
@@ -1268,7 +1268,7 @@ struct AppStoreTests {
         func landAndExpectRelease(_ title: String) async throws {
             let s = try await store.createSession(in: project, title: title, prompt: "go")
             await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
-            #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]) == .proceed)
+            #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]).resolution == .proceed)
             // It holds made.txt and nobody is queued behind it.
             await waitForAsync { await store.lockQueueSnapshot().files.contains { $0.path == "made.txt" } }
             // made.txt stops differing from the parent (its work "landed", agent-merge style).
@@ -1305,7 +1305,7 @@ struct AppStoreTests {
         // The chat declared two files: made.txt (which the scripted agent actually wrote → differs
         // from the parent → unmerged) and phantom.txt (never created → matches the parent → landed).
         #expect(await store.arbitrate(
-            sessionID: s, task: "edit", files: ["made.txt", "phantom.txt"]) == .proceed)
+            sessionID: s, task: "edit", files: ["made.txt", "phantom.txt"]).resolution == .proceed)
         await waitForAsync { await store.lockQueueSnapshot().files.count == 2 }
 
         // Completion releases the landed lock immediately; the unmerged in-flight file is retained
