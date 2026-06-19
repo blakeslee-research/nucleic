@@ -25,16 +25,20 @@ public struct DashboardStats: Sendable, Equatable {
 /// progress event (a phase change, a download-backlog shrink, or the copy destination growing).
 /// Surfaced in the sidebar as a progress bar + liveness/"Moving" indicator beside the project
 /// name. `updatedAt` lets the UI tell a live-but-slow move from a genuinely stalled one: when it
-/// stops advancing for a while, the move is flagged stalled (and offers Cancel).
+/// stops advancing for a while, the move is flagged stalled (and offers Cancel). `canceling` is
+/// set once the user has asked to cancel — the UI then shows a calm "Canceling…" state instead of
+/// the stall alarm, since an in-flight uninterruptible step may take a moment to wind down.
 public struct MoveProgress: Sendable, Equatable {
     public var fraction: Double
     public var phase: String
     public var updatedAt: Date
+    public var canceling: Bool
 
-    public init(fraction: Double, phase: String, updatedAt: Date = Date()) {
+    public init(fraction: Double, phase: String, updatedAt: Date = Date(), canceling: Bool = false) {
         self.fraction = fraction
         self.phase = phase
         self.updatedAt = updatedAt
+        self.canceling = canceling
     }
 }
 
@@ -59,10 +63,14 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// with nothing since) — drives the sidebar's autoship icon. See
     /// `Session.lastEventWasAutoship`.
     public var lastEventWasAutoship: Bool
-    /// Autoship disabled itself on a failure (conflict/error) and the user hasn't yet
-    /// seen it — drives the sidebar's "autoship needs attention" icon. Cleared on
-    /// re-enable or on opening the chat. See `Session.autoShipFailed`.
+    /// Autoship disabled itself on a hard failure and the user hasn't yet seen it — drives
+    /// the sidebar's "autoship needs attention" icon. Cleared on re-enable or on opening the
+    /// chat. See `Session.autoShipFailed`.
     public var autoShipFailed: Bool
+    /// Autoship hit a merge *conflict* but stayed armed — drives the same sidebar "needs
+    /// attention" icon, without implying autoship is off. Cleared when the work lands or the
+    /// user re-arms. See `Session.autoShipConflict`.
+    public var autoShipConflict: Bool
     public var createdAt: Date
     public var updatedAt: Date
     /// When the user last sent a message here; drives the sidebar's ordering. Falls
@@ -84,6 +92,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.unseenCompletion = session.unseenCompletion
         self.lastEventWasAutoship = session.lastEventWasAutoship
         self.autoShipFailed = session.autoShipFailed
+        self.autoShipConflict = session.autoShipConflict
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
         self.lastUserMessageAt = session.lastUserMessageAt
@@ -253,6 +262,11 @@ public final class AppStore: ConflictArbiter {
     /// long iCloud download phase (where moves most often appear stuck) bails promptly.
     private var moveTasks: [ProjectID: @Sendable () -> Void] = [:]
 
+    /// The Smart Move diagnostics logger for each in-flight move/convert (only writing when the
+    /// "Smart Move logging" setting is on; otherwise a no-op). Held here so `cancelMove` can note
+    /// the cancel and the orchestration can trace + finish it. See `MoveLog`.
+    private var moveLogs: [ProjectID: MoveLog] = [:]
+
     /// True while any project is being moved. Kept for callers that only need to know a
     /// move is in flight (e.g. tests waiting for completion).
     public var moving: Bool { !moves.isEmpty }
@@ -266,16 +280,30 @@ public final class AppStore: ConflictArbiter {
     /// in place. No-op if `id` isn't moving.
     public func cancelMove(_ id: ProjectID) {
         guard let cancel = moveTasks[id] else { return }
-        if moves[id] != nil { reportMove(id, moves[id]?.fraction ?? 0, "Canceling…") }
+        moveLogs[id]?.line("cancel requested by user at "
+            + "\(Int((moves[id]?.fraction ?? 0) * 100))% (\(moves[id]?.phase ?? "?"))")
+        if let current = moves[id] {
+            // Flag canceling so the UI shows a calm "Canceling…" rather than the stall alarm while
+            // an in-flight step winds down, and stamp `updatedAt` fresh so it isn't already "stale".
+            moves[id] = MoveProgress(
+                fraction: current.fraction, phase: "Canceling…", updatedAt: now(), canceling: true)
+        }
         cancel()
     }
 
     /// Record a phase + completion for the in-flight move of `id` (no-op once the move
     /// has finished and been cleared, so late async callbacks can't resurrect it). Stamps
-    /// `updatedAt` so the UI's stall detector sees this as a fresh, real progress event.
+    /// `updatedAt` so the UI's stall detector sees this as a fresh, real progress event. Once the
+    /// user has asked to cancel, the `canceling` flag (and its "Canceling…" label) is sticky — a
+    /// late heartbeat mustn't flip the UI back to a normal working state.
     private func reportMove(_ id: ProjectID, _ fraction: Double, _ phase: String) {
-        guard moves[id] != nil else { return }
-        moves[id] = MoveProgress(fraction: fraction, phase: phase, updatedAt: now())
+        guard let current = moves[id] else { return }
+        if current.canceling {
+            moves[id] = MoveProgress(
+                fraction: fraction, phase: "Canceling…", updatedAt: now(), canceling: true)
+        } else {
+            moves[id] = MoveProgress(fraction: fraction, phase: phase, updatedAt: now())
+        }
     }
 
     /// Watch a copy/clone `dest` grow while the (opaque, uninterruptible) bulk copy runs, easing
@@ -283,7 +311,7 @@ public final class AppStore: ConflictArbiter {
     /// *only* on growth, a wedged copy goes quiet and the UI flags it stalled. Returns a task the
     /// caller cancels once the copy finishes. The size walk runs off the main actor.
     private func startCopyHeartbeat(
-        _ id: ProjectID, dest: String, band: ClosedRange<Double>
+        _ id: ProjectID, dest: String, band: ClosedRange<Double>, log: MoveLog?
     ) -> Task<Void, Never> {
         Task { [weak self] in
             var lastSize: Int64 = -1
@@ -297,6 +325,9 @@ public final class AppStore: ConflictArbiter {
                     let current = self.moves[id]?.fraction ?? band.lowerBound
                     let next = min(band.upperBound, current + (band.upperBound - current) * 0.2)
                     self.reportMove(id, next, self.moves[id]?.phase ?? "Copying files…")
+                    log?.line("copy heartbeat: destination grew to "
+                        + "\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) "
+                        + "(\(Int(next * 100))%)")
                 }
             }
         }
@@ -475,6 +506,13 @@ public final class AppStore: ConflictArbiter {
     /// `observeGitOp`/`recordInterceptorEvent`). Control-only: non-control sessions never report.
     public private(set) var gitInterceptorEvents: [GitInterceptorEvent] = []
     private let maxInterceptorEvents = 80
+
+    /// Recent ordinary (non-git) commands the in-container interceptor observed for Nucleic Control
+    /// sessions — `grep`/`cat`/`find`/`npm`/… — newest-first and capped at `maxCommandEvents`. Feeds
+    /// the Control panel's command section (see `observeCommand`). Control-only: non-control sessions
+    /// never report. This feed is chattier than git's, so it's capped higher.
+    public private(set) var commandInterceptorEvents: [CommandInterceptorEvent] = []
+    private let maxCommandEvents = 250
 
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
@@ -874,21 +912,26 @@ public final class AppStore: ConflictArbiter {
             return nil
         }
 
+        let log = MoveLog(label: "convert \(project.name)")
+        log.line("convert-to-control requested for \(project.rootPath)")
+        moveLogs[id] = log
         moves[id] = MoveProgress(fraction: 0, phase: "Preparing…", updatedAt: now())
-        let task = Task { await self.runCloneIntoControl(id, project: project) }
+        let task = Task { await self.runCloneIntoControl(id, project: project, log: log) }
         moveTasks[id] = { task.cancel() }
         let result = await task.value
         moveTasks[id] = nil
         moves[id] = nil
+        log.finish(result != nil ? "converted to \(result!.rootPath)" : (lastError ?? "failed/canceled"))
+        moveLogs[id] = nil
         return result
     }
 
     /// The body of `cloneProjectIntoControl`, run inside a tracked, cancellable task so
     /// `cancelMove` can stop it. On cancellation it removes any partial clone and leaves the
     /// original untouched (the convert is non-destructive either way).
-    private func runCloneIntoControl(_ id: ProjectID, project: Project) async -> Project? {
+    private func runCloneIntoControl(_ id: ProjectID, project: Project, log: MoveLog) async -> Project? {
         let cloner = ProjectCloner()
-        let relocator = ProjectRelocator()
+        let relocator = ProjectRelocator(log: log)
         let source = GitWorktreeManager.canonical(project.rootPath)
         let folder = (source as NSString).lastPathComponent
         try? FileManager.default.createDirectory(
@@ -904,21 +947,24 @@ public final class AppStore: ConflictArbiter {
         let gitDir = (source as NSString).appendingPathComponent(".git")
         let prepRoot = FileManager.default.fileExists(atPath: gitDir) ? gitDir : source
         reportMove(id, 0.10, "Downloading from iCloud…")
+        log.line("phase: Downloading from iCloud (prep root \(prepRoot))")
         await relocator.prepareICloud(at: prepRoot) { [weak self] frac in
             Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
         }
-        if Task.isCancelled { lastError = "Convert canceled — the original is unchanged."; return nil }
+        if Task.isCancelled { log.line("cancelled before clone"); lastError = "Convert canceled — the original is unchanged."; return nil }
 
         // Clone the source repo into the control area (off the main actor — a large repo's clone
         // is slow). A heartbeat watches the destination grow for real progress + liveness. A
         // failure (or cancel) cleans up the partial checkout and leaves the original be.
         reportMove(id, 0.45, "Cloning into Nucleic Control…")
-        let heartbeat = startCopyHeartbeat(id, dest: destination, band: 0.45...0.82)
+        log.line("phase: Cloning into \(destination)")
+        let heartbeat = startCopyHeartbeat(id, dest: destination, band: 0.45...0.82, log: log)
         do {
             try await Task.detached { try await cloner.clone(from: source, into: destination) }.value
         } catch {
             heartbeat.cancel()
             try? FileManager.default.removeItem(atPath: destination)
+            log.line("clone failed: \(error)")
             lastError = "Convert to Nucleic Control failed cloning the repo; the original was "
                 + "left untouched. \(error)"
             return nil
@@ -926,15 +972,18 @@ public final class AppStore: ConflictArbiter {
         heartbeat.cancel()
         if Task.isCancelled {
             try? FileManager.default.removeItem(atPath: destination)
+            log.line("cancelled after clone; removed partial checkout")
             lastError = "Convert canceled — the original is unchanged."
             return nil
         }
+        log.line("clone complete; adopting upstream remote")
         await cloner.adoptUpstreamRemote(fromLocalSource: source, into: destination)
 
         // Register the clone as a new project, carrying over the user's project-level config
         // that still applies. The new repo's path puts it under Nucleic Control, so its
         // `effectiveSandbox` switches the managed-container behavior on automatically.
         reportMove(id, 0.85, "Registering with Nucleic…")
+        log.line("phase: Registering with Nucleic")
         let branch = await cloner.detectDefaultBranch(at: destination)
         var control = Project(
             name: project.name, rootPath: destination, defaultBranch: branch, createdAt: now())
@@ -947,9 +996,11 @@ public final class AppStore: ConflictArbiter {
         do {
             try await database.saveProject(control)
             await loadProjects()
+            log.line("registered control project at \(destination)")
             return control
         } catch {
             try? FileManager.default.removeItem(atPath: destination)
+            log.line("register failed: \(error)")
             lastError = "Convert to Nucleic Control failed registering the project; the "
                 + "original was left untouched. \(error)"
             return nil
@@ -996,12 +1047,17 @@ public final class AppStore: ConflictArbiter {
             return
         }
 
+        let log = MoveLog(label: "move \(project.name)")
+        log.line("move requested: \(oldRoot) → \(newRoot)")
+        moveLogs[id] = log
         moves[id] = MoveProgress(fraction: 0, phase: "Preparing…", updatedAt: now())
-        let task = Task { await self.runMove(id, project: project, oldRoot: oldRoot, newRoot: newRoot) }
+        let task = Task { await self.runMove(id, project: project, oldRoot: oldRoot, newRoot: newRoot, log: log) }
         moveTasks[id] = { task.cancel() }
         await task.value
         moveTasks[id] = nil
         moves[id] = nil
+        log.finish(lastError == nil ? "moved to \(newRoot)" : (lastError ?? "failed/canceled"))
+        moveLogs[id] = nil
     }
 
     /// The body of `moveProject`, run inside a tracked, cancellable task so `cancelMove` can stop
@@ -1009,27 +1065,31 @@ public final class AppStore: ConflictArbiter {
     /// paths are persisted the move has effectively committed, so it runs to completion past that
     /// point. Any cancel/failure before commit removes the partial copy and rebuilds the
     /// controllers at the untouched source.
-    private func runMove(_ id: ProjectID, project: Project, oldRoot: String, newRoot: String) async {
-        let relocator = ProjectRelocator()
+    private func runMove(_ id: ProjectID, project: Project, oldRoot: String, newRoot: String, log: MoveLog) async {
+        let relocator = ProjectRelocator(log: log)
 
         // 1. Stop the project's live sessions (leave their worktrees on disk — they move
         //    with the tree). Capture the real linked worktrees from the still-valid source.
         reportMove(id, 0.05, "Pausing chats…")
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        log.line("phase: Pausing \(sessions.count) chat(s)")
         await stopSessions(sessions)
         let oldWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
         let newWorktrees = oldWorktrees.map {
             ProjectRelocator.rewrite(path: $0, oldRoot: oldRoot, newRoot: newRoot)
         }
+        log.line("linked worktrees: \(oldWorktrees.count)")
 
         // 2. Make the iCloud source safe to copy (download placeholders, drop conflicts).
         //    Materializing placeholders is the long pole on an iCloud tree, so thread its
         //    completion through to the progress bar (occupies the 0.10–0.45 band).
         reportMove(id, 0.10, "Downloading from iCloud…")
+        log.line("phase: Downloading from iCloud (source \(oldRoot))")
         await relocator.prepareICloud(at: oldRoot) { [weak self] frac in
             Task { @MainActor in self?.reportMove(id, 0.10 + frac * 0.35, "Downloading from iCloud…") }
         }
         if Task.isCancelled {
+            log.line("cancelled before copy; restoring sessions")
             await loadSessions()
             lastError = "Move canceled — the original is unchanged."
             return
@@ -1040,13 +1100,15 @@ public final class AppStore: ConflictArbiter {
         //    Nucleic stays responsive while the project is locked. A heartbeat watches the
         //    destination grow so the bar advances on real bytes (and goes quiet if it wedges).
         reportMove(id, 0.45, "Copying files…")
-        let heartbeat = startCopyHeartbeat(id, dest: newRoot, band: 0.45...0.72)
+        log.line("phase: Copying files → \(newRoot)")
+        let heartbeat = startCopyHeartbeat(id, dest: newRoot, band: 0.45...0.72, log: log)
         do {
             try await Task.detached { try relocator.copyTree(from: oldRoot, to: newRoot) }.value
         } catch {
             heartbeat.cancel()
             try? await Task.detached { try relocator.remove(newRoot) }.value  // clean up the partial copy
             await loadSessions()            // rebuild controllers at the untouched source
+            log.line("copy failed: \(error)")
             lastError = "Move failed; the original was left untouched. \(error)"
             return
         }
@@ -1054,22 +1116,27 @@ public final class AppStore: ConflictArbiter {
         if Task.isCancelled {
             try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
+            log.line("cancelled after copy; removed partial copy at \(newRoot)")
             lastError = "Move canceled — the original is unchanged."
             return
         }
+        log.line("copy complete")
         do {
             reportMove(id, 0.75, "Repairing git worktrees…")
+            log.line("phase: Repairing + verifying git worktrees")
             try await relocator.repairGit(newRoot: newRoot, worktreePaths: newWorktrees)
             try await relocator.verify(newRoot: newRoot, worktreePaths: newWorktrees)
         } catch {
             try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
+            log.line("repair/verify failed: \(error)")
             lastError = "Move failed; the original was left untouched. \(error)"
             return
         }
 
         // 4. Rewrite the stored paths (source still intact, so a save failure is recoverable).
         reportMove(id, 0.85, "Updating Nucleic…")
+        log.line("phase: Updating Nucleic (rewriting stored paths)")
         var moved = project
         moved.rootPath = newRoot
         if let base = moved.worktreeBase {
@@ -1080,6 +1147,7 @@ public final class AppStore: ConflictArbiter {
         } catch {
             try? await Task.detached { try relocator.remove(newRoot) }.value
             await loadSessions()
+            log.line("save failed: \(error)")
             lastError = "Move failed saving the project; the original was left untouched. \(error)"
             return
         }
@@ -1099,15 +1167,19 @@ public final class AppStore: ConflictArbiter {
 
         // 6. Reload from the rewritten DB and rebuild controllers at the new location.
         reportMove(id, 0.92, "Finishing up…")
+        log.line("phase: Finishing up (reloading projects + sessions)")
         await loadProjects()
         await loadSessions()
 
         // 7. The new copy is live — remove the iCloud source. If this fails the move still
         //    succeeded (Nucleic points at the new copy); just tell the user to clean up.
         reportMove(id, 0.97, "Cleaning up the original…")
+        log.line("phase: Cleaning up the original at \(oldRoot)")
         do {
             try await Task.detached { try relocator.remove(oldRoot) }.value
+            log.line("removed original source")
         } catch {
+            log.line("could not remove original: \(error)")
             lastError = "Moved to \(newRoot), but the original at \(oldRoot) couldn't be "
                 + "removed: \(error.localizedDescription). Delete it manually."
         }
@@ -1708,22 +1780,26 @@ public final class AppStore: ConflictArbiter {
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
             // cleared when the session edits again (`arbitrate`).
             agentMergeShippedSessions.insert(update.sessionID)
+            // A successful merge resolves any flagged conflict — drop the sticky marker so the
+            // sidebar's "needs attention" icon clears now that the work landed.
+            await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
         case .conflicted(let paths):
-            // Stop the loop: a conflict needs a human (or a fresh agent turn) to resolve.
-            await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
+            // A conflict does NOT turn autoship off — leave it armed so the work re-ships on the
+            // next clean merge — but flag it prominently: a sticky marker (sidebar icon), an
+            // in-chat note, and the header/Control-panel ship status (set to `.conflicted` at the
+            // top of this method). The branch is left intact; the merge is simply not applied.
+            await mutateSession(update.sessionID) { await $0.markAutoShipConflict() }
             let who = await shipErrorLabel(update.sessionID)
             let list = paths.prefix(3).joined(separator: ", ")
             let more = paths.count > 3 ? "…" : ""
             await controller?.note(
-                "\(NoteEvent.autoshipPrefix) merge conflict in \(list)\(more) — "
-                    + "branch left intact, autoship turned off.",
+                "\(NoteEvent.autoshipPrefix) merge conflict in \(list)\(more) — branch left "
+                    + "intact. Autoship stays armed; resolve the conflict and it ships on the "
+                    + "next merge.",
                 icon: "exclamationmark.triangle")
-            lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). "
-                + "Branch left intact; autoship turned off for this chat."
+            lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). Branch left "
+                + "intact; autoship is still armed and needs attention."
             lastErrorSessionID = update.sessionID
-            // If the user already has this chat open, the failure note is right there — no
-            // need for the sidebar icon, so retire it immediately.
-            await clearAutoShipFailedSeen(update.sessionID)
         case .failed(let reason):
             await mutateSession(update.sessionID) { await $0.markAutoShipFailed() }
             let who = await shipErrorLabel(update.sessionID)
@@ -1993,24 +2069,95 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// After an agent-performed merge/landing, if the session opted into autoship and its work
-    /// has now fully landed (nothing left to ship — the same footprint check autoship uses),
-    /// surface the autoship "merged" note + shipped marker exactly once per landing. This
-    /// integrates the interceptor with autoship: a merge the AGENT ran (bypassing Nucleic's own
-    /// merge queue) still lights the shipped marker, and `shipIfCompleted`'s empty-footprint
-    /// guard then prevents a redundant autoship merge of the same work.
+    /// `ConflictArbiter`: a non-git command the in-container interceptor observed for `sessionID`
+    /// (a shim report carrying argv + capped output, or a bash-tracer report carrying a raw command
+    /// line + metadata). Classifies it with ``CommandSummary`` and — for Nucleic Control sessions
+    /// only — records it into the command-activity feed (newest-first, capped) and the `CMDTRACE`
+    /// log. Purely observational: unlike `observeGitOp` it never touches locks or autoship.
+    public func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async {
+        let observed: CommandSummary.ObservedCommand?
+        if !call.argv.isEmpty {
+            observed = CommandSummary.classify(argv: call.argv)
+        } else if let line = call.commandLine, !line.isEmpty {
+            observed = CommandSummary.classify(commandLine: line)
+        } else {
+            observed = nil
+        }
+        guard let op = observed else { return }
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+
+        let preview = Self.outputPreview(stdout: call.stdout, stderr: call.stderr)
+        let event = CommandInterceptorEvent(
+            sessionID: sessionID, sessionTitle: session.title, command: op.command,
+            category: op.category, label: op.label, symbol: op.symbol, isMutating: op.isMutating,
+            exitCode: call.exitCode, durationMs: call.durationMs, outputPreview: preview,
+            source: call.source == .shim ? .shim : .tracer, at: now())
+        commandInterceptorEvents.insert(event, at: 0)
+        if commandInterceptorEvents.count > maxCommandEvents {
+            commandInterceptorEvents.removeLast(commandInterceptorEvents.count - maxCommandEvents)
+        }
+        commandLog.notice(
+            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
+    }
+
+    /// A single-line, length-capped preview of a command's captured output for the feed's
+    /// secondary line: the first non-empty line of stdout, or of stderr when stdout was empty.
+    private static func outputPreview(stdout: String, stderr: String, max: Int = 120) -> String {
+        func firstLine(_ s: String) -> String? {
+            for raw in s.split(separator: "\n", omittingEmptySubsequences: false) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if !line.isEmpty { return line }
+            }
+            return nil
+        }
+        guard let line = firstLine(stdout) ?? firstLine(stderr) else { return "" }
+        return line.count <= max ? line : String(line.prefix(max - 1)) + "…"
+    }
+
+    /// After an agent-performed merge/landing, if this session's work has now fully landed
+    /// (nothing left to ship — the same footprint check autoship uses), recover the autoship UI
+    /// and — when autoship is armed — surface the "merged by the agent" note + shipped marker
+    /// exactly once per landing. This integrates the interceptor with autoship: a merge the
+    /// AGENT ran (bypassing Nucleic's own merge queue) still reflects in the UI, and
+    /// `shipIfCompleted`'s empty-footprint guard then prevents a redundant autoship merge of the
+    /// same work.
     ///
-    /// Dedup uses the MainActor-local `agentMergeShippedSessions` set, NOT `lastEventWasAutoship`
-    /// (which `ingest` clears on every non-note event, so a second merge in the same turn would
-    /// re-fire it). The set's `insert(...).inserted` is a synchronous check-and-set — atomic
-    /// against concurrent git reports — and is the LAST gate before the async note, closing the
-    /// TOCTOU window. It's cleared when the session next edits (`arbitrate`), so genuinely new
-    /// work that lands later ships anew, while a no-op sync-merge after a ship never re-posts.
+    /// Two parts, deliberately split around the `autoShip` guard:
+    ///   1. **Recovery (runs whenever the work landed, armed or not).** Clear any sticky
+    ///      `autoShipConflict` and set the live ship status to `.merged`. This is the fix for a
+    ///      stuck conflict: when an earlier autoship attempt conflicted and the agent then
+    ///      resolved + merged by hand, the Control panel/header pill (which read `shipStatuses`)
+    ///      and the sidebar conflict icon must drop the stale conflict — even if the session was
+    ///      somehow disarmed in between. It never clobbers an existing `.merged`.
+    ///   2. **Note (armed only, once per landing).** Dedup uses the MainActor-local
+    ///      `agentMergeShippedSessions` set, NOT `lastEventWasAutoship` (which `ingest` clears on
+    ///      every non-note event). `insert(...).inserted` is a synchronous check-and-set — atomic
+    ///      against concurrent git reports — and the LAST gate before the async note. It's cleared
+    ///      when the session next edits (`arbitrate`), so genuinely new work that lands later
+    ///      ships anew, while a no-op sync-merge after a ship never re-posts.
     private func markShippedIfLanded(_ sessionID: SessionID) async {
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
-        guard session.autoShip, await controller.hasWorktree else { return }
+        guard await controller.hasWorktree else { return }
         guard await !hasShippableChanges(controller, session) else { return }  // hasn't landed yet
+        // 1. Recovery — reflect the landing in the live ship status (so a stuck `.conflicted` in
+        //    the Control panel / header pill recovers) and clear a flagged conflict. Only touch
+        //    ship status for a session that actually participates in autoship — armed now, or
+        //    already carrying a status (e.g. a `.conflicted` left by an earlier attempt). This
+        //    keeps an ordinary `git merge` in a NON-autoship chat (syncing from the target) from
+        //    conjuring a spurious "Shipped" entry in the autoship panel. Never clobbers `.merged`.
+        if session.autoShip || shipStatuses[sessionID] != nil {
+            if case .merged = shipStatuses[sessionID] {} else {
+                shipStatuses[sessionID] = .merged(commit: "")
+            }
+        }
+        if session.autoShipConflict {
+            await mutateSession(sessionID) { await $0.clearAutoShipConflict() }
+        }
+        // 2. Note + shipped marker — only while autoship is armed, and only once per landing.
+        guard session.autoShip else { return }
         guard agentMergeShippedSessions.insert(sessionID).inserted else { return }  // already noted (atomic)
         let target = await shipTargetLabel(sessionID)
         await controller.note(
@@ -2128,7 +2275,10 @@ public final class AppStore: ConflictArbiter {
 
         return ControlSnapshot(
             container: container, autoship: autoship,
-            locks: await lockQueueSnapshot(), activity: gitInterceptorEvents)
+            locks: await lockQueueSnapshot(), activity: gitInterceptorEvents,
+            // The store keeps a deeper history (for the log), but the panel only renders the recent
+            // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
+            commands: Array(commandInterceptorEvents.prefix(80)))
     }
 
     /// A point-in-time snapshot of which sessions hold file locks and which are queued

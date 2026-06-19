@@ -265,6 +265,17 @@ struct ProjectSettingsSheet: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+
+                    Divider()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Authentication")
+                        // Placeholder: the per-project auth picker isn't wired yet (the choice is
+                        // app-wide for now). Hint at it so the project surface foreshadows it.
+                        Text("Choosing Claude subscription vs. an API key for just this project is "
+                            + "coming in a later version. For now, Nucleic Control sessions use the "
+                            + "app-wide choice in Settings → Control.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(14)

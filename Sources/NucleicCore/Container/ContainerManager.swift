@@ -58,9 +58,10 @@ public actor ContainerManager {
     /// Build the `ProcessSpec` that runs `argv` inside the named container (forwards to the
     /// runtime; pure, no lifecycle effect).
     public nonisolated func execProcessSpec(
-        name: String, workdir: String, env: [String: String], argv: [String]
+        name: String, workdir: String, env: [String: String], argv: [String],
+        uid: Int? = nil, gid: Int? = nil
     ) -> ProcessSpec {
-        runtime.execProcessSpec(name: name, workdir: workdir, env: env, argv: argv)
+        runtime.execProcessSpec(name: name, workdir: workdir, env: env, argv: argv, uid: uid, gid: gid)
     }
 
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.

@@ -140,12 +140,24 @@ public actor ContainerRuntime {
         // regardless of `$HOME`, so the dubious-ownership guard stays disabled even if an agent
         // overrides HOME, and it's seeded once for the long-lived shared control container.
         var script = "git config --system --add safe.directory '*' 2>/dev/null || true"
+        // When the agent runs non-root, give its uid a passwd entry so tools that resolve the
+        // current user (`getpwuid`, `whoami`, some node/npm paths) don't fail on an unknown uid.
+        // HOME is set explicitly per-exec, so the entry's home (`/tmp`, always writable) is only a
+        // fallback. Best-effort and idempotent. The admin exec itself stays root.
+        if let uid = spec.runAsUID {
+            let gid = spec.runAsGID ?? 0
+            script += "; getent passwd \(uid) >/dev/null 2>&1"
+                + " || echo 'nucleic:x:\(uid):\(gid):Nucleic Agent:/tmp:/bin/bash' >> /etc/passwd 2>/dev/null || true"
+        }
         if spec.installGitInterceptor {
             // base64-pipe the multi-line Node shim in so its source needs no shell escaping.
             let b64 = Data(Self.gitInterceptorSource.utf8).base64EncodedString()
             script += "; mkdir -p /usr/local/bin"
                 + " && printf %s \(shellQuote(b64)) | base64 -d > /usr/local/bin/git"
                 + " && chmod 0755 /usr/local/bin/git"
+            // The non-git half: the output-capturing command shims + the bash command tracer
+            // (CommandInterceptor) — the same Control-only gate as the git shim.
+            script += "; " + CommandInterceptor.installScript()
         }
         _ = try? await run(["exec", spec.name, "sh", "-c", script])
     }
@@ -226,9 +238,16 @@ public actor ContainerRuntime {
     /// The caller launches it through its own `ProcessHost` so stdin/stdout streaming
     /// (NDJSON) behaves exactly as a host spawn.
     public nonisolated func execProcessSpec(
-        name: String, workdir: String, env: [String: String], argv: [String]
+        name: String, workdir: String, env: [String: String], argv: [String],
+        uid: Int? = nil, gid: Int? = nil
     ) -> ProcessSpec {
         var args = ["exec", "--interactive", "--workdir", workdir]
+        // Drop the agent to a non-root user (the host uid:gid) when requested, so it owns the bind
+        // mounts but can't modify the root-owned instrumentation. Only this exec — the one that
+        // runs `claude` — is gated; the admin execs that install the shims stay root.
+        if let uid {
+            args += ["--user", gid.map { "\(uid):\($0)" } ?? "\(uid)"]
+        }
         for key in env.keys.sorted() {
             args += ["--env", "\(key)=\(env[key]!)"]
         }

@@ -472,8 +472,11 @@ struct RootView: View {
     private let narrowSidebarThreshold: CGFloat = 360
 
     /// A move with no real progress (no phase change / download-shrink / copy-growth) for this
-    /// long is shown as stalled — long enough that a slow-but-working step doesn't false-trip it.
-    private let moveStallSeconds: TimeInterval = 12
+    /// long is shown as stalled. Deliberately generous: the pipeline now emits a liveness
+    /// heartbeat throughout its opaque phases (iCloud download/conflict scan, bulk copy), so only a
+    /// genuinely wedged step goes this long without a single update — a slow-but-working move
+    /// shouldn't flicker to "Stalled" and back.
+    private let moveStallSeconds: TimeInterval = 45
 
     @ViewBuilder
     private func projectHeader(_ project: Project) -> some View {
@@ -561,23 +564,27 @@ struct RootView: View {
                 .help("New chat in \(project.name)")
             }
             if let move {
-                // Re-check liveness every second (independent of progress events): if no real
-                // progress has landed for `moveStallSeconds`, flag the move as stalled — the bar
-                // turns amber and a "Not progressing" badge replaces the working spinner, so a
-                // genuinely wedged move reads apart from a slow-but-working one. Cancel is always
-                // offered while a move is in flight.
+                // Re-check liveness every 2s (independent of progress events): if no real progress
+                // has landed for `moveStallSeconds`, flag the move as stalled — the bar turns amber
+                // and a "Stalled" badge replaces the working spinner, so a genuinely wedged move
+                // reads apart from a slow-but-working one. While the user is canceling we show a
+                // calm "Canceling…" spinner instead (an in-flight step may take a moment to wind
+                // down — that's expected, not a stall). Cancel is offered until it's requested.
                 TimelineView(.periodic(from: .now, by: 2)) { context in
-                    let stalled = context.date.timeIntervalSince(move.updatedAt) > moveStallSeconds
+                    let stalled = !move.canceling
+                        && context.date.timeIntervalSince(move.updatedAt) > moveStallSeconds
                     VStack(alignment: .leading, spacing: 2) {
                         ProgressView(value: move.fraction)
                             .progressViewStyle(.linear)
                             .controlSize(.small)
                             .tint(stalled ? pal.attention : pal.accent)
                         HStack(spacing: 5) {
-                            if stalled {
+                            if move.canceling {
+                                ProgressView().controlSize(.mini)  // winding down the current step
+                            } else if stalled {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(pal.attention)
-                                Text("Not progressing")
+                                Text("Stalled")
                                     .fontWeight(.semibold)
                                     .foregroundStyle(pal.attention)
                             } else {
@@ -590,6 +597,7 @@ struct RootView: View {
                             Button("Cancel") { store.cancelMove(project.id) }
                                 .buttonStyle(.borderless)
                                 .controlSize(.small)
+                                .disabled(move.canceling)
                                 .help("Stop this move and leave the original where it is")
                         }
                         .font(.caption2)
@@ -843,13 +851,15 @@ struct SessionRow: View {
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
-                    if !summary.autoShipFailed && summary.lastEventWasAutoship {
+                    if !summary.autoShipFailed && !summary.autoShipConflict
+                        && summary.lastEventWasAutoship {
                         // The most recent autoship here *succeeded* (the branch shipped)
                         // and nothing's happened since — a glanceable marker, sat directly
                         // beside the Auto bolt. Cleared once a new turn lands, or by a
                         // later failed/conflict autoship (which never lights this). White
                         // on the selection highlight so it stays legible. Suppressed when
-                        // autoship failed (the warning below takes precedence).
+                        // autoship failed or a conflict is pending (the warning below takes
+                        // precedence).
                         Image(systemName: "shippingbox.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                             .accessibilityLabel("Autoship ran")
@@ -857,14 +867,19 @@ struct SessionRow: View {
                 }
             }
             Spacer()
-            if summary.autoShipFailed {
-                // Autoship aborted on a conflict/error and turned itself off — a sticky
-                // "needs attention" marker that persists until the user re-enables
-                // autoship. Takes precedence over the shipped marker (shown beside the
-                // Auto bolt above), which is suppressed while this warning is up.
+            if summary.autoShipFailed || summary.autoShipConflict {
+                // Autoship needs attention — either it hit a hard error and turned itself off
+                // (`autoShipFailed`), or it hit a merge conflict but stayed ARMED
+                // (`autoShipConflict`). Same glanceable icon; the label distinguishes them. A
+                // sticky marker that persists until the user resolves it (a clean merge clears
+                // the conflict; re-enabling clears the failure). The Auto bolt above stays
+                // visible for an armed-with-conflict chat, so it reads "armed + needs attention".
+                // Takes precedence over the shipped marker, which is suppressed while it's up.
                 Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
                     .foregroundStyle(palette.attention)
-                    .accessibilityLabel("Autoship failed — turned off")
+                    .accessibilityLabel(summary.autoShipFailed
+                        ? "Autoship failed — turned off"
+                        : "Autoship conflict — needs attention, still armed")
             }
             if summary.pendingApprovalCount > 0 {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)

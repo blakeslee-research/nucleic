@@ -28,6 +28,31 @@ struct ContainerSandboxTests {
         #expect(spec.stdinMode == .pipe)
     }
 
+    @Test func execProcessSpecDropsToNonRootUserWhenRequested() {
+        let runtime = ContainerRuntime(executable: "container")
+        // With a uid:gid, a `--user` flag is inserted right after --workdir (before env/name/argv),
+        // so the agent (claude) runs as the host user rather than container root.
+        let spec = runtime.execProcessSpec(
+            name: "nucleic-abc12345", workdir: "/wt", env: ["HOME": "/wt/.claude"],
+            argv: ["claude", "-p"], uid: 501, gid: 20)
+        #expect(spec.args == [
+            "exec", "--interactive", "--workdir", "/wt",
+            "--user", "501:20",
+            "--env", "HOME=/wt/.claude",
+            "nucleic-abc12345", "claude", "-p",
+        ])
+
+        // uid alone (no gid) omits the group.
+        let noGid = runtime.execProcessSpec(
+            name: "n", workdir: "/wt", env: [:], argv: ["x"], uid: 501)
+        #expect(noGid.args.contains("--user"))
+        #expect(noGid.args.contains("501"))
+
+        // No uid → no --user (root, the default).
+        let root = runtime.execProcessSpec(name: "n", workdir: "/wt", env: [:], argv: ["x"])
+        #expect(!root.args.contains("--user"))
+    }
+
     // MARK: - mount formatting
 
     @Test func mountArgsFormatReadWriteAndReadOnly() {
@@ -209,6 +234,14 @@ struct ContainerSandboxTests {
             claudeHomeStaging: "/s", claudeHomeWritable: "/cw")
         #expect(defaulted.cpus == ContainerServiceSettings.defaultContainerCPUs)
         #expect(defaulted.memoryGiB == ContainerServiceSettings.defaultContainerMemoryGiB)
+        // runAsUID/runAsGID default to nil (root) and round-trip when set.
+        #expect(defaulted.runAsUID == nil)
+        #expect(defaulted.runAsGID == nil)
+        let nonRoot = ContainerSpec(
+            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", runAsUID: 501, runAsGID: 20)
+        #expect(nonRoot.runAsUID == 501)
+        #expect(nonRoot.runAsGID == 20)
     }
 
     // MARK: - git interceptor op classification

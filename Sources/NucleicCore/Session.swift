@@ -82,7 +82,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Autoship mode: when the agent finishes its work (turn classified `.completed`),
     /// the session's branch is squash-merged into the project's default branch via the
     /// merge queue. Implies `auto` (an agent can't ship if every tool call blocks on a
-    /// human). On a merge conflict the queue aborts and clears this flag.
+    /// human). A merge *conflict* no longer clears this flag — autoship stays armed and the
+    /// conflict is surfaced via `autoShipConflict` (so it retries on the next merge). A hard
+    /// merge *error* still disables autoship via `autoShipFailed`.
     public var autoShip: Bool
     /// Per-session override for the branch autoship merges this session's work into.
     /// `nil` → inherit the project's `resolvedAutoShipBranch` (which itself defaults to the
@@ -114,6 +116,13 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// autoship or opens the chat (seeing the failure note in the transcript). A clean
     /// user-initiated toggle-off does *not* set it.
     public var autoShipFailed: Bool
+    /// Whether an autoship merge hit a *conflict* while autoship stayed ARMED — a sticky
+    /// "needs attention" marker, distinct from `autoShipFailed` (which disarms on a hard
+    /// error). Set when the merge queue reports a conflict; the branch is left intact and
+    /// autoship keeps trying. Cleared when the work finally lands (the queue's next merge or
+    /// the agent's own merge, observed in-container) or when the user re-arms autoship. Drives
+    /// the same sidebar "needs attention" icon as `autoShipFailed`, but never implies "off".
+    public var autoShipConflict: Bool
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?
     /// How the last turn ended (asking vs. done), refining `.awaitingInput` for the
@@ -164,6 +173,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         unseenCompletion: Bool = false,
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
+        autoShipConflict: Bool = false,
         summary: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
         queuedMessage: String? = nil,
@@ -200,6 +210,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.unseenCompletion = unseenCompletion
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed
+        self.autoShipConflict = autoShipConflict
         self.summary = summary
         self.lastTurnDisposition = lastTurnDisposition
         self.queuedMessage = queuedMessage

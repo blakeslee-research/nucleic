@@ -257,8 +257,8 @@ struct SessionControllerTests {
         // The most recent autoship failed — newest event, but not a success, so the
         // marker goes dark rather than carrying over the earlier ship.
         await controller.note(
-            "\(NoteEvent.autoshipPrefix) merge conflict in a.swift — branch left intact, "
-                + "autoship turned off.",
+            "\(NoteEvent.autoshipPrefix) merge conflict in a.swift — branch left intact. "
+                + "Autoship stays armed; resolve the conflict and it ships on the next merge.",
             icon: "exclamationmark.triangle")
         #expect(await controller.snapshot.session.lastEventWasAutoship == false)
 
@@ -290,6 +290,36 @@ struct SessionControllerTests {
         await controller.setAutoShip(true)
         #expect(await controller.snapshot.session.autoShip == true)
         #expect(await controller.snapshot.session.autoShipFailed == false)
+    }
+
+    @Test func autoshipConflictKeepsAutoshipArmedAndClearsOnLanding() async throws {
+        // A merge *conflict* must NOT disarm autoship (unlike a hard failure): it sets a sticky
+        // "needs attention" marker while leaving autoship on, so the work re-ships on the next
+        // clean merge. The marker clears when the work lands, and re-arming clears it too.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend, project: controlledProject())
+        defer { cleanup() }
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipConflict == false)
+
+        // A merge-queue conflict: marker set, autoship STAYS armed (and the failure flag is
+        // untouched — a conflict is not a hard failure).
+        await controller.markAutoShipConflict()
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipConflict == true)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+
+        // The work lands (queue's next merge, or the agent's own): the marker clears, still armed.
+        await controller.clearAutoShipConflict()
+        #expect(await controller.snapshot.session.autoShipConflict == false)
+        #expect(await controller.snapshot.session.autoShip == true)
+
+        // Re-arming also clears a pending conflict (an explicit "I've handled it").
+        await controller.markAutoShipConflict()
+        #expect(await controller.snapshot.session.autoShipConflict == true)
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShipConflict == false)
     }
 
     @Test func autoshipEnableRequiresNucleicControl() async throws {
@@ -846,6 +876,74 @@ private final class GatedTurnBackend: AgentBackend, @unchecked Sendable {
         let g = gates.get()
         gates.set([:])
         for cont in g.values { cont.finish() }
+    }
+}
+
+@Suite("SessionController — sandbox .claude.json seed")
+struct ClaudeConfigSeedTests {
+    private func object(_ data: Data) throws -> [String: Any] {
+        try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    @Test func dropsProjectsButKeepsTheRestOfTheHostConfig() throws {
+        // A control session points claude at the per-session home via CLAUDE_CONFIG_DIR, which
+        // needs a `.claude.json`. The seed carries the host config (onboarding/account) but drops
+        // the per-cwd `projects` map (large + would leak other projects' prompt history).
+        let host = try JSONSerialization.data(withJSONObject: [
+            "hasCompletedOnboarding": true,
+            "oauthAccount": ["emailAddress": "user@example.com"],
+            "numStartups": 42,
+            "projects": ["/Users/x/secret-repo": ["history": ["my private prompt"]]],
+        ])
+        let seed = try object(SessionController.claudeConfigSeed(fromHostConfig: host))
+        #expect(seed["projects"] == nil)
+        #expect(seed["hasCompletedOnboarding"] as? Bool == true)
+        #expect(seed["numStartups"] as? Int == 42)
+        #expect((seed["oauthAccount"] as? [String: Any])?["emailAddress"] as? String == "user@example.com")
+    }
+
+    @Test func fallsBackToAMinimalValidConfigWhenHostFileIsUnreadable() throws {
+        // No host file (nil) or unparseable bytes → a minimal valid config that still satisfies
+        // claude and skips onboarding, rather than a missing/garbage file.
+        for data in [Data?.none, Data("not json".utf8)] {
+            let seed = try object(SessionController.claudeConfigSeed(fromHostConfig: data))
+            #expect(seed["hasCompletedOnboarding"] as? Bool == true)
+        }
+    }
+}
+
+@Suite("ContainerServiceSettings — control auth mode", .serialized)
+struct ControlAuthModeTests {
+    @Test func defaultsToOAuthAndParsesStoredValue() {
+        let key = ContainerServiceSettings.controlAuthModeKey
+        let prior = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let prior { UserDefaults.standard.set(prior, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(ContainerServiceSettings.controlAuthMode == .oauth)  // unset → OAuth
+
+        UserDefaults.standard.set(ControlAuthMode.apiKey.rawValue, forKey: key)
+        #expect(ContainerServiceSettings.controlAuthMode == .apiKey)
+
+        UserDefaults.standard.set("nonsense", forKey: key)
+        #expect(ContainerServiceSettings.controlAuthMode == .oauth)  // unknown → OAuth
+    }
+}
+
+@Suite("SessionController — blank ANTHROPIC_API_KEY")
+struct BlankAPIKeyTests {
+    @Test func treatsEmptyOrWhitespaceAsBlankButKeepsRealKeys() {
+        // A present-but-blank key (e.g. inherited empty from launchd) must be dropped — claude
+        // prefers ANTHROPIC_API_KEY over OAuth and would 401 on an empty one.
+        #expect(SessionController.isBlankAPIKey(""))
+        #expect(SessionController.isBlankAPIKey("   "))
+        #expect(SessionController.isBlankAPIKey("\n\t "))
+        // Unset (nil) isn't blank — there's nothing to forward — and a real key is kept.
+        #expect(!SessionController.isBlankAPIKey(nil))
+        #expect(!SessionController.isBlankAPIKey("sk-ant-api03-xyz"))
     }
 }
 

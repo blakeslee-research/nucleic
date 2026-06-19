@@ -1012,6 +1012,10 @@ struct AppStoreTests {
         await store.observeGitOp(sessionID: doer, argv: ["merge", "made"], exitCode: 0)
         #expect(await arbitration.value == .proceed)
         #expect(store.sessionsWaitingForAccess.isEmpty)
+        // `doer` never armed autoship, so an ordinary agent `git merge` must NOT conjure an
+        // autoship ship status (which would put it in the Control panel's autoship list as
+        // "Shipped"). The recovery write only applies to sessions participating in autoship.
+        #expect(store.shipStatuses[doer] == nil)
     }
 
     @Test func agentMergeDoesNotDoublePostShippedNote() async throws {
@@ -1060,6 +1064,12 @@ struct AppStoreTests {
         await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
         await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
         #expect(mergedNotes() == 1)
+        // The ship status stays `.merged` for this armed session — the agent-merge recovery
+        // reflects a landing without clobbering the queue's existing `.merged`.
+        guard case .merged = store.shipStatuses[landed] else {
+            Issue.record("expected shipStatuses[landed] == .merged, got \(String(describing: store.shipStatuses[landed]))")
+            return
+        }
     }
 
     @Test func observeGitOpRecordsInterceptorEventForControlSessions() async throws {
@@ -1103,6 +1113,74 @@ struct AppStoreTests {
 
         await store.observeGitOp(sessionID: s, argv: ["commit", "-m", "x"], exitCode: 0)
         #expect(store.gitInterceptorEvents.isEmpty)
+    }
+
+    @Test func observeCommandRecordsClassifiedEventsForControlSessions() async throws {
+        // Every non-git command the interceptor reports for a Control session lands in the command
+        // feed, classified (label/category/symbol), newest-first, with output preview + duration.
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let s = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        // A rich shim report (argv + captured output).
+        await store.observeCommand(sessionID: s, call: Self.shimCall(
+            command: "grep", argv: ["grep", "-rn", "TODO", "src"], exitCode: 0,
+            durationMs: 12, stdout: "src/a.swift:3:// TODO\nsrc/b.swift:9:// TODO\n"))
+        #expect(store.commandInterceptorEvents.count == 1)
+        let first = try #require(store.commandInterceptorEvents.first)
+        #expect(first.command == "grep")
+        #expect(first.category == "search")
+        #expect(first.label == #"Search for "TODO""#)
+        #expect(first.sessionID == s)
+        #expect(first.sessionTitle == "doer")
+        #expect(first.durationMs == 12)
+        #expect(first.outputPreview == "src/a.swift:3:// TODO")
+        #expect(first.source == .shim)
+        #expect(first.succeeded)
+
+        // A failing tracer report (metadata only) ends up newest-first.
+        await store.observeCommand(sessionID: s, call: Self.tracerCall(
+            commandLine: "make build", cwd: "/repo", exitCode: 2, durationMs: 1500))
+        #expect(store.commandInterceptorEvents.count == 2)
+        #expect(store.commandInterceptorEvents.first?.command == "make")
+        #expect(store.commandInterceptorEvents.first?.category == "build")
+        #expect(store.commandInterceptorEvents.first?.succeeded == false)
+        #expect(store.commandInterceptorEvents.first?.source == .tracer)
+    }
+
+    @Test func observeCommandIgnoresNonControlSessions() async throws {
+        // The command feed is Control-only, like the git feed.
+        let repo = try await GitTestRepo()  // not a Nucleic Control repo
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let s = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        await store.observeCommand(sessionID: s, call: Self.shimCall(
+            command: "cat", argv: ["cat", "f.txt"], exitCode: 0, durationMs: 1, stdout: "hi"))
+        #expect(store.commandInterceptorEvents.isEmpty)
+    }
+
+    private static func shimCall(
+        command: String, argv: [String], exitCode: Int, durationMs: Int, stdout: String
+    ) -> MCPApprovalServer.CommandReportCall {
+        MCPApprovalServer.CommandReportCall(
+            command: command, argv: argv, commandLine: nil, cwd: "/repo", exitCode: exitCode,
+            durationMs: durationMs, stdout: stdout, stderr: "", truncated: false,
+            source: .shim, sessionID: nil)
+    }
+
+    private static func tracerCall(
+        commandLine: String, cwd: String, exitCode: Int, durationMs: Int
+    ) -> MCPApprovalServer.CommandReportCall {
+        MCPApprovalServer.CommandReportCall(
+            command: nil, argv: [], commandLine: commandLine, cwd: cwd, exitCode: exitCode,
+            durationMs: durationMs, stdout: "", stderr: "", truncated: false,
+            source: .tracer, sessionID: nil)
     }
 
     @Test func controlSnapshotAggregatesControlState() async throws {

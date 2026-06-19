@@ -101,6 +101,7 @@ struct SidebarControlPanel: View {
                 if !snapshot.autoship.isEmpty { autoshipSection(snapshot.autoship) }
                 locksSection(snapshot.locks)
                 if !snapshot.activity.isEmpty { activitySection(snapshot.activity) }
+                if !snapshot.commands.isEmpty { commandsSection(snapshot.commands) }
                 if isQuiet(snapshot) { quietNote }
             }
             // No top inset — the header provides the standard gap below the divider.
@@ -113,11 +114,11 @@ struct SidebarControlPanel: View {
     /// True when nothing is happening beyond the container itself — no locks, ships, or activity.
     private func isQuiet(_ snapshot: ControlSnapshot) -> Bool {
         snapshot.autoship.isEmpty && snapshot.locks.isEmpty && snapshot.activity.isEmpty
-            && store.deadlockedSessions.isEmpty
+            && snapshot.commands.isEmpty && store.deadlockedSessions.isEmpty
     }
 
     private var quietNote: some View {
-        Text("No autoship, file locks, or git activity yet.")
+        Text("No autoship, file locks, or command activity yet.")
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)
@@ -192,11 +193,15 @@ struct SidebarControlPanel: View {
         case .merging:
             return ("arrow.triangle.merge", palette.accent, "Merging → \(e.target)…")
         case .merged(let commit):
-            return ("checkmark.seal.fill", palette.success, "Shipped → \(e.target) · \(commit.prefix(7))")
+            // Commit is empty for an agent-performed merge observed in-container (no SHA on hand);
+            // omit the "· <sha>" suffix in that case.
+            let sha = commit.isEmpty ? "" : " · \(commit.prefix(7))"
+            return ("checkmark.seal.fill", palette.success, "Shipped → \(e.target)\(sha)")
         case .conflicted(let paths):
             let list = paths.prefix(2).joined(separator: ", ")
             let more = paths.count > 2 ? "…" : ""
-            return ("exclamationmark.triangle.fill", palette.attention, "Conflict in \(list)\(more) — autoship off")
+            return ("exclamationmark.triangle.fill", palette.attention,
+                "Conflict in \(list)\(more) — needs attention (still armed)")
         case .failed(let reason):
             return ("exclamationmark.triangle.fill", palette.attention, "Failed — \(reason)")
         case .skipped:
@@ -261,6 +266,38 @@ struct SidebarControlPanel: View {
                     onOpen: { open(e.sessionID) })
             }
         }
+    }
+
+    // MARK: - Commands
+
+    @ViewBuilder
+    private func commandsSection(_ events: [CommandInterceptorEvent]) -> some View {
+        section("Commands") {
+            ForEach(events) { e in
+                let failed = !e.succeeded
+                ControlInfoRow(
+                    symbol: failed ? "exclamationmark.triangle" : e.symbol,
+                    tint: failed ? palette.attention : (e.isMutating ? palette.accent : .secondary),
+                    title: e.label,
+                    subtitle: Self.commandSubtitle(e),
+                    trailing: Self.relative(e.at),
+                    onOpen: { open(e.sessionID) })
+            }
+        }
+    }
+
+    /// The command row's single meta line: session · duration · output preview (or `failed`),
+    /// kept to one line so every row in the section is the same fixed height.
+    private static func commandSubtitle(_ e: CommandInterceptorEvent) -> String {
+        var parts: [String] = [e.sessionTitle]
+        if let ms = e.durationMs { parts.append(durationText(ms)) }
+        if !e.succeeded { parts.append("exit \(e.exitCode)") }
+        if !e.outputPreview.isEmpty { parts.append(e.outputPreview) }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func durationText(_ ms: Int) -> String {
+        ms < 1000 ? "\(ms)ms" : String(format: "%.1fs", Double(ms) / 1000)
     }
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
