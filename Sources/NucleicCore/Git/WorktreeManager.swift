@@ -625,6 +625,15 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// abort the merge (leave the worktree intact, like an autoship conflict) and return the
     /// conflicted paths. A non-conflict refusal (e.g. a dirty tree) returns `[]` — the session
     /// proceeds on its current base and any divergence surfaces at the final merge.
+    ///
+    /// **Local-only by invariant — no `git fetch`.** `parentRef` is always a *local* branch (a fork
+    /// base / cascade parent / ship target — all of which Nucleic checks out and merges into locally,
+    /// never an `origin/*` remote-tracking ref), so this reads the freshest committed state without a
+    /// network round-trip. update-on-grant runs on the lock-grant hot path (LOCKING §4.5), so a fetch
+    /// here would add latency and a hang risk to every edit, and it would be redundant: sibling
+    /// coordination is entirely local (all Nucleic sessions share this repo and land work in local
+    /// branches via `integrate`). Reconciling a remote that advanced out-of-band (`origin/<name>`
+    /// moved) is the explicit sync path's job, not update-on-grant's.
     public func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath] {
         let merge = try await git.run(["merge", "--no-edit", parentRef.value], in: worktree.path)
         if merge.ok { return [] }
