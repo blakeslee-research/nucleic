@@ -1679,9 +1679,9 @@ public final class AppStore: ConflictArbiter {
         await mergeQueue.setIntegrator { [weak self] request in
             await self?.performShip(request) ?? .failed("app store gone")
         }
-        await lockManager.setUpdateOnGrant { [weak self] sid in
+        await lockManager.setUpdateOnGrant { [weak self] sid, files in
             guard let self else { return .clean }
-            return await self.runUpdateOnGrant(sid)
+            return await self.runUpdateOnGrant(sid, files: files)
         }
         await lockManager.setLockEventHandler { [weak self] sid, event in
             await self?.recordLockEvent(sid, event)
@@ -1860,11 +1860,12 @@ public final class AppStore: ConflictArbiter {
         return projectsByID[session.projectID].map { LockDomain($0.defaultBranch.value) }
     }
 
-    /// Update-on-grant hook for the LockManager (LOCKING §4.5): merge the parent into a just-
-    /// granted session's worktree so it sees the latest before proceeding. `.clean` if gone.
-    private func runUpdateOnGrant(_ id: SessionID) async -> LockUpdateResult {
+    /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
+    /// worktree up to the parent, scoped to the `files` it's acquiring, so it sees the latest before
+    /// proceeding. `.clean` if gone; `.changed` when the parent moved one of those files.
+    private func runUpdateOnGrant(_ id: SessionID, files: [String]) async -> LockUpdateResult {
         guard let controller = controllers[id] else { return .clean }
-        return await controller.updateFromParent()
+        return await controller.updateFromParent(requestedFiles: files)
     }
 
     /// Surface a lock-lifecycle event (LOCKING §4) in the session's chat log as a muted note, so
@@ -1888,6 +1889,22 @@ public final class AppStore: ConflictArbiter {
         let shown = paths.prefix(3).joined(separator: ", ")
         let extra = paths.count - min(paths.count, 3)
         return extra > 0 ? "\(shown) +\(extra) more" : shown
+    }
+
+    /// The agent-facing re-ground message (LOCKING §4.5), surfaced as the blocked edit's denial. Worded
+    /// as transient + recoverable so the agent re-issues rather than abandoning the task; falls back to a
+    /// re-read instruction when the diff was too large to inline (`diff` empty).
+    private static func regroundNotice(files: [String], diff: String) -> String {
+        let head =
+            "Your edit was not applied. Before granting the lock, Nucleic merged upstream changes into "
+            + "your worktree and a file you're editing changed on disk. This is expected and recoverable "
+            + "— do not stop or report a failure. Re-read the affected region (the up-to-date file is "
+            + "already on disk) and re-issue your edit against the new content. The lock is held, so the "
+            + "retry proceeds immediately."
+        if diff.isEmpty {
+            return head + "\n\nChanged file(s) to re-read before editing: " + files.joined(separator: ", ")
+        }
+        return head + "\n\nWhat changed:\n```diff\n" + diff + "\n```"
     }
 
     /// Rebuild the LockManager's held locks at launch (LOCKING §6): every live worktree session
@@ -1917,10 +1934,10 @@ public final class AppStore: ConflictArbiter {
     /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
     /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
     /// No prompt (automatic). Fail-open on any gap so a coordination miss never blocks an agent.
-    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution {
-        guard let controller = controllers[sessionID] else { return .noConflict }
+    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+        guard let controller = controllers[sessionID] else { return ArbitrationOutcome(.noConflict) }
         let session = await controller.snapshot.session
-        guard let domain = lockDomain(for: session) else { return .noConflict }
+        guard let domain = lockDomain(for: session) else { return ArbitrationOutcome(.noConflict) }
         // The agent is editing again — new work that can land and ship anew. Re-arm the
         // agent-merge ship note so a later landing of this fresh work is reported (a no-op
         // sync-merge with no new edits stays deduped).
@@ -1928,7 +1945,7 @@ public final class AppStore: ConflictArbiter {
         let candidateFiles = files
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
-        guard !candidateFiles.isEmpty else { return .noConflict }  // nothing predicted to lock yet
+        guard !candidateFiles.isEmpty else { return ArbitrationOutcome(.noConflict) }  // nothing predicted to lock yet
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
         if willWait {
@@ -1940,8 +1957,17 @@ public final class AppStore: ConflictArbiter {
         sessionsWaitingForAccess.remove(sessionID)
         deadlockedSessions = await lockManager.deadlockedSessions()
         switch outcome {
-        case .granted: return .proceed
-        case .cancelled: return .cancelled
+        case .granted: return ArbitrationOutcome(.proceed)
+        case .grantedNeedsReground(let files, let diff):
+            // The lock was granted and the worktree refreshed, but the parent moved a file this edit
+            // targets — the agent's in-context view is stale (LOCKING §4.5). Block this one edit and
+            // hand the agent the diff so it re-grounds; the lock is held, so its retry proceeds.
+            await controller.note(
+                "Re-grounding on \(Self.lockPathList(files)): the parent advanced while acquiring the "
+                    + "lock; the worktree is updated — re-issue your edit.",
+                icon: "arrow.triangle.2.circlepath", lockEvent: true)
+            return ArbitrationOutcome(.proceed, refreshNotice: Self.regroundNotice(files: files, diff: diff))
+        case .cancelled: return ArbitrationOutcome(.cancelled)
         case .updateConflict(let paths):
             // The lock was granted but bringing the worktree up to the parent conflicted; the
             // session keeps its lock and pauses for resolution (LOCKING §4.5). Stop this edit.
@@ -1950,7 +1976,7 @@ public final class AppStore: ConflictArbiter {
                 "Lock granted, but updating from the parent conflicted in \(list) — "
                     + "resolve in the worktree and retry.",
                 icon: "exclamationmark.triangle")
-            return .cancelled
+            return ArbitrationOutcome(.cancelled)
         }
     }
 

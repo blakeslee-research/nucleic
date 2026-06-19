@@ -148,21 +148,46 @@ struct LockManagerTests {
         #expect(await asker.value == .granted)
     }
 
-    /// Update-on-grant runs when a *queued* waiter is granted (so it refreshes its worktree from
-    /// the parent), but not for an immediate, uncontended acquire.
-    @Test func updateOnGrantRunsForGrantedWaiterNotImmediate() async {
+    /// Update-on-grant runs on BOTH an immediate, uncontended acquire AND a queued waiter that is
+    /// later granted — so a freshly-granted session always refreshes from the parent (LOCKING §4.5),
+    /// never left on a stale base whether or not it had to wait.
+    @Test func updateOnGrantRunsForImmediateAndWaiter() async {
         let lm = LockManager()
         let recorder = GrantRecorder()
-        await lm.setUpdateOnGrant { sid in await recorder.add(sid.rawValue); return .clean }
+        await lm.setUpdateOnGrant { sid, _ in await recorder.add(sid.rawValue); return .clean }
 
-        _ = await lm.acquire(sid("a"), domain: dev, files: ["x"])   // immediate — no update-on-grant
-        #expect(await recorder.snapshot() == [])
+        _ = await lm.acquire(sid("a"), domain: dev, files: ["x"])   // immediate — now runs update-on-grant
+        #expect(await recorder.snapshot() == ["a"])
 
         let w = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
         await waitUntil { await lm.isWaiting(sid("b")) }
         await lm.release(sid("a"), paths: ["x"])
         #expect(await w.value == .granted)
-        #expect(await recorder.snapshot() == ["b"])               // ran for the granted waiter
+        #expect(await recorder.snapshot() == ["a", "b"])           // immediate grant AND granted waiter
+    }
+
+    /// A `.changed` from update-on-grant (the parent moved a file this edit targets) surfaces as
+    /// `.grantedNeedsReground` carrying the files + diff, while keeping the lock held.
+    @Test func changedUpdateSurfacesGrantedNeedsReground() async {
+        let lm = LockManager()
+        await lm.setUpdateOnGrant { _, _ in .changed(files: ["x"], diff: "PATCH") }
+        let outcome = await lm.acquire(sid("a"), domain: dev, files: ["x"])
+        #expect(outcome == .grantedNeedsReground(files: ["x"], diff: "PATCH"))
+        #expect(await lm.heldPaths(sid("a")) == ["x"])             // lock held — the agent re-grounds, doesn't release
+    }
+
+    /// The re-ground block fires exactly once: an already-held re-acquire short-circuits with no
+    /// update-on-grant, so the agent's retried edit proceeds instead of being blocked again.
+    @Test func reAcquireOfHeldFileDoesNotRerunUpdateOnGrant() async {
+        let lm = LockManager()
+        let recorder = GrantRecorder()
+        await lm.setUpdateOnGrant { sid, _ in await recorder.add(sid.rawValue); return .changed(files: ["x"], diff: "P") }
+
+        let first = await lm.acquire(sid("a"), domain: dev, files: ["x"])
+        #expect(first == .grantedNeedsReground(files: ["x"], diff: "P"))
+        let retry = await lm.acquire(sid("a"), domain: dev, files: ["x"])   // already holds x
+        #expect(retry == .granted)                                  // bare grant, no re-block
+        #expect(await recorder.snapshot() == ["a"])                 // hook ran once, not on the retry
     }
 
     /// No cycle ⇒ no deadlock: one holder, one ordinary waiter behind it is not a deadlock (the
@@ -211,7 +236,7 @@ struct LockManagerTests {
     /// An update-on-grant conflict keeps the lock and surfaces `.updateConflict` to the caller.
     @Test func updateConflictKeepsLockAndSignalsCaller() async {
         let lm = LockManager()
-        await lm.setUpdateOnGrant { _ in .conflicted(["x"]) }
+        await lm.setUpdateOnGrant { _, _ in .conflicted(["x"]) }
         _ = await lm.acquire(sid("a"), domain: dev, files: ["x"])
         let w = Task { await lm.acquire(sid("b"), domain: dev, files: ["x"]) }
         await waitUntil { await lm.isWaiting(sid("b")) }

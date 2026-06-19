@@ -970,16 +970,26 @@ public actor SessionController {
 
     /// Update-on-grant (LOCKING §4.5): bring the session's worktree up to date before it proceeds,
     /// reconciling against each ref in `updateOnGrantSources` in order — the fork base / cascade
-    /// parent (`parentTarget`), then the ship destination (`shipTarget`) when it diverges. `.clean`
-    /// when up to date, merged cleanly, or worktree-less; `.conflicted` (lock kept, session paused)
-    /// on the first real merge conflict (any earlier clean merge stays applied).
-    func updateFromParent() async -> LockUpdateResult {
+    /// parent (`parentTarget`), then the ship destination (`shipTarget`) when it diverges — scoped to
+    /// `requestedFiles` (the files it's acquiring). `.clean` when up to date, merged cleanly with none
+    /// of those files touched, or worktree-less; `.changed` (lock kept) when a reconciled ref moved one
+    /// of them — the host re-grounds the agent; `.conflicted` (lock kept, session paused) on the first
+    /// real merge conflict (any earlier clean merge stays applied).
+    func updateFromParent(requestedFiles: [String]) async -> LockUpdateResult {
         guard let (manager, worktree) = try? gitContext(), let project else { return .clean }
+        var movedFiles: [String] = []
+        var diffs: [String] = []
         for ref in updateOnGrantSources(project) {
-            let conflicts = (try? await manager.updateFromParent(worktree, parentRef: ref)) ?? []
-            if !conflicts.isEmpty { return .conflicted(conflicts.map(\.path)) }
+            guard let update = try? await manager.updateFromParent(
+                worktree, parentRef: ref, requestedFiles: requestedFiles)
+            else { continue }
+            if !update.conflicts.isEmpty { return .conflicted(update.conflicts.map(\.path)) }
+            movedFiles.append(contentsOf: update.changedFiles)
+            if !update.diff.isEmpty { diffs.append(update.diff) }
         }
-        return .clean
+        let moved = Array(Set(movedFiles)).sorted()
+        if moved.isEmpty { return .clean }
+        return .changed(files: moved, diff: diffs.joined(separator: "\n"))
     }
 
     /// The refs update-on-grant (LOCKING §4.5) brings into the worktree, in order: `parentTarget`

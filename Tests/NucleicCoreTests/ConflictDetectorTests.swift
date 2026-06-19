@@ -81,7 +81,7 @@ struct ConflictCoordinatorTests {
         let coordinator = ConflictCoordinator()
         let resolution = await coordinator.arbitrate(
             sessionID: SessionID(rawValue: "s"), task: "anything", files: ["a.swift"])
-        #expect(resolution == .noConflict)
+        #expect(resolution.resolution == .noConflict)
     }
 
     @Test @MainActor func forwardsToArbiter() async {
@@ -90,7 +90,7 @@ struct ConflictCoordinatorTests {
         await coordinator.setArbiter(arbiter)
         let resolution = await coordinator.arbitrate(
             sessionID: SessionID(rawValue: "s"), task: "t", files: [])
-        #expect(resolution == .deferred)
+        #expect(resolution.resolution == .deferred)
     }
 }
 
@@ -99,8 +99,8 @@ struct ConflictCoordinatorTests {
 private final class StubArbiter: ConflictArbiter {
     let resolution: ConflictResolution
     init(resolution: ConflictResolution) { self.resolution = resolution }
-    func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution {
-        resolution
+    func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+        ArbitrationOutcome(resolution)
     }
     func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
     func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
