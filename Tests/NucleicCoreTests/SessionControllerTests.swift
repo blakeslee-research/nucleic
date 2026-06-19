@@ -257,8 +257,8 @@ struct SessionControllerTests {
         // The most recent autoship failed — newest event, but not a success, so the
         // marker goes dark rather than carrying over the earlier ship.
         await controller.note(
-            "\(NoteEvent.autoshipPrefix) merge conflict in a.swift — branch left intact, "
-                + "autoship turned off.",
+            "\(NoteEvent.autoshipPrefix) merge conflict in a.swift — branch left intact. "
+                + "Autoship stays armed; resolve the conflict and it ships on the next merge.",
             icon: "exclamationmark.triangle")
         #expect(await controller.snapshot.session.lastEventWasAutoship == false)
 
@@ -290,6 +290,36 @@ struct SessionControllerTests {
         await controller.setAutoShip(true)
         #expect(await controller.snapshot.session.autoShip == true)
         #expect(await controller.snapshot.session.autoShipFailed == false)
+    }
+
+    @Test func autoshipConflictKeepsAutoshipArmedAndClearsOnLanding() async throws {
+        // A merge *conflict* must NOT disarm autoship (unlike a hard failure): it sets a sticky
+        // "needs attention" marker while leaving autoship on, so the work re-ships on the next
+        // clean merge. The marker clears when the work lands, and re-arming clears it too.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend, project: controlledProject())
+        defer { cleanup() }
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipConflict == false)
+
+        // A merge-queue conflict: marker set, autoship STAYS armed (and the failure flag is
+        // untouched — a conflict is not a hard failure).
+        await controller.markAutoShipConflict()
+        #expect(await controller.snapshot.session.autoShip == true)
+        #expect(await controller.snapshot.session.autoShipConflict == true)
+        #expect(await controller.snapshot.session.autoShipFailed == false)
+
+        // The work lands (queue's next merge, or the agent's own): the marker clears, still armed.
+        await controller.clearAutoShipConflict()
+        #expect(await controller.snapshot.session.autoShipConflict == false)
+        #expect(await controller.snapshot.session.autoShip == true)
+
+        // Re-arming also clears a pending conflict (an explicit "I've handled it").
+        await controller.markAutoShipConflict()
+        #expect(await controller.snapshot.session.autoShipConflict == true)
+        await controller.setAutoShip(true)
+        #expect(await controller.snapshot.session.autoShipConflict == false)
     }
 
     @Test func autoshipEnableRequiresNucleicControl() async throws {

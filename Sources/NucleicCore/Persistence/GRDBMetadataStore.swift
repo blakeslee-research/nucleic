@@ -157,6 +157,11 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // When the project was archived; NULL → active.
             try db.execute(sql: "ALTER TABLE project ADD COLUMN archived_at DATETIME;")
         }
+        migrator.registerMigration("v19-autoship-conflict") { db in
+            // Sticky "autoship hit a merge conflict but stayed armed" marker; 0 → no conflict.
+            try db.execute(
+                sql: "ALTER TABLE session ADD COLUMN auto_ship_conflict INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -358,6 +363,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var unseen_completion: Bool
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
+    var auto_ship_conflict: Bool
     var summary: String?
     var last_turn_disposition: String?
     var last_user_message_at: Date?
@@ -396,6 +402,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
+        auto_ship_conflict = s.autoShipConflict
         summary = s.summary
         last_turn_disposition = s.lastTurnDisposition?.rawValue
         last_user_message_at = s.lastUserMessageAt
@@ -437,6 +444,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,
+            autoShipConflict: auto_ship_conflict,
             summary: summary,
             lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),
             lastUserMessageAt: last_user_message_at,

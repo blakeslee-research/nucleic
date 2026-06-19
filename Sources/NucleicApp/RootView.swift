@@ -825,13 +825,15 @@ struct SessionRow: View {
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
-                    if !summary.autoShipFailed && summary.lastEventWasAutoship {
+                    if !summary.autoShipFailed && !summary.autoShipConflict
+                        && summary.lastEventWasAutoship {
                         // The most recent autoship here *succeeded* (the branch shipped)
                         // and nothing's happened since — a glanceable marker, sat directly
                         // beside the Auto bolt. Cleared once a new turn lands, or by a
                         // later failed/conflict autoship (which never lights this). White
                         // on the selection highlight so it stays legible. Suppressed when
-                        // autoship failed (the warning below takes precedence).
+                        // autoship failed or a conflict is pending (the warning below takes
+                        // precedence).
                         Image(systemName: "shippingbox.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                             .accessibilityLabel("Autoship ran")
@@ -839,14 +841,19 @@ struct SessionRow: View {
                 }
             }
             Spacer()
-            if summary.autoShipFailed {
-                // Autoship aborted on a conflict/error and turned itself off — a sticky
-                // "needs attention" marker that persists until the user re-enables
-                // autoship. Takes precedence over the shipped marker (shown beside the
-                // Auto bolt above), which is suppressed while this warning is up.
+            if summary.autoShipFailed || summary.autoShipConflict {
+                // Autoship needs attention — either it hit a hard error and turned itself off
+                // (`autoShipFailed`), or it hit a merge conflict but stayed ARMED
+                // (`autoShipConflict`). Same glanceable icon; the label distinguishes them. A
+                // sticky marker that persists until the user resolves it (a clean merge clears
+                // the conflict; re-enabling clears the failure). The Auto bolt above stays
+                // visible for an armed-with-conflict chat, so it reads "armed + needs attention".
+                // Takes precedence over the shipped marker, which is suppressed while it's up.
                 Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
                     .foregroundStyle(palette.attention)
-                    .accessibilityLabel("Autoship failed — turned off")
+                    .accessibilityLabel(summary.autoShipFailed
+                        ? "Autoship failed — turned off"
+                        : "Autoship conflict — needs attention, still armed")
             }
             if summary.pendingApprovalCount > 0 {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)
