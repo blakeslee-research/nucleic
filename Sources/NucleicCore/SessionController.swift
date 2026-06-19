@@ -968,13 +968,33 @@ public actor SessionController {
             onStash: onStash, onSync: onSync)
     }
 
-    /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
-    /// the latest before proceeding. `.clean` when up to date, merged cleanly, or worktree-less;
-    /// `.conflicted` (lock kept, session paused) on a real merge conflict.
+    /// Update-on-grant (LOCKING §4.5): bring the session's worktree up to date before it proceeds,
+    /// reconciling against each ref in `updateOnGrantSources` in order — the fork base / cascade
+    /// parent (`parentTarget`), then the ship destination (`shipTarget`) when it diverges. `.clean`
+    /// when up to date, merged cleanly, or worktree-less; `.conflicted` (lock kept, session paused)
+    /// on the first real merge conflict (any earlier clean merge stays applied).
     func updateFromParent() async -> LockUpdateResult {
         guard let (manager, worktree) = try? gitContext(), let project else { return .clean }
-        let conflicts = (try? await manager.updateFromParent(worktree, parentRef: parentTarget(project))) ?? []
-        return conflicts.isEmpty ? .clean : .conflicted(conflicts.map(\.path))
+        for ref in updateOnGrantSources(project) {
+            let conflicts = (try? await manager.updateFromParent(worktree, parentRef: ref)) ?? []
+            if !conflicts.isEmpty { return .conflicted(conflicts.map(\.path)) }
+        }
+        return .clean
+    }
+
+    /// The refs update-on-grant (LOCKING §4.5) brings into the worktree, in order: `parentTarget`
+    /// — the fork base / cascade parent (§5.2), the anchor for the lock domain and release
+    /// accounting, and the primary source — then `shipTarget` when the two **diverge** (a per-session
+    /// `shipBranch` or the project's `autoShipBranch` is set). Reconciling against the ship
+    /// destination closes the freshness gap where a sibling shipped its work there and released its
+    /// lock, but the just-granted session — pulling only from `parentTarget` — could not see it (the
+    /// staleness would otherwise surface only at this session's own ship time). It front-loads the
+    /// same merge `WorktreeManager.resyncBranch` already runs *after* a ship. With no overrides the
+    /// two coincide and this is the single historical `git merge <parentRef>`.
+    private func updateOnGrantSources(_ project: Project) -> [GitRef] {
+        let parent = parentTarget(project)
+        let ship = shipTarget(project)
+        return parent == ship ? [parent] : [parent, ship]
     }
 
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered

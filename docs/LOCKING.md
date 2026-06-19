@@ -395,19 +395,41 @@ A lock releases when its file's work has **landed in the parent**, by any path:
 
 Each release calls `poll(D)` so blocked waiters are granted immediately, not on the next tick.
 
-### 4.5 Update-on-grant — merge parent in; pause on conflict
+### 4.5 Update-on-grant — bring parent (and ship target) in; pause on conflict
 
-`grant(S)` does **not** resume the agent until its worktree reflects the parent's latest:
+`grant(S)` does **not** resume the agent until its worktree reflects the latest of the refs S's work
+is anchored to:
 
 ```
 grant(S):
-    result = updateWorktree(S)          ≡  `git merge <S.parentRef>` in S.worktree
-    switch result:
-        case .clean:        resume S with .granted        # agent now sees latest parent content
-        case .conflicted:   keep S's locks; mark S .updateConflict (paused); surface to user
-        case .failed:       keep S's locks; mark S errored; surface to user
+    for ref in dedup([S.parentTarget, S.shipTarget]):   # one ref when they coincide (the default)
+        result = updateWorktree(S, ref)     ≡  `git merge <ref>` in S.worktree   (local ref; no fetch)
+        switch result:
+            case .clean:        continue                       # worktree now reflects ref
+            case .conflicted:   keep S's locks; mark S .updateConflict (paused); surface to user; STOP
+            case .failed:       keep S's locks; mark S errored; surface to user; STOP
+    resume S with .granted                                     # agent now sees latest content
 ```
 
+- **Two sources, deduped.** `parentTarget` (= `S.parentRef`, the fork base) is the **primary** source
+  and the anchor for the lock domain, release accounting (§4.4), and the §5.2 cascade — it is how a
+  parent session's in-progress work reaches a nested child. `shipTarget` (= `S.shipDestination`: a
+  per-session `shipBranch`, else the project's `autoShipBranch`, else the fork base) is where S's
+  work — and its siblings' — actually *lands*. When the two **diverge** (an override is set),
+  update-on-grant reconciles against **both**. Otherwise a sibling that shipped its work to the ship
+  branch and then released its lock would be invisible to the next granted session (which pulls only
+  from `parentTarget`), and the staleness would surface only at S's own ship time. Reconciling against
+  the ship target front-loads the same merge `resyncBranch` already performs *after* a ship. With no
+  overrides the two coincide and this stays the single historical `git merge <parentRef>`.
+- **Order & first-conflict-wins.** `parentTarget` is merged **first** (cascade + lock anchor), then
+  `shipTarget`. The first ref that conflicts pauses S holding its lock; any earlier clean merge stays
+  applied (monotonic progress toward the destination).
+- **Local-only — no fetch.** Every reconciled ref is a *local* branch (fork base / cascade parent /
+  ship target are all checked out and merged into locally, never an `origin/*` ref), and this runs on
+  the grant hot path, so update-on-grant never `git fetch`es: a network round-trip per grant would add
+  latency and a hang risk, and it would be redundant since sibling coordination is entirely local
+  (every session shares this repo and lands work in local branches via `integrate`). A remote that
+  advanced out-of-band is reconciled by the explicit sync path, not here.
 - **Clean** is the common path (the lock guaranteed no *sibling* touched these files; the
   parent may still have advanced via the parent session or unrelated files).
 - **Conflict** is surfaced like an autoship conflict (a transcript note + a sidebar
@@ -416,7 +438,7 @@ grant(S):
   follow-up agent turn) resolves it. This satisfies "once a session receives the lock, update
   its worktree to capture/propagate changes," with a safe failure mode.
 - A session that acquires with *no waiting* (its files were immediately free) still runs
-  update-on-grant **iff** the parent advanced past the worktree's last sync (cheap no-op
+  update-on-grant **iff** a reconciled ref advanced past the worktree's last sync (cheap no-op
   otherwise), so a freshly-granted session is never working against a stale parent.
 
 ### 4.6 Backward-compatible agent surface
