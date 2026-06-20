@@ -274,7 +274,15 @@ fixtures harness produces.
 plus one critical finding: the adapter must pass `--permission-mode default` or the host's
 user-level `defaultMode` (e.g. `"auto"`) silently bypasses the permission tool. Golden captures
 live in `fixtures/claude/2.1.167/`. Details in [docs/M0_RESULTS.md](docs/M0_RESULTS.md).
-Codex-side residuals remain (no `codex` on the dev machine; M3).
+
+**M3 Codex pass (2026-06-20):** the Codex backends are built and **live-validated against
+codex-cli 0.141.0**. The app-server protocol was regenerated (`codex app-server generate-ts`)
+and the wire shapes confirmed byte-for-byte; a real turn + resume were driven end-to-end. Both
+the interactive app-server path (`CodexAppServerBackend`) and the unattended `codex exec`
+fallback (`CodexExecBackend`) ship, with golden captures in `fixtures/codex-appserver/0.141.0/`
+and `fixtures/codex-exec/0.141.0/`. Codex is selectable via the model picker (a `gpt-*` SKU
+routes to Codex). Remaining: Codex parity for Nucleic Control features (containers, conflict
+locks, git interceptor, `host_exec`). Details in [docs/ADAPTERS.md](docs/ADAPTERS.md) §2.7.
 
 ## Milestones
 

@@ -18,6 +18,14 @@ import Testing
         #expect(CodexDecisionMapping.reviewReply(for: .cancelRun) == ["decision": "cancel"])
     }
 
+    @Test func legacyV1ReviewDecisionEnum() {
+        // Deprecated execCommandApproval/applyPatchApproval use the snake_case ReviewDecision.
+        #expect(CodexDecisionMapping.reviewDecisionV1(for: .allow()) == "approved")
+        #expect(CodexDecisionMapping.reviewDecisionV1(for: .allowAlways(.session)) == "approved_for_session")
+        #expect(CodexDecisionMapping.reviewDecisionV1(for: .deny(reason: nil)) == "denied")
+        #expect(CodexDecisionMapping.reviewDecisionV1(for: .cancelRun) == "abort")
+    }
+
     @Test func permissionsReplyGrantsRequestedOnAllow() {
         let requested: JSONValue = ["fileWrite": true, "network": false]
         let allow = CodexDecisionMapping.permissionsReply(for: .allow(), requestedPermissions: requested)

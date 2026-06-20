@@ -179,20 +179,26 @@ public actor CodexAppServerBackend: AgentBackend {
             }
 
             // 3. Handshake: initialize (request) → initialized (notification, REQUIRED first).
+            // `capabilities` and `clientInfo.title` are required-nullable in the schema.
             _ = try await rpc.request("initialize", params: .object([
                 "clientInfo": .object([
                     "name": .string(configuration.clientName),
+                    "title": .null,
                     "version": .string(configuration.clientVersion),
-                ])
+                ]),
+                "capabilities": .null,
             ]))
             try await rpc.notify("initialized")
 
-            // 4. Open the thread — fresh (`thread/start`) or reattached (`thread/resume`).
+            // 4. Open the thread — fresh (`thread/start`) or reattached (`thread/resume` by id,
+            //    the preferred resume path; codex loads the thread from its on-disk rollout).
             let threadResult: JSONValue
             if let resumeThreadID {
-                threadResult = try await rpc.request("thread/resume", params: .object([
-                    "threadId": .string(resumeThreadID)
-                ]))
+                var resumeParams: [String: JSONValue] = ["threadId": .string(resumeThreadID)]
+                if let prompt = run.appendSystemPrompt {
+                    resumeParams["developerInstructions"] = .string(prompt)
+                }
+                threadResult = try await rpc.request("thread/resume", params: .object(resumeParams))
             } else {
                 var startParams: [String: JSONValue] = [
                     "cwd": .string(run.worktree),
@@ -200,12 +206,29 @@ public actor CodexAppServerBackend: AgentBackend {
                     "sandbox": .string((run.sandbox ?? .workspaceWrite).rawValue),
                 ]
                 if let model = run.model { startParams["model"] = .string(model) }
+                // Nucleic's environment guidance is additional, not a base-prompt override.
+                if let prompt = run.appendSystemPrompt {
+                    startParams["developerInstructions"] = .string(prompt)
+                }
                 threadResult = try await rpc.request("thread/start", params: .object(startParams))
             }
-            let threadID = (threadResult["thread"] ?? threadResult)["id"]?.stringValue
-                ?? resumeThreadID ?? ""
+            let thread = threadResult["thread"] ?? threadResult
+            let threadID = thread["id"]?.stringValue ?? resumeThreadID ?? ""
             currentThreadID = threadID
             backendSessionID = threadID
+
+            // Authoritative sessionStarted from the thread response (the started *notification*
+            // carries only the provider, not the resolved model id).
+            emit(
+                .sessionStarted(
+                    SessionStarted(
+                        backendSessionID: threadID,
+                        model: threadResult["model"]?.stringValue ?? run.model ?? "",
+                        cwd: threadResult["cwd"]?.stringValue ?? thread["cwd"]?.stringValue
+                            ?? run.worktree,
+                        toolNames: [],
+                        nativeTranscriptPath: thread["path"]?.stringValue)),
+                nativeType: "thread/start")
 
             let decoder = CodexAppServerDecoder()
 
@@ -217,10 +240,19 @@ public actor CodexAppServerBackend: AgentBackend {
                 continuation.finish()
                 return
             }
-            let turnResult = try await rpc.request("turn/start", params: .object([
+            var turnParams: [String: JSONValue] = [
                 "threadId": .string(threadID),
                 "input": Self.userInput(for: run.prompt),
-            ]))
+            ]
+            // `effort` is a per-turn override; only forward a value codex accepts as a
+            // `ReasoningEffort` so an unrecognized string (e.g. Nucleic's "max") can't fail the
+            // turn. codex gpt-5.x models support low/medium/high/xhigh.
+            if let effort = run.effort?.lowercased(),
+                ["minimal", "low", "medium", "high", "xhigh"].contains(effort)
+            {
+                turnParams["effort"] = .string(effort)
+            }
+            let turnResult = try await rpc.request("turn/start", params: .object(turnParams))
             currentTurnID = (turnResult["turn"] ?? turnResult)["id"]?.stringValue
 
             // 6. Drain notifications until the turn reaches a terminal state.
@@ -324,7 +356,10 @@ public actor CodexAppServerBackend: AgentBackend {
         guard let rpc else { return }
         switch request.method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-            await handleReviewApproval(request, rpc: rpc)
+            await handleReviewApproval(request, rpc: rpc, legacy: false)
+        case "execCommandApproval", "applyPatchApproval":
+            // Deprecated v1 surface — answered defensively with the v1 `ReviewDecision` enum.
+            await handleReviewApproval(request, rpc: rpc, legacy: true)
         case "item/permissions/requestApproval":
             await handlePermissionsApproval(request, rpc: rpc)
         default:
@@ -335,14 +370,19 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     private func handleReviewApproval(
-        _ request: CodexJSONRPC.InboundRequest, rpc: CodexJSONRPC
+        _ request: CodexJSONRPC.InboundRequest, rpc: CodexJSONRPC, legacy: Bool
     ) async {
-        let (toolName, input) = Self.reviewToolAndInput(request)
+        let fields = Self.reviewApprovalFields(request)
+        func reply(for decision: Decision) -> JSONValue {
+            legacy
+                ? CodexDecisionMapping.reviewReplyV1(for: decision)
+                : CodexDecisionMapping.reviewReply(for: decision)
+        }
 
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
-        if let cached = await approvals.cachedDecision(toolName: toolName, input: input) {
-            try? await rpc.reply(
-                to: request.id, result: CodexDecisionMapping.reviewReply(for: cached.decision))
+        if let cached = await approvals.cachedDecision(toolName: fields.toolName, input: fields.input)
+        {
+            try? await rpc.reply(to: request.id, result: reply(for: cached.decision))
             return
         }
 
@@ -350,18 +390,17 @@ public actor CodexAppServerBackend: AgentBackend {
             id: .generate(),
             sessionID: sessionID ?? SessionID(rawValue: "unknown"),
             toolCallID: request.params["itemId"]?.stringValue,
-            toolName: toolName,
-            input: input,
-            title: RiskClassifier.title(toolName: toolName, input: input),
-            risk: RiskClassifier.classify(toolName: toolName, input: input),
+            toolName: fields.toolName,
+            input: fields.input,
+            title: fields.title,
+            risk: fields.risk,
             createdAt: configuration.now())
 
         emit(.approvalRequested(approval), nativeType: request.method)
         let resolved = await approvals.waitForDecision(approval)
         emit(.approvalResolved(resolved), nativeType: nil)
 
-        try? await rpc.reply(
-            to: request.id, result: CodexDecisionMapping.reviewReply(for: resolved.decision))
+        try? await rpc.reply(to: request.id, result: reply(for: resolved.decision))
         if case .cancelRun = resolved.decision {
             interruptRequested = true
             await interruptCurrentTurn()
@@ -396,40 +435,46 @@ public actor CodexAppServerBackend: AgentBackend {
         }
     }
 
-    /// Map an approval request's params onto Claude's tool vocabulary so the risk
-    /// classifier + approval UI are shared. Command → `Bash{command}`, file change →
-    /// `Edit{file_path}`. Lenient about where the field lives on the wire (pinned by a
-    /// live capture).
-    static func reviewToolAndInput(_ request: CodexJSONRPC.InboundRequest)
-        -> (toolName: String, input: JSONValue)
+    /// Map an approval request's params onto a normalized `ApprovalRequest`. A command
+    /// approval becomes a `Bash{command}` call (shared risk classifier + command-summary UI);
+    /// a file-change approval carries no path in its params (it references the already-announced
+    /// `fileChange` item by id), so it surfaces as a `.write` with an explanatory title.
+    static func reviewApprovalFields(_ request: CodexJSONRPC.InboundRequest)
+        -> (toolName: String, input: JSONValue, title: String, risk: Risk)
     {
         let p = request.params
-        if request.method == "item/fileChange/requestApproval" {
-            let path = p["path"]?.stringValue
-                ?? p["item"]?["changes"]?[0]?["path"]?.stringValue
-                ?? p["changes"]?[0]?["path"]?.stringValue
-                ?? "(file change)"
-            return ("Edit", .object(["file_path": .string(path)]))
+        let isFileChange =
+            request.method == "item/fileChange/requestApproval"
+            || request.method == "applyPatchApproval"
+        if isFileChange {
+            let reason = p["reason"]?.stringValue
+            let input = JSONValue.object(reason.map { ["reason": .string($0)] } ?? [:])
+            return ("Edit", input, reason ?? "Apply file changes", .write)
         }
-        let command = p["command"]?.stringValue
-            ?? p["item"]?["command"]?.stringValue
-            ?? p["commandLine"]?.stringValue
-            ?? ""
-        return ("Bash", .object(["command": .string(command)]))
+        let command = p["command"]?.stringValue ?? ""
+        let input = JSONValue.object(["command": .string(command)])
+        return (
+            "Bash", input,
+            RiskClassifier.title(toolName: "Bash", input: input),
+            RiskClassifier.classify(toolName: "Bash", input: input)
+        )
     }
 
     // MARK: - Helpers
 
-    /// `UserInput[]` for a turn (ADAPTERS §2.3). Context parts render as labeled text.
+    /// `UserInput[]` for a turn (ADAPTERS §2.3). Context parts render as labeled text. The
+    /// `text` variant carries a required `text_elements` array (snake_case in the schema).
     static func userInput(for input: AgentInput) -> JSONValue {
+        func textInput(_ text: String) -> JSONValue {
+            .object(["type": .string("text"), "text": .string(text), "text_elements": .array([])])
+        }
         var items: [JSONValue] = []
         for part in input.parts {
             switch part {
             case .text(let text):
-                items.append(.object(["type": .string("text"), "text": .string(text)]))
+                items.append(textInput(text))
             case .context(let label, let body):
-                items.append(
-                    .object(["type": .string("text"), "text": .string("[\(label)]\n\(body)")]))
+                items.append(textInput("[\(label)]\n\(body)"))
             }
         }
         return .array(items)

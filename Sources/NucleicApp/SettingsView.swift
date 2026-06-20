@@ -574,9 +574,9 @@ private struct ChatSettingsTab: View {
     }
 }
 
-/// Per-agent configuration. Claude holds the defaults applied to new chats
-/// (synced to `AppStore` via `pushDefaults()`); Codex is a placeholder until its
-/// integration lands.
+/// Defaults applied to new chats (model/effort/auto/autoship), synced to `AppStore` via
+/// `pushDefaults()`. The default model also picks the backend (`BackendID.forModel`): a Claude
+/// SKU runs on Claude Code, a GPT SKU on Codex.
 private struct AgentsSettingsTab: View {
     @Environment(AppStore.self) private var store
 
@@ -587,7 +587,7 @@ private struct AgentsSettingsTab: View {
 
     var body: some View {
         Form {
-            Section("Claude") {
+            Section("New chats") {
                 Picker("Default model", selection: $defaultModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
                         (Text(ModelCatalog.displayName(sku))
@@ -599,15 +599,15 @@ private struct AgentsSettingsTab: View {
                     ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Text("Auto mode lets Claude auto-approve safe actions; destructive ones still ask.")
+                Text("Auto mode lets the agent auto-approve safe actions; destructive ones still ask.")
                     .settingsCaption()
                 Toggle("Autoship new chats", isOn: $defaultAutoShip)
                 Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode, and only takes effect in Nucleic Control projects.")
                     .settingsCaption()
             }
 
-            Section("Codex") {
-                Text("Codex agent support is coming soon.")
+            Section("Backend") {
+                Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server). Pick either from the composer's model menu.")
                     .settingsCaption()
             }
         }

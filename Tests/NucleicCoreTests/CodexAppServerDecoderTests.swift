@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import NucleicCore
@@ -11,19 +12,14 @@ import Testing
         decoded.map(\.kind.tag)
     }
 
-    @Test func threadStartedBecomesSessionStarted() {
+    @Test func threadStartedIsSuppressed() {
+        // The backend emits the authoritative sessionStarted from the thread/start response
+        // (the notification's Thread lacks the resolved model id), so the decoder ignores it.
         let decoder = CodexAppServerDecoder()
         let out = decoder.decode(
             method: "thread/started",
-            params: ["thread": ["id": "th_123", "model": "gpt-5-codex", "cwd": "/repo"]])
-        #expect(out.count == 1)
-        guard case .sessionStarted(let s) = out[0].kind else { Issue.record("not sessionStarted"); return }
-        #expect(s.backendSessionID == "th_123")
-        #expect(s.model == "gpt-5-codex")
-        #expect(s.cwd == "/repo")
-
-        // Re-announced thread/started (resume) is suppressed.
-        #expect(decoder.decode(method: "thread/started", params: ["thread": ["id": "th_123"]]).isEmpty)
+            params: ["thread": ["id": "th_123", "modelProvider": "openai", "cwd": "/repo"]])
+        #expect(out.isEmpty)
     }
 
     @Test func agentMessageCompletedIsFullAssistantText() {
@@ -100,10 +96,11 @@ import Testing
             method: "item/completed",
             params: ["item": ["type": "fileChange", "id": "f1", "status": "completed",
                               "changes": [
-                                  ["path": "new.swift", "kind": "add", "diff": "+x"],
-                                  ["path": "mod.swift", "kind": "update", "diff": "~x"],
-                                  ["path": "gone.swift", "kind": "delete", "diff": "-x"],
-                                  ["path": "to.swift", "kind": "update", "movePath": "from.swift", "diff": ""],
+                                  ["path": "new.swift", "kind": ["type": "add"], "diff": "+x"],
+                                  ["path": "mod.swift", "kind": ["type": "update"], "diff": "~x"],
+                                  ["path": "gone.swift", "kind": ["type": "delete"], "diff": "-x"],
+                                  ["path": "to.swift",
+                                   "kind": ["type": "update", "move_path": "from.swift"], "diff": ""],
                               ]]])
         #expect(out.count == 4)
         let changes: [(String, FileChange.ChangeKind)] = out.compactMap {
@@ -122,7 +119,7 @@ import Testing
         let out = decoder.decode(
             method: "item/completed",
             params: ["item": ["type": "fileChange", "id": "f2", "status": "declined",
-                              "changes": [["path": "x.swift", "kind": "add", "diff": ""]]]])
+                              "changes": [["path": "x.swift", "kind": ["type": "add"], "diff": ""]]]])
         #expect(out.isEmpty)
     }
 
@@ -142,16 +139,24 @@ import Testing
         #expect(usage.costUSD == nil)
     }
 
-    @Test func turnCompletedAndFailed() {
+    @Test func turnCompletedSuccess() {
         let decoder = CodexAppServerDecoder()
         let completed = decoder.decode(
             method: "turn/completed", params: ["turn": ["id": "t1", "status": "completed"]])
-        guard case .turnCompleted(let tc) = completed.first?.kind else { Issue.record("not turnCompleted"); return }
+        #expect(tags(completed) == ["turnCompleted"])
+        guard case .turnCompleted(let tc) = completed[0].kind else { Issue.record("not turnCompleted"); return }
         #expect(tc.stopReason == "completed")
+    }
 
-        let failed = CodexAppServerDecoder().decode(
-            method: "turn/failed", params: ["error": ["message": "model error"]])
-        guard case .error(let err) = failed.first?.kind else { Issue.record("not error"); return }
+    @Test func turnCompletedFailedAlsoEmitsError() {
+        // There is no `turn/failed`; failure surfaces as `turn/completed` with status "failed"
+        // and a populated `turn.error`.
+        let decoder = CodexAppServerDecoder()
+        let out = decoder.decode(
+            method: "turn/completed",
+            params: ["turn": ["id": "t2", "status": "failed", "error": ["message": "model error"]]])
+        #expect(tags(out) == ["error", "turnCompleted"])
+        guard case .error(let err) = out[0].kind else { Issue.record("not error"); return }
         #expect(err.message == "model error")
         #expect(err.recoverable == false)
     }
@@ -162,6 +167,47 @@ import Testing
             method: "item/completed",
             params: ["item": ["type": "userMessage", "id": "u1", "content": []]])
         #expect(out.isEmpty)
+    }
+
+    /// Replays a real `codex app-server` (codex-cli 0.141.0) turn capture through the decoder.
+    /// Locks the byte-level wire layout against drift (ADAPTERS §4); the fixture was captured
+    /// live, so this is golden, not synthetic.
+    @Test func realCaptureDecodesToExpectedEvents() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // NucleicCoreTests
+            .deletingLastPathComponent()  // Tests
+            .deletingLastPathComponent()  // repo root
+        let fixture = repoRoot
+            .appendingPathComponent("fixtures/codex-appserver/0.141.0/01-simple-turn.jsonl")
+        let content = try String(contentsOf: fixture, encoding: .utf8)
+
+        let decoder = CodexAppServerDecoder()
+        var kinds: [AgentEvent.Kind] = []
+        for line in content.split(separator: "\n") {
+            let root = try JSONValue(parsing: String(line))
+            guard let method = root["method"]?.stringValue else { continue }
+            kinds.append(contentsOf: decoder.decode(method: method, params: root["params"] ?? .object([:])).map(\.kind))
+        }
+
+        let tagList = kinds.map(\.tag)
+        // The streamed delta ("pong") + the final agentMessage, then token usage and turn
+        // completion. The thread/started + turn/started + userMessage lines yield nothing
+        // (sessionStarted is emitted by the backend from the thread/start response).
+        #expect(tagList == ["assistantText", "assistantText", "usage", "turnCompleted"])
+
+        guard case .assistantText(let delta) = kinds[0] else { Issue.record("not assistantText"); return }
+        #expect(delta.text == "pong")
+        #expect(delta.isPartial == true)  // the agentMessage/delta
+        guard case .assistantText(let final) = kinds[1] else { Issue.record("not assistantText"); return }
+        #expect(final.text == "pong")
+        #expect(final.isPartial == false)  // the item/completed agentMessage
+        guard case .usage(let usage) = kinds[2] else { Issue.record("not usage"); return }
+        #expect(usage.inputTokens == 14746)
+        #expect(usage.cachedInputTokens == 11520)
+        #expect(usage.outputTokens == 5)
+        #expect(usage.contextInputTokens == 14746 + 11520)
+        guard case .turnCompleted(let tc) = kinds[3] else { Issue.record("not turnCompleted"); return }
+        #expect(tc.stopReason == "completed")
     }
 
     @Test func unknownNotificationPassesThroughAsRaw() {

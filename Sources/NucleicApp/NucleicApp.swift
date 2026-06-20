@@ -42,13 +42,14 @@ struct NucleicApp: App {
                 containerManager: containerManager, conflictCoordinator: conflictCoordinator
             ) { session in
                 switch session.backend {
-                case .codex, .codexExec:
-                    // Codex app-server backend: interactive approvals over JSON-RPC
-                    // (ADAPTERS §2). The unattended exec fallback (.codexExec) isn't built
-                    // yet — route it through app-server too for now. Nucleic Control features
-                    // (conflict locks, git interceptor, host_exec, containers) are
-                    // Claude-only in v0 and layer on later.
+                case .codex:
+                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
+                    // §2). Nucleic Control features (conflict locks, git interceptor, host_exec,
+                    // containers) are Claude-only in v0 and layer on later.
                     return CodexAppServerBackend()
+                case .codexExec:
+                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3).
+                    return CodexExecBackend()
                 case .claudeCode:
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the

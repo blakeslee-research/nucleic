@@ -49,6 +49,21 @@ public enum BackendID: String, Sendable, Codable {
     case claudeCode
     case codex
     case codexExec
+
+    /// Infer the backend from a model SKU so the model picker doubles as the backend
+    /// selector: Claude SKUs → `claudeCode`, OpenAI/Codex SKUs (`gpt-*`, `o3*`, `o4*`, or
+    /// anything containing `codex`) → `codex`. `nil` when unrecognized, so callers fall back
+    /// to the project/app default.
+    public static func forModel(_ model: String?) -> BackendID? {
+        guard let model = model?.lowercased() else { return nil }
+        if model.hasPrefix("claude") { return .claudeCode }
+        if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
+            || model.contains("codex")
+        {
+            return .codex
+        }
+        return nil
+    }
 }
 
 public struct ProjectID: Hashable, Sendable, Codable, CustomStringConvertible {

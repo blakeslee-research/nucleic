@@ -3,12 +3,17 @@ import Foundation
 /// Selectable Claude model SKUs and effort levels, plus the persistence keys for
 /// the per-app defaults applied to new chats.
 enum ModelCatalog {
-    /// Full model SKUs the picker offers (not friendly aliases).
+    /// Full model SKUs the picker offers (not friendly aliases). The chosen SKU also selects
+    /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
+    /// on Codex (`codex app-server`).
     static let models: [String] = [
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
     ]
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
@@ -22,6 +27,9 @@ enum ModelCatalog {
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
+        case "gpt-5.5": return "GPT-5.5"
+        case "gpt-5.4": return "GPT-5.4"
+        case "gpt-5.4-mini": return "GPT-5.4 Mini"
         default: return prettify(sku)
         }
     }
@@ -50,6 +58,7 @@ enum ModelCatalog {
     static func contextWindow(for sku: String) -> Int {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
+        if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         return 200_000
     }
 

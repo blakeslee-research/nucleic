@@ -2503,7 +2503,10 @@ public final class AppStore: ConflictArbiter {
         autoShip: Bool? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
-        let backendID = project.defaultBackend ?? .claudeCode
+        let resolvedModel = model ?? defaultModel
+        // The chosen model drives the backend (the picker doubles as the backend selector);
+        // an unrecognized SKU falls back to the project default, then Claude.
+        let backendID = BackendID.forModel(resolvedModel) ?? project.defaultBackend ?? .claudeCode
         let resolvedBase = base ?? project.defaultBranch
 
         // With a worktree (the default), the chat runs on its own isolated branch.
@@ -2540,7 +2543,7 @@ public final class AppStore: ConflictArbiter {
             parentRef: resolvedBase.value,
             rootRef: parentSession?.rootRef ?? resolvedBase.value,
             parentSessionID: parentSession?.id,
-            model: model ?? defaultModel, effort: effort ?? defaultEffort,
+            model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
             createdAt: now(), updatedAt: now())

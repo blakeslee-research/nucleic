@@ -4,16 +4,15 @@ import Foundation
 /// (ADAPTERS §2.5). Lenient by contract: anything unrecognized becomes `.raw`, never a
 /// trap — the CLI-drift early-warning signal (OBSERVABILITY A.5).
 ///
-/// The wire is camelCase (serde `rename_all = "camelCase"`); items are tagged objects
-/// `{ "type": "agentMessage", "id": …, … }` (serde `tag = "type"`) nested under a
-/// notification's `item` field — both CONFIRMED from `openai/codex` source
-/// (`codex-rs/app-server-protocol/src/protocol/v2/{item,turn}.rs`). Per-item lifecycle is
-/// `item/started → (deltas) → item/completed`.
+/// Wire shapes are confirmed against the schema `codex app-server generate-ts` emits for
+/// **codex-cli 0.141.0**: items are tagged objects `{ "type": "agentMessage", "id": …, … }`
+/// (serde `tag = "type"`) nested under a notification's `item` field, alongside `threadId`
+/// and `turnId`. Per-item lifecycle is `item/started → (deltas) → item/completed` — there is
+/// **no `item/updated`**.
 ///
-/// Equivalent operations are normalized onto Claude's tool vocabulary (`Bash`,
-/// `WebSearch`, `mcp__server__tool`) so the UI, risk classifier, and command summaries
-/// are shared across backends — the cross-adapter symmetry the protocol is designed for
-/// (ADAPTERS §5).
+/// Equivalent operations are normalized onto Claude's tool vocabulary (`Bash`, `WebSearch`,
+/// `mcp__server__tool`) so the UI, risk classifier, and command summaries are shared across
+/// backends — the cross-adapter symmetry the protocol is designed for (ADAPTERS §5).
 public final class CodexAppServerDecoder {
     public struct Decoded: Sendable, Equatable {
         public let nativeType: String?
@@ -24,84 +23,77 @@ public final class CodexAppServerDecoder {
         }
     }
 
-    private enum Phase { case started, updated, completed }
+    private enum Phase { case started, completed }
 
     /// Tool-call item ids already announced via `toolCallStarted`, so `item/completed`
     /// for a call whose `item/started` we already saw doesn't double-announce it.
     private var startedToolCallIDs: Set<String> = []
-    /// `thread/started` is surfaced once; resume can re-announce the thread.
-    private var sawSessionStarted = false
 
     public init() {}
 
     public func decode(method: String, params: JSONValue) -> [Decoded] {
         switch method {
         case "thread/started":
-            return decodeThreadStarted(params, method: method)
+            // The backend emits the authoritative `sessionStarted` from the `thread/start`
+            // response (which carries the real model id + cwd; the notification's Thread does
+            // not). Suppress here to avoid a duplicate.
+            return []
         case "turn/started":
             return []  // status only; the run is already `running`
         case "turn/completed":
             return decodeTurnCompleted(params, method: method)
-        case "turn/failed":
-            return decodeTurnFailed(params, method: method)
         case "item/started":
             return decodeItem(params["item"], phase: .started, method: method)
-        case "item/updated":
-            return decodeItem(params["item"], phase: .updated, method: method)
         case "item/completed":
             return decodeItem(params["item"], phase: .completed, method: method)
         case "item/agentMessage/delta":
             return [textDelta(params, kind: .assistant, method: method)]
-        case "item/reasoning/delta", "item/reasoning/textDelta",
-            "item/reasoning/summaryDelta", "item/reasoning/contentDelta":
+        case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
             return [textDelta(params, kind: .reasoning, method: method)]
-        case "item/commandExecution/outputDelta", "item/fileChange/patchUpdated":
-            // Authoritative content arrives on `item/completed`; deltas are advisory.
-            return []
         case "thread/tokenUsage/updated":
             return decodeTokenUsage(params, method: method)
         case "error":
             return decodeError(params, method: method)
+        case "item/reasoning/summaryPartAdded",
+            "item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
+            "item/fileChange/outputDelta", "item/fileChange/patchUpdated",
+            "item/mcpToolCall/progress", "item/plan/delta",
+            "item/autoApprovalReview/started", "item/autoApprovalReview/completed":
+            // Advisory streaming/structural notifications; authoritative content lands on
+            // `item/completed`, so these are intentional no-ops.
+            return []
+        case "thread/status/changed", "mcpServer/startupStatus/updated",
+            "account/rateLimits/updated", "remoteControl/status/changed":
+            // Benign server lifecycle chatter observed in live captures (codex 0.141.0) — drop
+            // rather than surface as `.raw` so the transcript isn't littered with infra status.
+            return []
         default:
             return [Decoded(nativeType: method, kind: .raw(Raw(native: params)))]
         }
     }
 
-    // MARK: - thread / turn
+    // MARK: - turn
 
-    private func decodeThreadStarted(_ params: JSONValue, method: String) -> [Decoded] {
-        guard !sawSessionStarted else { return [] }
-        sawSessionStarted = true
-        let thread = params["thread"] ?? params
-        let started = SessionStarted(
-            backendSessionID: thread["id"]?.stringValue
-                ?? params["threadId"]?.stringValue ?? "",
-            model: thread["model"]?.stringValue ?? "",
-            cwd: thread["cwd"]?.stringValue ?? "",
-            toolNames: [],
-            nativeTranscriptPath: thread["path"]?.stringValue)
-        return [Decoded(nativeType: method, kind: .sessionStarted(started))]
-    }
-
+    /// `turn/completed` carries `turn.status` ∈ completed/interrupted/failed/inProgress and a
+    /// `turn.error` populated only on failure (there is no separate `turn/failed`).
     private func decodeTurnCompleted(_ params: JSONValue, method: String) -> [Decoded] {
-        let status = (params["turn"] ?? params)["status"]?.stringValue
-        return [
+        let turn = params["turn"] ?? params
+        let status = turn["status"]?.stringValue
+        var out: [Decoded] = []
+        if status == "failed" {
+            let message = turn["error"]?["message"]?.stringValue
+                ?? turn["error"]?.stringValue ?? "Turn failed"
+            out.append(
+                Decoded(
+                    nativeType: method,
+                    kind: .error(
+                        AgentError(recoverable: false, message: message, native: turn["error"]))))
+        }
+        out.append(
             Decoded(
                 nativeType: method,
-                kind: .turnCompleted(TurnCompleted(stopReason: status, usage: nil)))
-        ]
-    }
-
-    private func decodeTurnFailed(_ params: JSONValue, method: String) -> [Decoded] {
-        let message = params["error"]?["message"]?.stringValue
-            ?? params["error"]?.stringValue
-            ?? params["message"]?.stringValue
-            ?? "Turn failed"
-        return [
-            Decoded(
-                nativeType: method,
-                kind: .error(AgentError(recoverable: false, message: message, native: params)))
-        ]
+                kind: .turnCompleted(TurnCompleted(stopReason: status, usage: nil))))
+        return out
     }
 
     // MARK: - items
@@ -138,21 +130,12 @@ public final class CodexAppServerDecoder {
         case "webSearch":
             return decodeWebSearch(item, phase: phase)
 
-        case "error":
-            guard phase == .completed else { return [] }
-            let message = item["message"]?.stringValue ?? item["text"]?.stringValue ?? "Error"
-            return [
-                Decoded(
-                    nativeType: "item/\(type)",
-                    kind: .error(AgentError(recoverable: false, message: message, native: item)))
-            ]
-
         case "userMessage":
             // We inject user turns into the transcript ourselves (RUNTIME §2.1).
             return []
 
         default:
-            // plan / todoList / hookPrompt / imageView / unknown — pass through.
+            // plan / todoList / imageView / dynamicToolCall / unknown — pass through once.
             guard phase == .completed else { return [] }
             return [Decoded(nativeType: "item/\(type)", kind: .raw(Raw(native: item)))]
         }
@@ -187,23 +170,22 @@ public final class CodexAppServerDecoder {
     }
 
     /// `fileChange` is native + authoritative (`emitsFileChangeEvents = true`); emit one
-    /// `fileChange` per change once the patch is applied (`status: completed`).
+    /// `fileChange` per change once the patch is applied (`status: completed`). `kind` is an
+    /// object `{type:"add"|"delete"|"update", move_path?}` — an `update` with `move_path` is a
+    /// rename.
     private func decodeFileChange(_ item: JSONValue, phase: Phase) -> [Decoded] {
-        guard phase == .completed, item["status"]?.stringValue != "declined",
-            item["status"]?.stringValue != "failed"
-        else { return [] }
+        guard phase == .completed, item["status"]?.stringValue == "completed" else { return [] }
         let id = item["id"]?.stringValue
         return (item["changes"]?.arrayValue ?? []).compactMap { change in
             guard let path = change["path"]?.stringValue else { return nil }
+            let kindType = change["kind"]?["type"]?.stringValue
+            let hasMove = change["kind"]?["move_path"]?.stringValue != nil
             let kind: FileChange.ChangeKind
-            if change["movePath"]?.stringValue != nil {
-                kind = .rename
-            } else {
-                switch change["kind"]?.stringValue {
-                case "add": kind = .add
-                case "delete": kind = .delete
-                default: kind = .update
-                }
+            switch kindType {
+            case "add": kind = .add
+            case "delete": kind = .delete
+            case "update": kind = hasMove ? .rename : .update
+            default: kind = .update
             }
             return Decoded(
                 nativeType: "item/fileChange",
@@ -257,10 +239,9 @@ public final class CodexAppServerDecoder {
 
     private func textDelta(_ params: JSONValue, kind: DeltaKind, method: String) -> Decoded {
         let text = params["delta"]?.stringValue
-            ?? params["text"]?.stringValue
-            ?? params["chunk"]?.stringValue ?? ""
+            ?? params["text"]?.stringValue ?? ""
         let chunk = TextChunk(
-            messageID: params["itemId"]?.stringValue ?? params["item_id"]?.stringValue ?? "msg-unknown",
+            messageID: params["itemId"]?.stringValue ?? "msg-unknown",
             text: text, isPartial: true)
         switch kind {
         case .assistant: return Decoded(nativeType: method, kind: .assistantText(chunk))
@@ -268,8 +249,10 @@ public final class CodexAppServerDecoder {
         }
     }
 
+    /// `thread/tokenUsage/updated` → `usage`. `tokenUsage.last` is this turn's final-call
+    /// breakdown; cost in dollars is not reported (`costUSD = nil`, ADAPTERS §2.5).
     private func decodeTokenUsage(_ params: JSONValue, method: String) -> [Decoded] {
-        let tokenUsage = params["tokenUsage"] ?? params["usage"] ?? params
+        let tokenUsage = params["tokenUsage"] ?? params
         let last = tokenUsage["last"] ?? tokenUsage
         let input = last["inputTokens"]?.intValue
         let cached = last["cachedInputTokens"]?.intValue
@@ -280,7 +263,7 @@ public final class CodexAppServerDecoder {
             cacheCreationInputTokens: nil,
             outputTokens: last["outputTokens"]?.intValue,
             reasoningTokens: last["reasoningOutputTokens"]?.intValue,
-            costUSD: nil,  // app-server does not report dollar cost (ADAPTERS §2.5)
+            costUSD: nil,
             contextInputTokens: context)
         return [Decoded(nativeType: method, kind: .usage(usage))]
     }

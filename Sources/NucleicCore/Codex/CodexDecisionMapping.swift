@@ -37,6 +37,23 @@ public enum CodexDecisionMapping {
         .object(["decision": .string(reviewDecision(for: decision))])
     }
 
+    /// The legacy v1 `ReviewDecision` enum (`approved`/`approved_for_session`/`denied`/`abort`,
+    /// snake_case), used by the deprecated `execCommandApproval`/`applyPatchApproval` server
+    /// requests. We only target v2, but answer v1 defensively so a differently-configured
+    /// server never hangs on us.
+    public static func reviewDecisionV1(for decision: Decision) -> String {
+        switch decision {
+        case .allow: return "approved"
+        case .allowAlways: return "approved_for_session"
+        case .deny: return "denied"
+        case .cancelRun: return "abort"
+        }
+    }
+
+    public static func reviewReplyV1(for decision: Decision) -> JSONValue {
+        .object(["decision": .string(reviewDecisionV1(for: decision))])
+    }
+
     /// The `result` object for a `item/permissions/requestApproval` reply.
     /// We can't express a partial permission subset through `Decision`, so an
     /// allow grants exactly what was requested (`requestedPermissions`, echoed
