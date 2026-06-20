@@ -595,8 +595,8 @@ private struct AgentsSettingsTab: View {
                         ).tag(sku)
                     }
                 }
-                Picker("Default effort", selection: $defaultEffort) {
-                    ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }
+                Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
+                    ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text($0).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
                 Text("Auto mode lets the agent auto-approve safe actions; destructive ones still ask.")
@@ -612,8 +612,16 @@ private struct AgentsSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { pushDefaults() }
-        .onChange(of: defaultModel) { _, _ in pushDefaults() }
+        .onAppear {
+            defaultEffort = ModelCatalog.clampedEffort(defaultEffort, for: defaultModel)
+            pushDefaults()
+        }
+        .onChange(of: defaultModel) { _, _ in
+            // A new default model may not support the stored effort (e.g. switching to Codex
+            // drops "max" → "xhigh").
+            defaultEffort = ModelCatalog.clampedEffort(defaultEffort, for: defaultModel)
+            pushDefaults()
+        }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
         .onChange(of: defaultAutoShip) { _, _ in

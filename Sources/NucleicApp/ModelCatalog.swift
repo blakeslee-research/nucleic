@@ -1,7 +1,9 @@
 import Foundation
+import NucleicCore
 
-/// Selectable Claude model SKUs and effort levels, plus the persistence keys for
-/// the per-app defaults applied to new chats.
+/// Selectable model SKUs and effort levels, plus the persistence keys for the per-app
+/// defaults applied to new chats. The chosen SKU also selects the backend
+/// (`BackendID.forModel`), and each model exposes only the effort levels it supports.
 enum ModelCatalog {
     /// Full model SKUs the picker offers (not friendly aliases). The chosen SKU also selects
     /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
@@ -15,7 +17,49 @@ enum ModelCatalog {
         "gpt-5.4",
         "gpt-5.4-mini",
     ]
+    /// All effort levels, ordered lowest → highest. A given model supports a *prefix* of
+    /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
+
+    /// The effort levels `sku` actually supports, a prefix of `efforts`. Codex models top out
+    /// at "xhigh" (confirmed from `codex model/list`: gpt-5.x supports low/medium/high/xhigh);
+    /// Claude models support the full range including "max".
+    static func efforts(for sku: String) -> [String] {
+        guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
+            return efforts
+        }
+        return Array(efforts[...idx])
+    }
+
+    /// Highest effort `sku` supports, or `nil` for the full range.
+    private static func effortCap(for sku: String) -> String? {
+        BackendID.forModel(sku) == .codex ? "xhigh" : nil
+    }
+
+    /// Clamp `effort` to what `sku` supports, so switching to a model with a lower cap can't
+    /// leave an unsupported level selected (e.g. "max" carried onto a Codex model → "xhigh").
+    static func clampedEffort(_ effort: String, for sku: String) -> String {
+        let supported = efforts(for: sku)
+        return supported.contains(effort) ? effort : (supported.last ?? fallbackEffort)
+    }
+
+    /// The reasoning control's noun in the composer: Codex calls it "Reasoning", Claude "Effort".
+    static func effortNoun(for sku: String) -> String {
+        BackendID.forModel(sku) == .codex ? "Reasoning" : "Effort"
+    }
+
+    /// The SKUs that run on `backend` — for the in-session model menu, where the backend is
+    /// fixed at creation and can't change. (The home composer offers all SKUs, since the model
+    /// chooses the backend.)
+    static func models(for backend: BackendID) -> [String] {
+        models.filter { sku in
+            let modelBackend = BackendID.forModel(sku) ?? .claudeCode
+            switch backend {
+            case .claudeCode: return modelBackend == .claudeCode
+            case .codex, .codexExec: return modelBackend == .codex
+            }
+        }
+    }
 
     /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet
     /// 4.6"). The two Opus 4.8 SKUs share the name "Opus 4.8"; their context window

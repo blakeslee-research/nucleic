@@ -80,7 +80,10 @@ struct SessionDetailView: View {
     // Effective concrete values (never shows "Default"): the session's override, or
     // the app default. Selecting a value sets a concrete override.
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
-    private var effectiveEffort: String { session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
+    private var effectiveEffort: String {
+        ModelCatalog.clampedEffort(
+            session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+    }
 
     /// Session context-window occupancy: the most recent turn's *final-call* input
     /// (`contextInputTokens`) against the model's window. Not the summed token fields —
@@ -237,7 +240,8 @@ struct SessionDetailView: View {
 
     private var modelMenu: some View {
         Menu {
-            ForEach(ModelCatalog.models, id: \.self) { sku in
+            // A session's backend is fixed at creation, so only offer same-backend models.
+            ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button { Task { await store.setOpenSessionModel(sku) } } label: {
                     choiceLabel(ModelCatalog.displayName(sku),
                                 badge: ModelCatalog.contextBadge(for: sku),
@@ -261,13 +265,13 @@ struct SessionDetailView: View {
 
     private var effortMenu: some View {
         Menu {
-            ForEach(ModelCatalog.efforts, id: \.self) { level in
+            ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
                 Button { Task { await store.setOpenSessionEffort(level) } } label: {
                     choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
         } label: {
-            Text("Effort: \(effectiveEffort)")
+            Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())

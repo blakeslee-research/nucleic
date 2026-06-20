@@ -241,7 +241,11 @@ struct HomeView: View {
     // Effective concrete values for the chat about to be started: the user's
     // override, or the app default (never shows "Default").
     private var effectiveModel: String { modelOverride ?? store.defaultModel ?? ModelCatalog.fallbackModel }
-    private var effectiveEffort: String { effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
+    // Clamp to what the chosen model supports, so a stored "max" can't survive onto a Codex model.
+    private var effectiveEffort: String {
+        ModelCatalog.clampedEffort(
+            effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+    }
     private var defaultModel: String { store.defaultModel ?? ModelCatalog.fallbackModel }
     private var defaultEffort: String { store.defaultEffort ?? ModelCatalog.fallbackEffort }
 
@@ -280,13 +284,13 @@ struct HomeView: View {
 
     private var effortMenu: some View {
         Menu {
-            ForEach(ModelCatalog.efforts, id: \.self) { level in
+            ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
                 Button { effortOverride = level } label: {
                     choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
         } label: {
-            Text("Effort: \(effectiveEffort)")
+            Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
         }
         .menuStyle(.button)
         .fixedSize()
