@@ -40,16 +40,26 @@ struct NucleicApp: App {
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager, conflictCoordinator: conflictCoordinator
-            ) { _ in
-                // Each chat turn is a single-shot run (stdin closed), with follow-ups
-                // resumed via --resume. This is the only reliable way to use the
-                // approval server: Claude's streaming-input mode hangs alongside
-                // --permission-prompt-tool. Approval server is authoritative
-                // (--permission-mode default); child is hermetic (--strict-mcp-config).
-                ClaudeCodeBackend(
-                    configuration: .init(closeStdinAfterPrompt: true),
-                    containerManager: containerManager,
-                    conflictCoordinator: conflictCoordinator)
+            ) { session in
+                switch session.backend {
+                case .codex, .codexExec:
+                    // Codex app-server backend: interactive approvals over JSON-RPC
+                    // (ADAPTERS §2). The unattended exec fallback (.codexExec) isn't built
+                    // yet — route it through app-server too for now. Nucleic Control features
+                    // (conflict locks, git interceptor, host_exec, containers) are
+                    // Claude-only in v0 and layer on later.
+                    return CodexAppServerBackend()
+                case .claudeCode:
+                    // Each chat turn is a single-shot run (stdin closed), with follow-ups
+                    // resumed via --resume. This is the only reliable way to use the
+                    // approval server: Claude's streaming-input mode hangs alongside
+                    // --permission-prompt-tool. Approval server is authoritative
+                    // (--permission-mode default); child is hermetic (--strict-mcp-config).
+                    return ClaudeCodeBackend(
+                        configuration: .init(closeStdinAfterPrompt: true),
+                        containerManager: containerManager,
+                        conflictCoordinator: conflictCoordinator)
+                }
             }
             store.intelligence = AppleIntelligenceProvider()
             store.defaultModel = ModelCatalog.storedDefaultModel

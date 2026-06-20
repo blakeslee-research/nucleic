@@ -333,6 +333,24 @@ Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle
   `capabilities.experimentalApi`; regenerate (`generate-json-schema`) against the pinned Codex
   release and keep a fixture. Capture one real run for verbatim byte-level confirmation.
 
+> **Implementation status (v0, M3 start).** Built and unit-tested against the source-confirmed
+> shapes — `CodexJSONRPC` (transport), `CodexAppServerDecoder` (§2.5), `CodexDecisionMapping`
+> (§2.4), and `CodexAppServerBackend` (`Sources/NucleicCore/Codex/`). The backend uses the same
+> **per-turn process model as Claude** (`start` opens a thread; each `resume` re-spawns and
+> `thread/resume`s by id) — `followUpWhileRunning = false`; persistent-connection `turn/steer`
+> follow-ups are a later optimization. Item types (`agentMessage`/`reasoning`/`commandExecution`/
+> `fileChange`/`mcpToolCall`/`webSearch`) are normalized onto Claude's tool vocabulary so the UI,
+> `RiskClassifier`, and command summaries are shared. **Still needs a live `codex` capture** (no
+> binary on the dev machine) to byte-confirm: the `thread/start`·`turn/start` param spelling, the
+> `item/*` notification envelope (assumed `{threadId, item}` by analogy with `{threadId, turn}`),
+> the approval-request param fields, the `jsonrpc`-header omission, and resume-by-`threadId` from
+> the on-disk rollout. Decoder/mapping are lenient (unknown → `.raw`), so drift degrades to
+> passthrough rather than a trap; replace the synthetic decoder tests with golden
+> `fixtures/codex-appserver/<version>/` once captured. **Not yet built:** the `codex exec`
+> snake_case fallback (§3 — `.codexExec` temporarily routes through app-server), a backend-picker
+> UI + Codex model catalog (sessions select Codex via `Project.defaultBackend`), and Codex parity
+> for Nucleic Control features (containers, conflict locks, git interceptor, `host_exec`).
+
 ---
 
 ## 3. CodexExecAdapter (unattended fallback)

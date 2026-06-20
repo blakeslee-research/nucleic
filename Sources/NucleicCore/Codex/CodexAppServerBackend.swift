@@ -1,0 +1,478 @@
+import Foundation
+
+/// `AgentBackend` over the Codex CLI's `app-server` (ADAPTERS §2; BACKEND_PROTOCOL §7.2).
+/// Spawns `codex app-server`, speaks JSON-RPC 2.0 over its stdio (`CodexJSONRPC`),
+/// normalizes `thread/`·`turn/`·`item/` notifications into `AgentEvent`s
+/// (`CodexAppServerDecoder`), and answers interactive approvals — which the server sends
+/// as JSON-RPC server→client requests — through the shared `ApprovalCoordinator`, exactly
+/// the seam Claude's MCP approval bridge suspends on (ADAPTERS §5).
+///
+/// **Turn model (v0).** Like `ClaudeCodeBackend`, each turn is a single-shot run: `start`
+/// spawns the process and opens a thread; each follow-up `resume` spawns a fresh process
+/// and `thread/resume`s the same thread by id (the documented resume mechanism, ADAPTERS
+/// §2.6). A persistent connection with `turn/steer` follow-ups is a later optimization —
+/// hence `followUpWhileRunning = false`.
+///
+/// Wire shapes below are source-confirmed against `openai/codex`
+/// (`codex-rs/app-server-protocol`, commit `7a19b14`); byte-level confirmation against a
+/// live `codex` awaits a fixture capture (no `codex` on the dev machine — M3).
+public actor CodexAppServerBackend: AgentBackend {
+    public static let id = BackendID.codex
+
+    public nonisolated let capabilities = BackendCapabilities(
+        interactiveApprovals: true,
+        allowAlwaysScopes: [.session],          // Codex's only "always" is acceptForSession
+        canModifyToolInput: false,              // no arbitrary command rewrite (ADAPTERS §2.4)
+        partialMessageStreaming: true,          // item/*/delta notifications
+        emitsThinking: true,                    // reasoning items
+        emitsFileChangeEvents: true,            // native + authoritative fileChange items
+        nativeResume: true,                     // thread/resume
+        sandboxModes: [.readOnly, .workspaceWrite, .fullAccess],
+        followUpWhileRunning: false)
+
+    public struct Configuration: Sendable {
+        /// Executable name (resolved via PATH) or absolute path.
+        public var executable: String
+        public var clientName: String
+        public var clientVersion: String
+        /// Interactive approval policy passed to `thread/start`.
+        public var approvalPolicy: String
+        public var now: @Sendable () -> Date
+
+        public init(
+            executable: String = "codex",
+            clientName: String = "Nucleic",
+            clientVersion: String = "0.1",
+            approvalPolicy: String = "on-request",
+            now: @escaping @Sendable () -> Date = { Date() }
+        ) {
+            self.executable = executable
+            self.clientName = clientName
+            self.clientVersion = clientVersion
+            self.approvalPolicy = approvalPolicy
+            self.now = now
+        }
+    }
+
+    private let configuration: Configuration
+    private let processHost: ProcessHost
+    public let approvals: ApprovalCoordinator
+
+    private var handle: (any ProcessHandle)?
+    private var rpc: CodexJSONRPC?
+    private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
+    private var sessionID: SessionID?
+    private var provisionalSeq: UInt64 = 0
+    private var interruptRequested = false
+    private var terminating = false
+    private var sawRunFinished = false
+    /// The open thread's id (kept across turns so `resume` reattaches the same thread).
+    private var currentThreadID: String?
+    /// The in-flight turn's id, needed for `turn/interrupt`.
+    private var currentTurnID: String?
+    public private(set) var backendSessionID: String?
+
+    public init(
+        configuration: Configuration = Configuration(),
+        processHost: ProcessHost = ProcessHost(),
+        approvals: ApprovalCoordinator = ApprovalCoordinator()
+    ) {
+        self.configuration = configuration
+        self.processHost = processHost
+        self.approvals = approvals
+    }
+
+    // MARK: - AgentBackend
+
+    public nonisolated func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        makeStream(run: run, resumeThreadID: nil)
+    }
+
+    public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        let run = RunSpec(
+            sessionID: resume.sessionID,
+            worktree: resume.worktree,
+            prompt: resume.prompt ?? AgentInput(parts: []),
+            model: resume.model,
+            effort: resume.effort,
+            autoApprove: resume.autoApprove,
+            container: resume.container,
+            allowHostExec: resume.allowHostExec,
+            appendSystemPrompt: resume.appendSystemPrompt)
+        return makeStream(run: run, resumeThreadID: resume.backendSessionID)
+    }
+
+    public func send(_ input: AgentInput) async throws {
+        // Conversational follow-ups arrive via resume() (single-shot turn model); there is
+        // no mid-stream send in v0. Non-conversational streaming would use turn/steer.
+        throw BackendError.unsupported("Codex follow-ups resume a new turn; send() is unused in v0")
+    }
+
+    public func respond(to approvalID: ApprovalID, _ decision: Decision) async throws {
+        let outcome = await approvals.resolve(approvalID, decision, by: "mac-ui")
+        if outcome == .unknownID {
+            throw BackendError.protocolViolation("No outstanding approval \(approvalID)")
+        }
+    }
+
+    public func interrupt() async {
+        interruptRequested = true
+        await interruptCurrentTurn()
+    }
+
+    public func shutdown() async {
+        terminating = true
+        await approvals.cancelOutstanding(reason: "Session terminated")
+        await teardownTurn()
+    }
+
+    // MARK: - Run loop
+
+    private nonisolated func makeStream(run: RunSpec, resumeThreadID: String?)
+        -> AsyncThrowingStream<AgentEvent, Error>
+    {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await self.runLoop(run: run, resumeThreadID: resumeThreadID, continuation: continuation)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func runLoop(
+        run: RunSpec,
+        resumeThreadID: String?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async {
+        self.continuation = continuation
+        self.sessionID = run.sessionID
+        self.sawRunFinished = false
+        self.interruptRequested = false
+
+        let stderrTail = CodexStderrTail()
+        do {
+            // 1. Spawn `codex app-server` on the host (containerized runs: a later milestone).
+            let spec = ProcessSpec(
+                executable: configuration.executable,
+                args: ["app-server"],
+                cwd: run.worktree,
+                env: run.extraEnv,
+                stdinMode: .pipe)
+            let handle = try await processHost.launch(spec)
+            self.handle = handle
+
+            let stderrTask = Task {
+                for try await line in handle.stderrLines {
+                    let text = String(decoding: line, as: UTF8.self)
+                    stderrTail.append(text)
+                    if ProcessInfo.processInfo.environment["NUCLEIC_DEBUG_STDERR"] != nil {
+                        FileHandle.standardError.write(Data(("codex-stderr: " + text + "\n").utf8))
+                    }
+                }
+            }
+
+            // 2. JSON-RPC client + inbound (approval) request handler.
+            let rpc = CodexJSONRPC(handle: handle)
+            self.rpc = rpc
+            await rpc.start { [weak self] request in
+                await self?.handleInboundRequest(request)
+            }
+
+            // 3. Handshake: initialize (request) → initialized (notification, REQUIRED first).
+            _ = try await rpc.request("initialize", params: .object([
+                "clientInfo": .object([
+                    "name": .string(configuration.clientName),
+                    "version": .string(configuration.clientVersion),
+                ])
+            ]))
+            try await rpc.notify("initialized")
+
+            // 4. Open the thread — fresh (`thread/start`) or reattached (`thread/resume`).
+            let threadResult: JSONValue
+            if let resumeThreadID {
+                threadResult = try await rpc.request("thread/resume", params: .object([
+                    "threadId": .string(resumeThreadID)
+                ]))
+            } else {
+                var startParams: [String: JSONValue] = [
+                    "cwd": .string(run.worktree),
+                    "approvalPolicy": .string(configuration.approvalPolicy),
+                    "sandbox": .string((run.sandbox ?? .workspaceWrite).rawValue),
+                ]
+                if let model = run.model { startParams["model"] = .string(model) }
+                threadResult = try await rpc.request("thread/start", params: .object(startParams))
+            }
+            let threadID = (threadResult["thread"] ?? threadResult)["id"]?.stringValue
+                ?? resumeThreadID ?? ""
+            currentThreadID = threadID
+            backendSessionID = threadID
+
+            let decoder = CodexAppServerDecoder()
+
+            // 5. Start the turn (skip for a re-attach-only resume with no prompt).
+            if run.prompt.parts.isEmpty {
+                finishRun(outcome: .completed)
+                stderrTask.cancel()
+                await teardownTurn()
+                continuation.finish()
+                return
+            }
+            let turnResult = try await rpc.request("turn/start", params: .object([
+                "threadId": .string(threadID),
+                "input": Self.userInput(for: run.prompt),
+            ]))
+            currentTurnID = (turnResult["turn"] ?? turnResult)["id"]?.stringValue
+
+            // 6. Drain notifications until the turn reaches a terminal state.
+            var sawTerminal = false
+            var outcome: RunFinished.Outcome = .completed
+            for await note in rpc.notifications {
+                for decoded in decoder.decode(method: note.method, params: note.params) {
+                    emit(decoded.kind, nativeType: decoded.nativeType)
+                }
+                switch note.method {
+                case "turn/completed":
+                    let status = (note.params["turn"] ?? note.params)["status"]?.stringValue
+                    outcome = Self.outcome(forTurnStatus: status, interrupted: interruptRequested)
+                    sawTerminal = true
+                case "turn/failed":
+                    outcome = .errored
+                    sawTerminal = true
+                default:
+                    break
+                }
+                if sawTerminal { break }
+            }
+
+            // 7. The notification stream ran dry without a terminal turn event → the process
+            //    exited mid-turn. Classify like Claude does (ADAPTERS §1.5).
+            if !sawTerminal {
+                if interruptRequested {
+                    outcome = .interrupted
+                } else if terminating {
+                    outcome = .completed
+                } else {
+                    outcome = .errored
+                    emit(
+                        .error(
+                            AgentError(
+                                recoverable: false,
+                                message: "codex app-server exited mid-turn: \(stderrTail.joined())")),
+                        nativeType: nil)
+                }
+            }
+
+            finishRun(outcome: outcome)
+            stderrTask.cancel()
+            await approvals.cancelOutstanding(reason: "Run ended")
+            await teardownTurn()
+            continuation.finish()
+        } catch {
+            // A deliberate stop (interrupt/shutdown) can abort an in-flight request — settle
+            // the run cleanly. Any other error is a genuine failure; throw so SessionController
+            // synthesizes the terminal error + runFinished (matching ClaudeCodeBackend §1.5).
+            if interruptRequested || terminating {
+                if !sawRunFinished {
+                    finishRun(outcome: interruptRequested ? .interrupted : .completed)
+                }
+                await approvals.cancelOutstanding(reason: "Run interrupted")
+                await teardownTurn()
+                continuation.finish()
+            } else {
+                await approvals.cancelOutstanding(reason: "Run failed")
+                await teardownTurn()
+                continuation.finish(throwing: error)
+            }
+        }
+    }
+
+    private func finishRun(outcome: RunFinished.Outcome) {
+        guard !sawRunFinished else { return }
+        sawRunFinished = true
+        emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
+    }
+
+    /// Tear down the just-finished turn's process + JSON-RPC connection. `currentThreadID`
+    /// and `backendSessionID` persist so the next `resume` reattaches the same thread.
+    private func teardownTurn() async {
+        if let rpc { await rpc.close() }
+        self.rpc = nil
+        if let handle {
+            handle.closeStdin()
+            handle.sendSignal(SIGTERM)
+            _ = await handle.wait()
+        }
+        self.handle = nil
+        currentTurnID = nil
+    }
+
+    private func interruptCurrentTurn() async {
+        guard let rpc, let threadID = currentThreadID, let turnID = currentTurnID else {
+            handle?.sendSignal(SIGINT)  // no live turn id → fall back to a signal
+            return
+        }
+        // Cooperative: the server replies `{}` then emits turn/completed(interrupted) (§2.6).
+        _ = try? await rpc.request("turn/interrupt", params: .object([
+            "threadId": .string(threadID),
+            "turnId": .string(turnID),
+        ]))
+    }
+
+    // MARK: - Approval bridge (server→client requests, ADAPTERS §2.4)
+
+    private func handleInboundRequest(_ request: CodexJSONRPC.InboundRequest) async {
+        guard let rpc else { return }
+        switch request.method {
+        case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+            await handleReviewApproval(request, rpc: rpc)
+        case "item/permissions/requestApproval":
+            await handlePermissionsApproval(request, rpc: rpc)
+        default:
+            // Unknown server request — answer with an error so the server never hangs on us.
+            try? await rpc.replyError(
+                to: request.id, code: -32601, message: "Unsupported request \(request.method)")
+        }
+    }
+
+    private func handleReviewApproval(
+        _ request: CodexJSONRPC.InboundRequest, rpc: CodexJSONRPC
+    ) async {
+        let (toolName, input) = Self.reviewToolAndInput(request)
+
+        // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
+        if let cached = await approvals.cachedDecision(toolName: toolName, input: input) {
+            try? await rpc.reply(
+                to: request.id, result: CodexDecisionMapping.reviewReply(for: cached.decision))
+            return
+        }
+
+        let approval = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: request.params["itemId"]?.stringValue,
+            toolName: toolName,
+            input: input,
+            title: RiskClassifier.title(toolName: toolName, input: input),
+            risk: RiskClassifier.classify(toolName: toolName, input: input),
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(approval), nativeType: request.method)
+        let resolved = await approvals.waitForDecision(approval)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        try? await rpc.reply(
+            to: request.id, result: CodexDecisionMapping.reviewReply(for: resolved.decision))
+        if case .cancelRun = resolved.decision {
+            interruptRequested = true
+            await interruptCurrentTurn()
+        }
+    }
+
+    private func handlePermissionsApproval(
+        _ request: CodexJSONRPC.InboundRequest, rpc: CodexJSONRPC
+    ) async {
+        let requested = request.params["permissions"] ?? .object([:])
+        let approval = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: request.params["itemId"]?.stringValue,
+            toolName: "permissions",
+            input: requested,
+            title: "Grant permissions",
+            risk: .unknown,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(approval), nativeType: request.method)
+        let resolved = await approvals.waitForDecision(approval)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        try? await rpc.reply(
+            to: request.id,
+            result: CodexDecisionMapping.permissionsReply(
+                for: resolved.decision, requestedPermissions: requested))
+        if case .cancelRun = resolved.decision {
+            interruptRequested = true
+            await interruptCurrentTurn()
+        }
+    }
+
+    /// Map an approval request's params onto Claude's tool vocabulary so the risk
+    /// classifier + approval UI are shared. Command → `Bash{command}`, file change →
+    /// `Edit{file_path}`. Lenient about where the field lives on the wire (pinned by a
+    /// live capture).
+    static func reviewToolAndInput(_ request: CodexJSONRPC.InboundRequest)
+        -> (toolName: String, input: JSONValue)
+    {
+        let p = request.params
+        if request.method == "item/fileChange/requestApproval" {
+            let path = p["path"]?.stringValue
+                ?? p["item"]?["changes"]?[0]?["path"]?.stringValue
+                ?? p["changes"]?[0]?["path"]?.stringValue
+                ?? "(file change)"
+            return ("Edit", .object(["file_path": .string(path)]))
+        }
+        let command = p["command"]?.stringValue
+            ?? p["item"]?["command"]?.stringValue
+            ?? p["commandLine"]?.stringValue
+            ?? ""
+        return ("Bash", .object(["command": .string(command)]))
+    }
+
+    // MARK: - Helpers
+
+    /// `UserInput[]` for a turn (ADAPTERS §2.3). Context parts render as labeled text.
+    static func userInput(for input: AgentInput) -> JSONValue {
+        var items: [JSONValue] = []
+        for part in input.parts {
+            switch part {
+            case .text(let text):
+                items.append(.object(["type": .string("text"), "text": .string(text)]))
+            case .context(let label, let body):
+                items.append(
+                    .object(["type": .string("text"), "text": .string("[\(label)]\n\(body)")]))
+            }
+        }
+        return .array(items)
+    }
+
+    static func outcome(forTurnStatus status: String?, interrupted: Bool) -> RunFinished.Outcome {
+        if interrupted { return .interrupted }
+        switch status {
+        case "completed": return .completed
+        case "interrupted": return .interrupted
+        case "failed": return .errored
+        default: return .completed
+        }
+    }
+
+    private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
+        provisionalSeq += 1
+        continuation?.yield(
+            AgentEvent(
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+                seq: provisionalSeq,
+                at: configuration.now(),
+                backend: .codex,
+                nativeType: nativeType,
+                kind: kind))
+    }
+}
+
+/// Ring of recent stderr lines for the synthesized error message on an abnormal exit.
+private final class CodexStderrTail: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func append(_ line: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        lines.append(line)
+        if lines.count > 50 { lines.removeFirst(lines.count - 50) }
+    }
+
+    func joined() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines.suffix(10).joined(separator: "\n")
+    }
+}
