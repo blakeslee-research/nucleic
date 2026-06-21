@@ -44,7 +44,7 @@ struct SettingsView: View {
                 .tabItem { Label("Remote", systemImage: "iphone") }
                 .tag(5 as Int?)
         }
-        .frame(minWidth: 520, maxWidth: 520, minHeight: 420, maxHeight: .infinity)
+        .frame(minWidth: 520, maxWidth: 520, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: selection))
