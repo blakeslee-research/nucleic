@@ -2036,7 +2036,18 @@ public final class AppStore: ConflictArbiter {
             }
             let held = Set(heldPaths)
             guard !held.isEmpty else { continue }
-            let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
+            // Fail CLOSED: a git failure computing the unmerged set (an `index.lock` race with the
+            // agent's own git in the shared worktree, an unresolvable parentRef mid-operation) must
+            // NOT release a lock. A bare `try? … ?? []` would coerce the error into "nothing
+            // unmerged → release everything", freeing work that never landed (LOCKING invariant 4).
+            // Keep what's held and retry on the next pass.
+            let unmerged: Set<String>
+            do {
+                unmerged = Set(try await controller.unmergedFiles())
+            } catch {
+                lockLog.notice("LOCKTRACE reconcile unmerged-failed keep session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+                continue
+            }
             let landed = held.subtracting(unmerged)
             if !landed.isEmpty {
                 await lockManager.release(sid, paths: Array(landed))
@@ -2248,7 +2259,19 @@ public final class AppStore: ConflictArbiter {
         let held = await lockManager.heldPaths(sessionID)
         guard !held.isEmpty else { return }
         if await controller.hasWorktree {
-            let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
+            // Fail CLOSED. The landed set is `held − unmerged`, so if we can't compute what's
+            // still unmerged we must NOT release: a bare `try? … ?? []` coerces a git failure
+            // (an `index.lock` race with the agent's own git in the shared worktree, a parentRef
+            // that won't resolve mid-operation) into "nothing unmerged → everything landed",
+            // dumping every lock on work that never merged (LOCKING invariant 4). Keep the locks
+            // and let the backstop poll retry once git is healthy.
+            let unmerged: Set<String>
+            do {
+                unmerged = Set(try await controller.unmergedFiles())
+            } catch {
+                lockLog.notice("LOCKTRACE completion unmerged-failed keep-all session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+                return
+            }
             let landed = Set(held).subtracting(unmerged)
             guard !landed.isEmpty else {
                 lockLog.notice("LOCKTRACE completion still-unmerged session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")

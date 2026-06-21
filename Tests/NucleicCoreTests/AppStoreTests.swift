@@ -1318,6 +1318,36 @@ struct AppStoreTests {
         #expect(!snap.files.contains { $0.path == "phantom.txt" })       // landed lock released
     }
 
+    /// Regression: completion-release must fail CLOSED. The landed set is `held − unmerged`, so a
+    /// git failure computing `unmergedFiles` (here: the parent ref it diffs against is gone) would,
+    /// under a `try? … ?? []`, read as "nothing unmerged → everything landed" and dump every lock
+    /// on work that never merged — defeating the lock. It must instead keep all locks held.
+    @Test func completionKeepsAllLocksWhenLandedCheckFails() async throws {
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .seconds(3600)  // isolate completion-release from the poll
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let s = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
+
+        #expect(await store.arbitrate(
+            sessionID: s, task: "edit", files: ["made.txt", "phantom.txt"]).resolution == .proceed)
+        await waitForAsync { await store.lockQueueSnapshot().files.count == 2 }
+
+        // Break the parent ref the landed-check diffs against (parentRef = "main") so
+        // `unmergedFiles()` throws. Free `main` from the main checkout first, then delete it.
+        try await repo.run(["checkout", "-b", "parking"], in: repo.root)
+        try await repo.run(["branch", "-D", "main"], in: repo.root)
+
+        // Can't verify what landed → keep ALL locks (fail closed), release nothing.
+        await store.releaseCompletedSessionLocks(s)
+
+        let snap = await store.lockQueueSnapshot()
+        #expect(Set(snap.files.map(\.path)) == ["made.txt", "phantom.txt"])
+    }
+
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that
     /// edited a file but never merged it still holds it, so a fresh session contends.
     @Test func reconstructLocksRestoresHeldFromGitOnLaunch() async throws {
