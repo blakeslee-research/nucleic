@@ -23,10 +23,18 @@ enum ModelCatalog {
     /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-    /// The effort levels `sku` actually supports, a prefix of `efforts`. Codex models top out
-    /// at "xhigh" (confirmed from `codex model/list`: gpt-5.x supports low/medium/high/xhigh);
-    /// Claude models support the full range including "max".
+    /// Grok's effort levels. xAI's concept is `reasoning_effort` — a coarse **thinking level**,
+    /// not Claude's five-step ladder — exposed by the CLI as `--reasoning-effort
+    /// none|low|medium|high` (default `high`). Presented under the "Reasoning" noun (see
+    /// `effortNoun`); the backend maps the selection onto the CLI value via
+    /// `GrokBuildBackend.grokReasoningEffort`.
+    static let grokEfforts: [String] = ["none", "low", "medium", "high"]
+
+    /// The effort levels `sku` actually supports. Grok exposes its own two-level `reasoning_effort`
+    /// (`grokEfforts`); Codex models top out at "xhigh" (confirmed from `codex model/list`:
+    /// gpt-5.x supports low/medium/high/xhigh); Claude models support the full range incl. "max".
     static func efforts(for sku: String) -> [String] {
+        if BackendID.forModel(sku) == .grok { return grokEfforts }
         guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
             return efforts
         }
@@ -48,9 +56,13 @@ enum ModelCatalog {
         return supported.contains(effort) ? effort : (supported.last ?? fallbackEffort)
     }
 
-    /// The reasoning control's noun in the composer: Codex calls it "Reasoning", Claude "Effort".
+    /// The reasoning control's noun in the composer: Codex and Grok call it "Reasoning" (both
+    /// expose a `reasoning_effort`-style thinking level), Claude "Effort".
     static func effortNoun(for sku: String) -> String {
-        BackendID.forModel(sku) == .codex ? "Reasoning" : "Effort"
+        switch BackendID.forModel(sku) {
+        case .codex, .grok: return "Reasoning"
+        default: return "Effort"
+        }
     }
 
     /// The SKUs that run on `backend` — for the in-session model menu, where the backend is

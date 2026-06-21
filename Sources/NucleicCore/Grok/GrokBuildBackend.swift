@@ -36,10 +36,13 @@ public actor GrokBuildBackend: AgentBackend {
         /// is on"). Inferred vocabulary (GROK_ADAPTER §1): default|dontAsk|acceptEdits|
         /// bypassPermissions|plan.
         public var permissionMode: String
-        /// Pass the inferred hook-config CLI args (`--hooks-config …`) in addition to the env.
-        /// Both point Grok at the generated hook config; which one the CLI honors is part of the
-        /// §2 validation backlog, so we set both and let the spike prune.
-        public var passHooksConfigArgs: Bool
+        /// The CLI flag that sets Grok's **reasoning effort** — xAI's `reasoning_effort` concept
+        /// (a `none`/`low`/`medium`/`high` thinking level, default `high`), which is NOT Claude's
+        /// `--effort` (Grok has no `--effort`, and passing an unknown flag makes `grok` exit 2 —
+        /// the original cause of the `--hooks-config` crash). The selected effort is mapped to one
+        /// of those values via `grokReasoningEffort(from:)` and passed as `<flag> <value>`. Set to
+        /// `nil` to omit the flag entirely. See `ModelCatalog.grokEfforts` / `effortNoun`.
+        public var reasoningEffortFlag: String?
         /// Directory for the optional raw native-stream capture (OBSERVABILITY A.5); nil = off.
         public var captureDirectory: URL?
         public var now: @Sendable () -> Date
@@ -47,13 +50,13 @@ public actor GrokBuildBackend: AgentBackend {
         public init(
             executable: String = "grok",
             permissionMode: String = "dontAsk",
-            passHooksConfigArgs: Bool = true,
+            reasoningEffortFlag: String? = "--reasoning-effort",
             captureDirectory: URL? = nil,
             now: @escaping @Sendable () -> Date = { Date() }
         ) {
             self.executable = executable
             self.permissionMode = permissionMode
-            self.passHooksConfigArgs = passHooksConfigArgs
+            self.reasoningEffortFlag = reasoningEffortFlag
             self.captureDirectory = captureDirectory
             self.now = now
         }
@@ -72,8 +75,8 @@ public actor GrokBuildBackend: AgentBackend {
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     private var serverToken: String?
-    /// Per-session temp dir holding the generated hook script + config; removed at teardown.
-    private var hookDirectory: URL?
+    /// The generated `.grok/` hook config for the active run; cleaned up at teardown.
+    private var hookConfig: GrokHookConfig?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
     private var terminating = false
@@ -188,26 +191,33 @@ public actor GrokBuildBackend: AgentBackend {
                 return await self.handleApprovalCall(call)
             }
 
-            // 2. Generate the PreToolUse hook script + config into a per-session temp dir.
+            // 2. Generate the PreToolUse hook script + config into the worktree's project-local
+            // `.grok/` (the documented discovery path — GROK_ADAPTER §1). Excluded from git and
+            // removed at teardown.
             let serverURL = "http://127.0.0.1:\(port)\(MCPApprovalServer.grokHookPath)"
-            let hookDir = Self.makeHookDirectory(for: run.sessionID)
-            hookDirectory = hookDir
             let hookConfig = try GrokHookConfig.generate(
-                in: hookDir, serverURL: serverURL, token: token)
+                inWorktree: run.worktree, serverURL: serverURL, token: token)
+            self.hookConfig = hookConfig
 
             // 3. Build args + spawn (host-only). The prompt is a CLI argument (`-p "<prompt>"`),
-            // not a stdin stream, so stdin is closed.
+            // not a stdin stream, so stdin is closed. Grok discovers the hook from `.grok/`, so
+            // no hook-config flag is passed (an unknown flag makes `grok` exit 2).
             var args = [
                 "-p", promptText,
                 "--output-format", "streaming-json",
                 "--permission-mode", configuration.permissionMode,
             ]
             if let model = run.model { args += ["--model", model] }
+            // Reasoning effort (Grok's `--reasoning-effort none|low|medium|high`, default high).
+            if let flag = configuration.reasoningEffortFlag {
+                args += [flag, Self.grokReasoningEffort(from: run.effort)]
+            }
             if let resumeSessionID { args += ["--session", resumeSessionID] }
-            if configuration.passHooksConfigArgs { args += hookConfig.hooksConfigArgs }
             args += run.extraArgs
 
-            let env = hookConfig.hooksConfigEnv.merging(run.extraEnv) { _, new in new }
+            // `.grok/` is the discovery mechanism; the only env we add is a diagnostic pointer
+            // for the fake-grok test stub (real `grok` ignores `NUCLEIC_*`).
+            let env = hookConfig.diagnosticEnv.merging(run.extraEnv) { _, new in new }
             let spec = ProcessSpec(
                 executable: configuration.executable,
                 args: args,
@@ -298,16 +308,14 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     /// Release everything the just-finished run held: the approval-server bearer token, the
-    /// generated hook directory, and the process handle.
+    /// generated `.grok/` hook config (restoring any user files), and the process handle.
     private func teardownRun() async {
         if let serverToken {
             await approvalServer.unregister(token: serverToken)
             self.serverToken = nil
         }
-        if let hookDirectory {
-            try? FileManager.default.removeItem(at: hookDirectory)
-            self.hookDirectory = nil
-        }
+        hookConfig?.cleanup()
+        hookConfig = nil
         self.handle = nil
     }
 
@@ -395,10 +403,20 @@ public actor GrokBuildBackend: AgentBackend {
                 kind: kind))
     }
 
-    private static func makeHookDirectory(for sessionID: SessionID) -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-grok-\(sessionID.short)-\(UUID().uuidString.prefix(8))",
-                isDirectory: true)
+    /// Map Nucleic's generic effort level onto Grok's `--reasoning-effort` value —
+    /// `none`/`low`/`medium`/`high`, with `high` the default (confirmed against the CLI). The
+    /// shared low/medium/high names pass straight through; Claude's higher rungs (`xhigh`/`max`)
+    /// and `orchestra` saturate at `high`; `minimal` → `none`; an empty/unrecognized/absent
+    /// effort defaults to `high`. Always returns a value so the flag is passed with a valid level.
+    static func grokReasoningEffort(from effort: String?) -> String {
+        switch effort?.lowercased() {
+        case "none": return "none"
+        case "minimal": return "none"
+        case "low": return "low"
+        case "medium": return "medium"
+        case "high", "xhigh", "max": return "high"
+        default: return "high"  // orchestra, empty, or anything unrecognized → grok's default
+        }
     }
 
     private func makeCaptureFile() throws -> GrokCaptureFile? {
