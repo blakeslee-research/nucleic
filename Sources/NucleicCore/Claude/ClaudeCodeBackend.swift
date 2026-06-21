@@ -421,7 +421,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                         .error(
                             AgentError(
                                 recoverable: false,
-                                message: "claude exited with status \(exitCode): \(stderrTail.joined())")),
+                                message: BackendDiagnostics.abnormalExitMessage(
+                                    tool: "claude", exitCode: exitCode,
+                                    stderrTail: stderrTail.joined(),
+                                    containerized: run.container != nil))),
                         nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =

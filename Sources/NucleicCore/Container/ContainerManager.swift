@@ -142,6 +142,20 @@ public actor ContainerManager {
         return (exists, false)
     }
 
+    /// Live CPU/memory usage of the running shared control container, for the Control panel's
+    /// resource monitor. Samples the first shared control container that's actually up (Claude's
+    /// `nucleic-control` or the split-out Codex one) — the resources are shared, so either reading
+    /// reflects the load. Best-effort: `nil` when none is running or the probe fails.
+    public func controlContainerUsage() async -> ContainerResourceSample? {
+        // Sample each shared name directly — the probe is itself a `container exec`, which fails
+        // (→ nil) against a stopped/absent container, so no separate running check is needed. The
+        // first that yields a reading wins, so the common single-container case costs one exec.
+        for name in Self.allSharedControlContainerNames {
+            if let sample = await runtime.sampleResourceUsage(name: name) { return sample }
+        }
+        return nil
+    }
+
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
     /// turn can't block cleanup forever). Awaiting releases the actor, letting `finished`
     /// run and decrement the count.

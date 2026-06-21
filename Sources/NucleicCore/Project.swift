@@ -138,8 +138,24 @@ public enum ContainerServiceSettings {
     public static let defaultContainerCPUs = 4
     public static let defaultContainerMemoryGiB = 4
     /// Shared primary control-container defaults (serves every control session) — more generous.
+    /// The memory constant is the documented floor; the *effective* default is host-aware (see
+    /// `recommendedControlContainerMemoryGiB`).
     public static let defaultControlContainerCPUs = 8
     public static let defaultControlContainerMemoryGiB = 8
+
+    /// Host-aware recommended memory (GiB) for the shared Nucleic Control container. It serves
+    /// *every* Control session's `claude` process at once, so a fixed 8 GiB is the most OOM-prone
+    /// limit in the app — when the combined RSS hits it, the in-VM Linux OOM-killer SIGKILLs a
+    /// process and the agent surfaces "exited with status 137". Scaling to half the host's physical
+    /// RAM (clamped to [4, 24] GiB) gives capable Macs real headroom while keeping small ones from
+    /// handing the VM more than the host can spare. The default argument reads the live host, so
+    /// call sites use `()`; tests pass an explicit `physicalBytes` to stay deterministic.
+    public static func recommendedControlContainerMemoryGiB(
+        physicalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        let physGiB = Int(physicalBytes / 1_073_741_824)
+        return min(24, max(4, physGiB / 2))
+    }
 
     /// Whether the container service is enabled app-wide.
     public static var serviceEnabled: Bool {
@@ -170,7 +186,9 @@ public enum ContainerServiceSettings {
         resource(controlContainerCPUsKey, default: defaultControlContainerCPUs)
     }
     public static var controlContainerMemoryGiB: Int {
-        resource(controlContainerMemoryGiBKey, default: defaultControlContainerMemoryGiB)
+        // Unset → the host-aware recommendation (not the flat floor), so the OOM-prone shared
+        // container gets headroom by default on capable hosts.
+        resource(controlContainerMemoryGiBKey, default: recommendedControlContainerMemoryGiB())
     }
 
     /// CPUs / memory (GiB) for a per-session container.

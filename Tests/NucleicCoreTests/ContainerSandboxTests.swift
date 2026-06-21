@@ -271,6 +271,63 @@ struct ContainerSandboxTests {
         #expect(decoded.perSessionContainers == false)
     }
 
+    // MARK: - resource monitor (CPU / RAM sampling)
+
+    @Test func parseResourceSampleComputesCPUDeltaAndMemory() throws {
+        // CPU window: total 100→300 (Δ200), idle 80→230 (Δ150) → busy Δ50 → 25%.
+        // Mem: 8 GiB total, 2 GiB available → 6 GiB used (kB → bytes).
+        let output = """
+            CPU1 100 80
+            CPU2 300 230
+            MEM 8388608 2097152
+            """
+        let s = try #require(ContainerRuntime.parseResourceSample(output))
+        #expect(abs(s.cpuPercent - 25) < 0.0001)
+        #expect(s.memoryTotalBytes == 8 * 1024 * 1024 * 1024)
+        #expect(s.memoryUsedBytes == 6 * 1024 * 1024 * 1024)
+        #expect(abs(s.memoryPercent - 75) < 0.0001)
+    }
+
+    @Test func parseResourceSampleHandlesIdleAndDegenerateInput() {
+        // Fully idle window (all the elapsed ticks were idle) → 0% CPU, not a divide-by-zero.
+        let idle = ContainerRuntime.parseResourceSample("CPU1 100 100\nCPU2 200 200\nMEM 1000 400")
+        #expect(idle?.cpuPercent == 0)
+        // No elapsed ticks at all (counters unchanged) → 0%, still a valid sample.
+        let flat = ContainerRuntime.parseResourceSample("CPU1 500 100\nCPU2 500 100\nMEM 1000 250")
+        #expect(flat?.cpuPercent == 0)
+        #expect(abs((flat?.memoryPercent ?? 0) - 75) < 0.0001)
+        // Missing the MEM line (or any required field) → nil, so the monitor hides.
+        #expect(ContainerRuntime.parseResourceSample("CPU1 100 80\nCPU2 300 230") == nil)
+        #expect(ContainerRuntime.parseResourceSample("garbage") == nil)
+        // Zero MemTotal can't be a denominator → nil rather than NaN.
+        #expect(ContainerRuntime.parseResourceSample("CPU1 1 0\nCPU2 2 0\nMEM 0 0") == nil)
+    }
+
+    @Test func resourceSampleClampsCPUAndPercent() {
+        // The initializer clamps CPU into 0…100 and memoryPercent never exceeds 100.
+        let over = ContainerResourceSample(
+            cpuPercent: 250, memoryUsedBytes: 9_000_000_000, memoryTotalBytes: 8_000_000_000)
+        #expect(over.cpuPercent == 100)
+        #expect(over.memoryPercent == 100)
+        let under = ContainerResourceSample(cpuPercent: -5, memoryUsedBytes: 0, memoryTotalBytes: 0)
+        #expect(under.cpuPercent == 0)
+        #expect(under.memoryPercent == 0)  // zero total → 0, not a crash
+    }
+
+    // MARK: - host-aware control container memory
+
+    @Test func recommendedControlMemoryScalesWithHostRAMClamped() {
+        func gib(_ n: UInt64) -> UInt64 { n * 1_073_741_824 }
+        // Half the host RAM, clamped to [4, 24] GiB.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 4)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 8)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(32)) == 16)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 24)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(256)) == 24)
+        // Floor holds even on a tiny host so we never emit `--memory 0g`.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(2)) == 4)
+    }
+
     // MARK: - container resource limits (CPUs / memory)
 
     @Test func containerResourceDefaultsAndSpecClamping() {

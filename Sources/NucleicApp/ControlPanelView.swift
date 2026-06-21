@@ -144,6 +144,18 @@ struct SidebarControlPanel: View {
                     }
                     .font(.caption2).foregroundStyle(.secondary)
                     .labelStyle(.titleAndIcon).lineLimit(1)
+                    // Resource monitor: live CPU + RAM of the running container, color-coded by load
+                    // (green < 70%, amber 70–89%, red 90%+). Present only while running and the probe
+                    // succeeded — RAM nearing 100% is the lead-up to a status-137 OOM kill.
+                    if let usage = c.usage {
+                        VStack(spacing: 4) {
+                            ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                            ResourceMeter(
+                                label: "RAM", percent: usage.memoryPercent,
+                                detail: Self.memoryDetail(usage))
+                        }
+                        .padding(.top, 4)
+                    }
                 } else {
                     Text("Nucleic Control needs the container service. Enable it in Settings → Sandbox.")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -166,6 +178,14 @@ struct SidebarControlPanel: View {
         if c.running { return "Running" }
         if c.exists { return "Stopped" }
         return "Not created"
+    }
+
+    /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip.
+    private static func memoryDetail(_ u: ContainerResourceSample) -> String {
+        func gb(_ bytes: UInt64) -> String {
+            String(format: "%.1f", Double(bytes) / 1_073_741_824)
+        }
+        return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
     }
 
     // MARK: - Autoship
@@ -384,6 +404,49 @@ private struct ControlInfoRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture { onOpen() }
+    }
+}
+
+/// A compact "progress-like" usage line for the container resource monitor: a fixed-width label
+/// (`CPU` / `RAM`), a thin capsule bar filled to `percent`, and the percentage. The fill is
+/// color-coded by load — green below 70%, amber 70–89%, red 90%+ — so a container creeping toward
+/// its memory ceiling (the status-137 OOM threshold) reads at a glance. `detail` (e.g. used/total
+/// GB) rides the tooltip so both lines stay the same shape.
+private struct ResourceMeter: View {
+    @Environment(\.appPalette) private var palette
+    let label: String
+    let percent: Double
+    var detail: String? = nil
+
+    /// Green / amber / red by the requested thresholds: ok < 70%, medium-high 70–89%, critical 90%+.
+    private var tint: Color {
+        if percent >= 90 { return palette.danger }
+        if percent >= 70 { return palette.attention }
+        return palette.success
+    }
+
+    /// Clamp to a 0…1 fill fraction so a noisy probe can't overflow the track.
+    private var fraction: CGFloat { CGFloat(min(100, max(0, percent)) / 100) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.caption2).foregroundStyle(.secondary)
+                .frame(width: 28, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.15))
+                    // A visible sliver even at ~0% so the bar never looks empty/broken.
+                    Capsule().fill(tint)
+                        .frame(width: max(2, geo.size.width * fraction))
+                }
+            }
+            .frame(height: 5)
+            Text("\(Int(percent.rounded()))%")
+                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
+        }
+        .help(detail.map { "\(label): \($0)" } ?? "\(label): \(Int(percent.rounded()))%")
     }
 }
 

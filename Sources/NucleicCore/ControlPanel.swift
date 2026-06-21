@@ -151,10 +151,14 @@ public struct ControlContainerInfo: Sendable, Equatable {
     public let activeSessions: Int
     /// Number of Nucleic Control projects.
     public let controlProjects: Int
+    /// Live CPU/memory usage of the running container, for the resource monitor. `nil` when the
+    /// container isn't running or the probe failed (the monitor hides rather than showing zeros).
+    public let usage: ContainerResourceSample?
 
     public init(
         serviceEnabled: Bool, exists: Bool, running: Bool, name: String, cpus: Int,
-        memoryGiB: Int, activeSessions: Int, controlProjects: Int
+        memoryGiB: Int, activeSessions: Int, controlProjects: Int,
+        usage: ContainerResourceSample? = nil
     ) {
         self.serviceEnabled = serviceEnabled
         self.exists = exists
@@ -164,6 +168,7 @@ public struct ControlContainerInfo: Sendable, Equatable {
         self.memoryGiB = memoryGiB
         self.activeSessions = activeSessions
         self.controlProjects = controlProjects
+        self.usage = usage
     }
 }
 

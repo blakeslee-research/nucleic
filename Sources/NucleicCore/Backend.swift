@@ -280,3 +280,32 @@ public enum BackendError: Error, Sendable {
     case spawnFailed(String)
     case protocolViolation(String)
 }
+
+/// Shared diagnostics for the agent backends (Claude/Codex), so an abnormal CLI exit reads the
+/// same way no matter which backend spawned it.
+public enum BackendDiagnostics {
+    /// Build the user-facing message for an abnormal (non-zero) CLI exit. The status-137 case is
+    /// called out explicitly: `137 = 128 + 9` (SIGKILL). When the agent runs inside a sandbox
+    /// container that almost always means the container hit its `--memory` ceiling and the in-VM
+    /// Linux OOM-killer killed it — nothing on the host is killing the process (in a *shared*
+    /// sandbox a competing agent's process can also be the killer). Both point at the same lever:
+    /// more container memory (Settings → Sandbox) or fewer concurrent sessions. Without the
+    /// container context (host-spawned) we still name the SIGKILL so "status 137" isn't a dead end.
+    public static func abnormalExitMessage(
+        tool: String, exitCode: Int32, stderrTail: String, containerized: Bool
+    ) -> String {
+        let tail = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = tail.isEmpty ? "" : ": \(tail)"
+        // 137 = 128 + SIGKILL(9). A bare `Process.terminationStatus` of -9 (when the wrapper itself
+        // is signalled rather than its child) means the same thing; treat both as an OOM kill.
+        if exitCode == 137 || exitCode == -9 {
+            if containerized {
+                return "\(tool) was killed (SIGKILL, status 137) — the sandbox container ran out of "
+                    + "memory. Raise the container's memory in Settings → Sandbox, or run fewer "
+                    + "sessions at once\(suffix.isEmpty ? "." : suffix)"
+            }
+            return "\(tool) was killed (SIGKILL, status 137) — most likely out of memory\(suffix.isEmpty ? "." : suffix)"
+        }
+        return "\(tool) exited with status \(exitCode)\(suffix)"
+    }
+}

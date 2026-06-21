@@ -160,7 +160,10 @@ public actor CodexExecBackend: AgentBackend {
                         .error(
                             AgentError(
                                 recoverable: false,
-                                message: "codex exec exited with status \(exitCode): \(stderrTail.joined())")),
+                                message: BackendDiagnostics.abnormalExitMessage(
+                                    tool: "codex exec", exitCode: exitCode,
+                                    stderrTail: stderrTail.joined(),
+                                    containerized: false))),
                         nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =
