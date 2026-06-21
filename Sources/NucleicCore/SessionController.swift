@@ -169,7 +169,7 @@ public actor SessionController {
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
-    /// (Node/npm, Python/pip, make/gcc — see the sandbox image in `ContainerRuntime`) and routes
+    /// (Node/npm, Python/pip, make/gcc — see containers/nucleic-sandbox/Dockerfile) and routes
     /// Swift/macOS builds to the host via `host_exec` when that's permitted.
     static func sandboxBuildGuidance(allowHostExec: Bool) -> String {
         let base = """
@@ -319,7 +319,7 @@ public actor SessionController {
         }
 
         // Run the agent as the *host* user (not container root), so it owns the bind-mounted
-        // repo/worktree/claude-home (Apple's `container` maps the host owner onto the mounts) while
+        // repo/worktree/claude-home (virtiofs presents the host owner on the shared mounts) while
         // the root-installed instrumentation — the git + command shims, the bash tracer,
         // `/etc/gitconfig` — stays read-only to it. `$HOME` therefore must be a dir the agent owns:
         // the writable claude-home, not `/root`. If the app itself runs as root (uid 0) this is a

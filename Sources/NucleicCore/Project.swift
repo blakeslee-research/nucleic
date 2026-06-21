@@ -21,8 +21,8 @@ public enum SetupPolicy: String, Sendable, Codable {
 }
 
 /// Per-project execution-sandbox settings. When enabled, the project's sessions run
-/// `claude` inside an isolated Linux VM via Apple's `container` tool instead of on the
-/// host, with the worktree bind-mounted (CONTAINER_SANDBOX). `nil` on a Project means
+/// `claude` inside an isolated Linux VM (built on Apple's `containerization` framework) instead of
+/// on the host, with the worktree bind-mounted (CONTAINER_SANDBOX). `nil` on a Project means
 /// "off" — the default, host-spawned behavior.
 public struct ProjectSandbox: Sendable, Codable, Equatable {
     public var enabled: Bool
@@ -46,15 +46,14 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
     public var perSessionContainers: Bool
 
-    /// The bundled default image tag, used when `image` is nil. The tag is **content-versioned**:
-    /// `ensureDefaultImage()` skips the build whenever an image with this exact tag already exists,
-    /// so bump the version suffix whenever the embedded Dockerfile in `ContainerRuntime` changes —
-    /// otherwise installs that already built the previous image keep the stale toolchain. (`v2`
-    /// added the cross-language build tools: build-essential/make, python3/pip. `v3` added the
-    /// GitHub CLI `gh` plus `curl`.) Bumping it is what makes a relaunch pick up Dockerfile
-    /// changes: the new tag doesn't exist yet, so the next session builds it fresh and launch-time
-    /// reconcile prunes the superseded image.
-    public static let defaultImage = "nucleic-sandbox:v3"
+    /// The default sandbox image, used when `image` is nil — a **registry reference** to the
+    /// prebuilt `nucleic-sandbox` image (built in CI from `containers/nucleic-sandbox/Dockerfile`
+    /// and pushed to GHCR; must be public for anonymous pulls). `ContainerEngine` pulls + unpacks it
+    /// and caches the rootfs by this exact ref, so bump the version tag whenever the Dockerfile
+    /// changes — the new tag has no cache yet, so the next session pulls it fresh and launch-time
+    /// reconcile prunes the superseded cache. (`v2` added the cross-language build tools:
+    /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`.)
+    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v3"
     public static let defaultIdleTimeoutSeconds = 900
 
     public init(
@@ -142,6 +141,22 @@ public enum ContainerServiceSettings {
     /// `recommendedControlContainerMemoryGiB`).
     public static let defaultControlContainerCPUs = 8
     public static let defaultControlContainerMemoryGiB = 8
+
+    /// Username for pulling the sandbox image from a private registry. The image is pulled with
+    /// HTTP Basic credentials = (this username, a token). On GHCR the username can be the GitHub
+    /// account (or any non-empty value with a valid token); when empty, the engine falls back to the
+    /// image-reference owner (e.g. `abkslm` from `ghcr.io/abkslm/…`). The token itself is the
+    /// app's GitHub token (`GitHubCredentialStore`, needs `read:packages` for GHCR) unless overridden
+    /// by the `NUCLEIC_REGISTRY_USER`/`NUCLEIC_REGISTRY_TOKEN` env. Public images (incl. Apple's
+    /// vminitd) are pulled anonymously regardless.
+    public static let registryUsernameKey = "nucleic.container.registry.username"
+
+    /// Configured private-registry username (UserDefaults), or `nil`/empty when unset.
+    public static var registryUsername: String? {
+        let v = (UserDefaults.standard.string(forKey: registryUsernameKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
 
     /// Default memory (GiB) for the shared Nucleic Control container: the host's *total* physical
     /// RAM. It serves every Control session's `claude` process at once, so a fixed 8 GiB is the

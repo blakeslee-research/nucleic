@@ -9,7 +9,7 @@ import os
 let commandLog = Logger(subsystem: "com.nucleic", category: "commands")
 
 /// The non-git half of the in-container interceptor (the git half lives in
-/// ``ContainerRuntime/gitInterceptorSource``). Two complementary capture layers, both reporting
+/// ``ContainerEngine/gitInterceptorSource``). Two complementary capture layers, both reporting
 /// to the host's `POST /command-event` route (bearer-token gated, best-effort):
 ///
 ///  1. **Output-capturing shims** — a single Node multi-call script (``multiCallShimSource``)
