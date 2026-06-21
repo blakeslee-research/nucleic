@@ -3,6 +3,8 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var showScanner = false
+    @AppStorage("nucleic.showRawEvents") private var showRaw = false
+    @AppStorage("nucleic.showLockEvents") private var showLockEvents = true
 
     var body: some View {
         NavigationStack {
@@ -20,6 +22,15 @@ struct SettingsView: View {
                     LabeledContent("Scope", value: store.grantedScope.rawValue.capitalized)
                     LabeledContent("Key fingerprint", value: store.deviceFingerprint)
                         .font(.footnote.monospaced())
+                }
+
+                Section {
+                    Toggle("Show lock events", isOn: $showLockEvents)
+                    Toggle("Show raw events", isOn: $showRaw)
+                } header: {
+                    Text("Transcript")
+                } footer: {
+                    Text("Raw events are unrecognized backend output, shown for debugging.")
                 }
 
                 Section {

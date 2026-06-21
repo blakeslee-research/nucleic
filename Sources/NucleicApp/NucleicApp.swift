@@ -84,6 +84,9 @@ struct NucleicApp: App {
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
+            // Hand the sync host the model/effort catalog so paired phones render the same
+            // pickers (SYNC §5.2). Static data, injected once since ModelCatalog lives here.
+            store.setSyncModelCatalog(ModelCatalog.wireCatalog)
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")

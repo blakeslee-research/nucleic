@@ -10,6 +10,8 @@ import NucleicProtocol
 public protocol SyncHostBridge: Sendable {
     var hostInfo: HostInfo { get async }
     var capabilities: WireCapabilities { get async }
+    /// The model/effort catalog the phone's pickers mirror (SYNC §5.2), sent in `Welcome`.
+    var modelCatalog: WireModelCatalog { get async }
 
     /// Current session list, newest-activity first (the phone sorts attention-first itself).
     func sessionSummaries() async -> [WireSessionSummary]
@@ -41,6 +43,12 @@ public protocol SyncHostBridge: Sendable {
     func deleteSessionRemote(_ id: SessionID) async throws
     func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws
     func discard(_ id: SessionID) async throws
+    // Mid-session model / reasoning / automation changes (the Mac header's affordances).
+    func setSessionModel(_ id: SessionID, _ model: String?) async throws
+    func setSessionEffort(_ id: SessionID, _ effort: String?) async throws
+    func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws
+    func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws
+    func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws
 
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.

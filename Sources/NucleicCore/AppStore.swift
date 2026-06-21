@@ -3709,6 +3709,16 @@ public final class AppStore: ConflictArbiter {
         syncBroadcastContinuation?.yield(event)
     }
 
+    /// The model/effort catalog projected to paired phones. Injected by the app layer at
+    /// startup because `ModelCatalog` lives in NucleicApp; `.empty` until then (a phone that
+    /// receives an empty catalog falls back to its built-in effort list).
+    private var injectedModelCatalog: WireModelCatalog = .empty
+
+    /// Hand the sync host the wire model catalog the app built from its `ModelCatalog`.
+    public func setSyncModelCatalog(_ catalog: WireModelCatalog) {
+        injectedModelCatalog = catalog
+    }
+
     /// Map a host `Session` to the wire `SessionSummary` the phone renders.
     fileprivate func wireSummary(for session: Session, pendingApprovals: Int = 0) -> WireSessionSummary {
         WireSessionSummary(
@@ -3726,6 +3736,11 @@ public final class AppStore: ConflictArbiter {
             favorite: session.favorite,
             archived: session.archived,
             queuedMessage: session.queuedMessage,
+            model: session.model,
+            effort: session.effort,
+            auto: session.auto,
+            autoShip: session.autoShip,
+            shipBranch: session.shipBranch,
             updatedAt: session.updatedAt)
     }
 }
@@ -3745,6 +3760,8 @@ extension AppStore: SyncHostBridge {
             canModifyToolInput: true,
             allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern])
     }
+
+    public var modelCatalog: WireModelCatalog { injectedModelCatalog }
 
     public func sessionSummaries() async -> [WireSessionSummary] {
         var result: [WireSessionSummary] = []
@@ -3903,6 +3920,41 @@ extension AppStore: SyncHostBridge {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         await controller.interrupt()
+    }
+
+    // MARK: Mid-session model / reasoning / automation (control scope)
+
+    public func setSessionModel(_ id: SessionID, _ model: String?) async throws {
+        try await mutateSessionForRemote(id) { await $0.setModel(model) }
+    }
+    public func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {
+        try await mutateSessionForRemote(id) { await $0.setEffort(effort) }
+    }
+    public func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
+        try await mutateSessionForRemote(id) { await $0.setAuto(auto) }
+    }
+    public func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {
+        try await mutateSessionForRemote(id) { await $0.setAutoShip(autoShip) }
+    }
+    public func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {
+        try await mutateSessionForRemote(id) { await $0.setShipBranch(branch) }
+    }
+
+    /// Apply a setter to a session addressed by id, then push the refreshed summary so the
+    /// phone's header reflects the change immediately (these mutations emit no transcript
+    /// event). Mirrors `sendInput`'s explicit `sessionUpdated` broadcast. Throws
+    /// `.unknownSession` if the session is gone (so the phone surfaces it).
+    private func mutateSessionForRemote(
+        _ id: SessionID, _ body: (SessionController) async -> Void
+    ) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        await body(controller)
+        let snapshot = await controller.snapshot
+        if id == openSessionID { openSession = snapshot.session }
+        broadcast(.sessionUpdated(
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
     }
 
     public func broadcasts() async -> AsyncStream<HostBroadcast> {

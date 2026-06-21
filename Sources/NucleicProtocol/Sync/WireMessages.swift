@@ -88,15 +88,34 @@ public struct Welcome: Sendable, Codable, Equatable {
     public let grantedScope: DeviceScope
     public let host: HostInfo
     public let capabilities: WireCapabilities
+    /// The model/effort catalog the phone's pickers render (SYNC §5.2). Optional on the wire so
+    /// a phone talking to a host that predates the field decodes it as an empty catalog and falls
+    /// back to its built-in effort list.
+    public let modelCatalog: WireModelCatalog
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
-        grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities
+        grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities,
+        modelCatalog: WireModelCatalog = .empty
     ) {
         self.protocolVersion = protocolVersion
         self.grantedScope = grantedScope
         self.host = host
         self.capabilities = capabilities
+        self.modelCatalog = modelCatalog
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case protocolVersion, grantedScope, host, capabilities, modelCatalog
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.protocolVersion = try c.decode(Int.self, forKey: .protocolVersion)
+        self.grantedScope = try c.decode(DeviceScope.self, forKey: .grantedScope)
+        self.host = try c.decode(HostInfo.self, forKey: .host)
+        self.capabilities = try c.decode(WireCapabilities.self, forKey: .capabilities)
+        self.modelCatalog = try c.decodeIfPresent(WireModelCatalog.self, forKey: .modelCatalog) ?? .empty
     }
 }
 
@@ -134,6 +153,19 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// the current turn finishes. `nil` = nothing queued. (Optional so older hosts/clients
     /// that omit the key decode it as "no queued message".)
     public let queuedMessage: String?
+    /// The session's current model SKU / effort level — what the phone's header pickers show as
+    /// selected and mutate via `setSessionModel` / `setSessionEffort`. `nil` = host/app default.
+    public let model: String?
+    public let effort: String?
+    /// Auto-approval and autoship state (mirrors the Mac header toggles). Default `false` so
+    /// summaries from a host that predates these fields decode cleanly.
+    public let auto: Bool
+    public let autoShip: Bool
+    /// Per-session autoship destination override; `nil` inherits the project default.
+    public let shipBranch: String?
+    /// The latest turn's context-window occupancy (input tokens of the final model call), so the
+    /// phone can show a context-usage badge without scanning the transcript. `nil` if unknown.
+    public let contextInputTokens: Int?
     public let updatedAt: Date
 
     public init(
@@ -141,6 +173,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
         lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
         favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
+        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
+        shipBranch: String? = nil, contextInputTokens: Int? = nil,
         updatedAt: Date
     ) {
         self.sessionID = sessionID
@@ -157,7 +191,45 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.favorite = favorite
         self.archived = archived
         self.queuedMessage = queuedMessage
+        self.model = model
+        self.effort = effort
+        self.auto = auto
+        self.autoShip = autoShip
+        self.shipBranch = shipBranch
+        self.contextInputTokens = contextInputTokens
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID, projectID, projectName, backend, status, disposition, title, branch
+        case lastSeq, diffStat, pendingApprovalCount, favorite, archived, queuedMessage
+        case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        self.projectID = try c.decode(String.self, forKey: .projectID)
+        self.projectName = try c.decode(String.self, forKey: .projectName)
+        self.backend = try c.decode(BackendID.self, forKey: .backend)
+        self.status = try c.decode(SessionStatus.self, forKey: .status)
+        self.disposition = try c.decodeIfPresent(TurnDisposition.self, forKey: .disposition)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.branch = try c.decode(String.self, forKey: .branch)
+        self.lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
+        self.diffStat = try c.decodeIfPresent(DiffStat.self, forKey: .diffStat)
+        self.pendingApprovalCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalCount) ?? 0
+        self.favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        self.queuedMessage = try c.decodeIfPresent(String.self, forKey: .queuedMessage)
+        // New fields — tolerate summaries from a host that predates them.
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        self.auto = try c.decodeIfPresent(Bool.self, forKey: .auto) ?? false
+        self.autoShip = try c.decodeIfPresent(Bool.self, forKey: .autoShip) ?? false
+        self.shipBranch = try c.decodeIfPresent(String.self, forKey: .shipBranch)
+        self.contextInputTokens = try c.decodeIfPresent(Int.self, forKey: .contextInputTokens)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
 }
 

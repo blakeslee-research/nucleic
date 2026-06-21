@@ -47,6 +47,7 @@ struct ProjectDetailView: View {
     @EnvironmentObject var store: RemoteStore
     let project: WireProject
     @State private var draft = ""
+    @State private var model: String?
     @State private var effort = MobileEfforts.fallback
 
     private var sessions: [WireSessionSummary] {
@@ -60,15 +61,17 @@ struct ProjectDetailView: View {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        EffortMenu(effort: $effort, controlled: project.isNucleicControlled)
+                        ModelMenu(model: $model, catalog: store.modelCatalog, backend: nil)
                         Spacer()
+                        EffortMenu(effort: $effort, catalog: store.modelCatalog, modelSKU: model,
+                                   controlled: project.isNucleicControlled)
                     }
                     HStack(alignment: .bottom, spacing: 8) {
                         TextField("Start a chat in \(project.name)…", text: $draft, axis: .vertical)
                             .textFieldStyle(.roundedBorder).lineLimit(1...4)
                             .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && project.isNucleicControlled)
                         Button {
-                            store.startChat(in: project.id, message: draft, effort: effort)
+                            store.startChat(in: project.id, message: draft, model: model, effort: effort)
                             draft = ""
                         } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
                             .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.canControl)
@@ -88,5 +91,12 @@ struct ProjectDetailView: View {
         }
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: model) { _, newModel in
+            let levels = store.modelCatalog.offeredEfforts(forModel: newModel)
+            let sentinel = store.modelCatalog.orchestraSentinelOrFallback
+            if effort.caseInsensitiveCompare(sentinel) != .orderedSame, !levels.contains(effort) {
+                effort = levels.last ?? MobileEfforts.fallback
+            }
+        }
     }
 }
