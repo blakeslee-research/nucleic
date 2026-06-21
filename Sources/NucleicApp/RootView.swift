@@ -42,6 +42,9 @@ struct RootView: View {
     @State private var expandedArchive: Set<Project.ID> = []
     /// Whether the "Archived Projects" group at the bottom of the sidebar is expanded.
     @State private var archivedProjectsExpanded = false
+    /// Projects collapsed down to their top `collapsedSessionLimit` chats (favorites +
+    /// most-recent). A "Show N more" footer toggles membership; absent ⇒ all chats shown.
+    @State private var collapsedProjects: Set<Project.ID> = []
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -377,11 +380,22 @@ struct RootView: View {
                 if sessions.isEmpty {
                     Text("No chats yet").font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(sessions) { summary in
+                // Collapsed projects show only their top few chats; the footer below toggles it.
+                let isCollapsed = collapsedProjects.contains(project.id)
+                let visibleSessions = isCollapsed ? Array(sessions.prefix(collapsedSessionLimit))
+                                                  : sessions
+                ForEach(visibleSessions) { summary in
                     sessionRow(summary)
                         .environment(\.appPalette, pal)
                         .opacity(isMoving ? 0.45 : 1)
                         .disabled(isMoving)
+                }
+                // Only worth offering the collapse once there's something hidden by it.
+                if sessions.count > collapsedSessionLimit {
+                    collapseToggle(for: project, total: sessions.count, collapsed: isCollapsed)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
                 let archived = store.archivedSummaries(for: project.id)
                 if !archived.isEmpty {
@@ -477,6 +491,10 @@ struct RootView: View {
     /// genuinely wedged step goes this long without a single update — a slow-but-working move
     /// shouldn't flicker to "Stalled" and back.
     private let moveStallSeconds: TimeInterval = 45
+
+    /// When a project is collapsed, this many of its top chats (favorites + most-recent, the
+    /// order `summaries(for:)` returns) stay visible above the "Show N more" footer.
+    private let collapsedSessionLimit = 3
 
     @ViewBuilder
     private func projectHeader(_ project: Project) -> some View {
@@ -630,6 +648,35 @@ struct RootView: View {
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .frame(width: 8, alignment: .leading)
                 Text("Archived (\(count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+    }
+
+    /// Footer disclosure that collapses a busy project down to its top `collapsedSessionLimit`
+    /// chats (and back). Shown only when there are more chats than that. Mirrors `archivedHeader`'s
+    /// chevron-and-caption styling so it lines up with the session rows above it; the chevron
+    /// points down while expanded, right while collapsed.
+    @ViewBuilder
+    private func collapseToggle(for project: Project, total: Int, collapsed: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if collapsed { collapsedProjects.remove(project.id) }
+                else { collapsedProjects.insert(project.id) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(width: 8, alignment: .leading)
+                Text(collapsed ? "Show \(total - collapsedSessionLimit) more" : "Show less")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
