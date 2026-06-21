@@ -57,10 +57,11 @@ struct FakeGrok {
 
     // MARK: - PreToolUse hook round-trip (GROK_ADAPTER §3, Tier A)
 
-    /// Discover the approval bridge the way Grok's real hook would — from the `hooks.json` the
-    /// adapter generated (located via `GROK_HOOKS_CONFIG` env or the `--hooks-config` argv flag)
-    /// → the hook script → its `SERVER_URL` / `AUTH` literals — then POST the gated call to
-    /// `/grok-hook` and assert the reply behavior.
+    /// Discover the approval bridge the way Grok's real hook would — from the project-local
+    /// `.grok/hooks.json` the adapter generated in the worktree (the diagnostic
+    /// `NUCLEIC_GROK_HOOKS_CONFIG` env points straight at it) → the hook script → its
+    /// `SERVER_URL` / `AUTH` literals — then POST the gated call to `/grok-hook` and assert the
+    /// reply behavior.
     static func performApproval(_ directive: JSONValue) async {
         guard let (url, authorization) = discoverHookBridge() else {
             die(5, "could not discover the grok hook bridge from the generated config")
@@ -100,30 +101,36 @@ struct FakeGrok {
         }
     }
 
-    /// Read the generated `hooks.json` → hook script → `(server URL, Authorization header)`.
+    /// Read the generated `.grok/hooks.json` → hook script → `(server URL, Authorization header)`.
+    /// The configured `command` is the `pre_tool.sh` wrapper; the `SERVER_URL` / `AUTH` literals
+    /// live in the sibling `pre_tool.py`, so read that (falling back to the command file itself).
     private static func discoverHookBridge() -> (URL, String)? {
         guard let configPath = hooksConfigPath(),
             let configData = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
             let config = try? JSONValue(parsing: configData),
-            let scriptPath = config["hooks"]?["PreToolUse"]?[0]?["hooks"]?[0]?["command"]?.stringValue,
-            let script = try? String(contentsOfFile: scriptPath, encoding: .utf8)
+            let commandPath = config["hooks"]?["PreToolUse"]?[0]?["hooks"]?[0]?["command"]?.stringValue
         else { return nil }
 
-        guard let serverURL = literal(named: "SERVER_URL", in: script),
+        let pyPath = URL(fileURLWithPath: commandPath)
+            .deletingLastPathComponent().appendingPathComponent("pre_tool.py").path
+        let script = (try? String(contentsOfFile: pyPath, encoding: .utf8))
+            ?? (try? String(contentsOfFile: commandPath, encoding: .utf8))
+        guard let script,
+            let serverURL = literal(named: "SERVER_URL", in: script),
             let auth = literal(named: "AUTH", in: script),
             let url = URL(string: serverURL)
         else { return nil }
         return (url, auth)
     }
 
-    /// `hooks.json` path: `GROK_HOOKS_CONFIG` env, else the value after `--hooks-config` in argv.
+    /// `hooks.json` path: the diagnostic `NUCLEIC_GROK_HOOKS_CONFIG` env the adapter sets, else
+    /// the project-local `.grok/hooks.json` in the cwd (the worktree) — exactly where the real
+    /// Grok PreToolUse hook is discovered.
     private static func hooksConfigPath() -> String? {
-        if let env = ProcessInfo.processInfo.environment["GROK_HOOKS_CONFIG"] { return env }
-        let args = CommandLine.arguments
-        if let index = args.firstIndex(of: "--hooks-config"), args.indices.contains(index + 1) {
-            return args[index + 1]
-        }
-        return nil
+        if let env = ProcessInfo.processInfo.environment["NUCLEIC_GROK_HOOKS_CONFIG"] { return env }
+        let cwd = FileManager.default.currentDirectoryPath
+        let local = cwd + "/.grok/hooks.json"
+        return FileManager.default.fileExists(atPath: local) ? local : nil
     }
 
     /// Parse a `NAME = "<json string>"` line out of the generated Python hook script.

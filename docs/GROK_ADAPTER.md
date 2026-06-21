@@ -258,19 +258,29 @@ are **centralized so a real capture is a local re-pin**, not a rewrite:
   an actor mirroring `ClaudeCodeBackend`. **Tier A** approvals: a generated PreToolUse hook
   ([`GrokHookConfig`](../Sources/NucleicCore/Grok/GrokHookConfig.swift)) POSTs to the new
   `MCPApprovalServer` `/grok-hook` route, which suspends on the same `ApprovalCoordinator`. Joins
-  the conflict-lock system like Claude. **🔴 the hook stdin/stdout contract and how Grok is
-  pointed at the hook config (`GROK_CONFIG_DIR` env vs `--hooks-config` flag) are inferred** —
-  both are set, and the contract is Claude-Code-compatible; prune after the spike.
+  the conflict-lock system like Claude. **Discovery is project-local `.grok/`** (✅ §1) — written
+  into the worktree, git-excluded, restored/removed at teardown — NOT a CLI flag (an earlier
+  `--hooks-config` guess made `grok` exit 2) and NOT a config-dir env (would relocate `~/.grok`
+  and break auth). **🔴 the hook stdin/stdout contract remains inferred** (Claude-Code-compatible);
+  re-pin after the spike.
 - **Phase 4 — auth.** Blank-`XAI_API_KEY` purge added to `NucleicApp` init (host-only v1).
-- **Phase 5 — catalog.** `grok-4` / `grok-code-fast` SKUs added; the picker doubles as the
-  backend selector.
+- **Phase 5 — catalog & effort.** `grok-4` / `grok-code-fast` SKUs added; the picker doubles as
+  the backend selector. **Effort is Grok-native**: the picker offers `--reasoning-effort`'s
+  `none|low|medium|high` (default `high`) under the "Reasoning" noun — *not* Claude's
+  low→max ladder — and the backend maps the selection onto the verified CLI flag
+  (`grokReasoningEffort`). Claude's higher rungs + Orchestra saturate at `high`; `minimal`→`none`.
 - **Phase 6 — wiring.** Factory dispatches `.grok → GrokBuildBackend`; Settings names Grok Build.
 - **Phase 7 — tests.** `fake-grok` stub replays a streaming-json fixture and performs the real
   `/grok-hook` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
 
+**Resolved against the real CLI:** the hook-config crash (`.grok/` project-local discovery, no
+flag) and the reasoning-effort mechanism (`--reasoning-effort none|low|medium|high`, default
+`high`).
+
 **Still open (the spike settles these):** stdin follow-ups (assumed single-shot-per-turn, resume
-via `--session`), partial/delta event existence (`model.delta` decoded speculatively), sandbox
-auth seeding (deferred — host-only), and the exact `--permission-mode`/hook-config flags.
+via `--session`), partial/delta event existence (`model.delta` decoded speculatively), the exact
+streaming-json field names + PreToolUse hook stdin/stdout contract, the right `--permission-mode`
+value for headless Tier A, and sandbox auth seeding (deferred — host-only).
 
 ---
 
