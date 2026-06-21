@@ -140,17 +140,25 @@ public actor ContainerEngine {
 
     // MARK: - Capability
 
-    /// Whether the in-process container runtime can run on this machine: Apple silicon plus the
-    /// bundled Linux kernel. (The vminitd initfs and the sandbox image are pulled at runtime, so
-    /// they aren't a capability precondition — a missing network surfaces as a pull error on first
-    /// use. A missing virtualization *entitlement* can't be detected here either — it surfaces as a
-    /// `startFailed` when the first VM boots.) Replaces the old "is the `container` CLI installed"
-    /// probe; no subprocess.
-    public static var isSupported: Bool {
-        #if arch(arm64)
-        return Self.kernelURL != nil
+    /// Whether the in-process container runtime can run on this machine: Apple silicon plus a
+    /// findable Linux kernel. `true` iff ``unsupportedReason`` is `nil`.
+    public static var isSupported: Bool { unsupportedReason == nil }
+
+    /// A specific, actionable reason the runtime is unavailable, or `nil` when supported. Covers the
+    /// two things this static check *can* detect — the CPU architecture and the kernel. It does NOT
+    /// cover the virtualization *entitlement* (undetectable here; a missing one surfaces as a
+    /// `startFailed` when the first VM boots) or network reachability (the vminitd initfs and the
+    /// sandbox image are pulled lazily, so a missing network is a pull error on first use, not an
+    /// unsupported machine). The deployment floor (macOS 26) is enforced by the build itself.
+    public static var unsupportedReason: String? {
+        #if !arch(arm64)
+        return "Container sandboxing requires Apple silicon."
         #else
-        return false
+        if Self.kernelURL == nil {
+            return "The Linux kernel isn't bundled with this build — run scripts/fetch-kernel.sh "
+                + "to stage it (or set NUCLEIC_KERNEL_PATH for a bare `swift run` build)."
+        }
+        return nil
         #endif
     }
 
