@@ -7,9 +7,11 @@ import NucleicCore
 /// OpenAI"). Clicking — or hovering briefly — opens an elegant panel listing the **current**
 /// incidents (active only), grouped by provider, each linking to its status page.
 ///
-/// Reads `AppStore.statusFeeds` (refreshed by `startStatusPolling()`); before the first fetch
-/// it shows a muted "Status" placeholder so it's never blank. Mirrors how `QuotaIndicator`
-/// sits beside the composer.
+/// Reads `AppStore.statusFeeds` (refreshed by `startStatusPolling()`, narrowed to
+/// `enabledStatusProviders`); before the first fetch it shows a muted "Status" placeholder so
+/// it's never blank, and it renders nothing when the user has disabled every provider. Mirrors
+/// how `QuotaIndicator` sits beside the composer. Where it appears (home only vs everywhere) is
+/// controlled by `StatusIndicatorVisibility`, applied at each call site.
 struct StatusFeedIndicator: View {
     @Environment(AppStore.self) private var store
     /// Passed in rather than read from `\.appPalette` for the same reason `QuotaIndicator`
@@ -23,18 +25,23 @@ struct StatusFeedIndicator: View {
     @State private var hovering = false
 
     var body: some View {
-        Button { showingPopover.toggle() } label: { pill }
-            .buttonStyle(.plain)
-            .font(.caption)
-            .onHover { hovering = $0 }
-            // Debounce hover-to-open so brushing past the pill doesn't pop the panel; the
-            // task auto-cancels when `hovering` flips back, so leaving early won't open it.
-            .task(id: hovering) {
-                guard hovering else { return }
-                try? await Task.sleep(for: .milliseconds(450))
-                if hovering { showingPopover = true }
-            }
-            .popover(isPresented: $showingPopover, arrowEdge: .top) { popover }
+        if store.enabledStatusProviders.isEmpty {
+            // Every provider disabled in Settings — nothing to report, so show nothing.
+            EmptyView()
+        } else {
+            Button { showingPopover.toggle() } label: { pill }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .onHover { hovering = $0 }
+                // Debounce hover-to-open so brushing past the pill doesn't pop the panel; the
+                // task auto-cancels when `hovering` flips back, so leaving early won't open it.
+                .task(id: hovering) {
+                    guard hovering else { return }
+                    try? await Task.sleep(for: .milliseconds(450))
+                    if hovering { showingPopover = true }
+                }
+                .popover(isPresented: $showingPopover, arrowEdge: .top) { popover }
+        }
     }
 
     // MARK: - Pill
@@ -70,7 +77,8 @@ struct StatusFeedIndicator: View {
                 Text("Checking service status…")
                     .font(.callout).foregroundStyle(.secondary)
             } else if active.isEmpty {
-                Text(StatusProvider.allCases.map(\.displayName).joined(separator: " · "))
+                // The monitored (enabled) providers, in poll order.
+                Text(feeds.map(\.provider.displayName).joined(separator: " · "))
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 VStack(alignment: .leading, spacing: 18) {
@@ -101,14 +109,14 @@ struct StatusFeedIndicator: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
             ForEach(feed.activeIncidents) { incident in
-                HStack(alignment: .top, spacing: 9) {
-                    Circle().fill(palette.attention).frame(width: 7, height: 7).padding(.top, 5)
-                    VStack(alignment: .leading, spacing: 3) {
-                        incidentTitle(incident)
-                        Text(metaLine(incident))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                // Flush-left: title and meta start at the group's leading edge, and wrapped
+                // title lines stay flush rather than hanging-indenting under the first line.
+                VStack(alignment: .leading, spacing: 3) {
+                    incidentTitle(incident)
+                    Text(metaLine(incident))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -143,4 +151,44 @@ struct StatusFeedIndicator: View {
         formatter.unitsStyle = .abbreviated
         return formatter
     }()
+}
+
+// MARK: - Settings
+
+/// Where the service-status indicator is shown. `everywhere` keeps it beside both the home
+/// composer and each chat's composer; `homeOnly` confines it to the home dashboard.
+enum StatusIndicatorVisibility: String, CaseIterable, Identifiable {
+    case everywhere
+    case homeOnly
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .everywhere: return "Everywhere"
+        case .homeOnly: return "Only on home view"
+        }
+    }
+
+    static let storageKey = "nucleic.status.visibility"
+
+    /// The current choice (defaults to `everywhere`, preserving the prior behavior).
+    static var stored: StatusIndicatorVisibility {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .everywhere
+    }
+}
+
+/// Persistence for which providers the status indicator monitors. Each provider defaults to
+/// enabled; the user disables the ones they don't use so their status isn't polled or shown.
+enum StatusIndicatorSettings {
+    static func providerKey(_ provider: StatusProvider) -> String {
+        "nucleic.status.provider.\(provider.rawValue).enabled"
+    }
+
+    /// The enabled providers, read from `UserDefaults` (absent key → enabled).
+    static var storedEnabledProviders: Set<StatusProvider> {
+        Set(StatusProvider.allCases.filter { provider in
+            UserDefaults.standard.object(forKey: providerKey(provider)) as? Bool ?? true
+        })
+    }
 }
