@@ -209,11 +209,13 @@ struct HomeView: View {
                     ? "Run on an isolated worktree branched from \(effectiveBranch)."
                     : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                 Spacer()
-                // Provider service status (Claude / OpenAI watched components) — a glanceable
-                // health pill on the dashboard, expanding to a per-component breakdown on hover.
+                // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
+                // expanding to the current incidents on click/hover. Trailing-inset so its right
+                // edge lines up with the text field's trailing edge (matching the controls row).
                 StatusFeedIndicator(palette: composerPalette)
             }
             .font(.callout)
+            .padding(.trailing, sendButtonWidth + 8)
             HStack(alignment: .bottom, spacing: 8) {
                 ChatInputField(
                     text: $store.homeDraft, placeholder: "Start a new chat…",
