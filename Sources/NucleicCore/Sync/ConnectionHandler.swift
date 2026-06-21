@@ -164,7 +164,8 @@ actor ConnectionHandler {
         let welcome = Welcome(
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
-            capabilities: await bridge.capabilities)
+            capabilities: await bridge.capabilities,
+            modelCatalog: await bridge.modelCatalog)
         send(.welcome(welcome))
     }
 
@@ -244,6 +245,21 @@ actor ConnectionHandler {
         case .discard(let id):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.discard(id) }
+        case .setSessionModel(let id, let model):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.setSessionModel(id, model) }
+        case .setSessionEffort(let id, let effort):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.setSessionEffort(id, effort) }
+        case .setSessionAuto(let id, let flag):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.setSessionAuto(id, flag) }
+        case .setSessionAutoShip(let id, let flag):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.setSessionAutoShip(id, flag) }
+        case .setSessionShipBranch(let id, let branch):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.setSessionShipBranch(id, branch) }
         }
     }
 

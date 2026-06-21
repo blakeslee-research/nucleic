@@ -25,6 +25,13 @@ public enum ClientMsg: Sendable, Equatable {
     case deleteSession(SessionID)
     case integrate(SessionID, IntegrationMode)
     case discard(SessionID)
+    // Control scope: change a session's model / reasoning / automation mid-stream (the same
+    // affordances the Mac header exposes). `nil` model/effort resets to the host/app default.
+    case setSessionModel(SessionID, String?)
+    case setSessionEffort(SessionID, String?)
+    case setSessionAuto(SessionID, Bool)
+    case setSessionAutoShip(SessionID, Bool)
+    case setSessionShipBranch(SessionID, String?)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -50,6 +57,7 @@ public enum HostMsg: Sendable, Equatable {
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
     case request, todoID, projectID, todoStatus, title, flag, mode
+    case model, effort, branch
 }
 
 extension ClientMsg: Codable {
@@ -100,6 +108,26 @@ extension ClientMsg: Codable {
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decode(IntegrationMode.self, forKey: .mode))
         case "discard": self = .discard(try c.decode(SessionID.self, forKey: .sessionID))
+        case "setSessionModel":
+            self = .setSessionModel(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decodeIfPresent(String.self, forKey: .model))
+        case "setSessionEffort":
+            self = .setSessionEffort(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decodeIfPresent(String.self, forKey: .effort))
+        case "setSessionAuto":
+            self = .setSessionAuto(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(Bool.self, forKey: .flag))
+        case "setSessionAutoShip":
+            self = .setSessionAutoShip(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(Bool.self, forKey: .flag))
+        case "setSessionShipBranch":
+            self = .setSessionShipBranch(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decodeIfPresent(String.self, forKey: .branch))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -165,6 +193,26 @@ extension ClientMsg: Codable {
             try c.encode(mode, forKey: .mode)
         case .discard(let id):
             try c.encode("discard", forKey: .t); try c.encode(id, forKey: .sessionID)
+        case .setSessionModel(let id, let model):
+            try c.encode("setSessionModel", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encodeIfPresent(model, forKey: .model)
+        case .setSessionEffort(let id, let effort):
+            try c.encode("setSessionEffort", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encodeIfPresent(effort, forKey: .effort)
+        case .setSessionAuto(let id, let flag):
+            try c.encode("setSessionAuto", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(flag, forKey: .flag)
+        case .setSessionAutoShip(let id, let flag):
+            try c.encode("setSessionAutoShip", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(flag, forKey: .flag)
+        case .setSessionShipBranch(let id, let branch):
+            try c.encode("setSessionShipBranch", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encodeIfPresent(branch, forKey: .branch)
         }
     }
 }

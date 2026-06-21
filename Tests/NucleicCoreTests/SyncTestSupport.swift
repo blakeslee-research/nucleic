@@ -64,6 +64,7 @@ final class ManualListener: SyncListener, @unchecked Sendable {
 actor FakeSyncBridge: SyncHostBridge {
     let hostInfo: HostInfo
     let capabilities: WireCapabilities
+    let modelCatalog: WireModelCatalog
 
     private var sessions: [WireSessionSummary]
     private var snapshots: [SessionID: SessionSnapshot]
@@ -77,11 +78,13 @@ actor FakeSyncBridge: SyncHostBridge {
     init(
         hostInfo: HostInfo = HostInfo(hostID: "host", hostName: "Andrew's Mac"),
         capabilities: WireCapabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName]),
+        modelCatalog: WireModelCatalog = .empty,
         sessions: [WireSessionSummary] = [],
         snapshots: [SessionID: SessionSnapshot] = [:]
     ) {
         self.hostInfo = hostInfo
         self.capabilities = capabilities
+        self.modelCatalog = modelCatalog
         self.sessions = sessions
         self.snapshots = snapshots
     }
@@ -108,6 +111,11 @@ actor FakeSyncBridge: SyncHostBridge {
     private(set) var deletedSessions: [SessionID] = []
     private(set) var integrations: [(SessionID, IntegrationMode)] = []
     private(set) var discards: [SessionID] = []
+    private(set) var sessionModels: [(SessionID, String?)] = []
+    private(set) var sessionEfforts: [(SessionID, String?)] = []
+    private(set) var sessionAutos: [(SessionID, Bool)] = []
+    private(set) var sessionAutoShips: [(SessionID, Bool)] = []
+    private(set) var sessionShipBranches: [(SessionID, String?)] = []
     var dashboard = DashboardSnapshot.empty
 
     func dashboardSnapshot() async -> DashboardSnapshot { dashboard }
@@ -122,6 +130,11 @@ actor FakeSyncBridge: SyncHostBridge {
     func deleteSessionRemote(_ id: SessionID) async throws { deletedSessions.append(id) }
     func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws { integrations.append((id, mode)) }
     func discard(_ id: SessionID) async throws { discards.append(id) }
+    func setSessionModel(_ id: SessionID, _ model: String?) async throws { sessionModels.append((id, model)) }
+    func setSessionEffort(_ id: SessionID, _ effort: String?) async throws { sessionEfforts.append((id, effort)) }
+    func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws { sessionAutos.append((id, auto)) }
+    func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws { sessionAutoShips.append((id, autoShip)) }
+    func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws { sessionShipBranches.append((id, branch)) }
 
     func broadcasts() -> AsyncStream<HostBroadcast> {
         AsyncStream { continuation in broadcastContinuation = continuation }
