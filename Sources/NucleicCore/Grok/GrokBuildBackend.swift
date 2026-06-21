@@ -22,7 +22,7 @@ public actor GrokBuildBackend: AgentBackend {
         partialMessageStreaming: true,                    // model.delta events
         emitsThinking: true,                              // model.thinking events
         emitsFileChangeEvents: false,                     // synthesized from write/edit tools
-        nativeResume: true,                               // --session <id>
+        nativeResume: true,                               // --resume <id>
         sandboxModes: [],                                 // host-only in v1
         followUpWhileRunning: false)                      // single-shot per turn; resume next turn
 
@@ -212,7 +212,9 @@ public actor GrokBuildBackend: AgentBackend {
             if let flag = configuration.reasoningEffortFlag {
                 args += [flag, Self.grokReasoningEffort(from: run.effort)]
             }
-            if let resumeSessionID { args += ["--session", resumeSessionID] }
+            // Native resume: `--resume <id>` (confirmed from `grok --help`; an earlier `--session`
+            // guess would have been rejected as an unexpected argument).
+            if let resumeSessionID { args += ["--resume", resumeSessionID] }
             args += run.extraArgs
 
             // `.grok/` is the discovery mechanism; the only env we add is a diagnostic pointer
