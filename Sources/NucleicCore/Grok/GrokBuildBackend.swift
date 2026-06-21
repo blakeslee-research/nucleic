@@ -36,13 +36,6 @@ public actor GrokBuildBackend: AgentBackend {
         /// is on"). Inferred vocabulary (GROK_ADAPTER §1): default|dontAsk|acceptEdits|
         /// bypassPermissions|plan.
         public var permissionMode: String
-        /// The CLI flag that sets Grok's **reasoning effort** — xAI's `reasoning_effort` concept
-        /// (a `none`/`low`/`medium`/`high` thinking level, default `high`), which is NOT Claude's
-        /// `--effort` (Grok has no `--effort`, and passing an unknown flag makes `grok` exit 2 —
-        /// the original cause of the `--hooks-config` crash). The selected effort is mapped to one
-        /// of those values via `grokReasoningEffort(from:)` and passed as `<flag> <value>`. Set to
-        /// `nil` to omit the flag entirely. See `ModelCatalog.grokEfforts` / `effortNoun`.
-        public var reasoningEffortFlag: String?
         /// Directory for the optional raw native-stream capture (OBSERVABILITY A.5); nil = off.
         public var captureDirectory: URL?
         public var now: @Sendable () -> Date
@@ -50,13 +43,11 @@ public actor GrokBuildBackend: AgentBackend {
         public init(
             executable: String = "grok",
             permissionMode: String = "dontAsk",
-            reasoningEffortFlag: String? = "--reasoning-effort",
             captureDirectory: URL? = nil,
             now: @escaping @Sendable () -> Date = { Date() }
         ) {
             self.executable = executable
             self.permissionMode = permissionMode
-            self.reasoningEffortFlag = reasoningEffortFlag
             self.captureDirectory = captureDirectory
             self.now = now
         }
@@ -207,11 +198,10 @@ public actor GrokBuildBackend: AgentBackend {
                 "--output-format", "streaming-json",
                 "--permission-mode", configuration.permissionMode,
             ]
-            if let model = run.model { args += ["--model", model] }
-            // Reasoning effort (Grok's `--reasoning-effort none|low|medium|high`, default high).
-            if let flag = configuration.reasoningEffortFlag {
-                args += [flag, Self.grokReasoningEffort(from: run.effort)]
-            }
+            // Grok Build is a single model ("grok-build") with one "Auto" reasoning mode, so neither
+            // `--model` nor `--reasoning-effort` is passed — the SKU and effort the UI carries are
+            // cosmetic for Grok. (An unknown or redundant flag risks `grok` exit 2, the same crash
+            // class as the original `--hooks-config` flag.)
             // Native resume: `--resume <id>` (confirmed from `grok --help`; an earlier `--session`
             // guess would have been rejected as an unexpected argument).
             if let resumeSessionID { args += ["--resume", resumeSessionID] }
@@ -403,22 +393,6 @@ public actor GrokBuildBackend: AgentBackend {
                 backend: .grok,
                 nativeType: nativeType,
                 kind: kind))
-    }
-
-    /// Map Nucleic's generic effort level onto Grok's `--reasoning-effort` value —
-    /// `none`/`low`/`medium`/`high`, with `high` the default (confirmed against the CLI). The
-    /// shared low/medium/high names pass straight through; Claude's higher rungs (`xhigh`/`max`)
-    /// and `orchestra` saturate at `high`; `minimal` → `none`; an empty/unrecognized/absent
-    /// effort defaults to `high`. Always returns a value so the flag is passed with a valid level.
-    static func grokReasoningEffort(from effort: String?) -> String {
-        switch effort?.lowercased() {
-        case "none": return "none"
-        case "minimal": return "none"
-        case "low": return "low"
-        case "medium": return "medium"
-        case "high", "xhigh", "max": return "high"
-        default: return "high"  // orchestra, empty, or anything unrecognized → grok's default
-        }
     }
 
     private func makeCaptureFile() throws -> GrokCaptureFile? {

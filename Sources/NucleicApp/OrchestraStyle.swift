@@ -32,6 +32,11 @@ struct OrchestraGlow: ViewModifier {
     /// no animation), so a plain chat composer is untouched.
     var active: Bool
     var cornerRadius: CGFloat = 8
+    /// How bright the halo is allowed to get at the crest of a pulse, as a fraction of the
+    /// full home-screen swell (1.0 = unchanged). The in-chat composer caps this below 1 so the
+    /// glow reads as a calm presence rather than a loud beacon while you're reading a chat; the
+    /// resting baseline is untouched, so a lower cap only dims the peak of the throb.
+    var peakBrightness: Double = 1.0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Toggled once the view is on screen (and whenever `active` flips), which starts —
@@ -42,18 +47,21 @@ struct OrchestraGlow: ViewModifier {
         // Animate only while orchestra is on, the pulse has been kicked off, and the user
         // hasn't asked to reduce motion; otherwise the halo holds at a calm mid intensity.
         let animating = active && pulsing && !reduceMotion
-        let intensity = animating ? 1.0 : 0.5
+        // Crest values ease back toward the resting baseline as `peakBrightness` drops, so a
+        // lower cap dims the whole swell without touching the calm resting halo.
+        func crest(_ rest: Double, _ peak: Double) -> Double { rest + (peak - rest) * peakBrightness }
+        let intensity = animating ? crest(0.5, 1.0) : 0.5
         return content
             .overlay {
                 if active {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(OrchestraStyle.strokeGradient(intensity: intensity),
                                       lineWidth: animating ? 2.4 : 1.4)
-                        .shadow(color: AppTheme.orchestra.opacity(animating ? 0.8 : 0.28),
+                        .shadow(color: AppTheme.orchestra.opacity(animating ? crest(0.28, 0.8) : 0.28),
                                 radius: animating ? 14 : 5)
                         // A wider outer bloom reads as ambient light around the box; it swells
                         // hard on the pulse so the glow throbs rather than merely breathing.
-                        .shadow(color: AppTheme.orchestra.opacity(animating ? 0.5 : 0.08),
+                        .shadow(color: AppTheme.orchestra.opacity(animating ? crest(0.08, 0.5) : 0.08),
                                 radius: animating ? 26 : 6)
                         .animation(
                             reduceMotion
@@ -73,8 +81,10 @@ struct OrchestraGlow: ViewModifier {
 extension View {
     /// Wrap a composer (or any rounded box) in the orchestra golden glow while `active`.
     /// Place it *after* the view's own background so the halo sits around the box.
-    func orchestraGlow(active: Bool, cornerRadius: CGFloat = 8) -> some View {
-        modifier(OrchestraGlow(active: active, cornerRadius: cornerRadius))
+    /// `peakBrightness` (default 1.0) caps how bright the pulse crests — lower it to dim the
+    /// throb (e.g. the in-chat composer) without changing the resting glow.
+    func orchestraGlow(active: Bool, cornerRadius: CGFloat = 8, peakBrightness: Double = 1.0) -> some View {
+        modifier(OrchestraGlow(active: active, cornerRadius: cornerRadius, peakBrightness: peakBrightness))
     }
 }
 

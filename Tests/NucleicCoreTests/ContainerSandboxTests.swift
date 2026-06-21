@@ -6,118 +6,36 @@ import Testing
 @Suite("Container sandbox")
 struct ContainerSandboxTests {
 
-    // MARK: - exec argument construction
+    // MARK: - stdio adapter (no VM required)
 
-    @Test func execProcessSpecOrdersFlagsAndArgv() {
-        let runtime = ContainerRuntime(executable: "container")
-        let spec = runtime.execProcessSpec(
-            name: "nucleic-abc12345",
-            workdir: "/Users/me/repos/demo-wt",
-            env: ["ANTHROPIC_API_KEY": "sk-test", "HOME": "/root"],
-            argv: ["claude", "-p", "--verbose"])
+    /// The containerization stdout/stderr sink must reassemble the guest's raw byte chunks into
+    /// newline-delimited lines — byte-for-byte the same framing as the host `ChildProcess` stream —
+    /// holding partial lines across chunk boundaries and draining the trailing partial on close.
+    @Test func streamWriterFramesGuestOutputIntoLines() async throws {
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        let writer = StreamWriter(continuation)
+        try writer.write(Data("hel".utf8))          // partial line
+        try writer.write(Data("lo\nwor".utf8))       // completes one, starts another
+        try writer.write(Data("ld\n".utf8))          // completes the second
+        try writer.write(Data("tail-no-newline".utf8))  // trailing partial, no newline
+        try writer.close()                            // drains the partial, finishes the stream
 
-        #expect(spec.executable == "container")
-        // exec, --interactive, --workdir <wd>, then env (keys sorted), name, argv.
-        #expect(spec.args == [
-            "exec", "--interactive", "--workdir", "/Users/me/repos/demo-wt",
-            "--env", "ANTHROPIC_API_KEY=sk-test",
-            "--env", "HOME=/root",
-            "nucleic-abc12345",
-            "claude", "-p", "--verbose",
-        ])
-        #expect(spec.stdinMode == .pipe)
+        var lines: [String] = []
+        for try await line in stream { lines.append(String(decoding: line, as: UTF8.self)) }
+        #expect(lines == ["hello", "world", "tail-no-newline"])
     }
 
-    @Test func execProcessSpecDropsToNonRootUserWhenRequested() {
-        let runtime = ContainerRuntime(executable: "container")
-        // With a uid:gid, a `--user` flag is inserted right after --workdir (before env/name/argv),
-        // so the agent (claude) runs as the host user rather than container root.
-        let spec = runtime.execProcessSpec(
-            name: "nucleic-abc12345", workdir: "/wt", env: ["HOME": "/wt/.claude"],
-            argv: ["claude", "-p"], uid: 501, gid: 20)
-        #expect(spec.args == [
-            "exec", "--interactive", "--workdir", "/wt",
-            "--user", "501:20",
-            "--env", "HOME=/wt/.claude",
-            "nucleic-abc12345", "claude", "-p",
-        ])
+    /// The stdin source must newline-frame each pushed message (matching `ChildProcess.writeLine`)
+    /// and end the stream on finish (guest-stdin EOF).
+    @Test func streamReaderNewlineFramesStdin() async {
+        let reader = StreamReader()
+        reader.send(Data("line1".utf8))
+        reader.send(Data("line2".utf8))
+        reader.finish()
 
-        // uid alone (no gid) omits the group.
-        let noGid = runtime.execProcessSpec(
-            name: "n", workdir: "/wt", env: [:], argv: ["x"], uid: 501)
-        #expect(noGid.args.contains("--user"))
-        #expect(noGid.args.contains("501"))
-
-        // No uid → no --user (root, the default).
-        let root = runtime.execProcessSpec(name: "n", workdir: "/wt", env: [:], argv: ["x"])
-        #expect(!root.args.contains("--user"))
-    }
-
-    // MARK: - mount formatting
-
-    @Test func mountArgsFormatReadWriteAndReadOnly() {
-        let runtime = ContainerRuntime()
-        #expect(runtime.mountArgs(.init(host: "/a", container: "/a", readOnly: false))
-            == ["--volume", "/a:/a"])
-        #expect(runtime.mountArgs(.init(host: "/home/.claude", container: "/staging", readOnly: true))
-            == ["--volume", "/home/.claude:/staging:ro"])
-    }
-
-    // MARK: - container-list parsing (orphan reconcile)
-
-    @Test func parseContainerNamesPicksNucleicEntries() {
-        let runtime = ContainerRuntime()
-        let output = """
-            ID            IMAGE                 STATE     NAME
-            abc           nucleic-sandbox       running   nucleic-abc12345
-            def           someother:latest      running   unrelated-box
-            ghi           nucleic-sandbox       stopped   nucleic-def67890
-            """
-        let names = Set(runtime.parseContainerNames(output))
-        #expect(names == ["nucleic-abc12345", "nucleic-def67890"])
-    }
-
-    // MARK: - image-list parsing (stale-image prune)
-
-    @Test func parseSandboxImageReferencesHandlesCombinedAndSplitColumns() {
-        let runtime = ContainerRuntime()
-
-        // Combined `name:tag` reference column — only nucleic-sandbox entries are picked.
-        let combined = """
-            NAME                   TAG    SIZE
-            nucleic-sandbox:v2     v2     1.2GB
-            nucleic-sandbox:v3     v3     1.3GB
-            node:22-bookworm-slim  -      300MB
-            """
-        #expect(Set(runtime.parseSandboxImageReferences(combined))
-            == ["nucleic-sandbox:v2", "nucleic-sandbox:v3"])
-
-        // Split `NAME TAG` columns — reconstructed into `name:tag`, header row ignored.
-        let split = """
-            NAME             TAG
-            nucleic-sandbox  v2
-            nucleic-sandbox  v3
-            ubuntu           latest
-            """
-        #expect(Set(runtime.parseSandboxImageReferences(split))
-            == ["nucleic-sandbox:v2", "nucleic-sandbox:v3"])
-    }
-
-    @Test func pruneTargetsOnlySupersededSandboxImages() {
-        let runtime = ContainerRuntime()
-        // Whatever the current default tag is, it must never be in the to-prune set; older
-        // versions must be.
-        let current = ProjectSandbox.defaultImage  // e.g. "nucleic-sandbox:v3"
-        let output = """
-            NAME                 TAG
-            nucleic-sandbox:v2   v2
-            \(current)           x
-            other-image:latest   latest
-            """
-        let refs = Set(runtime.parseSandboxImageReferences(output))
-        let toPrune = refs.filter { $0 != current }
-        #expect(toPrune == ["nucleic-sandbox:v2"])
-        #expect(refs.contains(current))
+        var chunks: [String] = []
+        for await chunk in reader.stream() { chunks.append(String(decoding: chunk, as: UTF8.self)) }
+        #expect(chunks == ["line1\n", "line2\n"])
     }
 
     // MARK: - stable naming
@@ -127,13 +45,40 @@ struct ContainerSandboxTests {
         #expect(ContainerManager.containerName(for: id) == "nucleic-abcdef12")
     }
 
-    /// `UUID().uuidString` is uppercase; the container name must be lowercased so it both
-    /// validates as a container name and matches the reconcile parser.
+    /// `UUID().uuidString` is uppercase; the container name must be lowercased so it stays a stable,
+    /// collision-free key for the engine's registry and on-disk rootfs clones.
     @Test func containerNameLowercasesUppercaseUUID() {
         let id = SessionID(rawValue: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F")
-        let name = ContainerManager.containerName(for: id)
-        #expect(name == "nucleic-e621e1f8")
-        #expect(ContainerRuntime.isContainerName(name))
+        #expect(ContainerManager.containerName(for: id) == "nucleic-e621e1f8")
+    }
+
+    /// The shared control container names must be distinct from each other and from any per-session
+    /// container name — otherwise a per-session `teardown` (which derives a `nucleic-<short>` name)
+    /// or the disk-GC reconcile could clobber the shared container out from under live sessions.
+    @Test func sharedControlContainerNamesAreDistinct() {
+        #expect(ContainerManager.sharedControlContainerName == "nucleic-control")
+        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex")
+        #expect(ContainerManager.codexControlContainerName != ContainerManager.sharedControlContainerName)
+        #expect(ContainerManager.allSharedControlContainerNames ==
+            ["nucleic-control", "nucleic-control-codex"])
+
+        // A per-session name never equals a shared name.
+        let perSession = ContainerManager.containerName(
+            for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))
+        #expect(!ContainerManager.allSharedControlContainerNames.contains(perSession))
+    }
+
+    /// With splitting off, every backend shares `nucleic-control`; with it on, only the GPT/Codex
+    /// family moves to `nucleic-control-codex` while Claude stays on `nucleic-control`.
+    @Test func sharedContainerNameSplitsCodexFromClaude() {
+        // Splitting off → one shared container regardless of backend.
+        for backend in [BackendID.claudeCode, .codex, .codexExec] {
+            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control")
+        }
+        // Splitting on → Codex family diverges; Claude stays put.
+        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control")
+        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex")
+        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex")
     }
 
     // MARK: - sandbox config persistence
@@ -178,45 +123,6 @@ struct ContainerSandboxTests {
         #expect(ProjectSandbox(enabled: true, image: nil).resolvedImage == ProjectSandbox.defaultImage)
         #expect(ProjectSandbox(enabled: true, image: "  ").resolvedImage == ProjectSandbox.defaultImage)
         #expect(ProjectSandbox(enabled: true, image: "x:2").resolvedImage == "x:2")
-    }
-
-    /// The shared primary control container's name must never be mistaken for a per-session
-    /// container — otherwise the orphan-reconcile parser would reap it, or a per-session
-    /// `teardown` (which computes a `nucleic-<short>` name) would remove it out from under
-    /// other live control sessions.
-    @Test func sharedControlContainerNameIsReconcileSafe() {
-        let runtime = ContainerRuntime()
-        #expect(ContainerManager.sharedControlContainerName == "nucleic-control")
-        #expect(!ContainerRuntime.isContainerName(ContainerManager.sharedControlContainerName))
-        let output = """
-            ID    IMAGE             STATE     NAME
-            abc   nucleic-sandbox   running   nucleic-control
-            def   nucleic-sandbox   running   nucleic-abc12345
-            """
-        #expect(Set(runtime.parseContainerNames(output)) == ["nucleic-abc12345"])
-    }
-
-    /// The split-out Codex control container must be just as reconcile-safe as the Claude one:
-    /// distinct, never parsed as a per-session container, and in the lifecycle sweep set.
-    @Test func codexControlContainerNameIsReconcileSafe() {
-        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex")
-        #expect(ContainerManager.codexControlContainerName != ContainerManager.sharedControlContainerName)
-        #expect(!ContainerRuntime.isContainerName(ContainerManager.codexControlContainerName))
-        #expect(ContainerManager.allSharedControlContainerNames ==
-            ["nucleic-control", "nucleic-control-codex"])
-    }
-
-    /// With splitting off, every backend shares `nucleic-control`; with it on, only the GPT/Codex
-    /// family moves to `nucleic-control-codex` while Claude stays on `nucleic-control`.
-    @Test func sharedContainerNameSplitsCodexFromClaude() {
-        // Splitting off → one shared container regardless of backend.
-        for backend in [BackendID.claudeCode, .codex, .codexExec] {
-            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control")
-        }
-        // Splitting on → Codex family diverges; Claude stays put.
-        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control")
-        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex")
-        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex")
     }
 
     // MARK: - Nucleic Control sandbox defaulting
@@ -271,37 +177,7 @@ struct ContainerSandboxTests {
         #expect(decoded.perSessionContainers == false)
     }
 
-    // MARK: - resource monitor (CPU / RAM sampling)
-
-    @Test func parseResourceSampleComputesCPUDeltaAndMemory() throws {
-        // CPU window: total 100→300 (Δ200), idle 80→230 (Δ150) → busy Δ50 → 25%.
-        // Mem: 8 GiB total, 2 GiB available → 6 GiB used (kB → bytes).
-        let output = """
-            CPU1 100 80
-            CPU2 300 230
-            MEM 8388608 2097152
-            """
-        let s = try #require(ContainerRuntime.parseResourceSample(output))
-        #expect(abs(s.cpuPercent - 25) < 0.0001)
-        #expect(s.memoryTotalBytes == 8 * 1024 * 1024 * 1024)
-        #expect(s.memoryUsedBytes == 6 * 1024 * 1024 * 1024)
-        #expect(abs(s.memoryPercent - 75) < 0.0001)
-    }
-
-    @Test func parseResourceSampleHandlesIdleAndDegenerateInput() {
-        // Fully idle window (all the elapsed ticks were idle) → 0% CPU, not a divide-by-zero.
-        let idle = ContainerRuntime.parseResourceSample("CPU1 100 100\nCPU2 200 200\nMEM 1000 400")
-        #expect(idle?.cpuPercent == 0)
-        // No elapsed ticks at all (counters unchanged) → 0%, still a valid sample.
-        let flat = ContainerRuntime.parseResourceSample("CPU1 500 100\nCPU2 500 100\nMEM 1000 250")
-        #expect(flat?.cpuPercent == 0)
-        #expect(abs((flat?.memoryPercent ?? 0) - 75) < 0.0001)
-        // Missing the MEM line (or any required field) → nil, so the monitor hides.
-        #expect(ContainerRuntime.parseResourceSample("CPU1 100 80\nCPU2 300 230") == nil)
-        #expect(ContainerRuntime.parseResourceSample("garbage") == nil)
-        // Zero MemTotal can't be a denominator → nil rather than NaN.
-        #expect(ContainerRuntime.parseResourceSample("CPU1 1 0\nCPU2 2 0\nMEM 0 0") == nil)
-    }
+    // MARK: - resource sample value type
 
     @Test func resourceSampleClampsCPUAndPercent() {
         // The initializer clamps CPU into 0…100 and memoryPercent never exceeds 100.
@@ -314,18 +190,37 @@ struct ContainerSandboxTests {
         #expect(under.memoryPercent == 0)  // zero total → 0, not a crash
     }
 
+    // MARK: - kill diagnosis value type
+
+    @Test func killDiagnosisCarriesOOMAndSample() {
+        let sample = ContainerResourceSample(
+            cpuPercent: 0, memoryUsedBytes: 6 * 1024 * 1024 * 1024,
+            memoryTotalBytes: 8 * 1024 * 1024 * 1024)
+        let running = ContainerKillDiagnosis(containerRunning: true, oomKills: 3, sample: sample)
+        #expect(running.containerRunning)
+        #expect(running.oomKills == 3)
+        #expect(running.sample?.memoryUsedBytes == 6 * 1024 * 1024 * 1024)
+
+        // The "container went down" finding: not running, nothing to sample.
+        let down = ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
+        #expect(!down.containerRunning)
+        #expect(down.oomKills == nil)
+        #expect(down.sample == nil)
+    }
+
     // MARK: - host-aware control container memory
 
-    @Test func recommendedControlMemoryScalesWithHostRAMClamped() {
+    @Test func recommendedControlMemoryEqualsTotalSystemRAM() {
         func gib(_ n: UInt64) -> UInt64 { n * 1_073_741_824 }
-        // Half the host RAM, clamped to [4, 24] GiB.
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 4)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 8)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(32)) == 16)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 24)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(256)) == 24)
-        // Floor holds even on a tiny host so we never emit `--memory 0g`.
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(2)) == 4)
+        // The default is the host's full physical RAM — the memory cap is a ceiling the VM grows
+        // into, not a reservation, so a high cap just stops the in-VM OOM-killer firing prematurely.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 8)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 16)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(36)) == 36)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 64)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(128)) == 128)
+        // A bogus 0 reading falls back to the documented 8 GiB rather than a zero ceiling.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: 0) == 8)
     }
 
     // MARK: - container resource limits (CPUs / memory)
@@ -337,8 +232,8 @@ struct ContainerSandboxTests {
         #expect(ContainerServiceSettings.defaultControlContainerCPUs == 8)
         #expect(ContainerServiceSettings.defaultControlContainerMemoryGiB == 8)
 
-        // ContainerSpec floors cpus/memory at 1 so a bad/zero setting can't produce an invalid
-        // `--cpus 0` / `--memory 0g`.
+        // ContainerSpec floors cpus/memory at 1 so a bad/zero setting can't produce a zero-resource
+        // VM configuration.
         let clamped = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
             claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 0, memoryGiB: -3)

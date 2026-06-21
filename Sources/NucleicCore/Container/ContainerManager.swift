@@ -1,24 +1,24 @@
 import Foundation
 
 /// App-level coordinator for per-session sandbox containers (injected like
-/// `GitWorktreeManager`). Owns the lifecycle the `ContainerRuntime` is too low-level to
+/// `GitWorktreeManager`). Owns the lifecycle the `ContainerEngine` is too low-level to
 /// track: keeping one long-lived container per session, an idle timer that stops it after
-/// inactivity, teardown on session end, and orphan reconciliation on launch.
+/// inactivity, teardown on session end, and on-disk reconciliation on launch.
 ///
 /// Activity is reference-counted: `ensureRunning` (called at the start of every turn)
 /// marks the container busy and disarms the idle timer; `finished` marks the turn done and
 /// re-arms it. The container is only stopped when no turn is in flight, so a single
 /// long-running turn is never killed mid-flight.
 public actor ContainerManager {
-    private let runtime: ContainerRuntime
+    private let engine: ContainerEngine
 
     /// Live per-container bookkeeping, keyed by container name.
     private var active: [String: Int] = [:]              // in-flight turn count
     private var idleTimeouts: [String: TimeInterval] = [:]
     private var idleTimers: [String: Task<Void, Never>] = [:]
 
-    public init(runtime: ContainerRuntime = ContainerRuntime()) {
-        self.runtime = runtime
+    public init(engine: ContainerEngine = ContainerEngine()) {
+        self.engine = engine
     }
 
     /// Stable container name for a session. Lowercased because `UUID().uuidString` (hence
@@ -67,9 +67,10 @@ public actor ContainerManager {
         active[spec.name, default: 0] += 1
         idleTimeouts[spec.name] = spec.idleTimeout
         do {
-            try await runtime.ensureRunning(spec)
-            let gateway = try await runtime.hostGateway(name: spec.name)
-            return (spec.name, gateway)
+            // The engine creates/starts the VM (or returns the already-live one) and hands back
+            // the host-gateway address the guest reaches us on — known at interface-allocation
+            // time, no in-container `ip route` probe needed.
+            return try await engine.ensureRunning(spec)
         } catch {
             // Roll back the activity bump so a failed start doesn't pin the container busy.
             finishBookkeeping(spec.name)
@@ -77,13 +78,14 @@ public actor ContainerManager {
         }
     }
 
-    /// Build the `ProcessSpec` that runs `argv` inside the named container (forwards to the
-    /// runtime; pure, no lifecycle effect).
-    public nonisolated func execProcessSpec(
+    /// Run `argv` inside the named container, returning a process handle (forwards to the engine;
+    /// no lifecycle effect). The handle streams the guest process's stdio over vsock and satisfies
+    /// the same `ProcessHandle` contract a host spawn does.
+    public func exec(
         name: String, workdir: String, env: [String: String], argv: [String],
         uid: Int? = nil, gid: Int? = nil
-    ) -> ProcessSpec {
-        runtime.execProcessSpec(name: name, workdir: workdir, env: env, argv: argv, uid: uid, gid: gid)
+    ) async throws -> any ProcessHandle {
+        try await engine.exec(name: name, workdir: workdir, env: env, argv: argv, uid: uid, gid: gid)
     }
 
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
@@ -109,7 +111,7 @@ public actor ContainerManager {
         cancelIdleTimer(name)
         active[name] = nil
         idleTimeouts[name] = nil
-        let removed = await runtime.remove(name: name)
+        let removed = await engine.remove(name: name)
         return removed ? nil : name
     }
 
@@ -125,7 +127,7 @@ public actor ContainerManager {
             cancelIdleTimer(name)
             active[name] = nil
             idleTimeouts[name] = nil
-            await runtime.remove(name: name)
+            await engine.remove(name: name)
         }
     }
 
@@ -136,8 +138,8 @@ public actor ContainerManager {
     public func controlContainerStatus() async -> (exists: Bool, running: Bool) {
         var exists = false
         for name in Self.allSharedControlContainerNames {
-            if await runtime.isRunning(name) { return (true, true) }
-            if await runtime.containerExists(name) { exists = true }
+            if await engine.isRunning(name) { return (true, true) }
+            if await engine.containerExists(name) { exists = true }
         }
         return (exists, false)
     }
@@ -147,13 +149,20 @@ public actor ContainerManager {
     /// `nucleic-control` or the split-out Codex one) — the resources are shared, so either reading
     /// reflects the load. Best-effort: `nil` when none is running or the probe fails.
     public func controlContainerUsage() async -> ContainerResourceSample? {
-        // Sample each shared name directly — the probe is itself a `container exec`, which fails
-        // (→ nil) against a stopped/absent container, so no separate running check is needed. The
-        // first that yields a reading wins, so the common single-container case costs one exec.
+        // Sample each shared name directly — the probe is an in-process `statistics()` read, which
+        // returns nil against a stopped/absent container, so no separate running check is needed.
+        // The first that yields a reading wins, so the common single-container case costs one read.
         for name in Self.allSharedControlContainerNames {
-            if let sample = await runtime.sampleResourceUsage(name: name) { return sample }
+            if let sample = await engine.sampleResourceUsage(name: name) { return sample }
         }
         return nil
+    }
+
+    /// Post-mortem for an agent that exited 137/SIGKILL in container `name`: was the container
+    /// itself taken down, did the kernel OOM-kill, or was it killed while healthy? Forwards to the
+    /// runtime; pure lookup, no lifecycle effect. Best-effort.
+    public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
+        await engine.diagnoseKill(name: name)
     }
 
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
@@ -169,22 +178,14 @@ public actor ContainerManager {
         }
     }
 
-    /// On app launch, remove `nucleic-*` containers that don't correspond to a live session.
-    /// Also remove the shared primary control container so it is rebuilt fresh on next use —
-    /// nothing is exec'ing into it at launch, and recreating it guarantees its bind mounts
-    /// (the control base + the sessions dir) reflect the current paths.
+    /// On app launch, reconcile on-disk container artifacts. Daemonless: no VM survives the app
+    /// process, so there are no live orphans to kill — this is on-disk GC. It keeps only the active
+    /// sessions' rootfs clones and drops everything else, including the shared control containers'
+    /// clones (so they rebuild fresh on next use, picking up the current bind-mount paths) and image
+    /// caches superseded by a bundled-image bump.
     public func reconcile(activeSessions: [SessionID]) async {
         let keep = Set(activeSessions.map { Self.containerName(for: $0) })
-        for name in await runtime.list() where !keep.contains(name) {
-            await runtime.remove(name: name)
-        }
-        for name in Self.allSharedControlContainerNames {
-            await runtime.remove(name: name)
-        }
-        // Drop image versions superseded by a bundled-image bump (e.g. an old `nucleic-sandbox:v2`
-        // after updating to `v3`) so a relaunch leaves only the current image; the next session
-        // rebuilds it on demand. The current tag is preserved (rebuilt only if missing).
-        await runtime.pruneObsoleteDefaultImages()
+        await engine.reconcileDisk(keepNames: keep)
     }
 
     /// Force a fresh shared Nucleic Control sandbox: stop and remove the shared container and
@@ -197,9 +198,24 @@ public actor ContainerManager {
             cancelIdleTimer(name)
             active[name] = nil
             idleTimeouts[name] = nil
-            await runtime.remove(name: name)
+            await engine.remove(name: name)
         }
-        await runtime.removeDefaultImage()
+        await engine.removeDefaultRootfs()
+    }
+
+    /// Restart the shared control container(s) in place to reclaim the VM memory the guest holds
+    /// onto while running (freed pages aren't returned to the host until the VM is torn down). Keeps
+    /// the cached rootfs and the per-container instrumentation (the engine reuses the existing rootfs
+    /// clone and skips re-seeding), so it's much lighter than `recreateShared`. Skips any container
+    /// with a turn in flight, so live work isn't
+    /// yanked — the user can retry once it's idle. Re-arms nothing; the next turn's `ensureRunning`
+    /// takes over the idle bookkeeping.
+    public func restartShared() async {
+        for name in Self.allSharedControlContainerNames {
+            guard (active[name] ?? 0) == 0 else { continue }
+            cancelIdleTimer(name)
+            await engine.restart(name: name)
+        }
     }
 
     // MARK: - Idle timer
@@ -222,6 +238,6 @@ public actor ContainerManager {
     private func stopIfIdle(_ name: String) async {
         idleTimers[name] = nil
         guard (active[name] ?? 0) == 0 else { return }  // a turn snuck in; leave it running
-        await runtime.stop(name: name)
+        await engine.stop(name: name)
     }
 }

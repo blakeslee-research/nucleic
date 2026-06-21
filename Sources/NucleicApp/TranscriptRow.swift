@@ -56,7 +56,7 @@ struct TranscriptRow: View {
             toolRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
         case .toolGroup(_, let signature, let calls):
             // A run made entirely of subagent spawns is a multi-agent fan-out — render it
-            // as the purple orchestration card (parallel subagents with live status) rather
+            // as the gold orchestration card (parallel subagents with live status) rather
             // than the generic tool block.
             if calls.allSatisfy({ Self.isSubagentCall($0.call) }) {
                 OrchestrationCard(calls: calls).modifier(NonResponsePadding())
@@ -83,7 +83,7 @@ struct TranscriptRow: View {
         } else if let card = gitCommitCard(call: call, result: result) {
             card
         } else if Self.isSubagentCall(call) {
-            // A lone subagent spawn renders as its own purple subagent card (type, task, and
+            // A lone subagent spawn renders as its own gold subagent card (type, task, and
             // running/done/failed status), making delegated work read distinctly from the
             // agent's own tool calls.
             SubagentCard(call: call, result: result, finished: finished)
@@ -1010,7 +1010,7 @@ private struct NonResponsePadding: ViewModifier {
 // MARK: - Subagent & multi-agent cards
 //
 // Claude Code spawns subagents through the `Task` tool. Nucleic surfaces that delegated
-// work in the orchestra purple so it reads distinctly from the agent's own tool calls: a
+// work in the orchestra gold so it reads distinctly from the agent's own tool calls: a
 // lone `Task` becomes a `SubagentCard`, and a parallel wave of them becomes an
 // `OrchestrationCard`. Both build entirely from the existing tool-call/result events
 // (`ToolCall.parentToolCallID` already links a subagent's inner calls to its parent), so
@@ -1035,7 +1035,7 @@ private enum SubagentRunState {
     }
 
     /// Status tint: done/failed reuse the shared palette so they match the rest of the app;
-    /// a still-running subagent glows in the orchestra purple.
+    /// a still-running subagent glows in the orchestra gold.
     func color(_ palette: AppPalette) -> Color {
         switch self {
         case .running: AppTheme.orchestra
@@ -1084,7 +1084,7 @@ private enum Subagent {
     }
 }
 
-/// A small leading status glyph for a subagent — a purple spinner while it works, a green
+/// A small leading status glyph for a subagent — a gold spinner while it works, a green
 /// check or red cross once it settles.
 private struct SubagentStatusGlyph: View {
     @Environment(\.appPalette) private var palette
@@ -1120,7 +1120,7 @@ private struct SubagentStatusChip: View {
     }
 }
 
-/// One delegated subagent (`Task`), as a purple card: its type and the task it was given, a
+/// One delegated subagent (`Task`), as a gold card: its type and the task it was given, a
 /// live Working / Done / Failed status, and — once it reports back — its findings, collapsed
 /// by default. Mirrors the other transcript cards (GitBlockCard et al.) in the orchestra hue.
 private struct SubagentCard: View {

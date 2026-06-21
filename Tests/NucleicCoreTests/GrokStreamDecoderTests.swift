@@ -153,20 +153,4 @@ import Testing
             """)
         #expect(tags(out) == ["sessionStarted"])
     }
-
-    @Test func reasoningEffortMapsOntoGrokLadder() {
-        // Grok's --reasoning-effort accepts none|low|medium|high (default high). The shared
-        // names pass through; Claude's higher rungs + orchestra saturate at high; minimal→none;
-        // an absent/unknown effort defaults to high — so the flag always gets a valid value.
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "none") == "none")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "minimal") == "none")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "low") == "low")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "medium") == "medium")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "high") == "high")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "xhigh") == "high")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "max") == "high")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "orchestra") == "high")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: nil) == "high")
-        #expect(GrokBuildBackend.grokReasoningEffort(from: "") == "high")
-    }
 }

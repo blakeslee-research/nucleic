@@ -215,6 +215,80 @@ import Testing
         }
     }
 
+    // MARK: - Subagent (orchestration) nesting
+
+    /// A spawned subagent's inner tool calls arrive in this same stream tagged with a
+    /// `parentToolCallID`. They must be hidden from the top level so the parent `Task`
+    /// spawns stay adjacent (and so the orchestration card forms from them alone), rather
+    /// than interleaving and breaking the all-subagent run into a generic tool block.
+    @Test func subagentInnerCallsAreHiddenFromTopLevel() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task1", name: "Task", input: ["description": "A"]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task2", name: "Task", input: ["description": "B"]))),
+            // Subagent A's internal work — would otherwise land as top-level rows between
+            // the spawns and the next turn, breaking the all-subagent run.
+            makeEvent(seq: 2, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "in1", name: "Read", input: ["file_path": "X.swift"],
+                         parentToolCallID: "task1"))),
+            makeEvent(seq: 3, kind: .toolResult(
+                ToolResult(toolCallID: "in1", content: "...", isError: false))),
+            makeEvent(seq: 4, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "in2", name: "Bash", input: ["command": "ls"],
+                         parentToolCallID: "task2"))),
+            makeEvent(seq: 5, kind: .toolResult(
+                ToolResult(toolCallID: "in2", content: "x", isError: false))),
+        ])
+        // Only the two Task spawns survive, coalesced — exactly the all-subagent group the
+        // orchestration card needs.
+        #expect(items.count == 1)
+        guard case .toolGroup(_, _, let calls) = items[0] else {
+            Issue.record("expected the two Task spawns to coalesce into one group"); return
+        }
+        #expect(calls.count == 2)
+        #expect(calls.allSatisfy { $0.call.name == "Task" })
+    }
+
+    @Test func loneSubagentStaysOneCardDespiteInnerCalls() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task1", name: "Task", input: ["description": "A"]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "in1", name: "Bash", input: ["command": "ls"],
+                         parentToolCallID: "task1"))),
+            makeEvent(seq: 2, kind: .toolResult(
+                ToolResult(toolCallID: "in1", content: "x", isError: false))),
+            // The subagent's own result (parent is nil — it's the main agent's Task) stays.
+            makeEvent(seq: 3, kind: .toolResult(
+                ToolResult(toolCallID: "task1", content: "done", isError: false))),
+        ])
+        #expect(items.count == 1)
+        guard case .tool(_, let call, let result, _) = items[0] else {
+            Issue.record("expected a lone subagent tool row"); return
+        }
+        #expect(call.name == "Task")
+        #expect(result != nil)  // the Task's own report is preserved
+    }
+
+    @Test func subagentInnerFileChangeDoesNotLeak() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task1", name: "Task", input: ["description": "A"]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "in1", name: "Edit", input: ["file_path": "X.swift"],
+                         parentToolCallID: "task1"))),
+            // The decoder infers a file change for the subagent's edit; it must be hidden too,
+            // not fall through to a standalone "Update <path>" row.
+            makeEvent(seq: 2, kind: .fileChange(
+                FileChange(path: "X.swift", kind: .update, toolCallID: "in1"))),
+        ])
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _) = items[0], call.name == "Task" else {
+            Issue.record("expected only the Task spawn to remain"); return
+        }
+    }
+
     @Test func editFileChangesDoNotBreakAToolGroup() {
         let items = TranscriptProjection.items([
             makeEvent(seq: 0, kind: .toolCallCompleted(

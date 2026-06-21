@@ -337,7 +337,8 @@ struct HomeView: View {
         Menu {
             ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
                 Button { effortOverride = level } label: {
-                    choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
+                    choiceLabel(ModelCatalog.effortDisplayName(level),
+                                isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
             // Orchestra sits below the API levels, set apart: it isn't an effort level but an
@@ -354,7 +355,7 @@ struct HomeView: View {
             if isOrchestra {
                 OrchestraEffortLabel()
             } else {
-                Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
+                Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(ModelCatalog.effortDisplayName(effectiveEffort))")
             }
         }
         .menuStyle(.button)

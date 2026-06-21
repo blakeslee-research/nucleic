@@ -87,6 +87,17 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
+# Container runtime: NOTHING is required to be bundled. The kernel, the vminitd initfs, and the
+# sandbox image all download + cache automatically on first use. Optionally, a kernel staged at
+# Resources/vmlinux-arm64 (scripts/fetch-kernel.sh) is bundled here as an offline/dev fast-path so
+# the app skips that one download.
+if [ -f "$ROOT/Resources/vmlinux-arm64" ]; then
+  cp "$ROOT/Resources/vmlinux-arm64" "$CONTENTS/Resources/vmlinux-arm64"
+  echo "  • bundled Resources/vmlinux-arm64 (kernel fast-path)"
+else
+  echo "  • kernel not bundled — it downloads automatically at runtime (optional: scripts/fetch-kernel.sh)"
+fi
+
 # Optional icon.
 ICON_PLIST=""
 ICON_SRC=""
@@ -123,7 +134,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundleVersion</key>
 	<string>$BUILD_NUMBER</string>$ICON_PLIST
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
@@ -146,7 +157,11 @@ chmod -R u+w "$APP"
 xattr -cr "$APP"
 
 echo "▸ Code-signing (identity: $SIGN_ID)"
-codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP"
+# The virtualization entitlement is required to boot Linux VMs in-process (ContainerEngine).
+# Honored with ad-hoc signing for local dev on Apple silicon; distribution needs it provisioned.
+codesign --force --options runtime --timestamp=none \
+  --entitlements "$ROOT/signing/nucleic.entitlements" \
+  --sign "$SIGN_ID" "$APP"
 codesign --verify --verbose=1 "$APP"
 
 echo "✓ $APP"

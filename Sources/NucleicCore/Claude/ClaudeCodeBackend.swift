@@ -318,8 +318,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             args += resumeArgs
             args += run.extraArgs
 
-            // Spawn on the host, or wrap the same `claude` invocation in `container exec`.
-            let spec: ProcessSpec
+            // Spawn on the host, or exec the same `claude` invocation inside the container VM.
+            let handle: any ProcessHandle
             if let sandbox, let cspec = run.container, let name = activeContainerName {
                 var env = Self.mcpTimeoutEnv
                     .merging(cspec.env) { _, new in new }
@@ -342,19 +342,22 @@ public actor ClaudeCodeBackend: AgentBackend {
                     env["NUCLEIC_SHIMMED"] = CommandInterceptor.shimmedCommands.joined(separator: ",")
                     env["BASH_ENV"] = CommandInterceptor.traceScriptPath
                 }
-                spec = sandbox.execProcessSpec(
+                // Exec inside the running container VM; the returned handle streams the guest
+                // process's stdio over vsock and satisfies the same `ProcessHandle` contract as a
+                // host spawn, so the decode loop below is identical in-container and on the host.
+                handle = try await sandbox.exec(
                     name: name, workdir: cspec.workdir, env: env,
                     argv: [configuration.executable] + args,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
-                spec = ProcessSpec(
+                let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: args,
                     cwd: run.worktree,
                     env: Self.mcpTimeoutEnv.merging(run.extraEnv) { _, new in new },
                     stdinMode: .pipe)
+                handle = try await processHost.launch(spec)
             }
-            let handle = try await processHost.launch(spec)
             self.handle = handle
 
             // 3. Initial prompt over stdin (NDJSON user message).
@@ -417,15 +420,22 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // A nonzero exit is only an error if we didn't ask the process to stop
                 // (interrupt or session shutdown both end it deliberately).
                 if exitCode != 0 && !interruptRequested && !terminating {
-                    emit(
-                        .error(
-                            AgentError(
-                                recoverable: false,
-                                message: BackendDiagnostics.abnormalExitMessage(
-                                    tool: "claude", exitCode: exitCode,
-                                    stderrTail: stderrTail.joined(),
-                                    containerized: run.container != nil))),
-                        nativeType: nil)
+                    let message: String
+                    // A SIGKILL inside the sandbox is ambiguous (real OOM vs. the whole container
+                    // going down vs. another process) — so probe the container now and report what
+                    // actually happened, rather than assuming "out of memory".
+                    if BackendDiagnostics.isSIGKILL(exitCode),
+                        let name = activeContainerName, let containerManager
+                    {
+                        let diagnosis = await containerManager.diagnoseContainerKill(name: name)
+                        message = BackendDiagnostics.containerKillMessage(
+                            tool: "claude", diagnosis: diagnosis, stderrTail: stderrTail.joined())
+                    } else {
+                        message = BackendDiagnostics.abnormalExitMessage(
+                            tool: "claude", exitCode: exitCode, stderrTail: stderrTail.joined(),
+                            containerized: run.container != nil)
+                    }
+                    emit(.error(AgentError(recoverable: false, message: message)), nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =
                     interruptRequested ? .interrupted

@@ -173,8 +173,9 @@ samples. **Settle Tier A vs B here.**
     `sandboxModes` likely `[]` initially).
   - `Configuration` with `executable: "grok"`, read-only tool pre-allow, single-shot-per-turn
     stdin handling (the model Claude already uses).
-  - Build args: `-p --output-format streaming-json --permission-mode default`, `--model`,
-    generated hook/MCP config path, resume via `--session <id>`. Reuse the same `ProcessHost`,
+  - Build args: `-p --output-format streaming-json --permission-mode default` (no `--model` or
+    `--reasoning-effort` — Grok Build is one model with Auto reasoning), generated hook/MCP config
+    path, resume via `--resume <id>`. Reuse the same `ProcessHost`,
     stderr-tail, optional raw capture, and exit-synthesis logic.
   - **Approval endpoint (Tier A):** add a hook handler to `MCPApprovalServer` that accepts Grok's
     hook POST and returns its allow/deny JSON, suspending on `ApprovalCoordinator` exactly like
@@ -199,7 +200,7 @@ samples. **Settle Tier A vs B here.**
 ### Phase 5 — Backend-aware model catalog
 - [`ModelCatalog`](../Sources/NucleicApp/ModelCatalog.swift) is Claude-only and global. Refactor
   to key models/efforts/context-windows by `BackendID` (or add a parallel `GrokModelCatalog`):
-  `grok-build-0.1`, `grok-code-fast`, `grok-4`, etc. The home composer's model/effort pickers must
+  a single `grok-build` SKU with one "Auto" reasoning level. The home composer's model/effort pickers must
   switch catalogs based on the selected backend. Grok uses `--permission-mode` modes rather than
   Claude's `--effort`; the generic `RunSpec.effort`/`model` fields stay and each backend
   translates appropriately.
@@ -264,11 +265,12 @@ are **centralized so a real capture is a local re-pin**, not a rewrite:
   and break auth). **🔴 the hook stdin/stdout contract remains inferred** (Claude-Code-compatible);
   re-pin after the spike.
 - **Phase 4 — auth.** Blank-`XAI_API_KEY` purge added to `NucleicApp` init (host-only v1).
-- **Phase 5 — catalog & effort.** `grok-4` / `grok-code-fast` SKUs added; the picker doubles as
-  the backend selector. **Effort is Grok-native**: the picker offers `--reasoning-effort`'s
-  `none|low|medium|high` (default `high`) under the "Reasoning" noun — *not* Claude's
-  low→max ladder — and the backend maps the selection onto the verified CLI flag
-  (`grokReasoningEffort`). Claude's higher rungs + Orchestra saturate at `high`; `minimal`→`none`.
+- **Phase 5 — catalog & effort.** A single `grok-build` SKU ("Grok Build") is offered; the picker
+  doubles as the backend selector. **Grok Build is one model with a single "Auto" reasoning mode**,
+  so the "Reasoning" menu offers only **Auto** (plus Orchestra below the divider, an orchestration
+  mode rather than a Grok level). The backend passes neither `--model` nor `--reasoning-effort` —
+  the SKU/effort the UI carries are cosmetic for Grok. *(Superseded the earlier plan to drive
+  `--reasoning-effort none|low|medium|high`, which xAI has since collapsed to Auto.)*
 - **Phase 6 — wiring.** Factory dispatches `.grok → GrokBuildBackend`; Settings names Grok Build.
 - **Phase 7 — tests.** `fake-grok` stub replays a streaming-json fixture and performs the real
   `/grok-hook` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
@@ -281,9 +283,10 @@ are **centralized so a real capture is a local re-pin**, not a rewrite:
 - **Permission mode** — `--permission-mode` accepts `default|acceptEdits|auto|dontAsk|
   bypassPermissions|plan` ✅; v1 uses `dontAsk` (headless auto-approve; the PreToolUse hook,
   which runs first in the gating order, stays the human gate).
-- **Effort** — Grok has BOTH `--effort low|medium|high|xhigh|max` (the plan's "no `--effort`"
-  claim was wrong) AND `--reasoning-effort` (reasoning models). Per project decision the picker
-  drives `--reasoning-effort none|low|medium|high` (default `high`); `--effort` is left unused.
+- **Effort** — Grok Build is a single model with one **"Auto"** reasoning mode (xAI picks the
+  depth itself), so the adapter passes no reasoning flag at all (and no `--model`). The "Reasoning"
+  menu offers only Auto; Orchestra is still offered as an orchestration mode. *(Earlier captures
+  showed `--effort`/`--reasoning-effort` flags; xAI has since collapsed Grok Build to Auto.)*
 - **Hook discovery** — project-local `.grok/` (no flag); verify with `grok inspect`.
 
 **Still open (a streaming-json capture settles these):** the exact `session.*`/`model.*`/`tool.*`

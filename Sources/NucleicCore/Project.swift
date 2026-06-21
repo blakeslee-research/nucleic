@@ -21,8 +21,8 @@ public enum SetupPolicy: String, Sendable, Codable {
 }
 
 /// Per-project execution-sandbox settings. When enabled, the project's sessions run
-/// `claude` inside an isolated Linux VM via Apple's `container` tool instead of on the
-/// host, with the worktree bind-mounted (CONTAINER_SANDBOX). `nil` on a Project means
+/// `claude` inside an isolated Linux VM (built on Apple's `containerization` framework) instead of
+/// on the host, with the worktree bind-mounted (CONTAINER_SANDBOX). `nil` on a Project means
 /// "off" — the default, host-spawned behavior.
 public struct ProjectSandbox: Sendable, Codable, Equatable {
     public var enabled: Bool
@@ -46,15 +46,25 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
     public var perSessionContainers: Bool
 
-    /// The bundled default image tag, used when `image` is nil. The tag is **content-versioned**:
-    /// `ensureDefaultImage()` skips the build whenever an image with this exact tag already exists,
-    /// so bump the version suffix whenever the embedded Dockerfile in `ContainerRuntime` changes —
-    /// otherwise installs that already built the previous image keep the stale toolchain. (`v2`
-    /// added the cross-language build tools: build-essential/make, python3/pip. `v3` added the
-    /// GitHub CLI `gh` plus `curl`.) Bumping it is what makes a relaunch pick up Dockerfile
-    /// changes: the new tag doesn't exist yet, so the next session builds it fresh and launch-time
-    /// reconcile prunes the superseded image.
-    public static let defaultImage = "nucleic-sandbox:v3"
+    /// The default sandbox image, used when `image` is nil — a **registry reference** to the
+    /// prebuilt `nucleic-sandbox` image (built in CI from `containers/nucleic-sandbox/Dockerfile`
+    /// and pushed to GHCR; must be public for anonymous pulls). `ContainerEngine` pulls + unpacks it
+    /// and caches the rootfs by this exact ref, so bump the version tag whenever the Dockerfile
+    /// changes — the new tag has no cache yet, so the next session pulls it fresh and launch-time
+    /// reconcile prunes the superseded cache. (`v2` added the cross-language build tools:
+    /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`.)
+    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v3"
+
+    /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Hosted as a GitHub
+    /// release asset (not bundled), so the app downloads it automatically on first use — no setup
+    /// step for the user. On a private repo it's fetched with the app's GitHub token (the same one
+    /// used for the sandbox image, `repo` scope). `ContainerEngine` first reuses a local/CLI kernel
+    /// if present, so machines with Apple's `container` installed download nothing. Bump the tag when
+    /// the kernel version changes (and publish the matching asset).
+    public static let kernelReleaseRepo = "abkslm/nucleic"
+    public static let kernelReleaseTag = "kernel-6.18.15-186"
+    public static let kernelAssetName = "vmlinux-arm64"
+
     public static let defaultIdleTimeoutSeconds = 900
 
     public init(
@@ -143,18 +153,38 @@ public enum ContainerServiceSettings {
     public static let defaultControlContainerCPUs = 8
     public static let defaultControlContainerMemoryGiB = 8
 
-    /// Host-aware recommended memory (GiB) for the shared Nucleic Control container. It serves
-    /// *every* Control session's `claude` process at once, so a fixed 8 GiB is the most OOM-prone
-    /// limit in the app — when the combined RSS hits it, the in-VM Linux OOM-killer SIGKILLs a
-    /// process and the agent surfaces "exited with status 137". Scaling to half the host's physical
-    /// RAM (clamped to [4, 24] GiB) gives capable Macs real headroom while keeping small ones from
-    /// handing the VM more than the host can spare. The default argument reads the live host, so
-    /// call sites use `()`; tests pass an explicit `physicalBytes` to stay deterministic.
+    /// Username for pulling the sandbox image from a private registry. The image is pulled with
+    /// HTTP Basic credentials = (this username, a token). On GHCR the username can be the GitHub
+    /// account (or any non-empty value with a valid token); when empty, the engine falls back to the
+    /// image-reference owner (e.g. `abkslm` from `ghcr.io/abkslm/…`). The token itself is the
+    /// app's GitHub token (`GitHubCredentialStore`, needs `read:packages` for GHCR) unless overridden
+    /// by the `NUCLEIC_REGISTRY_USER`/`NUCLEIC_REGISTRY_TOKEN` env. Public images (incl. Apple's
+    /// vminitd) are pulled anonymously regardless.
+    public static let registryUsernameKey = "nucleic.container.registry.username"
+
+    /// Configured private-registry username (UserDefaults), or `nil`/empty when unset.
+    public static var registryUsername: String? {
+        let v = (UserDefaults.standard.string(forKey: registryUsernameKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    /// Default memory (GiB) for the shared Nucleic Control container: the host's *total* physical
+    /// RAM. It serves every Control session's `claude` process at once, so a fixed 8 GiB is the
+    /// most OOM-prone limit in the app — the in-VM Linux OOM-killer SIGKILLs a process the moment
+    /// the combined RSS hits the ceiling ("exited with status 137"). `--memory` is a *ceiling*, not
+    /// a reservation: Apple's `container` VM only consumes what it actually uses, so setting it to
+    /// the full system RAM just stops the in-VM OOM-killer from firing prematurely. The trade-off
+    /// (Apple's docs): the VM doesn't relinquish freed pages to the host while running, so a
+    /// long-lived busy container's footprint only ratchets up — reclaim it with `restartShared`
+    /// (Settings → Control → "Restart container"). The default argument reads the live host, so
+    /// call sites use `()`; tests pass `physicalBytes` explicitly.
     public static func recommendedControlContainerMemoryGiB(
         physicalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> Int {
         let physGiB = Int(physicalBytes / 1_073_741_824)
-        return min(24, max(4, physGiB / 2))
+        // = total system memory; fall back to the documented floor only on a bogus (0) reading.
+        return physGiB > 0 ? physGiB : defaultControlContainerMemoryGiB
     }
 
     /// Whether the container service is enabled app-wide.

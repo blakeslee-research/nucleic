@@ -135,36 +135,34 @@ private struct SandboxSettingsTab: View {
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
     private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
+    @AppStorage(ContainerServiceSettings.registryUsernameKey) private var registryUsername = ""
 
-    /// Whether Apple's `container` CLI is installed. `nil` while the (async) probe is in flight
-    /// on first appearance; drives the "not installed → download" hint.
-    @State private var containerInstalled: Bool?
-    private static let containerDownloadURL = URL(string: "https://github.com/apple/container/releases")!
+    /// A specific reason the in-process container runtime is unavailable on this machine, or `nil`
+    /// when supported. `nil` until checked on first appearance; drives the "unsupported" hint.
+    @State private var unsupportedReason: String?
 
     var body: some View {
         Form {
             Section("Sandbox containers") {
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
-                Text("Lets sessions run inside an isolated Apple `container` Linux VM instead of "
-                     + "on the host. This doesn't sandbox anything by itself — it makes the "
-                     + "option available, and is required for Nucleic Control (Control tab). "
-                     + "Note: the container runtime adds 2+ GB of memory overhead per VM.")
+                Text("Lets sessions run inside an isolated Linux VM (built directly on Apple's "
+                     + "containerization framework) instead of on the host. This doesn't sandbox "
+                     + "anything by itself — it makes the option available, and is required for "
+                     + "Nucleic Control (Control tab). The kernel and sandbox image download "
+                     + "automatically the first time it's used (no setup). Note: each VM adds 2+ GB "
+                     + "of memory overhead, and sandboxes are torn down when Nucleic quits.")
                     .settingsCaption()
 
-                if containerInstalled == false {
+                if let unsupportedReason {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple's `container` tool isn't installed. Sandboxing won't run "
-                                 + "until you install it and run `container system start`.")
-                            Link("Download Apple container", destination: Self.containerDownloadURL)
-                        }
-                        .font(.caption)
+                        Text("Container sandboxing isn't available. \(unsupportedReason)")
+                            .font(.caption)
                     }
                 }
             }
-            .task { containerInstalled = await ContainerRuntime().isAvailable() }
+            .task { unsupportedReason = ContainerEngine.unsupportedReason }
 
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
@@ -181,9 +179,20 @@ private struct SandboxSettingsTab: View {
                     .disabled(!containerServiceEnabled)
                 Text("Resources for a container dedicated to one session (non-control sandboxed "
                      + "projects). Resource changes take effect for containers created after the "
-                     + "change; a running container keeps its resources until recreated (the "
-                     + "shared container is rebuilt on the next app launch). Requires the "
-                     + "container service.")
+                     + "change; a running container keeps its resources until recreated. Containers "
+                     + "are torn down when Nucleic quits and rebuilt on demand next launch. Requires "
+                     + "the container service.")
+                    .settingsCaption()
+            }
+
+            Section("Private sandbox registry") {
+                TextField("Registry username (optional)", text: $registryUsername)
+                    .disabled(!containerServiceEnabled)
+                Text("Only needed if the sandbox image lives in a private registry. It's pulled with "
+                     + "this username and your GitHub token (Git access below — needs the "
+                     + "`read:packages` scope for GHCR). Leave blank to pull public images "
+                     + "anonymously. Per-launch override: NUCLEIC_REGISTRY_USER / "
+                     + "NUCLEIC_REGISTRY_TOKEN.")
                     .settingsCaption()
             }
 
@@ -503,6 +512,14 @@ private struct ControlSettingsTab: View {
 
     /// True while a force-recreation is in flight, to disable the button and show progress.
     @State private var recreating = false
+    /// True while a memory-reclaiming restart is in flight.
+    @State private var restarting = false
+
+    /// Upper bound for the memory stepper: this Mac's total physical RAM. `--memory` is a ceiling
+    /// the VM grows into, so allocating more than the host has would be meaningless.
+    private var maxControlMemoryGiB: Int {
+        max(1, Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824))
+    }
 
     var body: some View {
         Form {
@@ -575,14 +592,15 @@ private struct ControlSettingsTab: View {
             Section("Nucleic Control container") {
                 Stepper("CPUs: \(controlCPUs)", value: $controlCPUs, in: 1...32)
                     .disabled(!containerServiceEnabled)
-                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...128)
+                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...maxControlMemoryGiB)
                     .disabled(!containerServiceEnabled)
                 Text("Resources for the one shared container that serves every Nucleic Control "
-                     + "session at once — more generous by default (memory scales with this Mac's "
-                     + "RAM). If an agent is killed with \"status 137\", the container ran out of "
-                     + "memory: raise this, or run fewer sessions at once. Takes effect for "
-                     + "containers created after the change (the shared container is rebuilt on the "
-                     + "next app launch). Requires the container service.")
+                     + "session at once. Memory defaults to this Mac's full RAM (\(maxControlMemoryGiB) "
+                     + "GB) — it's a ceiling the VM grows into, not a reservation, so a high value "
+                     + "just keeps the in-VM out-of-memory killer from cutting agents off (\"status "
+                     + "137\") prematurely. Note: the VM doesn't return freed memory to the host "
+                     + "while running, so use \"Restart container\" below to reclaim it. Takes effect "
+                     + "for containers created after the change. Requires the container service.")
                     .settingsCaption()
 
                 Toggle("Separate Claude and GPT sandboxes", isOn: $splitContainersByBackend)
@@ -596,6 +614,25 @@ private struct ControlSettingsTab: View {
             }
 
             Section("Maintenance") {
+                Button {
+                    restarting = true
+                    Task {
+                        await store.restartControlSandbox()
+                        restarting = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if restarting { ProgressView().controlSize(.small) }
+                        Text(restarting ? "Restarting…" : "Restart container")
+                    }
+                }
+                .disabled(!containerServiceEnabled || restarting || recreating)
+                Text("Reboots the shared Nucleic Control container in place to reclaim memory the VM "
+                     + "is holding (a running VM doesn't return freed memory to the host until it's "
+                     + "torn down). Reuses the cached rootfs and instrumentation, so it's quick. "
+                     + "Skips the container while a session is mid-turn — retry once it's idle.")
+                    .settingsCaption()
+
                 Button(role: .destructive) {
                     recreating = true
                     Task {
@@ -608,7 +645,7 @@ private struct ControlSettingsTab: View {
                         Text(recreating ? "Re-creating…" : "Force re-creation")
                     }
                 }
-                .disabled(!containerServiceEnabled || recreating)
+                .disabled(!containerServiceEnabled || recreating || restarting)
                 Text("Deletes the shared Nucleic Control container and its sandbox image, then "
                      + "rebuilds both from scratch on the next Control session — use this to pick "
                      + "up a new toolchain or recover a wedged container. A Control session that's "
@@ -745,7 +782,7 @@ private struct AgentsSettingsTab: View {
                     }
                 }
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
-                    ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text($0).tag($0) }
+                    ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
                 Text("Auto mode lets the agent auto-approve safe actions; destructive ones still ask.")

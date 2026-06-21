@@ -88,6 +88,78 @@ service / App Store) is **not yet wired** — it needs an Apple Developer signin
 and, for beta distribution, an App Store Connect app record + provisioning. Set
 `NUCLEIC_SIGN_ID` to a real identity as the first step when that's set up.
 
+## Container runtime (sandboxing)
+
+The session sandbox runs each agent inside a Linux VM built **directly on Apple's
+[`containerization`](https://github.com/apple/containerization) framework** (the same framework
+Apple's `container` CLI is built on) — in-process, no external CLI or daemon. Consequences:
+
+- **Platform floor: macOS 26 (Tahoe) on Apple silicon.** The framework's in-process `vmnet`
+  networking — which the approval / git-hook callback flow depends on — requires it. `Package.swift`
+  sets the macOS deployment target to 26 and `package-app.sh` sets `LSMinimumSystemVersion` to 26.
+  (`containerization` is a dependency of `NucleicCore` only, never of the iOS-linked
+  `NucleicProtocol`, so the iPhone client's build is unaffected.)
+- **Virtualization entitlement.** Booting a VM requires `com.apple.security.virtualization`
+  (`signing/nucleic.entitlements`), applied at codesign time by `package-app.sh`. Ad-hoc signing
+  honors it for local dev; distribution needs it provisioned for the signing identity.
+- **Nothing is bundled — the kernel, vminitd, and sandbox image all download + cache automatically
+  on first use, so the user runs no setup.**
+  - **Kernel**: hosted as a GitHub *release asset* (`ProjectSandbox.kernelReleaseTag` on
+    `kernelReleaseRepo`); the app downloads it on first use (≈16 MB), authenticated with the user's
+    GitHub token when the repo is private (`repo` scope). It first reuses a local kernel if present
+    (`NUCLEIC_KERNEL_PATH`, a bundled `Resources/vmlinux-arm64`, or Apple `container`'s installed
+    kernel) — so machines with the CLI download nothing. To publish a new kernel: extract the
+    `vmlinux` (e.g. `scripts/fetch-kernel.sh`, just `curl`+`tar`) and
+    `gh release create <kernel-tag> Resources/vmlinux-arm64 --repo <repo>`, then bump
+    `ProjectSandbox.kernelReleaseTag`. `scripts/fetch-kernel.sh` + bundling are now *optional*
+    (offline/dev fast-path only).
+  - **vminitd initfs**: pulled from `ghcr.io/apple/containerization/vminit` (the tag in
+    `ContainerEngine.vminitReference` MUST match the pinned framework version), materialized to a
+    cached ext4. No cross-compile.
+  - **Sandbox image**: built in **CI** from `containers/nucleic-sandbox/Dockerfile` and pushed to
+    `ghcr.io/<owner>/nucleic-sandbox` by `.github/workflows/sandbox-image.yml`; the app pulls +
+    unpacks it on first use and caches the rootfs. Keep the workflow's `IMAGE_TAG` in lockstep with
+    `ProjectSandbox.defaultImage`. The GHCR package **may stay private** — the app authenticates the
+    pull with the user's GitHub token (`read:packages`) via `ContainerEngine.registryAuth`
+    (Settings → Sandbox → registry username, or `NUCLEIC_REGISTRY_USER`/`NUCLEIC_REGISTRY_TOKEN`);
+    make it public only if you prefer anonymous pulls. Bring-your-own custom images are pulled the
+    same way (public anonymously, private via the same credentials).
+- **Ephemeral.** VMs run in-process, so they're torn down when Nucleic quits and recreated on demand
+  next launch (the per-container rootfs clone persists, so recreation skips the re-pull and
+  re-seeding). Launch-time reconcile is on-disk GC, not orphan-VM reaping.
+
+> Pre-1.0 dependency: `containerization` is pinned to an exact commit in `Package.swift` (tag
+> `0.34.0`). When bumping it, also bump `ContainerEngine.vminitReference` to the matching
+> `vminit:<version>` (host framework and guest vminitd must speak the same vsock protocol) and
+> re-verify the API (all framework calls are centralized in `ContainerEngine`).
+
+### Verified end-to-end (Step-0 spike)
+
+`Sources/container-spike` is a standalone proof (run signed with `signing/spike.entitlements`). On
+macOS 27 / Apple silicon it confirmed, in-process:
+
+- **VM boot + `exec` + stdout streaming — PASS.** A real Linux VM boots from the kernel + the
+  runtime-pulled `vminit:0.34.0` initfs; `exec` runs and its stdout streams back (the agent's NDJSON
+  path). This is the same acquisition model the app uses (pull vminit + sandbox image).
+- **vmnet networking — works.** The guest gets `eth0` + a default route via the gateway, and **NAT
+  egress works** (guest reached the public internet) with only `com.apple.security.virtualization`
+  — `com.apple.vm.networking` is *not* needed and, being a restricted entitlement, gets an
+  ad-hoc-signed binary killed at launch, so don't add it.
+- **Guest→host callback — blocked by the macOS application firewall** for the ad-hoc spike binary
+  (the approval/git-hook HTTP hits the host listener over the gateway). This is **not a rework
+  regression**: the old `container`-CLI path used the same guest→host vmnet gateway, so the real
+  (Developer-ID-signed, firewall-allowed) `Nucleic.app` receives the callback the same way it did
+  before. The firewall-immune fallback, if ever needed, is a host↔guest **vsock relay**
+  (`LinuxContainer.dialVsock`) instead of IP routing.
+
+Build + run the spike:
+
+```sh
+swift build --product container-spike
+codesign --force --sign - --entitlements signing/spike.entitlements .build/*/container-spike  # path varies by build system
+.build/.../container-spike
+```
+
 ## Releasing
 
 1. Land feature branches into `dev` and verify on the dev channel.
