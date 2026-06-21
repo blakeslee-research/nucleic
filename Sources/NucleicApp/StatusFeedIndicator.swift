@@ -115,6 +115,8 @@ struct StatusFeedIndicator: View {
                     incidentTitle(incident)
                     Text(metaLine(incident))
                         .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -127,11 +129,15 @@ struct StatusFeedIndicator: View {
         if let url = incident.url {
             Link(incident.title, destination: url)
                 .font(.callout)
+                .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             Text(incident.title)
                 .font(.callout)
+                .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
