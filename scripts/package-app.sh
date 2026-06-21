@@ -87,6 +87,17 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
+# Container runtime: the one bundled asset is the Linux kernel ContainerEngine boots VMs from
+# (staged by scripts/fetch-kernel.sh). The vminitd initfs and the sandbox image are pulled at
+# runtime, so they aren't bundled. Copied into Contents/Resources so `Bundle.main.url(forResource:)`
+# finds the kernel; absent → the app still runs, but container sandboxing is unavailable
+# (ContainerEngine.isSupported returns false) until the kernel is staged.
+if [ -f "$ROOT/Resources/vmlinux-arm64" ]; then
+  cp "$ROOT/Resources/vmlinux-arm64" "$CONTENTS/Resources/vmlinux-arm64"
+else
+  echo "  ⚠︎ Resources/vmlinux-arm64 missing — run scripts/fetch-kernel.sh to enable container sandboxing"
+fi
+
 # Optional icon.
 ICON_PLIST=""
 ICON_SRC=""
@@ -123,7 +134,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundleVersion</key>
 	<string>$BUILD_NUMBER</string>$ICON_PLIST
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
@@ -146,7 +157,11 @@ chmod -R u+w "$APP"
 xattr -cr "$APP"
 
 echo "▸ Code-signing (identity: $SIGN_ID)"
-codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP"
+# The virtualization entitlement is required to boot Linux VMs in-process (ContainerEngine).
+# Honored with ad-hoc signing for local dev on Apple silicon; distribution needs it provisioned.
+codesign --force --options runtime --timestamp=none \
+  --entitlements "$ROOT/signing/nucleic.entitlements" \
+  --sign "$SIGN_ID" "$APP"
 codesign --verify --verbose=1 "$APP"
 
 echo "✓ $APP"

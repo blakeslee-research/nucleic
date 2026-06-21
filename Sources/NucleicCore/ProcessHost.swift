@@ -166,7 +166,12 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 /// Accumulates raw stdout/stderr bytes and splits them into newline-delimited lines,
 /// holding any partial trailing line across chunk boundaries. `readabilityHandler`
 /// fires serially, but it's locked anyway so a final drain can't race the last chunk.
-private final class LineSplitter: @unchecked Sendable {
+///
+/// Module-internal (not file-private) so the containerization adapter
+/// (`ContainerizedProcessHandle`) can reuse the exact same NDJSON line framing the host
+/// `ChildProcess` uses — guest stdio arrives as raw byte chunks over vsock and must be split
+/// identically for the backend decode loop to behave the same in-container as on the host.
+final class LineSplitter: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = Data()
 

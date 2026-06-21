@@ -135,36 +135,36 @@ private struct SandboxSettingsTab: View {
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
     private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
+    @AppStorage(ContainerServiceSettings.registryUsernameKey) private var registryUsername = ""
 
-    /// Whether Apple's `container` CLI is installed. `nil` while the (async) probe is in flight
-    /// on first appearance; drives the "not installed → download" hint.
-    @State private var containerInstalled: Bool?
-    private static let containerDownloadURL = URL(string: "https://github.com/apple/container/releases")!
+    /// Whether the in-process container runtime is supported on this machine (macOS 26 + Apple
+    /// silicon, with the bundled Linux kernel and vminitd present). `nil` until checked on first
+    /// appearance; drives the "unsupported" hint.
+    @State private var runtimeSupported: Bool?
 
     var body: some View {
         Form {
             Section("Sandbox containers") {
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
-                Text("Lets sessions run inside an isolated Apple `container` Linux VM instead of "
-                     + "on the host. This doesn't sandbox anything by itself — it makes the "
-                     + "option available, and is required for Nucleic Control (Control tab). "
-                     + "Note: the container runtime adds 2+ GB of memory overhead per VM.")
+                Text("Lets sessions run inside an isolated Linux VM (built directly on Apple's "
+                     + "containerization framework) instead of on the host. This doesn't sandbox "
+                     + "anything by itself — it makes the option available, and is required for "
+                     + "Nucleic Control (Control tab). The sandbox image is downloaded the first "
+                     + "time it's used. Note: each VM adds 2+ GB of memory overhead, and sandboxes "
+                     + "are torn down when Nucleic quits.")
                     .settingsCaption()
 
-                if containerInstalled == false {
+                if runtimeSupported == false {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple's `container` tool isn't installed. Sandboxing won't run "
-                                 + "until you install it and run `container system start`.")
-                            Link("Download Apple container", destination: Self.containerDownloadURL)
-                        }
+                        Text("Container sandboxing isn't available on this machine. It requires "
+                             + "macOS 26 on Apple silicon, with the virtualization entitlement.")
                         .font(.caption)
                     }
                 }
             }
-            .task { containerInstalled = await ContainerRuntime().isAvailable() }
+            .task { runtimeSupported = ContainerEngine.isSupported }
 
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
@@ -181,9 +181,20 @@ private struct SandboxSettingsTab: View {
                     .disabled(!containerServiceEnabled)
                 Text("Resources for a container dedicated to one session (non-control sandboxed "
                      + "projects). Resource changes take effect for containers created after the "
-                     + "change; a running container keeps its resources until recreated (the "
-                     + "shared container is rebuilt on the next app launch). Requires the "
-                     + "container service.")
+                     + "change; a running container keeps its resources until recreated. Containers "
+                     + "are torn down when Nucleic quits and rebuilt on demand next launch. Requires "
+                     + "the container service.")
+                    .settingsCaption()
+            }
+
+            Section("Private sandbox registry") {
+                TextField("Registry username (optional)", text: $registryUsername)
+                    .disabled(!containerServiceEnabled)
+                Text("Only needed if the sandbox image lives in a private registry. It's pulled with "
+                     + "this username and your GitHub token (Git access below — needs the "
+                     + "`read:packages` scope for GHCR). Leave blank to pull public images "
+                     + "anonymously. Per-launch override: NUCLEIC_REGISTRY_USER / "
+                     + "NUCLEIC_REGISTRY_TOKEN.")
                     .settingsCaption()
             }
 
@@ -619,9 +630,9 @@ private struct ControlSettingsTab: View {
                 }
                 .disabled(!containerServiceEnabled || restarting || recreating)
                 Text("Reboots the shared Nucleic Control container in place to reclaim memory the VM "
-                     + "is holding (Apple's `container` doesn't return freed memory to the host while "
-                     + "running). Keeps the image and instrumentation, so it's quick. Skips the "
-                     + "container while a session is mid-turn — retry once it's idle.")
+                     + "is holding (a running VM doesn't return freed memory to the host until it's "
+                     + "torn down). Reuses the cached rootfs and instrumentation, so it's quick. "
+                     + "Skips the container while a session is mid-turn — retry once it's idle.")
                     .settingsCaption()
 
                 Button(role: .destructive) {

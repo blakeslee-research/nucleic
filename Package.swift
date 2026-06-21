@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 // Build channel, selected at manifest-evaluation time via the NUCLEIC_CHANNEL
@@ -26,7 +26,12 @@ let package = Package(
     // NucleicProtocol (the shared sync wire layer) must build for iOS too — that's what the
     // NucleicRemote iPhone client links. The host-only targets (NucleicCore/App/spike) use
     // macOS-only APIs and are simply never built for iOS.
-    platforms: [.macOS(.v14), .iOS(.v17)],
+    //
+    // macOS floor is 26 (Tahoe): the container sandbox is built directly on Apple's
+    // `containerization` framework, whose in-process vmnet networking requires macOS 26 + Apple
+    // silicon. `containerization` is a dependency of NucleicCore ONLY (never of the iOS-linked
+    // NucleicProtocol), so the iOS build resolves the package graph but never compiles it.
+    platforms: [.macOS(.v26), .iOS(.v17)],
     products: [
         .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
@@ -35,10 +40,18 @@ let package = Package(
         .executable(name: "nucleic-spike", targets: ["nucleic-spike"]),
         .executable(name: "fake-claude", targets: ["fake-claude"]),
         .executable(name: "fake-grok", targets: ["fake-grok"]),
+        .executable(name: "container-spike", targets: ["container-spike"]),
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
+        // Apple's containerization framework — the in-process runtime the `container` CLI is built
+        // on. Pinned to an exact commit: the package is pre-1.0, so source stability holds only
+        // within a minor version. Re-verify the API and bump deliberately. (All framework calls are
+        // centralized in `ContainerEngine`, so a breaking bump touches one file.)
+        .package(
+            url: "https://github.com/apple/containerization.git",
+            revision: "6b7b42ca3efeee8c706070e4355e6a807c5336ae"),
     ],
     targets: [
         // Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
@@ -50,6 +63,11 @@ let package = Package(
             dependencies: [
                 "NucleicProtocol",
                 .product(name: "GRDB", package: "GRDB.swift"),
+                // In-process container runtime (host-only). EXT4 unpacking + vmnet networking are
+                // reached transitively through `Containerization`; `ContainerizationOCI` provides
+                // the `User`/`Platform` types used directly by `ContainerEngine`.
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
             ]),
         .executableTarget(
             name: "NucleicApp",
@@ -63,6 +81,17 @@ let package = Package(
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-grok", dependencies: ["NucleicCore"]),
+        // Standalone de-risking spike for the container rework: drives the real `ContainerEngine`
+        // end-to-end — pulls an image from a registry, boots the VM, execs a process, and streams
+        // its stdout through `ContainerizedProcessHandle` (the agent's path). Run signed with
+        // signing/spike.entitlements; not shipped.
+        .executableTarget(
+            name: "container-spike",
+            dependencies: [
+                "NucleicCore",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+            ]),
         .testTarget(
             name: "NucleicProtocolTests",
             dependencies: ["NucleicProtocol"]

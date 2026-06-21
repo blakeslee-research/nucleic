@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      Required to create and run Linux VMs in-process via Apple's containerization framework
+      (Virtualization.framework). Without it, VZVirtualMachine.start() fails. Ad-hoc signing with
+      this entitlement is honored for local development on Apple silicon; distribution (Developer ID
+      / notarized) requires the entitlement to be provisioned for the signing identity.
+    -->
+    <key>com.apple.security.virtualization</key>
+    <true/>
+</dict>
+</plist>

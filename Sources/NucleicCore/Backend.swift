@@ -46,10 +46,11 @@ public enum SandboxMode: String, Sendable, Codable {
     case fullAccess = "danger-full-access"
 }
 
-/// Request to run a session's `claude` process inside an Apple `container` (an isolated
-/// Linux VM) instead of on the host. Built by `SessionController` from `Project.sandbox`
-/// and carried on `RunSpec`/`ResumeSpec`; consumed by `ClaudeCodeBackend` (which wraps the
-/// invocation in `container exec`) and `ContainerManager` (lifecycle). `nil` → host-spawned.
+/// Request to run a session's `claude` process inside an isolated Linux VM (built on Apple's
+/// `containerization` framework) instead of on the host. Built by `SessionController` from
+/// `Project.sandbox` and carried on `RunSpec`/`ResumeSpec`; consumed by `ClaudeCodeBackend` (which
+/// `exec`s the invocation inside the running container VM via `ContainerManager`/`ContainerEngine`)
+/// and `ContainerManager` (lifecycle). `nil` → host-spawned.
 public struct ContainerSpec: Sendable, Equatable {
     /// One bind mount: a host path made visible inside the container.
     public struct Mount: Sendable, Equatable {
@@ -91,13 +92,13 @@ public struct ContainerSpec: Sendable, Equatable {
     public let cpus: Int
     /// Memory for the container VM in GiB (`container run --memory Ng`).
     public let memoryGiB: Int
-    /// UID the agent (`claude` + its subprocesses) runs as inside the container, via
-    /// `container exec --user`. `nil` → root (uid 0). Set to the *host* uid for a sandboxed
-    /// session so the agent owns the bind-mounted repo/worktree/claude-home (Apple's `container`
-    /// maps the host owner onto the mounts) while the root-installed instrumentation (the git +
-    /// command shims, the bash tracer, `/etc/gitconfig`) stays read-only to it — the agent can run
-    /// it but not tamper with it. The container's own root process (`sleep infinity`) and the
-    /// admin execs that install the instrumentation still run as root; only the agent drops down.
+    /// UID the agent (`claude` + its subprocesses) runs as inside the container, set on the exec's
+    /// `process.user`. `nil` → root (uid 0). Set to the *host* uid for a sandboxed session so the
+    /// agent owns the bind-mounted repo/worktree/claude-home (virtiofs presents the host owner on
+    /// the shared mounts) while the root-installed instrumentation (the git + command shims, the
+    /// bash tracer, `/etc/gitconfig`) stays read-only to it — the agent can run it but not tamper
+    /// with it. The container's own root process (`sleep infinity`) and the admin execs that install
+    /// the instrumentation still run as root; only the agent drops down.
     public let runAsUID: Int?
     /// GID paired with `runAsUID` (the host gid). `nil` → root's group.
     public let runAsGID: Int?
@@ -307,7 +308,7 @@ public enum BackendDiagnostics {
     }
 
     /// Build the message for a containerized agent killed by SIGKILL, from a kill-time post-mortem
-    /// of the container (`ContainerRuntime.diagnoseKill`). Reports what actually happened instead of
+    /// of the container (`ContainerEngine.diagnoseKill`). Reports what actually happened instead of
     /// assuming OOM — because the symptom "all sessions in the container die at once with memory
     /// low" is the container going *down*, not a per-process OOM:
     ///   • container gone   → it was stopped/restarted/crashed (kills every session at once); not memory.

@@ -100,8 +100,8 @@ public enum ProviderAvailability {
 
     /// True when `<exe> --version` resolves and runs. `ProcessHost` resolves a bare name
     /// through `/usr/bin/env`, which exits 127 for "command not found" and 126 for "found but
-    /// not executable"; any other exit means the binary is on PATH. Mirrors
-    /// `ContainerRuntime.isAvailable()`.
+    /// not executable"; any other exit means the binary is on PATH. (This probes host agent CLIs;
+    /// container-runtime support is a separate static check — `ContainerEngine.isSupported`.)
     private static func isInstalled(_ executable: String, processHost: ProcessHost) async -> Bool {
         let spec = ProcessSpec(
             executable: executable, args: ["--version"], cwd: NSTemporaryDirectory(),

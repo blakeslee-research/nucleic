@@ -12,3 +12,6 @@ DerivedData/
 # untracked, they dirty the autoship merge target and block integration.
 test-transcripts/
 nucleic-*.md
+# Bundled Linux kernel staged by scripts/fetch-kernel.sh — large binary, not tracked.
+# (Resources/ otherwise holds tracked items like AppIcon.icns.)
+Resources/vmlinux-arm64

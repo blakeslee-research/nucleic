@@ -2358,8 +2358,8 @@ public final class AppStore: ConflictArbiter {
             let status = await containerManager.controlContainerStatus()
             exists = status.exists
             running = status.running
-            // Only probe usage when something's actually up — the sample is a `container exec`,
-            // pointless (and failing) against a stopped/absent container.
+            // Only probe usage when something's actually up — the sample is an in-process
+            // `statistics()` read, pointless (and failing) against a stopped/absent container.
             if running { usage = await containerManager.controlContainerUsage() }
         }
 

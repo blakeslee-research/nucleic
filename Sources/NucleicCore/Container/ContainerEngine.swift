@@ -1,0 +1,452 @@
+import Foundation
+import Containerization
+import ContainerizationOCI
+
+/// Errors surfaced from the in-process container engine.
+public enum ContainerError: Error, Sendable, CustomStringConvertible {
+    /// Containerization isn't usable on this machine (not Apple silicon, missing the bundled
+    /// kernel / vminitd initfs, or — surfaced later, at VM start — no virtualization entitlement).
+    case unavailable(String)
+    /// An operation referenced a container that the engine isn't currently running.
+    case notRunning(String)
+    /// Pulling the base image for the sandbox rootfs failed. Carries the underlying message.
+    case imagePullFailed(String)
+    /// Building the provisioned sandbox rootfs (unpack + in-VM provisioning) failed.
+    case rootfsBuildFailed(String)
+    /// The container VM failed to create/start. Carries the underlying message.
+    case startFailed(String)
+    /// Couldn't determine the host-gateway address for the container's network interface.
+    case gatewayUnavailable
+
+    public var description: String {
+        switch self {
+        case let .unavailable(why):
+            return "Container runtime unavailable: \(why)"
+        case let .notRunning(name):
+            return "Container \"\(name)\" isn't running."
+        case let .imagePullFailed(msg):
+            return "Failed to pull the sandbox base image: \(msg)"
+        case let .rootfsBuildFailed(msg):
+            return "Failed to build the sandbox root filesystem: \(msg)"
+        case let .startFailed(msg):
+            return "Failed to start the container VM: \(msg)"
+        case .gatewayUnavailable:
+            return "Couldn't determine the host gateway address for the container."
+        }
+    }
+}
+
+/// A point-in-time CPU/memory reading for a running container, for the Control panel's resource
+/// monitor. CPU is the container's aggregate utilization across its cores (0…100); memory is the
+/// in-VM view — `total` is the configured memory ceiling the OOM-killer enforces, so `used / total`
+/// is exactly "how close to the status-137 OOM kill." Sampled in-process via the framework's typed
+/// `statistics()` (two reads around a short sleep for the CPU delta); absent when the container
+/// isn't running.
+public struct ContainerResourceSample: Sendable, Equatable {
+    /// Aggregate CPU utilization over the sample window, clamped to 0…100.
+    public let cpuPercent: Double
+    /// Resident memory in use inside the container, bytes.
+    public let memoryUsedBytes: UInt64
+    /// Total memory visible inside the container (≈ the configured limit), bytes.
+    public let memoryTotalBytes: UInt64
+
+    public init(cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64) {
+        self.cpuPercent = min(100, max(0, cpuPercent))
+        self.memoryUsedBytes = memoryUsedBytes
+        self.memoryTotalBytes = memoryTotalBytes
+    }
+
+    /// Memory utilization 0…100. Zero when the total is unknown (avoids a divide-by-zero).
+    public var memoryPercent: Double {
+        memoryTotalBytes == 0 ? 0 : min(100, Double(memoryUsedBytes) / Double(memoryTotalBytes) * 100)
+    }
+}
+
+/// Post-mortem of an abnormal (137 / SIGKILL) agent exit, gathered by probing the container the
+/// instant it happens. Distinguishes the three things that all surface as "status 137" but want
+/// opposite responses: the whole container went down (→ every session in it dies at once, not an
+/// OOM), a genuine kernel OOM kill (the persistent `oom_kill` counter proves it even after memory
+/// reads low again), or a SIGKILL while the container is healthy and memory is low (something else
+/// killed the process — not memory).
+public struct ContainerKillDiagnosis: Sendable, Equatable {
+    /// False when the probe couldn't reach the container — it was stopped, restarted, or crashed.
+    public let containerRunning: Bool
+    /// cgroup `oom_kill` counter (cumulative over the container's life). `> 0` is hard proof the
+    /// kernel OOM-killed something here. `nil` when the counter is unavailable.
+    public let oomKills: Int?
+    /// Memory (and a zeroed CPU) at probe time, if the container answered. Memory can read low even
+    /// for a real OOM, because the kill already freed it — hence `oomKills` is the OOM authority.
+    public let sample: ContainerResourceSample?
+
+    public init(containerRunning: Bool, oomKills: Int?, sample: ContainerResourceSample?) {
+        self.containerRunning = containerRunning
+        self.oomKills = oomKills
+        self.sample = sample
+    }
+}
+
+/// In-process container runtime built directly on Apple's `containerization` framework — the same
+/// framework Apple's `container` CLI is built on. Replaces the old `container`-CLI wrapper: instead
+/// of shelling out to a daemon, this actor owns the runtime itself — one shared
+/// `VZVirtualMachineManager` (bundled Linux kernel + vminitd initfs), an `ImageStore` (for pulling
+/// the sandbox base image), a `VmnetNetwork` (NAT networking + the host gateway the guest calls
+/// back on), and a registry of live `LinuxContainer`s keyed by name.
+///
+/// **Daemonless ⇒ ephemeral.** There is no external daemon, so every VM's lifetime is bounded by
+/// the app process: the registry starts empty each launch and containers are created on demand.
+/// `reconcile`/orphan-reaping therefore becomes on-disk GC (there are no surviving VMs to kill).
+/// The per-container writable rootfs (a clone of the cached provisioned image) persists on disk, so
+/// an idle-stopped or app-restarted container recreates fast and skips re-seeding.
+///
+/// Lifecycle *policy* (busy ref-counting, idle timers, shared-container naming) lives one layer up
+/// in `ContainerManager`; this engine is the mechanism it drives.
+///
+/// > Note: `containerization` also exposes a type named `ContainerManager`; this is **not** it —
+/// > Nucleic's `ContainerManager` is the policy actor, and this engine drives `LinuxContainer`
+/// > directly (mirroring how `apple/container`'s `RuntimeService` consumes the framework).
+public actor ContainerEngine {
+    /// One live container the engine is currently running.
+    struct LiveContainer {
+        let container: LinuxContainer
+        let gateway: String
+        /// True when the rootfs clone was freshly created (so seeding must run); false when an
+        /// existing clone was reused (idle-restart / relaunch — instrumentation already installed).
+        let freshlyCloned: Bool
+    }
+
+    /// On-disk root for engine artifacts (rootfs cache, per-container clones, image content store).
+    let storageRoot: URL
+    /// Live containers keyed by name. Empty at launch (nothing survives the app process).
+    var live: [String: LiveContainer] = [:]
+    /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
+    var lastSpec: [String: ContainerSpec] = [:]
+
+    /// Lazily-built shared VM manager (kernel + vminitd initfs) — one per app run.
+    private var vmm: VirtualMachineManager?
+    /// Lazily-built image store for pulling the sandbox base image.
+    private var imageStore: ImageStore?
+    /// Lazily-built NAT network; `var` because `createInterface` mutates it.
+    private var network: VmnetNetwork?
+
+    public init(storageRoot: URL? = nil) {
+        self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
+    }
+
+    /// The vminitd initial-filesystem OCI image — the guest init (PID 1, gRPC over vsock). Pulled
+    /// at runtime and materialized to an ext4, rather than bundled or cross-compiled. **Must track
+    /// the pinned `containerization` version** (Package.swift) so the host framework and the guest
+    /// vminitd speak the same vsock protocol.
+    public static let vminitReference = "ghcr.io/apple/containerization/vminit:0.34.0"
+
+    // MARK: - Capability
+
+    /// Whether the in-process container runtime can run on this machine: Apple silicon plus the
+    /// bundled Linux kernel. (The vminitd initfs and the sandbox image are pulled at runtime, so
+    /// they aren't a capability precondition — a missing network surfaces as a pull error on first
+    /// use. A missing virtualization *entitlement* can't be detected here either — it surfaces as a
+    /// `startFailed` when the first VM boots.) Replaces the old "is the `container` CLI installed"
+    /// probe; no subprocess.
+    public static var isSupported: Bool {
+        #if arch(arm64)
+        return Self.kernelURL != nil
+        #else
+        return false
+        #endif
+    }
+
+    // MARK: - Bundled assets
+
+    /// The bundled arm64 Linux kernel (`vmlinux-arm64`) — the one binary that ships in the app
+    /// (stable; staged by `scripts/fetch-kernel.sh`). Overridable via `NUCLEIC_KERNEL_PATH` for
+    /// `swift run` dev builds where the app bundle's Resources aren't assembled.
+    static var kernelURL: URL? {
+        if let p = ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_PATH"] {
+            return URL(fileURLWithPath: p)
+        }
+        return Bundle.main.url(forResource: "vmlinux-arm64", withExtension: nil)
+    }
+
+    private static func defaultStorageRoot() -> URL {
+        let base = (try? FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: true))
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base.appendingPathComponent("Nucleic/containers", isDirectory: true)
+    }
+
+    // MARK: - Shared runtime (lazy)
+
+    /// Build (once) the shared VM manager from the bundled kernel + the runtime-pulled vminitd
+    /// initfs. Mirrors the wiring `apple/container`'s `RuntimeService` uses: a couple of hardening
+    /// args appended to the kernel command line, then `VZVirtualMachineManager(kernel:initialFilesystem:)`.
+    /// Async because the initfs is pulled on first use. Internal (not private) so the extension file
+    /// can reuse the same manager.
+    func sharedVMM() async throws -> VirtualMachineManager {
+        if let vmm { return vmm }
+        guard Self.isSupported, let kernelURL = Self.kernelURL else {
+            throw ContainerError.unavailable("needs Apple silicon plus the bundled Linux kernel")
+        }
+        let initfs = try await ensureInitfs()
+        var kernel = Kernel(path: kernelURL, platform: .linuxArm)
+        // Match the CLI's guest hardening (see apple/container RuntimeService).
+        kernel.commandLine.kernelArgs.append("oops=panic")
+        kernel.commandLine.kernelArgs.append("lsm=lockdown,capability,landlock,yama,apparmor")
+        let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: initfs)
+        self.vmm = vmm
+        return vmm
+    }
+
+    /// The vminitd initial filesystem, pulled (once, from `vminitReference`) and materialized to a
+    /// cached ext4. Mirrors the framework `ContainerManager`'s own caching: materialize via
+    /// `InitImage.initBlock` when the cache is absent, otherwise reconstruct the read-only block
+    /// mount over the cached file. No bundling, no cross-compile — just a registry pull.
+    private func ensureInitfs() async throws -> Containerization.Mount {
+        let dir = storageRoot.appendingPathComponent("initfs", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let cacheURL = dir.appendingPathComponent("vminit.ext4")
+        if FileManager.default.fileExists(atPath: cacheURL.path) {
+            return .block(format: "ext4", source: cacheURL.path, destination: "/", options: ["ro"])
+        }
+        let store = try sharedImageStore()
+        let initImage: InitImage
+        do {
+            initImage = try await store.getInitImage(reference: Self.vminitReference)
+        } catch {
+            throw ContainerError.imagePullFailed("vminit (\(Self.vminitReference)): \(error)")
+        }
+        return try await initImage.initBlock(at: cacheURL, for: .linuxArm)
+    }
+
+    /// Build (once) the image store, content-addressed under the engine's storage root.
+    func sharedImageStore() throws -> ImageStore {
+        if let imageStore { return imageStore }
+        let dir = storageRoot.appendingPathComponent("imagestore", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = try ImageStore(path: dir)
+        self.imageStore = store
+        return store
+    }
+
+    /// HTTP Basic credentials for pulling `reference` from a private registry, or `nil` for an
+    /// anonymous pull (public images — including Apple's vminitd). This lets the `nucleic-sandbox`
+    /// GHCR package stay private.
+    ///
+    /// Token precedence: the `NUCLEIC_REGISTRY_TOKEN` env (any registry), else — for `ghcr.io`
+    /// references — the app's GitHub token (`GitHubCredentialStore`, which needs `read:packages`).
+    /// Username: the `NUCLEIC_REGISTRY_USER` env, else the configured `registryUsername`, else the
+    /// reference's owner segment (GHCR ignores the username when the token is valid). No token →
+    /// `nil` (anonymous), so public pulls are never broken by an absent or mismatched credential.
+    func registryAuth(for reference: String) -> (any ContainerizationOCI.Authentication)? {
+        let env = ProcessInfo.processInfo.environment
+        let segments = reference.split(separator: "/").map(String.init)
+        let host = segments.first ?? ""
+
+        let token: String?
+        if let t = env["NUCLEIC_REGISTRY_TOKEN"], !t.isEmpty {
+            token = t
+        } else if host == "ghcr.io", let t = GitHubCredentialStore.loadToken(), !t.isEmpty {
+            token = t
+        } else {
+            token = nil
+        }
+        guard let token else { return nil }
+
+        let owner = segments.count >= 2 ? segments[1] : nil
+        let username = env["NUCLEIC_REGISTRY_USER"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? ContainerServiceSettings.registryUsername
+            ?? owner
+            ?? "x-access-token"
+        return BasicAuthentication(username: username, password: token)
+    }
+
+    /// Allocate a NAT-mode network interface for a container, returning the interface and the host
+    /// gateway address the guest reaches the Mac on (the subnet `.1`). The shared `VmnetNetwork` is
+    /// built on first use. Internal (not private) so the rootfs-builder in the extension can use it.
+    func makeInterface(for name: String) throws -> (any Interface, String) {
+        var net = try network ?? VmnetNetwork(mode: .VMNET_SHARED_MODE)
+        guard let iface = try net.createInterface(name) else {
+            throw ContainerError.gatewayUnavailable
+        }
+        self.network = net  // write back the mutation (createInterface is `mutating`)
+        guard let gateway = iface.ipv4Gateway?.description else {
+            throw ContainerError.gatewayUnavailable
+        }
+        return (iface, gateway)
+    }
+
+    // MARK: - Lifecycle
+
+    /// Ensure the named container is running and return its name plus the host-gateway IP (the
+    /// container's view of the Mac, for routing the approval MCP server). Idempotent: a container
+    /// already live in the registry is returned as-is; otherwise it is created from a clone of the
+    /// cached provisioned rootfs, started, and (when freshly cloned) seeded.
+    public func ensureRunning(_ spec: ContainerSpec) async throws
+        -> (name: String, hostGateway: String)
+    {
+        lastSpec[spec.name] = spec
+        if let existing = live[spec.name] {
+            return (spec.name, existing.gateway)
+        }
+
+        let vmm = try await sharedVMM()
+        let (rootfs, freshlyCloned) = try await instanceRootfs(for: spec)
+        let (iface, gateway) = try makeInterface(for: spec.name)
+
+        let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
+        let container: LinuxContainer
+        do {
+            container = try LinuxContainer(spec.name, rootfs: rootfs, vmm: vmm) { config in
+                // Keep the VM alive for `exec`: a long-lived no-op init process (the agent and all
+                // tooling run as subsequent `exec`s, exactly like `container exec` did).
+                config.process.arguments = ["/bin/sleep", "infinity"]
+                config.cpus = spec.cpus
+                config.memoryInBytes = memoryBytes
+                config.interfaces = [iface]
+                // NAT DNS lives at the gateway; the agent's tooling needs name resolution.
+                config.dns = DNS(nameservers: [gateway])
+                // Bind mounts: host dir → guest path at identical paths (virtiofs preserves the
+                // host owner, so the agent — run as the host uid via `exec --user` — owns them).
+                for mount in spec.mounts {
+                    config.mounts.append(
+                        .share(
+                            source: mount.host, destination: mount.container,
+                            options: mount.readOnly ? ["ro"] : []))
+                }
+            }
+            try await container.create()
+            try await container.start()
+        } catch {
+            throw ContainerError.startFailed(String(describing: error))
+        }
+
+        live[spec.name] = LiveContainer(
+            container: container, gateway: gateway, freshlyCloned: freshlyCloned)
+
+        if freshlyCloned {
+            await seed(spec, in: container)
+        }
+        return (spec.name, gateway)
+    }
+
+    /// Run `argv` inside the named container as a fresh `exec`, returning a ``ProcessHandle`` whose
+    /// stdio is the guest process's stdio (over vsock). The agent process flows through this — the
+    /// backend treats it identically to a host spawn. A unique exec id is generated per call.
+    public func exec(
+        name: String, workdir: String, env: [String: String], argv: [String],
+        uid: Int? = nil, gid: Int? = nil
+    ) async throws -> any ProcessHandle {
+        guard let live = live[name] else { throw ContainerError.notRunning(name) }
+
+        let (outStream, outCont) = AsyncThrowingStream<Data, Error>.makeStream()
+        let (errStream, errCont) = AsyncThrowingStream<Data, Error>.makeStream()
+        let stdin = StreamReader()
+        let outWriter = StreamWriter(outCont)
+        let errWriter = StreamWriter(errCont)
+        let execID = "exec-\(UUID().uuidString.prefix(8))"
+
+        let process = try await live.container.exec(execID) { p in
+            p.arguments = argv  // argv[0] is the executable
+            p.environmentVariables = env.map { "\($0)=\($1)" }
+            p.workingDirectory = workdir
+            p.user = ContainerizationOCI.User(uid: UInt32(uid ?? 0), gid: UInt32(gid ?? 0))
+            p.terminal = false  // pipe mode: keep stdout and stderr separable
+            p.stdin = stdin
+            p.stdout = outWriter
+            p.stderr = errWriter
+        }
+        try await process.start()
+        return ContainerizedProcessHandle(
+            process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
+            stdoutLines: outStream, stderrLines: errStream)
+    }
+
+    /// Stop the container's VM (freeing its memory) but keep its on-disk rootfs clone, so the next
+    /// `ensureRunning` recreates it fast and skips re-seeding. Drops the registry entry; best-effort.
+    public func stop(name: String) async {
+        guard let entry = live[name] else { return }
+        try? await entry.container.stop()
+        live[name] = nil
+    }
+
+    /// Reclaim VM memory by stopping then recreating the container in place. The rootfs clone and
+    /// its instrumentation persist on disk, so the recreate reuses them (no re-seed). No-op if the
+    /// engine never saw this container (no spec cached). Best-effort.
+    public func restart(name: String) async {
+        guard let spec = lastSpec[name] else {
+            await stop(name: name)
+            return
+        }
+        await stop(name: name)
+        _ = try? await ensureRunning(spec)
+    }
+
+    /// Stop the container and delete its on-disk rootfs clone. Returns `true` once it's gone
+    /// (including when it never existed). Best-effort.
+    @discardableResult
+    public func remove(name: String) async -> Bool {
+        await stop(name: name)
+        lastSpec[name] = nil
+        let clone = instanceRootfsURL(for: name)
+        try? FileManager.default.removeItem(at: clone)
+        return !FileManager.default.fileExists(atPath: clone.path)
+    }
+
+    /// True if the named container is currently running in this process.
+    public func isRunning(_ name: String) async -> Bool {
+        live[name] != nil
+    }
+
+    /// True if the container is running, or has a persisted rootfs clone on disk (stopped but
+    /// recreatable without a rebuild).
+    public func containerExists(_ name: String) async -> Bool {
+        live[name] != nil || FileManager.default.fileExists(atPath: instanceRootfsURL(for: name).path)
+    }
+
+    /// Names of all containers currently running in this process.
+    public func list() async -> [String] {
+        Array(live.keys)
+    }
+
+    // MARK: - Resource usage
+
+    /// Sample the container's live CPU and memory for the Control panel's resource monitor. CPU is a
+    /// real delta: two `statistics()` reads around a 200 ms sleep, normalized across the container's
+    /// cores to 0…100. Best-effort: `nil` when the container isn't running or the probe fails.
+    public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
+        guard let entry = live[name] else { return nil }
+        guard let s1 = try? await entry.container.statistics() else { return nil }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        guard let s2 = try? await entry.container.statistics() else { return nil }
+
+        // `cpu.usageUsec` is cumulative CPU time across all cores. Busy fraction over the window,
+        // normalized by the core count, gives an aggregate 0…100 utilization.
+        let windowUsec = 200_000.0
+        let cores = Double(max(1, entry.container.cpus))
+        let deltaUsec = max(0, Double(s2.cpu?.usageUsec ?? 0) - Double(s1.cpu?.usageUsec ?? 0))
+        let cpuPercent = deltaUsec / (windowUsec * cores) * 100
+        return ContainerResourceSample(
+            cpuPercent: cpuPercent,
+            memoryUsedBytes: s2.memory?.usageBytes ?? 0,
+            memoryTotalBytes: s2.memory?.limitBytes ?? 0)
+    }
+
+    /// Post-mortem probe the moment an agent exits 137/SIGKILL, to tell apart the causes that all
+    /// look like "status 137". One typed `statistics()` read: the cgroup `oom_kill` counter is the
+    /// persistent, authoritative count of kernel OOM kills (it survives the kill). If the container
+    /// is no longer in the registry — or `statistics()` fails — that *is* the finding (it went down,
+    /// taking every session with it), reported as `containerRunning: false`.
+    public func diagnoseKill(name: String) async -> ContainerKillDiagnosis {
+        guard let entry = live[name], let stats = try? await entry.container.statistics() else {
+            return ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
+        }
+        var sample: ContainerResourceSample?
+        if let mem = stats.memory {
+            sample = ContainerResourceSample(
+                cpuPercent: 0, memoryUsedBytes: mem.usageBytes, memoryTotalBytes: mem.limitBytes)
+        }
+        return ContainerKillDiagnosis(
+            containerRunning: true,
+            oomKills: stats.memoryEvents.map { Int($0.oomKill) },
+            sample: sample)
+    }
+}
