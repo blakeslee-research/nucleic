@@ -22,10 +22,11 @@ enum OrchestraStyle {
 /// A bright golden halo that throbs around a view while orchestra is the active effort.
 /// Mirrors `StreakBadge`'s idiom — a single `@State` flag toggled to kick off an
 /// `easeInOut(...).repeatForever(autoreverses:)` pulse — so the animation feels native to the
-/// app, but tuned harder: a fast, high-amplitude swell so an Orchestra turn announces itself.
-/// The halo crests bright and never collapses to nothing, so even at the trough it reads as
-/// "orchestra is on", not a flicker. Honors Reduce Motion: the glow still shows, it just holds
-/// steady instead of pulsing.
+/// app: a bold, high-amplitude swell on a slow beat, with a long pause between pulses (the
+/// ease lingers at the baseline) so each one lands deliberately rather than strobing. The halo
+/// crests bright and never collapses to nothing, so even at the trough it reads as "orchestra
+/// is on", not a flicker. Honors Reduce Motion: the glow still shows, it just holds steady
+/// instead of pulsing.
 struct OrchestraGlow: ViewModifier {
     /// Whether orchestra is the selected effort. When false the modifier is inert (no glow,
     /// no animation), so a plain chat composer is untouched.
@@ -57,7 +58,7 @@ struct OrchestraGlow: ViewModifier {
                         .animation(
                             reduceMotion
                                 ? .default
-                                : .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
+                                : .easeInOut(duration: 2.6).repeatForever(autoreverses: true),
                             value: pulsing)
                         .allowsHitTesting(false)  // purely decorative — never eats composer taps
                         .transition(.opacity)
@@ -91,7 +92,7 @@ struct OrchestraEffortLabel: View {
                 .opacity(on ? 1.0 : 0.6)
                 .scaleEffect(on ? 1.08 : 0.85)
                 .animation(
-                    reduceMotion ? .default : .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
+                    reduceMotion ? .default : .easeInOut(duration: 2.6).repeatForever(autoreverses: true),
                     value: twinkle)
             Text("Orchestra")
         }
