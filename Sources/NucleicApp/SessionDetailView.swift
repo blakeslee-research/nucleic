@@ -31,6 +31,9 @@ struct SessionDetailView: View {
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    /// Whether the service-status pill shows here (it always shows on home); "Only on home
+    /// view" hides it from the chat composer.
+    @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
@@ -921,7 +924,9 @@ struct SessionDetailView: View {
                 // Provider status + context window + subscription quota, sitting just above
                 // the chat box's upper-right corner. Trailing-inset to line the text up with
                 // the text field's trailing edge (matching the controls row below the field).
-                StatusFeedIndicator(palette: palette, monochrome: true)
+                if StatusIndicatorVisibility(rawValue: statusVisibilityRaw) == .everywhere {
+                    StatusFeedIndicator(palette: palette, monochrome: true)
+                }
                 QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)

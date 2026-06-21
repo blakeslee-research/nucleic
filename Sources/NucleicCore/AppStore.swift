@@ -485,6 +485,11 @@ public final class AppStore: ConflictArbiter {
     public private(set) var statusFeeds: [StatusFeed] = []
     private var statusPollTask: Task<Void, Never>?
 
+    /// The providers whose status we actually poll and surface. Narrowed from Settings so the
+    /// indicator ignores providers the user doesn't use (an unused provider's status is noise).
+    /// Defaults to all; set via `setEnabledStatusProviders(_:)`.
+    public private(set) var enabledStatusProviders: Set<StatusProvider> = Set(StatusProvider.allCases)
+
     /// The in-effect, status-driven default-model switch, or nil when the default model's
     /// provider is healthy. While set, `defaultModel` points at the alternative; the original
     /// is restored automatically once its provider recovers (see `refreshStatusFeeds`). The
@@ -2896,19 +2901,35 @@ public final class AppStore: ConflictArbiter {
     /// independent: one that fails (offline, feed moved, 5xx) keeps its last good value
     /// rather than dropping out, so a single flaky page never blanks the other.
     public func refreshStatusFeeds() async {
+        // Poll only enabled providers; keep `allCases` order so the indicator lists them
+        // consistently (Claude · OpenAI · xAI).
+        let providers = StatusProvider.allCases.filter(enabledStatusProviders.contains)
         var fetched: [StatusProvider: StatusFeed] = [:]
         await withTaskGroup(of: StatusFeed?.self) { group in
-            for provider in StatusProvider.allCases {
+            for provider in providers {
                 group.addTask { try? await StatusFeedFetcher.fetch(provider) }
             }
             for await feed in group {
                 if let feed { fetched[feed.provider] = feed }
             }
         }
-        statusFeeds = StatusProvider.allCases.compactMap { provider in
+        statusFeeds = providers.compactMap { provider in
             fetched[provider] ?? statusFeeds.first { $0.provider == provider }
         }
         revertModelFailoverIfRecovered()
+    }
+
+    /// Set which providers' status is polled and surfaced (from Settings). Drops any
+    /// now-disabled provider's feed immediately so the indicator updates without waiting for
+    /// the next poll, then refreshes to pick up any newly enabled ones (only once polling has
+    /// started, so configuring this at launch doesn't fire a premature fetch).
+    public func setEnabledStatusProviders(_ providers: Set<StatusProvider>) {
+        guard providers != enabledStatusProviders else { return }
+        enabledStatusProviders = providers
+        statusFeeds = statusFeeds.filter { providers.contains($0.provider) }
+        if statusPollTask != nil {
+            Task { [weak self] in await self?.refreshStatusFeeds() }
+        }
     }
 
     /// The watched-component status for a provider, if it's been fetched yet.

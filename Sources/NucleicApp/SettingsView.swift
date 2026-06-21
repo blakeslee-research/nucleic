@@ -728,6 +728,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
+    @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -771,6 +772,17 @@ private struct AgentsSettingsTab: View {
                     .settingsCaption()
             }
             .task { providers = await ProviderAvailability.probeAll() }
+
+            Section("Service status") {
+                Picker("Show status indicator", selection: $statusVisibilityRaw) {
+                    ForEach(StatusIndicatorVisibility.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                ForEach(StatusProvider.allCases) { provider in
+                    Toggle("Monitor \(provider.displayName)", isOn: providerBinding(provider))
+                }
+                Text("Watch each provider's status page for incidents on the components you rely on. Turn off providers you don't use so their incidents aren't polled or shown.")
+                    .settingsCaption()
+            }
         }
         .formStyle(.grouped)
         .onAppear {
@@ -796,6 +808,19 @@ private struct AgentsSettingsTab: View {
         store.defaultEffort = defaultEffort
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
+    }
+
+    /// Toggle binding for one provider's status monitoring: reads/writes the live store set
+    /// (so the row reflects state immediately) and persists the choice for next launch.
+    private func providerBinding(_ provider: StatusProvider) -> Binding<Bool> {
+        Binding(
+            get: { store.enabledStatusProviders.contains(provider) },
+            set: { isOn in
+                UserDefaults.standard.set(isOn, forKey: StatusIndicatorSettings.providerKey(provider))
+                var enabled = store.enabledStatusProviders
+                if isOn { enabled.insert(provider) } else { enabled.remove(provider) }
+                store.setEnabledStatusProviders(enabled)
+            })
     }
 }
 
