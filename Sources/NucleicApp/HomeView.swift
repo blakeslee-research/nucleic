@@ -294,13 +294,12 @@ struct HomeView: View {
                 }
             }
             // Orchestra sits below the API levels, set apart: it isn't an effort level but an
-            // orchestration mode (xhigh + standing consent to fan out to subagents). Offered
-            // only for Claude models — it's a Claude Code feature.
-            if ModelCatalog.supportsOrchestra(effectiveModel) {
-                Divider()
-                Button { effortOverride = ModelCatalog.orchestraEffort } label: {
-                    orchestraMenuItem
-                }
+            // orchestration mode (xhigh + standing consent to fan out to subagents). Available
+            // for every model — Claude and Codex alike (the consent rides in as the backend's
+            // appended system prompt either way).
+            Divider()
+            Button { effortOverride = ModelCatalog.orchestraEffort } label: {
+                orchestraMenuItem
             }
         } label: {
             if isOrchestra {

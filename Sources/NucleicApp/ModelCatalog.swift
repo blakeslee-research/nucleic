@@ -38,25 +38,17 @@ enum ModelCatalog {
 
     /// Clamp `effort` to what `sku` supports, so switching to a model with a lower cap can't
     /// leave an unsupported level selected (e.g. "max" carried onto a Codex model → "xhigh").
-    /// Orchestra is preserved on the Claude models that support it, but drops to the model's
-    /// top API level on a model that doesn't (Codex), mirroring the menu's per-model gating.
+    /// Orchestra is an orchestration mode, not an API level — valid for every model (it
+    /// resolves to a supported effort, `xhigh`, on the host), so it's always preserved.
     static func clampedEffort(_ effort: String, for sku: String) -> String {
+        if isOrchestra(effort) { return effort }
         let supported = efforts(for: sku)
-        if isOrchestra(effort) {
-            return supportsOrchestra(sku) ? effort : (supported.last ?? fallbackEffort)
-        }
         return supported.contains(effort) ? effort : (supported.last ?? fallbackEffort)
     }
 
     /// The reasoning control's noun in the composer: Codex calls it "Reasoning", Claude "Effort".
     static func effortNoun(for sku: String) -> String {
         BackendID.forModel(sku) == .codex ? "Reasoning" : "Effort"
-    }
-
-    /// Whether `sku` can run in orchestra (orchestration) mode. It's a Claude-Code feature
-    /// (xhigh + standing fan-out consent), so it's offered only for Claude models, not Codex.
-    static func supportsOrchestra(_ sku: String) -> Bool {
-        BackendID.forModel(sku) != .codex
     }
 
     /// The SKUs that run on `backend` — for the in-session model menu, where the backend is

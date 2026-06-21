@@ -275,12 +275,10 @@ struct SessionDetailView: View {
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
             // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
-            // Offered only for Claude models — it's a Claude Code feature.
-            if ModelCatalog.supportsOrchestra(effectiveModel) {
-                Divider()
-                Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
-                    orchestraMenuItem
-                }
+            // Available for every model — Claude and Codex alike.
+            Divider()
+            Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
+                orchestraMenuItem
             }
         } label: {
             Group {
