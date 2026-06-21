@@ -284,7 +284,8 @@ struct SessionDetailView: View {
         Menu {
             ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
                 Button { Task { await store.setOpenSessionEffort(level) } } label: {
-                    choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
+                    choiceLabel(ModelCatalog.effortDisplayName(level),
+                                isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
@@ -302,7 +303,7 @@ struct SessionDetailView: View {
                 if isOrchestra {
                     OrchestraEffortLabel()
                 } else {
-                    Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
+                    Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(ModelCatalog.effortDisplayName(effectiveEffort))")
                 }
             }
             .padding(.horizontal, 8)

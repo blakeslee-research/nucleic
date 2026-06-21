@@ -745,7 +745,7 @@ private struct AgentsSettingsTab: View {
                     }
                 }
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
-                    ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text($0).tag($0) }
+                    ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
                 Text("Auto mode lets the agent auto-approve safe actions; destructive ones still ask.")

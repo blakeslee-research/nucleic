@@ -16,21 +16,20 @@ enum ModelCatalog {
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
-        "grok-4",
-        "grok-code-fast",
+        "grok-build",
     ]
     /// All effort levels, ordered lowest → highest. A given model supports a *prefix* of
     /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-    /// Grok's effort levels. xAI's concept is `reasoning_effort` — a coarse **thinking level**,
-    /// not Claude's five-step ladder — exposed by the CLI as `--reasoning-effort
-    /// none|low|medium|high` (default `high`). Presented under the "Reasoning" noun (see
-    /// `effortNoun`); the backend maps the selection onto the CLI value via
-    /// `GrokBuildBackend.grokReasoningEffort`.
-    static let grokEfforts: [String] = ["none", "low", "medium", "high"]
+    /// Grok's reasoning levels. Grok Build exposes a single **"Auto"** reasoning mode (xAI picks
+    /// the thinking depth itself), so the only API-level choice is `auto` — presented under the
+    /// "Reasoning" noun (see `effortNoun`) and rendered "Auto" (`effortDisplayName`). The backend
+    /// never passes a reasoning flag for Grok; the selection is cosmetic. (Orchestra is still
+    /// offered below it in the menu — it's an orchestration mode, not a Grok reasoning level.)
+    static let grokEfforts: [String] = ["auto"]
 
-    /// The effort levels `sku` actually supports. Grok exposes its own two-level `reasoning_effort`
+    /// The effort levels `sku` actually supports. Grok exposes only its single "Auto" reasoning
     /// (`grokEfforts`); Codex models top out at "xhigh" (confirmed from `codex model/list`:
     /// gpt-5.x supports low/medium/high/xhigh); Claude models support the full range incl. "max".
     static func efforts(for sku: String) -> [String] {
@@ -109,10 +108,13 @@ enum ModelCatalog {
     /// Whether `effort` selects orchestra.
     static func isOrchestra(_ effort: String?) -> Bool { OrchestrationMode.isOrchestra(effort) }
 
-    /// A pretty, human label for an effort level — orchestra reads "Orchestra"; the plain API
-    /// levels keep their lowercase word (matching how they're shown in the menu today).
+    /// A pretty, human label for an effort level — orchestra reads "Orchestra"; Grok's single
+    /// reasoning mode reads "Auto" (a named mode, like Orchestra, not a generic level); the plain
+    /// API levels keep their lowercase word (matching how they're shown in the menu today).
     static func effortDisplayName(_ effort: String) -> String {
-        isOrchestra(effort) ? "Orchestra" : effort
+        if isOrchestra(effort) { return "Orchestra" }
+        if effort == "auto" { return "Auto" }
+        return effort
     }
 
     /// One-line description of what orchestra does, for the menu item's help tooltip.
@@ -143,8 +145,7 @@ enum ModelCatalog {
         case "gpt-5.5": return "GPT-5.5"
         case "gpt-5.4": return "GPT-5.4"
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
-        case "grok-4": return "Grok 4"
-        case "grok-code-fast": return "Grok Code Fast"
+        case "grok-build": return "Grok Build"
         default: return prettify(sku)
         }
     }
@@ -190,7 +191,7 @@ enum ModelCatalog {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
-        if sku.hasPrefix("grok") { return 256_000 }  // grok-4 / grok-code window (inferred)
+        if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)
         return 200_000
     }
 

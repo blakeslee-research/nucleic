@@ -243,7 +243,7 @@ struct StatusFeedTests {
         #expect(StatusProvider.forModel("gpt-5.4-mini") == .openai)
         #expect(StatusProvider.forModel("o3-mini") == .openai)
         #expect(StatusProvider.forModel("something-codex") == .openai)
-        #expect(StatusProvider.forModel("grok-4") == .xai)
+        #expect(StatusProvider.forModel("grok-build") == .xai)
         #expect(StatusProvider.forModel("grok-imagine") == .xai)
         #expect(StatusProvider.forModel("mystery-model") == nil)
         #expect(StatusProvider.forModel(nil) == nil)
