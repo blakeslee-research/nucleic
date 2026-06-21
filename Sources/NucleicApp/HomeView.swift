@@ -215,7 +215,9 @@ struct HomeView: View {
                 StatusFeedIndicator(palette: composerPalette)
             }
             .font(.callout)
-            .padding(.trailing, sendButtonWidth + 8)
+            // Past the text field's trailing edge (sendButtonWidth + 8), plus an optical nudge
+            // left so the pill doesn't read as hugging the right edge.
+            .padding(.trailing, sendButtonWidth + 20)
             HStack(alignment: .bottom, spacing: 8) {
                 ChatInputField(
                     text: $store.homeDraft, placeholder: "Start a new chat…",

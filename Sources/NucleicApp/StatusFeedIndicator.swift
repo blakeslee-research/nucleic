@@ -42,16 +42,18 @@ struct StatusFeedIndicator: View {
     @ViewBuilder
     private var pill: some View {
         let feeds = store.statusFeeds
-        let activeProviders = feeds.filter(\.hasActiveIncident).map(\.provider.displayName)
+        let active = feeds.flatMap(\.activeIncidents)
+        let providers = feeds.filter(\.hasActiveIncident).map(\.provider.displayName)
         if feeds.isEmpty {
             Label("Status", systemImage: "dot.radiowaves.up.forward")
                 .foregroundStyle(.secondary)
-        } else if activeProviders.isEmpty {
+        } else if active.isEmpty {
             Label("Operational", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(monochrome ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.success))
         } else {
-            // The warning names the providers with active incidents rather than a bare count.
-            Label(activeProviders.joined(separator: ", "), systemImage: "exclamationmark.triangle.fill")
+            // Incident count, then which providers are affected, e.g. "2 incidents (Claude, OpenAI)".
+            Label("\(active.count) incident\(active.count == 1 ? "" : "s") (\(providers.joined(separator: ", ")))",
+                  systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(palette.attention)
         }
     }
