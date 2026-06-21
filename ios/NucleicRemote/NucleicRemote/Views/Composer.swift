@@ -28,7 +28,7 @@ struct StartChatComposer: View {
                         .font(.subheadline)
                 }
                 Spacer()
-                EffortMenu(effort: $effort)
+                EffortMenu(effort: $effort, controlled: selected?.isNucleicControlled ?? false)
                 Toggle(isOn: $auto) {
                     Label("Auto", systemImage: auto ? "bolt.fill" : "bolt.slash")
                 }
@@ -40,7 +40,7 @@ struct StartChatComposer: View {
                 TextField("Describe a task…", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...5)
-                    .orchestraGlow(active: MobileEfforts.isOrchestra(effort))
+                    .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && (selected?.isNucleicControlled ?? false))
                 Button {
                     if let project = selected {
                         store.startChat(in: project.id, message: draft, effort: effort, auto: auto)

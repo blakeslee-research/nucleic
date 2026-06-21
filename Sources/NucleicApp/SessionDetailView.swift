@@ -81,8 +81,14 @@ struct SessionDetailView: View {
     // the app default. Selecting a value sets a concrete override.
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
     private var effectiveEffort: String {
-        ModelCatalog.clampedEffort(
+        let raw = ModelCatalog.clampedEffort(
             session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+        // Orchestra requires Nucleic Control; if the session's project isn't under control, fall
+        // back to its underlying level so the menu never shows it active where it can't run.
+        if ModelCatalog.isOrchestra(raw), !isControlProject {
+            return OrchestrationMode.resolvedEffort(raw) ?? ModelCatalog.fallbackEffort
+        }
+        return raw
     }
 
     /// Session context-window occupancy: the most recent turn's *final-call* input
@@ -266,6 +272,11 @@ struct SessionDetailView: View {
     /// Whether the next turn runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
+    /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
+    private var isControlProject: Bool {
+        session.flatMap { store.project($0.projectID) }?.isNucleicControlled == true
+    }
+
     private var effortMenu: some View {
         Menu {
             ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
@@ -274,12 +285,15 @@ struct SessionDetailView: View {
                 }
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
-            // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
-            // Available for every model — Claude and Codex alike.
+            // canonical efforts (xhigh + standing consent to fan out to parallel subagents). It's
+            // a Nucleic Control capability, so it's only selectable for a Control project — shown
+            // but disabled (with the reason) otherwise so the requirement is discoverable.
             Divider()
             Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
-                orchestraMenuItem
+                orchestraMenuItem(available: isControlProject)
             }
+            .disabled(!isControlProject)
+            .help(isControlProject ? ModelCatalog.orchestraBlurb : ModelCatalog.orchestraRequiresControlHelp)
         } label: {
             Group {
                 if isOrchestra {
@@ -303,12 +317,16 @@ struct SessionDetailView: View {
     }
 
     /// The Orchestra row in the effort menu: a sparkles glyph (checkmark when selected),
-    /// "Orchestra", and "(default)" when it's the app default.
+    /// "Orchestra", and either "(default)", or — when unavailable because the project isn't
+    /// under Nucleic Control — a grayed "Requires Nucleic Control" note.
     @ViewBuilder
-    private var orchestraMenuItem: some View {
+    private func orchestraMenuItem(available: Bool) -> some View {
         let isDefault = ModelCatalog.isOrchestra(defaultEffort)
         Label {
-            Text("Orchestra") + (isDefault ? Text("  (default)") : Text(""))
+            Text("Orchestra")
+                + (available
+                    ? (isDefault ? Text("  (default)") : Text(""))
+                    : Text("  — \(ModelCatalog.orchestraRequiresControlNote)").foregroundColor(.secondary))
         } icon: {
             Image(systemName: isOrchestra ? "checkmark" : OrchestraStyle.symbol)
         }

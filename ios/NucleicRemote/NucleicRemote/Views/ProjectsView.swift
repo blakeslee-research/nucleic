@@ -60,13 +60,13 @@ struct ProjectDetailView: View {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        EffortMenu(effort: $effort)
+                        EffortMenu(effort: $effort, controlled: project.isNucleicControlled)
                         Spacer()
                     }
                     HStack(alignment: .bottom, spacing: 8) {
                         TextField("Start a chat in \(project.name)…", text: $draft, axis: .vertical)
                             .textFieldStyle(.roundedBorder).lineLimit(1...4)
-                            .orchestraGlow(active: MobileEfforts.isOrchestra(effort))
+                            .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && project.isNucleicControlled)
                         Button {
                             store.startChat(in: project.id, message: draft, effort: effort)
                             draft = ""

@@ -84,6 +84,16 @@ enum ModelCatalog {
         "Orchestra: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
         + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
 
+    /// Why Orchestra may be unavailable: it's a Nucleic Control capability (the hardened,
+    /// sandboxed path), so it's only offered for projects under Nucleic Control. Shown as the
+    /// grayed annotation on the disabled menu item and as its tooltip.
+    static let orchestraRequiresControlNote = "Requires Nucleic Control"
+
+    /// Full explanation for the requirement tooltip.
+    static let orchestraRequiresControlHelp =
+        "Orchestra is a Nucleic Control capability — clone or move this project under Nucleic "
+        + "Control to enable it."
+
     /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet
     /// 4.6"). The two Opus 4.8 SKUs share the name "Opus 4.8"; their context window
     /// is conveyed by the picker badge (see `contextBadge`). Falls back to a

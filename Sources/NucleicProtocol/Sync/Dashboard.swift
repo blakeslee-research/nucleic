@@ -39,13 +39,36 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
     public let defaultBranch: String
     public let sessionCount: Int
     public let activeCount: Int
+    /// Whether the project is under Nucleic Control. Gates control-only capabilities on the
+    /// remote — notably Orchestra, which a non-Control project's sessions may not use.
+    public let isNucleicControlled: Bool
 
-    public init(id: ProjectID, name: String, defaultBranch: String, sessionCount: Int, activeCount: Int) {
+    public init(
+        id: ProjectID, name: String, defaultBranch: String, sessionCount: Int, activeCount: Int,
+        isNucleicControlled: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.defaultBranch = defaultBranch
         self.sessionCount = sessionCount
         self.activeCount = activeCount
+        self.isNucleicControlled = isNucleicControlled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, defaultBranch, sessionCount, activeCount, isNucleicControlled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(ProjectID.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.defaultBranch = try c.decode(String.self, forKey: .defaultBranch)
+        self.sessionCount = try c.decode(Int.self, forKey: .sessionCount)
+        self.activeCount = try c.decode(Int.self, forKey: .activeCount)
+        // Tolerate dashboards from a host that predates the field — they default to "not controlled".
+        self.isNucleicControlled =
+            try c.decodeIfPresent(Bool.self, forKey: .isNucleicControlled) ?? false
     }
 }
 

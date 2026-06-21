@@ -11,6 +11,10 @@ struct HomeView: View {
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    /// Drives the composer's accent: the chat bar themes lavender for a Nucleic Control project,
+    /// matching how that project's own session is themed (read straight from the same setting
+    /// `RootView` uses to build palettes).
+    @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @State private var composerHeight = ChatInputField.restingHeight
     @State private var showingAddProject = false
     @State private var modelOverride: String?
@@ -210,6 +214,15 @@ struct HomeView: View {
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    // A persistent lavender ring cues a Nucleic Control project. When Orchestra
+                    // is on, its own purple glow owns the ring, so don't double it up.
+                    .overlay {
+                        if isControlProject && !isOrchestra {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(composerPalette.accent.opacity(0.55), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .orchestraGlow(active: isOrchestra)
                 Button(action: start) {
                     SubmitKeyIcon(mode: submitMode)
@@ -244,8 +257,15 @@ struct HomeView: View {
     private var effectiveModel: String { modelOverride ?? store.defaultModel ?? ModelCatalog.fallbackModel }
     // Clamp to what the chosen model supports, so a stored "max" can't survive onto a Codex model.
     private var effectiveEffort: String {
-        ModelCatalog.clampedEffort(
+        let raw = ModelCatalog.clampedEffort(
             effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+        // Orchestra requires Nucleic Control; off-control (e.g. an override carried over when the
+        // project picker changes) it falls back to its underlying level, so the menu never shows
+        // it active — and a started chat never carries it — where it can't run.
+        if ModelCatalog.isOrchestra(raw), !isControlProject {
+            return OrchestrationMode.resolvedEffort(raw) ?? ModelCatalog.fallbackEffort
+        }
+        return raw
     }
     private var defaultModel: String { store.defaultModel ?? ModelCatalog.fallbackModel }
     private var defaultEffort: String { store.defaultEffort ?? ModelCatalog.fallbackEffort }
@@ -286,6 +306,17 @@ struct HomeView: View {
     /// Whether the chat about to start runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
+    /// Whether the selected project is under Nucleic Control — the gate for Orchestra and the
+    /// cue for the composer's lavender accent.
+    private var isControlProject: Bool { selectedProject?.isNucleicControlled == true }
+
+    /// The accent palette for the chat bar: lavender when the selected project is Nucleic
+    /// Control (matching how that project's own session is themed), the app default (teal)
+    /// otherwise. Recomputed as the project picker changes, so the accent tracks the selection.
+    private var composerPalette: AppPalette {
+        AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard, controlled: isControlProject)
+    }
+
     private var effortMenu: some View {
         Menu {
             ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
@@ -294,13 +325,15 @@ struct HomeView: View {
                 }
             }
             // Orchestra sits below the API levels, set apart: it isn't an effort level but an
-            // orchestration mode (xhigh + standing consent to fan out to subagents). Available
-            // for every model — Claude and Codex alike (the consent rides in as the backend's
-            // appended system prompt either way).
+            // orchestration mode (xhigh + standing consent to fan out to subagents). It's a
+            // Nucleic Control capability, so it's only selectable for a Control project — shown
+            // but disabled (with the reason) otherwise so the requirement is discoverable.
             Divider()
             Button { effortOverride = ModelCatalog.orchestraEffort } label: {
-                orchestraMenuItem
+                orchestraMenuItem(available: isControlProject)
             }
+            .disabled(!isControlProject)
+            .help(isControlProject ? ModelCatalog.orchestraBlurb : ModelCatalog.orchestraRequiresControlHelp)
         } label: {
             if isOrchestra {
                 OrchestraEffortLabel()
@@ -313,14 +346,18 @@ struct HomeView: View {
         .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the new chat")
     }
 
-    /// The Orchestra row in an effort menu: a sparkles glyph (a checkmark when it's the
-    /// selected mode), "Orchestra", and the "(default)" suffix when it's the app default.
+    /// The Orchestra row in an effort menu: a sparkles glyph (a checkmark when it's the selected
+    /// mode), "Orchestra", and either the "(default)" suffix, or — when unavailable because the
+    /// project isn't under Nucleic Control — a grayed "Requires Nucleic Control" note.
     @ViewBuilder
-    private var orchestraMenuItem: some View {
+    private func orchestraMenuItem(available: Bool) -> some View {
         let selected = isOrchestra
         let isDefault = ModelCatalog.isOrchestra(defaultEffort)
         Label {
-            Text("Orchestra") + (isDefault ? Text("  (default)") : Text(""))
+            Text("Orchestra")
+                + (available
+                    ? (isDefault ? Text("  (default)") : Text(""))
+                    : Text("  — \(ModelCatalog.orchestraRequiresControlNote)").foregroundColor(.secondary))
         } icon: {
             Image(systemName: selected ? "checkmark" : OrchestraStyle.symbol)
         }
@@ -335,7 +372,7 @@ struct HomeView: View {
             autoOverride = !effectiveAuto
         } label: {
             Label("Auto", systemImage: effectiveAuto ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(effectiveAuto ? palette.accent : Color.secondary)
+                .foregroundStyle(effectiveAuto ? composerPalette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
@@ -358,7 +395,7 @@ struct HomeView: View {
             shipOverride = !effectiveShip
         } label: {
             Label("Merge", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
-                .foregroundStyle(effectiveShip ? palette.accent : Color.secondary)
+                .foregroundStyle(effectiveShip ? composerPalette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()

@@ -138,9 +138,20 @@ enum MobileEfforts {
 }
 
 /// A compact effort selector for the remote composers. Orchestra sits below the API levels,
-/// set apart with a sparkles glyph and the purple accent.
+/// set apart with a sparkles glyph and the purple accent. Orchestra is a Nucleic Control
+/// capability, so it's only selectable when the target project is under Control — disabled and
+/// labeled otherwise.
 struct EffortMenu: View {
     @Binding var effort: String
+    /// Whether the target project is under Nucleic Control (gates Orchestra).
+    var controlled: Bool = false
+
+    /// Orchestra only counts as active where it's permitted; a stray selection on a non-Control
+    /// project reads as its underlying level so the trigger never shows Orchestra where it can't run.
+    private var orchestraActive: Bool { controlled && MobileEfforts.isOrchestra(effort) }
+    private var triggerEffort: String {
+        orchestraActive ? effort : (MobileEfforts.isOrchestra(effort) ? MobileEfforts.fallback : effort)
+    }
 
     var body: some View {
         Menu {
@@ -151,15 +162,18 @@ struct EffortMenu: View {
             }
             Divider()
             Button { effort = MobileEfforts.orchestraSentinel } label: {
-                Label("Orchestra", systemImage: MobileEfforts.isOrchestra(effort) ? "checkmark" : "sparkles")
+                Label(
+                    controlled ? "Orchestra" : "Orchestra — Requires Nucleic Control",
+                    systemImage: orchestraActive ? "checkmark" : "sparkles")
             }
+            .disabled(!controlled)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: MobileEfforts.isOrchestra(effort) ? "sparkles" : "slider.horizontal.3")
-                Text(MobileEfforts.displayName(effort))
+                Image(systemName: orchestraActive ? "sparkles" : "slider.horizontal.3")
+                Text(MobileEfforts.displayName(triggerEffort))
             }
             .font(.caption)
-            .foregroundStyle(MobileEfforts.isOrchestra(effort) ? Palette.orchestra : Palette.accent)
+            .foregroundStyle(orchestraActive ? Palette.orchestra : Palette.accent)
         }
     }
 }

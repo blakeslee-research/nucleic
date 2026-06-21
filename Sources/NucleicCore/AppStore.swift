@@ -3639,7 +3639,8 @@ extension AppStore: SyncHostBridge {
             let active = sessions.filter { !$0.status.isTerminal && $0.status != .idle }.count
             return WireProject(
                 id: project.id, name: project.name, defaultBranch: project.defaultBranch.value,
-                sessionCount: sessions.count, activeCount: active)
+                sessionCount: sessions.count, activeCount: active,
+                isNucleicControlled: project.isNucleicControlled)
         }
         let todos = self.todos.map { todo in
             WireTodo(

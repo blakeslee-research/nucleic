@@ -147,12 +147,24 @@ public actor SessionController {
     /// UI keeps showing "Orchestra" (`OrchestrationMode`).
     private var resolvedEffort: String? { OrchestrationMode.resolvedEffort(session.effort) }
 
+    /// Whether Orchestra is actually in effect this run: the user selected it AND the project
+    /// is Nucleic Control. Orchestra is gated to Control projects (the hardened, sandboxed
+    /// path), so a stray "orchestra" effort on a non-Control project — left over after a
+    /// project leaves control, or arriving from a remote — is demoted here so it never silently
+    /// grants fan-out consent off-control. (The effort still resolves to `xhigh`; only the
+    /// consent is withheld.)
+    private var orchestraActive: Bool {
+        OrchestrationMode.isOrchestra(session.effort) && project?.isNucleicControlled == true
+    }
+
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed) plus,
-    /// in orchestra mode, the orchestration standing-consent text. Re-applied on every start /
-    /// resume because the CLI doesn't persist `--append-system-prompt`, which keeps the consent
-    /// in effect as orchestra's per-turn reminder.
+    /// when Orchestra is active (selected, on a Control project), the orchestration standing-
+    /// consent text. Re-applied on every start / resume because the CLI doesn't persist
+    /// `--append-system-prompt`, which keeps the consent in effect as Orchestra's per-turn reminder.
     private var appendedSystemPrompt: String? {
-        OrchestrationMode.combinedSystemPrompt(environment: environmentSystemPrompt, effort: session.effort)
+        OrchestrationMode.combinedSystemPrompt(
+            environment: environmentSystemPrompt,
+            effort: orchestraActive ? session.effort : nil)
     }
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be

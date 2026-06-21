@@ -92,6 +92,32 @@ struct SessionControllerTests {
         #expect(snap.pendingApprovals.isEmpty)
     }
 
+    @Test func orchestraConsentIsGatedOnNucleicControl() async throws {
+        // Run one Orchestra turn against `project` and report the effort + appended prompt the
+        // controller handed the backend.
+        func orchestraRun(on project: Project) async throws -> (effort: String?, prompt: String?) {
+            let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+            let (controller, _, cleanup) = try makeController(backend: backend, project: project)
+            defer { cleanup() }
+            await controller.setEffort(OrchestrationMode.effortSentinel)
+            await controller.start(prompt: AgentInput(text: "hi"))
+            await controller.join()
+            return (backend.lastRun?.effort, backend.lastRun?.appendSystemPrompt)
+        }
+
+        // Control project → Orchestra honored: the sentinel resolves to xhigh and the standing-
+        // consent text rides along on the appended system prompt.
+        let onControl = try await orchestraRun(on: controlledProject())
+        #expect(onControl.effort == "xhigh")
+        #expect(onControl.prompt?.lowercased().contains("standing consent") == true)
+
+        // Non-control project → consent withheld. The effort still resolves to xhigh (a valid
+        // level), but the fan-out grant must never reach a project that isn't Nucleic Control.
+        let offControl = try await orchestraRun(on: uncontrolledProject())
+        #expect(offControl.effort == "xhigh")
+        #expect(offControl.prompt?.lowercased().contains("standing consent") != true)
+    }
+
     @Test func persistsCanonicalTranscriptJSONL() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
         let (controller, url, cleanup) = try makeController(backend: backend)
