@@ -751,7 +751,7 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Backend") {
-                Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server). Pick either from the composer's model menu.")
+                Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server), and Grok models on Grok Build (grok -p). Pick any from the composer's model menu. Grok Build runs host-only and authenticates via the grok login or XAI_API_KEY.")
                     .settingsCaption()
             }
         }

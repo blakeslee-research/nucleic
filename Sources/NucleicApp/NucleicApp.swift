@@ -20,6 +20,12 @@ struct NucleicApp: App {
         if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]) {
             unsetenv("ANTHROPIC_API_KEY")
         }
+        // Same hazard for Grok Build, which prefers XAI_API_KEY over the `grok` login: a blank
+        // key inherited from the launchd environment would make every grok session attempt
+        // empty-key auth and 401. Purge a blank key; a real one is left intact (GROK_ADAPTER §4).
+        if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment["XAI_API_KEY"]) {
+            unsetenv("XAI_API_KEY")
+        }
 
         // Show a Dock icon + foreground window when launched from the terminal.
         NSApplication.shared.setActivationPolicy(.regular)
@@ -60,6 +66,13 @@ struct NucleicApp: App {
                         configuration: .init(closeStdinAfterPrompt: true),
                         containerManager: containerManager,
                         conflictCoordinator: conflictCoordinator)
+                case .grok:
+                    // Grok Build (`grok -p --output-format streaming-json`): interactive
+                    // approvals bridged through a generated PreToolUse hook → the shared
+                    // approval server, suspending on the same ApprovalCoordinator as Claude
+                    // (GROK_ADAPTER §3–4, Tier A). Host-only in v1; the conflict coordinator
+                    // joins grok sessions to the lock system + Nucleic Control autoship.
+                    return GrokBuildBackend(conflictCoordinator: conflictCoordinator)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()

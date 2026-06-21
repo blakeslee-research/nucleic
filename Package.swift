@@ -34,6 +34,7 @@ let package = Package(
         .executable(name: appProductName, targets: ["NucleicApp"]),
         .executable(name: "nucleic-spike", targets: ["nucleic-spike"]),
         .executable(name: "fake-claude", targets: ["fake-claude"]),
+        .executable(name: "fake-grok", targets: ["fake-grok"]),
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
@@ -61,6 +62,7 @@ let package = Package(
         .plugin(name: "EmbedGitCommit", capability: .buildTool()),
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),
+        .executableTarget(name: "fake-grok", dependencies: ["NucleicCore"]),
         .testTarget(
             name: "NucleicProtocolTests",
             dependencies: ["NucleicProtocol"]
