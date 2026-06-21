@@ -1,30 +1,31 @@
 import SwiftUI
 
-/// Shared visual language for orchestra (orchestration) mode: the signature purple, a
-/// gently-pulsing composer glow, and the small effort-pill label. Kept together so the
-/// home chat bar, the session composer, and the effort menus all read identically.
+/// Shared visual language for orchestra (orchestration) mode: the signature gold, a
+/// pulsing composer glow, and the small effort-pill label. Kept together so the home chat
+/// bar, the session composer, and the effort menus all read identically.
 enum OrchestraStyle {
     /// SF Symbol that marks orchestra throughout the UI — the same sparkles used for the
     /// agent's thinking, so "extra intelligence" reads consistently.
     static let symbol = "sparkles"
 
-    /// A soft violet gradient used for the glow stroke, hot corner to cool corner.
+    /// A warm gold gradient used for the glow stroke, hot corner to cool corner.
     static func strokeGradient(intensity: Double) -> LinearGradient {
         LinearGradient(
             colors: [
-                AppTheme.orchestra.opacity(0.55 + 0.40 * intensity),
-                AppTheme.orchestra.opacity(0.28 + 0.30 * intensity),
+                AppTheme.orchestra.opacity(0.65 + 0.35 * intensity),
+                AppTheme.orchestra.opacity(0.38 + 0.32 * intensity),
             ],
             startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 }
 
-/// A cute, restrained purple halo that breathes around a view while orchestra is the active
-/// effort. Mirrors `StreakBadge`'s idiom — a single `@State` flag toggled to kick off an
+/// A bright golden halo that throbs around a view while orchestra is the active effort.
+/// Mirrors `StreakBadge`'s idiom — a single `@State` flag toggled to kick off an
 /// `easeInOut(...).repeatForever(autoreverses:)` pulse — so the animation feels native to the
-/// app. The halo crests brighter and never collapses to nothing, so even at the trough it
-/// reads as "orchestra is on", not a flicker. Honors Reduce Motion: the glow still shows, it
-/// just holds steady instead of pulsing.
+/// app, but tuned harder: a fast, high-amplitude swell so an Orchestra turn announces itself.
+/// The halo crests bright and never collapses to nothing, so even at the trough it reads as
+/// "orchestra is on", not a flicker. Honors Reduce Motion: the glow still shows, it just holds
+/// steady instead of pulsing.
 struct OrchestraGlow: ViewModifier {
     /// Whether orchestra is the selected effort. When false the modifier is inert (no glow,
     /// no animation), so a plain chat composer is untouched.
@@ -40,23 +41,23 @@ struct OrchestraGlow: ViewModifier {
         // Animate only while orchestra is on, the pulse has been kicked off, and the user
         // hasn't asked to reduce motion; otherwise the halo holds at a calm mid intensity.
         let animating = active && pulsing && !reduceMotion
-        let intensity = animating ? 1.0 : 0.45
+        let intensity = animating ? 1.0 : 0.5
         return content
             .overlay {
                 if active {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(OrchestraStyle.strokeGradient(intensity: intensity),
-                                      lineWidth: animating ? 1.6 : 1.2)
-                        .shadow(color: AppTheme.orchestra.opacity(animating ? 0.55 : 0.22),
-                                radius: animating ? 9 : 4)
-                        // A wider, fainter outer bloom so the glow feels soft rather than a
-                        // hard ring — the second shadow reads as ambient light around the box.
-                        .shadow(color: AppTheme.orchestra.opacity(animating ? 0.30 : 0),
-                                radius: animating ? 16 : 0)
+                                      lineWidth: animating ? 2.4 : 1.4)
+                        .shadow(color: AppTheme.orchestra.opacity(animating ? 0.8 : 0.28),
+                                radius: animating ? 14 : 5)
+                        // A wider outer bloom reads as ambient light around the box; it swells
+                        // hard on the pulse so the glow throbs rather than merely breathing.
+                        .shadow(color: AppTheme.orchestra.opacity(animating ? 0.5 : 0.08),
+                                radius: animating ? 26 : 6)
                         .animation(
                             reduceMotion
                                 ? .default
-                                : .easeInOut(duration: 1.8).repeatForever(autoreverses: true),
+                                : .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
                             value: pulsing)
                         .allowsHitTesting(false)  // purely decorative — never eats composer taps
                         .transition(.opacity)
@@ -69,7 +70,7 @@ struct OrchestraGlow: ViewModifier {
 }
 
 extension View {
-    /// Wrap a composer (or any rounded box) in the orchestra purple glow while `active`.
+    /// Wrap a composer (or any rounded box) in the orchestra golden glow while `active`.
     /// Place it *after* the view's own background so the halo sits around the box.
     func orchestraGlow(active: Bool, cornerRadius: CGFloat = 8) -> some View {
         modifier(OrchestraGlow(active: active, cornerRadius: cornerRadius))
@@ -77,9 +78,8 @@ extension View {
 }
 
 /// The effort-menu trigger label when orchestra is selected: a sparkles glyph + "Orchestra"
-/// in the signature purple, replacing the plain "Effort: xhigh" text so the mode is obvious
-/// at a glance. The sparkle does a slow twinkle to echo the composer glow (steady under
-/// Reduce Motion).
+/// in the signature gold, replacing the plain "Effort: xhigh" text so the mode is obvious at
+/// a glance. The sparkle twinkles in time with the composer glow (steady under Reduce Motion).
 struct OrchestraEffortLabel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var twinkle = false
@@ -88,10 +88,10 @@ struct OrchestraEffortLabel: View {
         let on = twinkle && !reduceMotion
         return HStack(spacing: 4) {
             Image(systemName: OrchestraStyle.symbol)
-                .opacity(on ? 1.0 : 0.7)
-                .scaleEffect(on ? 1.0 : 0.9)
+                .opacity(on ? 1.0 : 0.6)
+                .scaleEffect(on ? 1.08 : 0.85)
                 .animation(
-                    reduceMotion ? .default : .easeInOut(duration: 1.2).repeatForever(autoreverses: true),
+                    reduceMotion ? .default : .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
                     value: twinkle)
             Text("Orchestra")
         }
