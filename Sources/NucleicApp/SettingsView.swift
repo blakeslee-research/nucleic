@@ -805,7 +805,7 @@ private struct AgentsSettingsTab: View {
                     }
                     .help(provider.detail)
                 }
-                Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server), and Grok models on Grok Build (grok -p). Pick any from the composer's model menu. Grok Build runs host-only and authenticates via the grok login or XAI_API_KEY.")
+                Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server), and Grok models on Grok over ACP (grok agent stdio). Pick any from the composer's model menu. Grok runs host-only and authenticates via the grok login or XAI_API_KEY.")
                     .settingsCaption()
             }
             .task { providers = await ProviderAvailability.probeAll() }
