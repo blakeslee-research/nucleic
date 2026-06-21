@@ -137,10 +137,9 @@ private struct SandboxSettingsTab: View {
     private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
     @AppStorage(ContainerServiceSettings.registryUsernameKey) private var registryUsername = ""
 
-    /// Whether the in-process container runtime is supported on this machine (macOS 26 + Apple
-    /// silicon, with the bundled Linux kernel and vminitd present). `nil` until checked on first
-    /// appearance; drives the "unsupported" hint.
-    @State private var runtimeSupported: Bool?
+    /// A specific reason the in-process container runtime is unavailable on this machine, or `nil`
+    /// when supported. `nil` until checked on first appearance; drives the "unsupported" hint.
+    @State private var unsupportedReason: String?
 
     var body: some View {
         Form {
@@ -154,17 +153,19 @@ private struct SandboxSettingsTab: View {
                      + "are torn down when Nucleic quits.")
                     .settingsCaption()
 
-                if runtimeSupported == false {
+                if let unsupportedReason {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        Text("Container sandboxing isn't available on this machine. It requires "
-                             + "macOS 26 on Apple silicon, with the virtualization entitlement.")
-                        .font(.caption)
+                        Text("Container sandboxing isn't available: \(unsupportedReason) "
+                             + "(A containerized session also needs a build code-signed with the "
+                             + "virtualization entitlement — `make app-…` does this; a bare "
+                             + "`swift run` does not.)")
+                            .font(.caption)
                     }
                 }
             }
-            .task { runtimeSupported = ContainerEngine.isSupported }
+            .task { unsupportedReason = ContainerEngine.unsupportedReason }
 
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
