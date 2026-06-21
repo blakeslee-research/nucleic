@@ -88,6 +88,22 @@ import Testing
         #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
     }
 
+    @Test func keepsQuoteBearingCustomAnswerWhole() {
+        let questions = AskUserQuestion.questions(from: input) ?? []
+        // A free-text "Other" answer the CLI echoes verbatim, complete with inner double quotes.
+        // Reading only up to the first inner quote would cut it off; the closing quote is the
+        // one followed by the `, ` separator (mid-list) or the `.` terminator (last answer).
+        let result =
+            "Your questions have been answered: "
+            + "\"How should I format the output?\"=\"Use the \"fast\" path\", "
+            + "\"Which sections should I include?\"=\"Both \"intro\" sections\". "
+            + "You can now continue with these answers in mind."
+
+        let answers = AskUserQuestion.answers(in: result, for: questions)
+        #expect(answers["How should I format the output?"] == ["Use the \"fast\" path"])
+        #expect(answers["Which sections should I include?"] == ["Both \"intro\" sections"])
+    }
+
     @Test func unmatchedOrPendingQuestionsAreOmitted() {
         let questions = AskUserQuestion.questions(from: input) ?? []
         // A result that only answered the first question, plus a pre-answer placeholder.

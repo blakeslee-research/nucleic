@@ -19,6 +19,11 @@ public struct LockDomain: Hashable, Sendable {
 public enum AcquireOutcome: Sendable, Equatable {
     /// The session holds every requested file — the agent may edit.
     case granted
+    /// Granted, but update-on-grant pulled a parent change into a file this edit targets, so the
+    /// agent's in-context view is stale: the host blocks this one edit and feeds the agent `diff`
+    /// (scoped to `files`) so it re-grounds and re-issues. The lock is held, so the retry proceeds
+    /// (LOCKING §4.5). `diff` may be empty when the change was too large to inline — re-read instead.
+    case grantedNeedsReground(files: [String], diff: String)
     /// The asking session went away / was reaped while queued — its call unblocks without a lock.
     case cancelled
     /// Granted, but updating the worktree to the parent (update-on-grant) hit a conflict; the
@@ -26,10 +31,14 @@ public enum AcquireOutcome: Sendable, Equatable {
     case updateConflict([String])
 }
 
-/// Result of update-on-grant — `git merge <parentRef>` into the granted session's worktree
+/// Result of update-on-grant — bring the granted session's worktree up to `<parentRef>`
 /// (LOCKING §4.5). Supplied by the host via an injected collaborator.
 public enum LockUpdateResult: Sendable, Equatable {
+    /// Up to date, or nothing relevant moved — the agent may proceed unchanged.
     case clean
+    /// The parent moved a file this edit targets: `files` (and the scoped `diff`) tell the agent
+    /// what changed underneath it so it re-grounds before editing.
+    case changed(files: [String], diff: String)
     case conflicted([String])
 }
 
@@ -86,9 +95,10 @@ public actor LockManager {
     /// Whether a queued session is gone/terminal and should be reaped (resumed `.cancelled`) so
     /// its `acquire` call doesn't hang forever. Unset ⇒ never reap (the host drives removal).
     private var reapCheck: (@Sendable (SessionID) async -> Bool)?
-    /// Update-on-grant collaborator (LOCKING §4.5): merge the parent into a granted waiter's
-    /// worktree. Unset ⇒ grants resume immediately (pure mechanics, for unit tests).
-    private var updateOnGrant: (@Sendable (SessionID) async -> LockUpdateResult)?
+    /// Update-on-grant collaborator (LOCKING §4.5): bring a granted session's worktree up to its
+    /// parent. Passed the session and the files it is acquiring (so the merge result can be scoped
+    /// to them). Unset ⇒ grants resume immediately (pure mechanics, for unit tests).
+    private var updateOnGrant: (@Sendable (SessionID, [String]) async -> LockUpdateResult)?
     /// Host hook to record lock-lifecycle events in a session's chat log. Unset ⇒ no logging
     /// (the default for unit tests). Fired fire-and-forget so it never blocks the lock table.
     private var onLockEvent: (@Sendable (SessionID, LockEvent) async -> Void)?
@@ -96,7 +106,7 @@ public actor LockManager {
     public init() {}
 
     public func setReapCheck(_ f: @escaping @Sendable (SessionID) async -> Bool) { reapCheck = f }
-    public func setUpdateOnGrant(_ f: @escaping @Sendable (SessionID) async -> LockUpdateResult) { updateOnGrant = f }
+    public func setUpdateOnGrant(_ f: @escaping @Sendable (SessionID, [String]) async -> LockUpdateResult) { updateOnGrant = f }
     public func setLockEventHandler(_ f: @escaping @Sendable (SessionID, LockEvent) async -> Void) { onLockEvent = f }
 
     /// Surface a lock-lifecycle event to the host without suspending the actor: spawned as an
@@ -150,9 +160,14 @@ public actor LockManager {
         }
         if isFree(needed, in: domain, for: session) {
             grant(needed, to: session, in: domain)
+            // Grant is recorded (holderOf) synchronously BEFORE this await, so a concurrent acquire
+            // for an overlapping file sees it held and queues — the merge can't cause a double-grant.
+            // Immediate grants run update-on-grant too (LOCKING §4.5): the parent may have advanced
+            // even with no waiting, so a freshly-granted session is never left on a stale parent.
+            let outcome = await completeGrant(session, files: needed)
             lockLog.info("LOCKTRACE acquire granted session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) files=\(needed.sorted().joined(separator: ","), privacy: .public)")
             emitLockEvent(session, .acquired(needed.sorted()))
-            return .granted
+            return outcome
         }
         lockLog.info("LOCKTRACE acquire queued session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) delta=\(needed.sorted().joined(separator: ","), privacy: .public)")
         return await withCheckedContinuation { cont in
@@ -230,21 +245,25 @@ public actor LockManager {
         await reapDeadWaiters(in: domain)
         let granted = grantReadyWaiters(in: domain)
         for w in granted {
-            let outcome = await completeGrant(w.session)
-            // It now holds its delta — `.granted` or kept-on-update-conflict (LOCKING §4.5).
+            let outcome = await completeGrant(w.session, files: w.delta)
+            // It now holds its delta — `.granted`, `.grantedNeedsReground`, or kept-on-update-
+            // conflict (LOCKING §4.5).
             emitLockEvent(w.session, .acquired(w.delta.sorted()))
             w.continuation.resume(returning: outcome)
         }
     }
 
-    /// Run update-on-grant for a just-granted waiter (LOCKING §4.5): merge the parent into its
-    /// worktree so it sees the latest. Clean → `.granted`. Conflict → keep the lock and tell the
-    /// caller (`.updateConflict`). No hook set → `.granted` (the pure-mechanics default, so the
-    /// LockManager unit-tests exercise the queue without any git).
-    private func completeGrant(_ session: SessionID) async -> AcquireOutcome {
+    /// Run update-on-grant for a just-granted session (LOCKING §4.5): bring its worktree up to the
+    /// parent so it sees the latest. Clean → `.granted`. Parent moved a file this edit targets →
+    /// `.grantedNeedsReground` (lock kept; the host re-grounds the agent). Conflict → keep the lock
+    /// and tell the caller (`.updateConflict`). No hook set → `.granted` (the pure-mechanics default,
+    /// so the LockManager unit-tests exercise the queue without any git). `files` is the acquire
+    /// delta — the files being granted — so the merge result can be scoped to them.
+    private func completeGrant(_ session: SessionID, files: Set<String>) async -> AcquireOutcome {
         guard let updateOnGrant else { return .granted }
-        switch await updateOnGrant(session) {
+        switch await updateOnGrant(session, files.sorted()) {
         case .clean: return .granted
+        case .changed(let f, let d): return .grantedNeedsReground(files: f, diff: d)
         case .conflicted(let paths): return .updateConflict(paths)
         }
     }

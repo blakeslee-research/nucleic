@@ -1,0 +1,5 @@
+{"type":"session.start","session_id":"grok-sess-002","model":"grok-4","cwd":"/tmp/nucleic-grok-demo","tools":["write_file","edit_file"]}
+{"type":"tool.call","id":"call_1","name":"write_file","input":{"path":"hello.txt","content":"hi"}}
+{"type":"tool.result","id":"call_1","output":"wrote hello.txt","is_error":false}
+{"type":"model.message","message_id":"m2","text":"Created hello.txt."}
+{"type":"session.end","outcome":"completed","usage":{"input_tokens":50,"output_tokens":10},"duration_ms":480}

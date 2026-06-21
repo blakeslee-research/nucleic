@@ -64,6 +64,15 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let sendHandler: (@Sendable (AgentInput) async -> Void)?
 
+    /// The most recent `RunSpec` handed to `start`, captured so tests can assert on the flags
+    /// the controller derived from the session (effort, appendSystemPrompt, …).
+    private let runLock = NSLock()
+    private var capturedRun: RunSpec?
+    var lastRun: RunSpec? {
+        runLock.lock(); defer { runLock.unlock() }
+        return capturedRun
+    }
+
     convenience init(
         now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) },
         onSend: (@Sendable (AgentInput) async -> Void)? = nil,
@@ -86,7 +95,8 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
     }
 
     func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        AsyncThrowingStream { continuation in
+        runLock.lock(); capturedRun = run; runLock.unlock()
+        return AsyncThrowingStream { continuation in
             let emitter = Emitter(
                 sessionID: run.sessionID, backend: Self.id, continuation: continuation, now: now)
             let task = Task {

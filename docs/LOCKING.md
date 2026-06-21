@@ -395,19 +395,62 @@ A lock releases when its file's work has **landed in the parent**, by any path:
 
 Each release calls `poll(D)` so blocked waiters are granted immediately, not on the next tick.
 
-### 4.5 Update-on-grant — merge parent in; pause on conflict
+### 4.5 Update-on-grant — bring parent (and ship target) in; re-ground the agent; pause on conflict
 
-`grant(S)` does **not** resume the agent until its worktree reflects the parent's latest:
+`grant(S)` does **not** resume the agent until its worktree reflects the latest of the refs S's work
+is anchored to — and, because the agent `Read` the files *before* the lock, until the agent is told
+what moved underneath it. Detection is **decoupled from the merge**: the agent's edits are uncommitted
+mid-turn (commits are deferred to ship time), so a working-tree `git merge` frequently refuses on a
+dirty tree, precisely when divergence is highest. So "did a requested file move?" is a commit-to-commit
+diff (immune to the dirty tree), and the merge itself is best-effort.
 
 ```
-grant(S):
-    result = updateWorktree(S)          ≡  `git merge <S.parentRef>` in S.worktree
-    switch result:
-        case .clean:        resume S with .granted        # agent now sees latest parent content
-        case .conflicted:   keep S's locks; mark S .updateConflict (paused); surface to user
-        case .failed:       keep S's locks; mark S errored; surface to user
+grant(S, files):                        # `files` = the edit's locked set
+    moved = {}
+    for ref in dedup([S.parentTarget, S.shipTarget]):   # one ref when they coincide (the default)
+        if ref is an ancestor of HEAD:  continue                     # nothing to pull (fast-path)
+        moved ∪= `git diff --name-only preHEAD <ref> -- files`       # detection: dirty-tree-immune
+        result = updateWorktree(S, ref)   ≡  best-effort `git merge <ref>` in S.worktree  (local; no fetch)
+        switch result:
+            case .clean:        continue                       # worktree now reflects ref
+            case .conflicted:   keep S's locks; mark S .updateConflict (paused); surface; STOP
+            case .dirtyRefusal: leave worktree; proceed on current base (still re-grounded by `moved`)
+    if moved is empty:  resume S with .granted                       # agent's files didn't move
+    else:               resume S with .grantedNeedsReground(files: moved, diff: scoped patch)
 ```
 
+- **Two sources, deduped.** `parentTarget` (= `S.parentRef`, the fork base) is the **primary** source
+  and the anchor for the lock domain, release accounting (§4.4), and the §5.2 cascade — it is how a
+  parent session's in-progress work reaches a nested child. `shipTarget` (= `S.shipDestination`: a
+  per-session `shipBranch`, else the project's `autoShipBranch`, else the fork base) is where S's
+  work — and its siblings' — actually *lands*. When the two **diverge** (an override is set),
+  update-on-grant reconciles against **both**. Otherwise a sibling that shipped its work to the ship
+  branch and then released its lock would be invisible to the next granted session (which pulls only
+  from `parentTarget`), and the staleness would surface only at S's own ship time. Reconciling against
+  the ship target front-loads the same merge `resyncBranch` already performs *after* a ship. With no
+  overrides the two coincide and this stays the single historical `git merge <parentRef>`.
+- **Order & first-conflict-wins.** `parentTarget` is merged **first** (cascade + lock anchor), then
+  `shipTarget`. The first ref that conflicts pauses S holding its lock; any earlier clean merge stays
+  applied (monotonic progress toward the destination). Re-ground detection (`moved`) accumulates across
+  every reconciled ref.
+- **Local-only — no fetch.** Every reconciled ref is a *local* branch (fork base / cascade parent /
+  ship target are all checked out and merged into locally, never an `origin/*` ref), and this runs on
+  the grant hot path, so update-on-grant never `git fetch`es: a network round-trip per grant would add
+  latency and a hang risk, and it would be redundant since sibling coordination is entirely local
+  (every session shares this repo and lands work in local branches via `integrate`). A remote that
+  advanced out-of-band is reconciled by the explicit sync path, not here.
+- **Immediate grants run update-on-grant too.** A session that acquires with *no waiting* (its files
+  were immediately free) still runs this, **guarded by** the `is-ancestor` fast-path (a cheap no-op
+  when a ref hasn't advanced), so a freshly-granted session is never working against a stale parent —
+  whether or not it had to wait. Only an already-held re-acquire short-circuits with no merge.
+- **Re-ground.** `.grantedNeedsReground` keeps the lock but **blocks the agent's in-flight edit once**:
+  the backend denies it with the scoped diff and a *transient/re-issue* message (not "stop"). The agent
+  re-grounds and re-issues; the lock is held, so the retry re-grants instantly (no merge) and proceeds.
+  This fires **at most once per file per session** — sound, because a held lock prevents any same-domain
+  session from advancing that file's parent copy while held. Detection is scoped to the locked `files`,
+  so an unrelated parent move stays silent; the diff is capped (~8 KB / 5 files), falling back to a
+  re-read instruction. Coverage is the structured edit tools (`Edit`/`Write`/`MultiEdit`/`NotebookEdit`);
+  the real payoff is `Write`/`MultiEdit`, which would otherwise silently clobber the merged-in change.
 - **Clean** is the common path (the lock guaranteed no *sibling* touched these files; the
   parent may still have advanced via the parent session or unrelated files).
 - **Conflict** is surfaced like an autoship conflict (a transcript note + a sidebar
@@ -415,9 +458,6 @@ grant(S):
   **paused holding its lock** — it does not proceed and does not release until the human (or a
   follow-up agent turn) resolves it. This satisfies "once a session receives the lock, update
   its worktree to capture/propagate changes," with a safe failure mode.
-- A session that acquires with *no waiting* (its files were immediately free) still runs
-  update-on-grant **iff** the parent advanced past the worktree's last sync (cheap no-op
-  otherwise), so a freshly-granted session is never working against a stale parent.
 
 ### 4.6 Backward-compatible agent surface
 

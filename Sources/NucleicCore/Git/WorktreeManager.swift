@@ -98,6 +98,26 @@ public struct ConflictedPath: Sendable, Codable, Equatable {
     public init(path: String) { self.path = path }
 }
 
+/// Outcome of update-on-grant (LOCKING §4.5). `conflicts` non-empty ⇒ a real merge conflict: the
+/// merge was aborted and the worktree left intact, so the session pauses holding its lock. Otherwise
+/// the merge was clean *or* refused on a dirty tree (the worktree may or may not have been
+/// refreshed). `changedFiles` lists the requested files the parent moved relative to the worktree's
+/// pre-merge `HEAD` — derived from a **commit-to-commit** diff, so it is reliable even when the
+/// working-tree merge refused — and `diff` is the bounded, scoped patch for those files (empty when
+/// there are none, or when the patch was too large to inline; the caller then instructs a re-read).
+public struct ParentUpdate: Sendable, Equatable {
+    public let conflicts: [ConflictedPath]
+    public let changedFiles: [String]
+    public let diff: String
+    public init(conflicts: [ConflictedPath], changedFiles: [String], diff: String) {
+        self.conflicts = conflicts
+        self.changedFiles = changedFiles
+        self.diff = diff
+    }
+    /// Nothing to surface — up to date, dirty-refused with no requested file moved, or worktree-less.
+    public static let clean = ParentUpdate(conflicts: [], changedFiles: [], diff: "")
+}
+
 public enum IntegrationResult: Sendable, Equatable {
     case clean(mergedInto: GitRef, commit: String)
     case conflicted([ConflictedPath])
@@ -136,7 +156,7 @@ public protocol WorktreeManaging: Sendable {
     func status(of worktree: Worktree) async throws -> WorktreeStatus
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
-    func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath]
+    func updateFromParent(_ worktree: Worktree, parentRef: GitRef, requestedFiles: [String]) async throws -> ParentUpdate
     func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?) async throws -> IntegrationResult
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
@@ -620,17 +640,87 @@ public actor GitWorktreeManager: WorktreeManaging {
         return url
     }
 
-    /// Update-on-grant (LOCKING §4.5): merge `parentRef` into the worktree so a just-granted
-    /// session sees the latest parent content before it proceeds. Clean → `[]`. A real conflict →
-    /// abort the merge (leave the worktree intact, like an autoship conflict) and return the
-    /// conflicted paths. A non-conflict refusal (e.g. a dirty tree) returns `[]` — the session
-    /// proceeds on its current base and any divergence surfaces at the final merge.
-    public func updateFromParent(_ worktree: Worktree, parentRef: GitRef) async throws -> [ConflictedPath] {
+    /// Cap a re-ground diff: skip the inline patch above this many files…
+    private static let maxRegroundDiffFiles = 5
+    /// …or this many bytes. Over either, the caller lists the changed paths and asks for a re-read.
+    private static let maxRegroundDiffBytes = 8 * 1024
+
+    /// Update-on-grant (LOCKING §4.5): bring a just-granted session's worktree up to `parentRef` and
+    /// report which of the files it is about to edit (`requestedFiles`) the parent moved underneath
+    /// it, so the agent can re-ground before editing (it `Read` them before the lock).
+    ///
+    /// Detection is **decoupled from the merge**: the agent's edits are uncommitted mid-turn (commits
+    /// are deferred to ship time), so a working-tree `git merge` frequently refuses on a dirty tree —
+    /// precisely when divergence is highest. So "did a requested file move?" is a commit-to-commit
+    /// diff (`preHEAD..parentRef`), immune to the dirty tree, and the actual merge is best-effort:
+    /// - **Up to date** (`parentRef` already an ancestor of `HEAD`) → `.clean`, no merge.
+    /// - **Clean merge** → worktree refreshed on disk.
+    /// - **Real conflict** → abort, return `conflicts` (lock kept, session paused).
+    /// - **Non-conflict refusal** (dirty tree) → leave the worktree; the session proceeds on its
+    ///   current base, still re-grounded by `changedFiles`/`diff` from the detection step.
+    ///
+    /// **Local-only by invariant — no `git fetch`.** `parentRef` is always a *local* branch (a fork
+    /// base / cascade parent / ship target — all of which Nucleic checks out and merges into locally,
+    /// never an `origin/*` remote-tracking ref), so this reads the freshest committed state without a
+    /// network round-trip. update-on-grant runs on the lock-grant hot path, so a fetch here would add
+    /// latency and a hang risk to every edit, and it would be redundant: sibling coordination is
+    /// entirely local (all Nucleic sessions share this repo and land work in local branches via
+    /// `integrate`). Reconciling a remote that advanced out-of-band (`origin/<name>` moved) is the
+    /// explicit sync path's job, not update-on-grant's.
+    public func updateFromParent(
+        _ worktree: Worktree, parentRef: GitRef, requestedFiles: [String]
+    ) async throws -> ParentUpdate {
+        // Efficiency guard: exit 0 ⇒ parent already contained in HEAD ⇒ nothing to pull. Exit 1 ⇒
+        // parent advanced ⇒ proceed. Exit ≥2 (bad/missing ref, e.g. an orphaned cascade child) ⇒
+        // fail open: skip rather than attempt a doomed merge.
+        let ancestor = try await git.run(
+            ["merge-base", "--is-ancestor", parentRef.value, "HEAD"], in: worktree.path)
+        guard ancestor.status == 1 else { return .clean }
+
+        let preHEAD = (try await git.run(["rev-parse", "HEAD"], in: worktree.path))
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Detection (commit-to-commit, dirty-tree-immune): which requested files did the parent move
+        // relative to our pre-merge HEAD? Scoped to the requested set via a pathspec.
+        let requested = Self.normalizedSet(requestedFiles)
+        var changedFiles: [String] = []
+        if !preHEAD.isEmpty, !requested.isEmpty {
+            let names = try await git.run(
+                ["-c", "core.quotePath=false", "diff", "--name-only", preHEAD, parentRef.value, "--"]
+                    + requested.sorted(), in: worktree.path)
+            if names.ok {
+                changedFiles = names.stdout.split(separator: "\n")
+                    .map { ConflictDetector.normalize(String($0)) }
+                    .filter { requested.contains($0) }
+                    .sorted()
+            }
+        }
+
+        // Best-effort worktree refresh.
         let merge = try await git.run(["merge", "--no-edit", parentRef.value], in: worktree.path)
-        if merge.ok { return [] }
-        let conflicts = try await conflictedPaths(in: worktree.path)
-        _ = try? await git.run(["merge", "--abort"], in: worktree.path)
-        return conflicts.map(ConflictedPath.init)
+        if !merge.ok {
+            let conflicts = try await conflictedPaths(in: worktree.path)
+            if !conflicts.isEmpty {
+                _ = try? await git.run(["merge", "--abort"], in: worktree.path)
+                return ParentUpdate(
+                    conflicts: conflicts.map(ConflictedPath.init), changedFiles: [], diff: "")
+            }
+            // Non-conflict refusal (dirty tree): fall through with the detection results.
+        }
+
+        guard !changedFiles.isEmpty else { return .clean }
+        var diff = ""
+        if changedFiles.count <= Self.maxRegroundDiffFiles {
+            let patch = try await git.run(
+                ["-c", "core.quotePath=false", "diff", preHEAD, parentRef.value, "--"] + changedFiles,
+                in: worktree.path)
+            if patch.ok, patch.stdout.utf8.count <= Self.maxRegroundDiffBytes { diff = patch.stdout }
+        }
+        return ParentUpdate(conflicts: [], changedFiles: changedFiles, diff: diff)
+    }
+
+    private static func normalizedSet(_ files: [String]) -> Set<String> {
+        Set(files.map(ConflictDetector.normalize).filter { !$0.isEmpty })
     }
 
     // MARK: discard

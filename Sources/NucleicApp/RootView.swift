@@ -42,6 +42,9 @@ struct RootView: View {
     @State private var expandedArchive: Set<Project.ID> = []
     /// Whether the "Archived Projects" group at the bottom of the sidebar is expanded.
     @State private var archivedProjectsExpanded = false
+    /// Projects collapsed down to their top `collapsedSessionLimit` chats (favorites +
+    /// most-recent). A "Show N more" footer toggles membership; absent ⇒ all chats shown.
+    @State private var collapsedProjects: Set<Project.ID> = []
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -54,6 +57,16 @@ struct RootView: View {
             .flatMap { store.project($0)?.isNucleicControlled } ?? false
         return AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
                                controlled: controlled)
+    }
+
+    /// The accent palette for a *specific* project's sidebar rows: lavender for a Nucleic
+    /// Control project, teal for every other project. The sidebar lists many projects at once,
+    /// so its rows can't inherit the globally-active project's `palette` (which would paint
+    /// non-control projects lavender whenever a Control project is open) — each project's header
+    /// and session rows resolve their own accent from their own control status.
+    private func palette(for project: Project) -> AppPalette {
+        AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
+                        controlled: project.isNucleicControlled)
     }
 
     var body: some View {
@@ -354,7 +367,12 @@ struct RootView: View {
                 // While the project's repo is relocating, lock the whole block: its
                 // sessions gray out and stop responding to taps/swipes.
                 let isMoving = store.moveProgress(of: project.id) != nil
+                // Each project's rows carry their own accent (lavender only for Control
+                // projects) rather than inheriting the globally-active project's palette, so a
+                // non-control project's icons stay teal even while a Control project is open.
+                let pal = palette(for: project)
                 projectHeader(project)
+                    .environment(\.appPalette, pal)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -362,10 +380,22 @@ struct RootView: View {
                 if sessions.isEmpty {
                     Text("No chats yet").font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(sessions) { summary in
+                // Collapsed projects show only their top few chats; the footer below toggles it.
+                let isCollapsed = collapsedProjects.contains(project.id)
+                let visibleSessions = isCollapsed ? Array(sessions.prefix(collapsedSessionLimit))
+                                                  : sessions
+                ForEach(visibleSessions) { summary in
                     sessionRow(summary)
+                        .environment(\.appPalette, pal)
                         .opacity(isMoving ? 0.45 : 1)
                         .disabled(isMoving)
+                }
+                // Only worth offering the collapse once there's something hidden by it.
+                if sessions.count > collapsedSessionLimit {
+                    collapseToggle(for: project, total: sessions.count, collapsed: isCollapsed)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
                 let archived = store.archivedSummaries(for: project.id)
                 if !archived.isEmpty {
@@ -375,7 +405,9 @@ struct RootView: View {
                         .listRowSeparator(.hidden)
                     if expandedArchive.contains(project.id) {
                         ForEach(archived) { summary in
-                            sessionRow(summary).opacity(isMoving ? 0.45 : 0.7)
+                            sessionRow(summary)
+                                .environment(\.appPalette, pal)
+                                .opacity(isMoving ? 0.45 : 0.7)
                                 .disabled(isMoving)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
@@ -460,12 +492,20 @@ struct RootView: View {
     /// shouldn't flicker to "Stalled" and back.
     private let moveStallSeconds: TimeInterval = 45
 
+    /// When a project is collapsed, this many of its top chats (favorites + most-recent, the
+    /// order `summaries(for:)` returns) stay visible above the "Show N more" footer.
+    private let collapsedSessionLimit = 3
+
     @ViewBuilder
     private func projectHeader(_ project: Project) -> some View {
         // While a project's repo is relocating it's locked: its open/new-chat buttons are
         // disabled and the name dims, with a "Moving, this may take a while…" tag to the right of
         // the name and a progress bar + liveness/stall indicator + Cancel below.
         let move = store.moveProgress(of: project.id)
+        // This project's own accent (lavender only if it's a Control project) — not the
+        // globally-active project's, so a non-control project keeps teal even while a Control
+        // project is open.
+        let pal = palette(for: project)
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Button {
@@ -486,7 +526,7 @@ struct RootView: View {
                         } else if project.sandbox?.enabled == true {
                             Image(systemName: "shield.lefthalf.filled")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.accent)
+                                .foregroundStyle(pal.accent)
                                 .help("\(project.name) runs sessions in a sandbox container")
                         }
                         // While moving, a "this may take a while" tag sits to the right of the
@@ -499,7 +539,7 @@ struct RootView: View {
                         } else {
                             Text("Moving, this may take a while…")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.accent)
+                                .foregroundStyle(pal.accent)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
@@ -555,16 +595,16 @@ struct RootView: View {
                         ProgressView(value: move.fraction)
                             .progressViewStyle(.linear)
                             .controlSize(.small)
-                            .tint(stalled ? palette.attention : palette.accent)
+                            .tint(stalled ? pal.attention : pal.accent)
                         HStack(spacing: 5) {
                             if move.canceling {
                                 ProgressView().controlSize(.mini)  // winding down the current step
                             } else if stalled {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(palette.attention)
+                                    .foregroundStyle(pal.attention)
                                 Text("Stalled")
                                     .fontWeight(.semibold)
-                                    .foregroundStyle(palette.attention)
+                                    .foregroundStyle(pal.attention)
                             } else {
                                 ProgressView().controlSize(.mini)  // spinning ⇒ actively working
                             }
@@ -608,6 +648,35 @@ struct RootView: View {
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .frame(width: 8, alignment: .leading)
                 Text("Archived (\(count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+    }
+
+    /// Footer disclosure that collapses a busy project down to its top `collapsedSessionLimit`
+    /// chats (and back). Shown only when there are more chats than that. Mirrors `archivedHeader`'s
+    /// chevron-and-caption styling so it lines up with the session rows above it; the chevron
+    /// points down while expanded, right while collapsed.
+    @ViewBuilder
+    private func collapseToggle(for project: Project, total: Int, collapsed: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if collapsed { collapsedProjects.remove(project.id) }
+                else { collapsedProjects.insert(project.id) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(width: 8, alignment: .leading)
+                Text(collapsed ? "Show \(total - collapsedSessionLimit) more" : "Show less")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
@@ -705,7 +774,11 @@ struct RootView: View {
     /// its project name as subtext and carrying its own tap/context/swipe handlers.
     @ViewBuilder
     private func recentsRow(_ summary: SessionSummary) -> some View {
-        sessionRow(summary, projectName: store.project(summary.projectID)?.name)
+        let project = store.project(summary.projectID)
+        sessionRow(summary, projectName: project?.name)
+            // Tag the row with its own project's accent so a recent chat from a non-control
+            // project stays teal even when the open project is a Control one.
+            .environment(\.appPalette, project.map(palette(for:)) ?? palette)
     }
 
     @ViewBuilder

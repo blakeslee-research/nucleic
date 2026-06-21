@@ -6,35 +6,46 @@ import Foundation
 // place that gathers them. `AppStore.controlSnapshot()` builds a `ControlSnapshot`; the view
 // polls it.
 
-/// One git operation the in-container interceptor shim observed for a Nucleic Control session,
-/// recorded for the Control panel's activity feed. Every mutating op the shim reports (POST
-/// `/git-event`) becomes one of these, newest-first and capped — so the feed shows what the
-/// agents' own git did (the merges/commits/rebases Nucleic detects with certainty), not a guess.
+/// Which in-container interceptor shim emitted an activity event.
+public enum InterceptorTool: String, Sendable, Equatable {
+    case git
+    case gh
+}
+
+/// One operation an in-container interceptor shim observed for a Nucleic Control session, recorded
+/// for the Control panel's activity feed. Every mutating op a shim reports — `git` (POST
+/// `/git-event`, merges/commits/rebases) or `gh` (POST `/gh-event`, PR/release/API actions) —
+/// becomes one of these, newest-first and capped, so the feed shows what the agents' own tools did
+/// (detected with certainty), not a guess.
 public struct GitInterceptorEvent: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let sessionID: SessionID
     public let sessionTitle: String
-    /// Normalized subcommand from `GitCommandSummary.classify` (`merge`, `commit`, `rebase`, …).
+    /// Which shim observed this op.
+    public let tool: InterceptorTool
+    /// Normalized op kind: from `GitCommandSummary.classify` (`merge`, `commit`, …) for `git`, or
+    /// `GhCommandSummary.classify` (`pr.create`, `pr.merge`, `release.create`, …) for `gh`.
     public let kind: String
-    /// Human one-liner (e.g. "Merge feature/x", "Commit: Fix the bug").
+    /// Human one-liner (e.g. "Merge feature/x", "Open PR: Fix the bug").
     public let label: String
     /// SF Symbol for the op's glyph (shared with the step-list rendering).
     public let symbol: String
-    /// `git merge` specifically — the op autoship + lock-release care about most.
+    /// A merge landing — `git merge` or `gh pr merge`; the op autoship + lock-release care about.
     public let isMerge: Bool
-    /// The real git's exit code (0 = succeeded). A non-zero op is shown as failed.
+    /// The real tool's exit code (0 = succeeded). A non-zero op is shown as failed.
     public let exitCode: Int
     public let at: Date
 
     public var succeeded: Bool { exitCode == 0 }
 
     public init(
-        id: UUID = UUID(), sessionID: SessionID, sessionTitle: String, kind: String,
-        label: String, symbol: String, isMerge: Bool, exitCode: Int, at: Date
+        id: UUID = UUID(), sessionID: SessionID, sessionTitle: String, tool: InterceptorTool = .git,
+        kind: String, label: String, symbol: String, isMerge: Bool, exitCode: Int, at: Date
     ) {
         self.id = id
         self.sessionID = sessionID
         self.sessionTitle = sessionTitle
+        self.tool = tool
         self.kind = kind
         self.label = label
         self.symbol = symbol
@@ -140,10 +151,14 @@ public struct ControlContainerInfo: Sendable, Equatable {
     public let activeSessions: Int
     /// Number of Nucleic Control projects.
     public let controlProjects: Int
+    /// Live CPU/memory usage of the running container, for the resource monitor. `nil` when the
+    /// container isn't running or the probe failed (the monitor hides rather than showing zeros).
+    public let usage: ContainerResourceSample?
 
     public init(
         serviceEnabled: Bool, exists: Bool, running: Bool, name: String, cpus: Int,
-        memoryGiB: Int, activeSessions: Int, controlProjects: Int
+        memoryGiB: Int, activeSessions: Int, controlProjects: Int,
+        usage: ContainerResourceSample? = nil
     ) {
         self.serviceEnabled = serviceEnabled
         self.exists = exists
@@ -153,6 +168,7 @@ public struct ControlContainerInfo: Sendable, Equatable {
         self.memoryGiB = memoryGiB
         self.activeSessions = activeSessions
         self.controlProjects = controlProjects
+        self.usage = usage
     }
 }
 

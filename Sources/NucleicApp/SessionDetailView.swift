@@ -31,6 +31,9 @@ struct SessionDetailView: View {
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    /// Whether the service-status pill shows here (it always shows on home); "Only on home
+    /// view" hides it from the chat composer.
+    @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
@@ -80,7 +83,16 @@ struct SessionDetailView: View {
     // Effective concrete values (never shows "Default"): the session's override, or
     // the app default. Selecting a value sets a concrete override.
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
-    private var effectiveEffort: String { session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort }
+    private var effectiveEffort: String {
+        let raw = ModelCatalog.clampedEffort(
+            session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+        // Orchestra requires Nucleic Control; if the session's project isn't under control, fall
+        // back to its underlying level so the menu never shows it active where it can't run.
+        if ModelCatalog.isOrchestra(raw), !isControlProject {
+            return OrchestrationMode.resolvedEffort(raw) ?? ModelCatalog.fallbackEffort
+        }
+        return raw
+    }
 
     /// Session context-window occupancy: the most recent turn's *final-call* input
     /// (`contextInputTokens`) against the model's window. Not the summed token fields —
@@ -237,7 +249,8 @@ struct SessionDetailView: View {
 
     private var modelMenu: some View {
         Menu {
-            ForEach(ModelCatalog.models, id: \.self) { sku in
+            // A session's backend is fixed at creation, so only offer same-backend models.
+            ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button { Task { await store.setOpenSessionModel(sku) } } label: {
                     choiceLabel(ModelCatalog.displayName(sku),
                                 badge: ModelCatalog.contextBadge(for: sku),
@@ -259,25 +272,67 @@ struct SessionDetailView: View {
         .help("Model for the next turn")
     }
 
+    /// Whether the next turn runs in orchestra (orchestration) mode.
+    private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
+
+    /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
+    private var isControlProject: Bool {
+        session.flatMap { store.project($0.projectID) }?.isNucleicControlled == true
+    }
+
     private var effortMenu: some View {
         Menu {
-            ForEach(ModelCatalog.efforts, id: \.self) { level in
+            ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
                 Button { Task { await store.setOpenSessionEffort(level) } } label: {
                     choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
+            // Orchestra is an orchestration mode, not an API level — set it apart below the
+            // canonical efforts (xhigh + standing consent to fan out to parallel subagents). It's
+            // a Nucleic Control capability, so it's only selectable for a Control project — shown
+            // but disabled (with the reason) otherwise so the requirement is discoverable.
+            Divider()
+            Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
+                orchestraMenuItem(available: isControlProject)
+            }
+            .disabled(!isControlProject)
+            .help(isControlProject ? ModelCatalog.orchestraBlurb : ModelCatalog.orchestraRequiresControlHelp)
         } label: {
-            Text("Effort: \(effectiveEffort)")
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
+            Group {
+                if isOrchestra {
+                    OrchestraEffortLabel()
+                } else {
+                    Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(
+            isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(.quaternary),
+            lineWidth: 1))
         .fixedSize()
-        .help("Reasoning effort for the next turn")
+        .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the next turn")
+    }
+
+    /// The Orchestra row in the effort menu: a sparkles glyph (checkmark when selected),
+    /// "Orchestra", and either "(default)", or — when unavailable because the project isn't
+    /// under Nucleic Control — a grayed "Requires Nucleic Control" note.
+    @ViewBuilder
+    private func orchestraMenuItem(available: Bool) -> some View {
+        let isDefault = ModelCatalog.isOrchestra(defaultEffort)
+        Label {
+            Text("Orchestra")
+                + (available
+                    ? (isDefault ? Text("  (default)") : Text(""))
+                    : Text("  — \(ModelCatalog.orchestraRequiresControlNote)").foregroundColor(.secondary))
+        } icon: {
+            Image(systemName: isOrchestra ? "checkmark" : OrchestraStyle.symbol)
+        }
     }
 
     private var autoToggle: some View {
@@ -866,9 +921,12 @@ struct SessionDetailView: View {
             HStack(spacing: 8) {
                 branchLabel
                 Spacer()
-                // Context window + subscription quota, sitting just above the chat box's
-                // upper-right corner. Trailing-inset to line the text up with the text
-                // field's trailing edge (matching the controls row below the field).
+                // Provider status + context window + subscription quota, sitting just above
+                // the chat box's upper-right corner. Trailing-inset to line the text up with
+                // the text field's trailing edge (matching the controls row below the field).
+                if StatusIndicatorVisibility(rawValue: statusVisibilityRaw) == .everywhere {
+                    StatusFeedIndicator(palette: palette, monochrome: true)
+                }
                 QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
@@ -891,6 +949,8 @@ struct SessionDetailView: View {
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    // An archived chat is inert, so don't glow even if its effort was orchestra.
+                    .orchestraGlow(active: isOrchestra && !isArchived)
                 if isArchived {
                     // Read-only chat: the send/cmd-return control is replaced by Unarchive,
                     // the only way to make the composer and messages interactive again.
@@ -1181,6 +1241,24 @@ struct ApprovalBar: View {
         return block
     }
 
+    /// The shell command of a `host_exec` request, when this is one — rendered as a structured
+    /// card (tool identity + pretty command block) instead of the raw `{"command": …}` JSON the
+    /// generic detail box would otherwise show. Nil for any other tool. The command escapes the
+    /// sandbox onto the host, so naming the tool and showing the command in full both matter.
+    private var hostExecCommand: String? {
+        guard request.toolName == MCPApprovalServer.qualifiedHostExecToolName,
+              let command = request.input["command"]?.stringValue,
+              !command.isEmpty
+        else { return nil }
+        return command
+    }
+
+    /// Whether a structured card carries the request's detail — when one does, the title row
+    /// just states the gate and the card supplies the specifics.
+    private var showsCard: Bool {
+        gitBlock != nil || shellBlock != nil || hostExecCommand != nil
+    }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -1192,13 +1270,17 @@ struct ApprovalBar: View {
                     // A commit headline / step list lives in the card below, so when one shows
                     // the title row just states the gate; everything else shows its own
                     // one-line summary.
-                    Text(gitBlock == nil && shellBlock == nil ? request.title : "Permission requested")
+                    Text(showsCard ? "Permission requested" : request.title)
                         .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    Text("\(request.toolName) · \(request.risk.rawValue)")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                    // The host-exec card names the tool in its own header, so the generic
+                    // `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
+                    if hostExecCommand == nil {
+                        Text("\(request.toolName) · \(request.risk.rawValue)")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -1210,6 +1292,11 @@ struct ApprovalBar: View {
                 // A mixed `rm`/`git` pipeline as a step list, destructive deletes flagged; the
                 // literal command stays one tap away under "Show command".
                 CommandStepsCard(block: shellBlock, rawCommand: detail, tint: palette.attention)
+            } else if let hostExecCommand {
+                // A `host_exec` call: name the tool being invoked and show the command it wants
+                // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
+                HostExecCard(
+                    command: hostExecCommand, toolName: request.toolName, tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is

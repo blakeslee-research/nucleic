@@ -13,6 +13,10 @@ enum Palette {
     static let paused = Color(red: 0.62, green: 0.49, blue: 0.93)   // purple
     static let danger = Color(red: 0.92, green: 0.34, blue: 0.34)   // red
     static let neutral = Color.secondary
+    /// The orchestra (orchestration mode) signature gold — mirrors the Mac's
+    /// `AppTheme.orchestra`. Used for the effort picker's Orchestra option and the
+    /// composer's golden ring.
+    static let orchestra = Color(red: 0.90, green: 0.66, blue: 0.16)
 
     /// Dot/accent color for a session's status, refined by the last turn's disposition — a
     /// finished-the-work turn reads as "done" (success) rather than the calm "ready" accent.
@@ -113,4 +117,96 @@ extension View {
     func card(padding: CGFloat = 14) -> some View { modifier(CardBackground(padding: padding)) }
     /// Apply the teal accent app-wide.
     func nucleicTint() -> some View { tint(Palette.accent) }
+    /// Wrap a composer field in the orchestra purple ring while `active` (mirrors the Mac's
+    /// animated composer glow, lighter touch).
+    func orchestraGlow(active: Bool, cornerRadius: CGFloat = 8) -> some View {
+        modifier(OrchestraGlowModifier(active: active, cornerRadius: cornerRadius))
+    }
+}
+
+/// The effort levels the remote offers, mirroring the Mac's `ModelCatalog.efforts` plus
+/// orchestra. `orchestraSentinel` MUST stay equal to the host's `OrchestrationMode.effortSentinel`
+/// — it's sent verbatim over the sync wire and resolved on the host (to `xhigh` + standing
+/// consent), so a mismatch would silently disable the mode.
+enum MobileEfforts {
+    static let levels = ["low", "medium", "high", "xhigh", "max"]
+    static let orchestraSentinel = "orchestra"
+    static let fallback = "high"
+
+    static func isOrchestra(_ effort: String) -> Bool { effort == orchestraSentinel }
+    static func displayName(_ effort: String) -> String { isOrchestra(effort) ? "Orchestra" : effort }
+}
+
+/// A compact effort selector for the remote composers. Orchestra sits below the API levels,
+/// set apart with a sparkles glyph and the purple accent. Orchestra is a Nucleic Control
+/// capability, so it's only selectable when the target project is under Control — disabled and
+/// labeled otherwise.
+struct EffortMenu: View {
+    @Binding var effort: String
+    /// Whether the target project is under Nucleic Control (gates Orchestra).
+    var controlled: Bool = false
+
+    /// Orchestra only counts as active where it's permitted; a stray selection on a non-Control
+    /// project reads as its underlying level so the trigger never shows Orchestra where it can't run.
+    private var orchestraActive: Bool { controlled && MobileEfforts.isOrchestra(effort) }
+    private var triggerEffort: String {
+        orchestraActive ? effort : (MobileEfforts.isOrchestra(effort) ? MobileEfforts.fallback : effort)
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(MobileEfforts.levels, id: \.self) { level in
+                Button { effort = level } label: {
+                    if effort == level { Label(level, systemImage: "checkmark") } else { Text(level) }
+                }
+            }
+            Divider()
+            Button { effort = MobileEfforts.orchestraSentinel } label: {
+                Label(
+                    controlled ? "Orchestra" : "Orchestra — Requires Nucleic Control",
+                    systemImage: orchestraActive ? "checkmark" : "sparkles")
+            }
+            .disabled(!controlled)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: orchestraActive ? "sparkles" : "slider.horizontal.3")
+                Text(MobileEfforts.displayName(triggerEffort))
+            }
+            .font(.caption)
+            .foregroundStyle(orchestraActive ? Palette.orchestra : Palette.accent)
+        }
+    }
+}
+
+/// A bright golden ring that throbs around a composer while orchestra is selected — the
+/// remote echo of the Mac's `OrchestraGlow`: the same bold, high-amplitude swell on a slow
+/// beat with a long pause between pulses. Honors Reduce Motion (holds steady).
+struct OrchestraGlowModifier: ViewModifier {
+    var active: Bool
+    var cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
+
+    func body(content: Content) -> some View {
+        let animating = active && pulsing && !reduceMotion
+        return content
+            .overlay {
+                if active {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(Palette.orchestra.opacity(animating ? 0.95 : 0.5),
+                                      lineWidth: animating ? 2.2 : 1.3)
+                        .shadow(color: Palette.orchestra.opacity(animating ? 0.7 : 0.22),
+                                radius: animating ? 13 : 4)
+                        .shadow(color: Palette.orchestra.opacity(animating ? 0.4 : 0.06),
+                                radius: animating ? 20 : 4)
+                        .animation(
+                            reduceMotion ? .default
+                                : .easeInOut(duration: 2.6).repeatForever(autoreverses: true),
+                            value: pulsing)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onAppear { pulsing = active }
+            .onChange(of: active) { _, now in pulsing = now }
+    }
 }

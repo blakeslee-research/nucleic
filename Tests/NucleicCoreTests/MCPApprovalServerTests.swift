@@ -69,6 +69,20 @@ import Testing
         #expect(try await postGitEvent(body, port: port, token: "wrong") == 401)
     }
 
+    /// POST to the dedicated `/gh-event` route the in-container gh shim reports to.
+    func postGhEvent(_ body: JSONValue, port: UInt16, token: String?) async throws -> Int {
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(port)\(MCPApprovalServer.ghEventPath)")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try body.encodedData()
+        let (_, response) = try await URLSession.shared.data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode ?? -1
+    }
+
     /// POST to the dedicated `/command-event` route the non-git interceptor reports to.
     func postCommandEvent(_ body: JSONValue, port: UInt16, token: String?) async throws -> Int {
         var request = URLRequest(
@@ -81,6 +95,36 @@ import Testing
         request.httpBody = try body.encodedData()
         let (_, response) = try await URLSession.shared.data(for: request)
         return (response as? HTTPURLResponse)?.statusCode ?? -1
+    }
+
+    @Test func ghEventRouteRecordsReportAndRejectsBadToken() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+
+        actor Captured {
+            private(set) var argv: [String]?
+            func record(_ c: MCPApprovalServer.GhReportCall) { argv = c.argv }
+        }
+        let captured = Captured()
+        await server.registerGhReport(token: "gtok") { call in
+            Task { await captured.record(call) }
+        }
+
+        let body = JSONValue.object([
+            "argv": .array([.string("pr"), .string("create"), .string("--title"), .string("Fix")]),
+            "cwd": .string("/repo"),
+            "exitCode": .number(0),
+            "subcommand": .string("pr"),
+            "sessionId": .string("s1"),
+        ])
+        #expect(try await postGhEvent(body, port: port, token: "gtok") == 202)
+        var tries = 0
+        while await captured.argv == nil && tries < 200 {
+            try await Task.sleep(for: .milliseconds(10)); tries += 1
+        }
+        #expect(await captured.argv == ["pr", "create", "--title", "Fix"])
+
+        #expect(try await postGhEvent(body, port: port, token: "wrong") == 401)
     }
 
     @Test func commandEventRouteRecordsShimAndBatchAndRejectsBadToken() async throws {

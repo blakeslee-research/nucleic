@@ -1,0 +1,299 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+@Suite("GitHub credentials")
+struct GitHubCredentialsTests {
+
+    /// A fresh temp dir to stand in for a session's bind-mounted claude-home.
+    private func tempHome() -> String {
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-ghcreds-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    // MARK: - none / inactive
+
+    @Test func noneModeProvisionsNothing() {
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .none), hostHomeDir: home, containerHomeDir: home)
+        #expect(env.isEmpty)
+    }
+
+    @Test func selectedModeWithoutSecretIsInactive() {
+        let home = tempHome()
+        let token = GitHubCredentialConfig(mode: .token, token: nil)
+        #expect(!token.isActive)
+        #expect(GitHubCredentialProvisioner.provision(token, hostHomeDir: home, containerHomeDir: home).isEmpty)
+
+        let ssh = GitHubCredentialConfig(mode: .ssh, sshPrivateKey: "")
+        #expect(!ssh.isActive)
+        #expect(GitHubCredentialProvisioner.provision(ssh, hostHomeDir: home, containerHomeDir: home).isEmpty)
+    }
+
+    // MARK: - token (HTTPS)
+
+    @Test func tokenWritesCredentialFileAndSetsEnv() throws {
+        let home = tempHome()
+        // Container path differs from host path (per-session container mounts home at /root/.claude).
+        let containerHome = "/root/.claude"
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .token, token: "ghp_secret123"),
+            hostHomeDir: home, containerHomeDir: containerHome)
+
+        // gh authenticates from the environment.
+        #expect(env["GITHUB_TOKEN"] == "ghp_secret123")
+        #expect(env["GH_TOKEN"] == "ghp_secret123")
+
+        // git credential.helper points the store helper at the container-visible path.
+        #expect(env["GIT_CONFIG_COUNT"] == "1")
+        #expect(env["GIT_CONFIG_KEY_0"] == "credential.helper")
+        let containerCredPath = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.credentialsFile)
+        #expect(env["GIT_CONFIG_VALUE_0"] == "store --file=\(containerCredPath)")
+
+        // The secret file is written host-side at the host path, 0600, with the token in it.
+        let hostCredPath = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.credentialsFile)
+        let contents = try String(contentsOfFile: hostCredPath, encoding: .utf8)
+        #expect(contents == "https://x-access-token:ghp_secret123@github.com\n")
+        let perms = try FileManager.default.attributesOfItem(atPath: hostCredPath)[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+
+        // The token is never used as an SSH command.
+        #expect(env["GIT_SSH_COMMAND"] == nil)
+    }
+
+    // MARK: - SSH
+
+    private let fakeKey = """
+        -----BEGIN OPENSSH PRIVATE KEY-----
+        b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+        -----END OPENSSH PRIVATE KEY-----
+        """
+
+    @Test func sshWritesKeyAndSetsSSHCommand() throws {
+        let home = tempHome()
+        let containerHome = "/root/.claude"
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, signCommits: false),
+            hostHomeDir: home, containerHomeDir: containerHome)
+
+        let containerKey = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
+        let known = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.knownHostsFile)
+        let cmd = try #require(env["GIT_SSH_COMMAND"])
+        #expect(cmd.contains("ssh -i \(containerKey)"))
+        #expect(cmd.contains("IdentitiesOnly=yes"))
+        #expect(cmd.contains("StrictHostKeyChecking=accept-new"))
+        #expect(cmd.contains("UserKnownHostsFile=\(known)"))
+
+        // Key written 0600 with a trailing newline appended.
+        let hostKey = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
+        let written = try String(contentsOfFile: hostKey, encoding: .utf8)
+        #expect(written == fakeKey + "\n")
+        let perms = try FileManager.default.attributesOfItem(atPath: hostKey)[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+
+        // Signing off → no gpg/commit config injected.
+        #expect(env["GIT_CONFIG_COUNT"] == nil)
+        // Token-only env never appears for SSH mode.
+        #expect(env["GITHUB_TOKEN"] == nil)
+    }
+
+    @Test func sshSigningInjectsGitConfig() throws {
+        let home = tempHome()
+        let containerHome = home  // shared control container: home mounted at its identical path
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, signCommits: true),
+            hostHomeDir: home, containerHomeDir: containerHome)
+
+        let containerKey = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
+        // Collect the injected git config into a dict regardless of ordering.
+        let count = try #require(env["GIT_CONFIG_COUNT"].flatMap { Int($0) })
+        var cfg: [String: String] = [:]
+        for i in 0..<count {
+            let k = try #require(env["GIT_CONFIG_KEY_\(i)"])
+            let v = try #require(env["GIT_CONFIG_VALUE_\(i)"])
+            cfg[k] = v
+        }
+        #expect(cfg["gpg.format"] == "ssh")
+        #expect(cfg["user.signingkey"] == containerKey)
+        #expect(cfg["commit.gpgsign"] == "true")
+        #expect(cfg["tag.gpgsign"] == "true")
+    }
+
+    @Test func gitForceSSHInjectsInsteadOfRewrite() throws {
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, gitForceSSH: true),
+            hostHomeDir: home, containerHomeDir: home)
+        let count = try #require(env["GIT_CONFIG_COUNT"].flatMap { Int($0) })
+        var cfg: [String: String] = [:]
+        for i in 0..<count {
+            cfg[try #require(env["GIT_CONFIG_KEY_\(i)"])] = try #require(env["GIT_CONFIG_VALUE_\(i)"])
+        }
+        #expect(cfg["url.git@github.com:.insteadOf"] == "https://github.com/")
+        // No gh config dir unless ghForceSSH is set.
+        #expect(env["GH_CONFIG_DIR"] == nil)
+    }
+
+    @Test func ghForceSSHWritesConfigAndPointsGhConfigDir() throws {
+        let home = tempHome()
+        let containerHome = "/root/.claude"
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, ghForceSSH: true),
+            hostHomeDir: home, containerHomeDir: containerHome)
+
+        // GH_CONFIG_DIR points at the container-visible dir; the file is written host-side.
+        let containerGhDir = (containerHome as NSString).appendingPathComponent(GitHubCredentialProvisioner.ghConfigDir)
+        #expect(env["GH_CONFIG_DIR"] == containerGhDir)
+
+        let hostConfig = ((home as NSString).appendingPathComponent(GitHubCredentialProvisioner.ghConfigDir) as NSString)
+            .appendingPathComponent("config.yml")
+        let contents = try String(contentsOfFile: hostConfig, encoding: .utf8)
+        #expect(contents.contains("git_protocol: ssh"))
+    }
+
+    @Test func sshModeWithTokenAuthenticatesGhApiButKeepsGitOnSSH() throws {
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, token: "ghp_api", sshPrivateKey: fakeKey),
+            hostHomeDir: home, containerHomeDir: home)
+
+        // gh's API gets the token...
+        #expect(env["GH_TOKEN"] == "ghp_api")
+        #expect(env["GITHUB_TOKEN"] == "ghp_api")
+        // ...while git still transports over SSH and no HTTPS credential helper is configured.
+        #expect(env["GIT_SSH_COMMAND"] != nil)
+        let count = Int(env["GIT_CONFIG_COUNT"] ?? "0") ?? 0
+        for i in 0..<count {
+            #expect(env["GIT_CONFIG_KEY_\(i)"] != "credential.helper")
+        }
+        // No HTTPS credentials file is written in SSH mode (git can't fall back to token-over-HTTPS).
+        let credPath = (home as NSString).appendingPathComponent(GitHubCredentialProvisioner.credentialsFile)
+        #expect(!FileManager.default.fileExists(atPath: credPath))
+    }
+
+    @Test func sshModeWithoutTokenSetsNoGhToken() {
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey),
+            hostHomeDir: home, containerHomeDir: home)
+        #expect(env["GH_TOKEN"] == nil)
+        #expect(env["GITHUB_TOKEN"] == nil)
+        #expect(env["GIT_SSH_COMMAND"] != nil)
+    }
+
+    @Test func sshForceFlagsAreIgnoredOutsideSSHMode() {
+        let home = tempHome()
+        // In token mode the SSH-only force flags are no-ops (no insteadOf, no GH_CONFIG_DIR).
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .token, token: "ghp_x", ghForceSSH: true, gitForceSSH: true),
+            hostHomeDir: home, containerHomeDir: home)
+        #expect(env["GH_CONFIG_DIR"] == nil)
+        #expect(env["GIT_CONFIG_COUNT"] == "1")  // only the credential.helper
+        #expect(env["GIT_CONFIG_KEY_0"] == "credential.helper")
+    }
+
+    @Test func keyGetsTrailingNewlineOnlyWhenMissing() throws {
+        let home = tempHome()
+        let withNL = fakeKey + "\n"
+        _ = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: withNL),
+            hostHomeDir: home, containerHomeDir: home)
+        let hostKey = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
+        let written = try String(contentsOfFile: hostKey, encoding: .utf8)
+        #expect(written == withNL)  // not double-newlined
+    }
+
+    // MARK: - SSH passphrase (askpass)
+
+    @Test func passphraseWritesAskpassHelperAndForcesIt() throws {
+        let home = tempHome()
+        let containerHome = "/root/.claude"
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, sshPassphrase: "s3 cret"),
+            hostHomeDir: home, containerHomeDir: containerHome)
+
+        // OpenSSH is forced onto the askpass helper (the container-visible path).
+        #expect(env["SSH_ASKPASS_REQUIRE"] == "force")
+        let containerAskpass = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshAskpassFile)
+        #expect(env["SSH_ASKPASS"] == containerAskpass)
+
+        // Passphrase file written host-side, 0600, with a single trailing newline.
+        let hostPass = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshPassphraseFile)
+        #expect(try String(contentsOfFile: hostPass, encoding: .utf8) == "s3 cret\n")
+        let passPerms = try FileManager.default.attributesOfItem(atPath: hostPass)[.posixPermissions] as? Int
+        #expect(passPerms == 0o600)
+
+        // Askpass script written host-side, 0700 (executable), printing the container passphrase path.
+        let hostAskpass = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshAskpassFile)
+        let script = try String(contentsOfFile: hostAskpass, encoding: .utf8)
+        let containerPass = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshPassphraseFile)
+        #expect(script.contains(containerPass))
+        let scriptPerms = try FileManager.default.attributesOfItem(atPath: hostAskpass)[.posixPermissions] as? Int
+        #expect(scriptPerms == 0o700)
+    }
+
+    @Test func unencryptedKeyConfiguresNoAskpass() {
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey),
+            hostHomeDir: home, containerHomeDir: home)
+        #expect(env["SSH_ASKPASS"] == nil)
+        #expect(env["SSH_ASKPASS_REQUIRE"] == nil)
+        let hostPass = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshPassphraseFile)
+        #expect(!FileManager.default.fileExists(atPath: hostPass))
+    }
+
+    // MARK: - Nucleic-managed key
+
+    @Test func managedModeProvisionsLikeSSH() throws {
+        let home = tempHome()
+        let containerHome = "/root/.claude"
+        // A managed key arrives as `sshPrivateKey` with no passphrase; it must provision exactly
+        // like a user SSH key — same GIT_SSH_COMMAND and signing config.
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, signCommits: true),
+            hostHomeDir: home, containerHomeDir: containerHome)
+
+        let containerKey = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
+        #expect(try #require(env["GIT_SSH_COMMAND"]).contains("ssh -i \(containerKey)"))
+        // No askpass — managed keys are passphrase-free.
+        #expect(env["SSH_ASKPASS"] == nil)
+
+        var cfg: [String: String] = [:]
+        let count = try #require(env["GIT_CONFIG_COUNT"].flatMap { Int($0) })
+        for i in 0..<count {
+            cfg[try #require(env["GIT_CONFIG_KEY_\(i)"])] = try #require(env["GIT_CONFIG_VALUE_\(i)"])
+        }
+        #expect(cfg["gpg.format"] == "ssh")
+        #expect(cfg["user.signingkey"] == containerKey)
+
+        let hostKey = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
+        #expect(FileManager.default.fileExists(atPath: hostKey))
+    }
+
+    @Test func managedModeWithoutKeyIsInactive() {
+        let home = tempHome()
+        let cfg = GitHubCredentialConfig(mode: .managed, sshPrivateKey: nil)
+        #expect(!cfg.isActive)
+        #expect(GitHubCredentialProvisioner.provision(
+            cfg, hostHomeDir: home, containerHomeDir: home).isEmpty)
+    }
+}

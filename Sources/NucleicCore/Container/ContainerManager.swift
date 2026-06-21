@@ -33,7 +33,29 @@ public actor ContainerManager {
     /// the reconcile/list parser never mistakes it for a per-session container (and so a
     /// per-session `teardown` — which computes a `nucleic-<short>` name — never removes it).
     /// Its busy/idle lifecycle is ref-counted by name across every control session that uses it.
+    /// Also the home of Claude sessions when backend-splitting is on.
     public static let sharedControlContainerName = "nucleic-control"
+
+    /// The separate shared control container for GPT/Codex sessions, used only when
+    /// `ContainerServiceSettings.splitControlContainersByBackend` is on — keeping competitive
+    /// Claude and GPT agents out of one sandbox where they kill each other's processes. Same
+    /// non-`nucleic-<8 hex>` shape, so it's likewise invisible to the per-session list parser.
+    public static let codexControlContainerName = "nucleic-control-codex"
+
+    /// Every shared control container name that can exist. Lifecycle sweeps (reconcile, teardown,
+    /// status, recreate) iterate this so they stay correct no matter how the split setting is
+    /// currently configured — e.g. turning splitting back off still reaps the Codex container.
+    public static let allSharedControlContainerNames =
+        [sharedControlContainerName, codexControlContainerName]
+
+    /// The shared control container a session should use, given its backend and whether
+    /// backend-splitting is on. With splitting off, everything shares `nucleic-control`; with it
+    /// on, GPT/Codex sessions get `nucleic-control-codex` while Claude keeps `nucleic-control`.
+    public nonisolated static func sharedContainerName(
+        for backend: BackendID, split: Bool
+    ) -> String {
+        (split && backend.isCodexFamily) ? codexControlContainerName : sharedControlContainerName
+    }
 
     /// Ensure the session's container is up and return its name plus the host-gateway IP
     /// (the container's view of the Mac, for routing the approval MCP server). Marks a turn
@@ -91,26 +113,47 @@ public actor ContainerManager {
         return removed ? nil : name
     }
 
-    /// Stop and remove the shared primary control container and clear its bookkeeping. A no-op
-    /// while a turn is still in flight in it (so a sibling control session isn't yanked out) or
-    /// when it doesn't exist. Per-session `teardown` can't reach the shared container (it derives
-    /// a `nucleic-<short>` name), so AppStore calls this once the last control session is gone.
+    /// Stop and remove the shared primary control container(s) and clear their bookkeeping. Skips
+    /// any container with a turn still in flight (so a sibling control session isn't yanked out)
+    /// and any that doesn't exist. Sweeps every shared name — both the Claude and the split-out
+    /// Codex container — so a session of either family is reaped. Per-session `teardown` can't
+    /// reach these (it derives a `nucleic-<short>` name), so AppStore calls this once the last
+    /// control session is gone.
     public func teardownShared() async {
-        let name = Self.sharedControlContainerName
-        guard (active[name] ?? 0) == 0 else { return }
-        cancelIdleTimer(name)
-        active[name] = nil
-        idleTimeouts[name] = nil
-        await runtime.remove(name: name)
+        for name in Self.allSharedControlContainerNames {
+            guard (active[name] ?? 0) == 0 else { continue }
+            cancelIdleTimer(name)
+            active[name] = nil
+            idleTimeouts[name] = nil
+            await runtime.remove(name: name)
+        }
     }
 
-    /// Health of the shared Nucleic Control container, for the Control panel. Best-effort: a
-    /// running probe (`exec true`) first — the common case, one CLI call — falling back to an
-    /// existence check only when it isn't running.
+    /// Health of the shared Nucleic Control container(s), for the Control panel. Reports running /
+    /// exists if *any* shared control container (Claude or the split-out Codex one) is up. Best-
+    /// effort: a running probe (`exec true`) first — the common case — falling back to an existence
+    /// check only when none is running.
     public func controlContainerStatus() async -> (exists: Bool, running: Bool) {
-        let name = Self.sharedControlContainerName
-        if await runtime.isRunning(name) { return (true, true) }
-        return (await runtime.containerExists(name), false)
+        var exists = false
+        for name in Self.allSharedControlContainerNames {
+            if await runtime.isRunning(name) { return (true, true) }
+            if await runtime.containerExists(name) { exists = true }
+        }
+        return (exists, false)
+    }
+
+    /// Live CPU/memory usage of the running shared control container, for the Control panel's
+    /// resource monitor. Samples the first shared control container that's actually up (Claude's
+    /// `nucleic-control` or the split-out Codex one) — the resources are shared, so either reading
+    /// reflects the load. Best-effort: `nil` when none is running or the probe fails.
+    public func controlContainerUsage() async -> ContainerResourceSample? {
+        // Sample each shared name directly — the probe is itself a `container exec`, which fails
+        // (→ nil) against a stopped/absent container, so no separate running check is needed. The
+        // first that yields a reading wins, so the common single-container case costs one exec.
+        for name in Self.allSharedControlContainerNames {
+            if let sample = await runtime.sampleResourceUsage(name: name) { return sample }
+        }
+        return nil
     }
 
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
@@ -135,7 +178,28 @@ public actor ContainerManager {
         for name in await runtime.list() where !keep.contains(name) {
             await runtime.remove(name: name)
         }
-        await runtime.remove(name: Self.sharedControlContainerName)
+        for name in Self.allSharedControlContainerNames {
+            await runtime.remove(name: name)
+        }
+        // Drop image versions superseded by a bundled-image bump (e.g. an old `nucleic-sandbox:v2`
+        // after updating to `v3`) so a relaunch leaves only the current image; the next session
+        // rebuilds it on demand. The current tag is preserved (rebuilt only if missing).
+        await runtime.pruneObsoleteDefaultImages()
+    }
+
+    /// Force a fresh shared Nucleic Control sandbox: stop and remove the shared container and
+    /// delete the bundled default image, so the next control session rebuilds the image from the
+    /// current Dockerfile and recreates the container. Unconditional (ignores the busy ref-count)
+    /// — it's a deliberate "rebuild now" from Settings; a control session mid-turn will have its
+    /// container yanked and must retry. Returns once teardown + image delete complete.
+    public func recreateShared() async {
+        for name in Self.allSharedControlContainerNames {
+            cancelIdleTimer(name)
+            active[name] = nil
+            idleTimeouts[name] = nil
+            await runtime.remove(name: name)
+        }
+        await runtime.removeDefaultImage()
     }
 
     // MARK: - Idle timer

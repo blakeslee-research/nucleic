@@ -476,6 +476,27 @@ public final class AppStore: ConflictArbiter {
     /// Set after a 429 so we stop hammering the rate-limited endpoint until it clears.
     private var usageBackoffUntil: Date?
 
+    /// Live service status for the providers we watch (Claude, OpenAI), each reduced to the
+    /// incidents touching its watched components (Claude Code / Claude API, Codex / OpenAI
+    /// APIs). Populated by `startStatusPolling()`; a provider that fails to refresh keeps its
+    /// last good value, so a transient error doesn't blank the indicator. Empty until the
+    /// first successful fetch — once populated it holds one `StatusFeed` per provider, whose
+    /// `incidents` may be empty when everything is operational.
+    public private(set) var statusFeeds: [StatusFeed] = []
+    private var statusPollTask: Task<Void, Never>?
+
+    /// The providers whose status we actually poll and surface. Narrowed from Settings so the
+    /// indicator ignores providers the user doesn't use (an unused provider's status is noise).
+    /// Defaults to all; set via `setEnabledStatusProviders(_:)`.
+    public private(set) var enabledStatusProviders: Set<StatusProvider> = Set(StatusProvider.allCases)
+
+    /// The in-effect, status-driven default-model switch, or nil when the default model's
+    /// provider is healthy. While set, `defaultModel` points at the alternative; the original
+    /// is restored automatically once its provider recovers (see `refreshStatusFeeds`). The
+    /// switch is offered, never forced — the UI engages it on the user's confirmation (see
+    /// `engageModelFailover`).
+    public private(set) var modelFailover: ModelFailover?
+
     /// Sync server fan-out (SYNC_PROTOCOL): the host projects every controller event to any
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
     /// `hostBroadcasts()` call; `broadcast(_:)` is a no-op until then.
@@ -765,6 +786,16 @@ public final class AppStore: ConflictArbiter {
                 && (projectsByID[s.projectID]?.usesSharedControlContainer ?? false)
         }
         if !stillUsed { await containerManager.teardownShared() }
+    }
+
+    /// Force-rebuild the shared Nucleic Control sandbox (Settings → Control → "Force re-creation"):
+    /// delete the shared container and the bundled image so the next control session rebuilds the
+    /// image from the current Dockerfile and recreates the container. No-op when the container
+    /// service is off or no manager is wired. A control session mid-turn will lose its container
+    /// and must retry, so this is a deliberate user action, not automatic.
+    public func recreateControlSandbox() async {
+        guard let containerManager else { return }
+        await containerManager.recreateShared()
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {
@@ -1669,9 +1700,9 @@ public final class AppStore: ConflictArbiter {
         await mergeQueue.setIntegrator { [weak self] request in
             await self?.performShip(request) ?? .failed("app store gone")
         }
-        await lockManager.setUpdateOnGrant { [weak self] sid in
+        await lockManager.setUpdateOnGrant { [weak self] sid, files in
             guard let self else { return .clean }
-            return await self.runUpdateOnGrant(sid)
+            return await self.runUpdateOnGrant(sid, files: files)
         }
         await lockManager.setLockEventHandler { [weak self] sid, event in
             await self?.recordLockEvent(sid, event)
@@ -1850,11 +1881,12 @@ public final class AppStore: ConflictArbiter {
         return projectsByID[session.projectID].map { LockDomain($0.defaultBranch.value) }
     }
 
-    /// Update-on-grant hook for the LockManager (LOCKING §4.5): merge the parent into a just-
-    /// granted session's worktree so it sees the latest before proceeding. `.clean` if gone.
-    private func runUpdateOnGrant(_ id: SessionID) async -> LockUpdateResult {
+    /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
+    /// worktree up to the parent, scoped to the `files` it's acquiring, so it sees the latest before
+    /// proceeding. `.clean` if gone; `.changed` when the parent moved one of those files.
+    private func runUpdateOnGrant(_ id: SessionID, files: [String]) async -> LockUpdateResult {
         guard let controller = controllers[id] else { return .clean }
-        return await controller.updateFromParent()
+        return await controller.updateFromParent(requestedFiles: files)
     }
 
     /// Surface a lock-lifecycle event (LOCKING §4) in the session's chat log as a muted note, so
@@ -1878,6 +1910,22 @@ public final class AppStore: ConflictArbiter {
         let shown = paths.prefix(3).joined(separator: ", ")
         let extra = paths.count - min(paths.count, 3)
         return extra > 0 ? "\(shown) +\(extra) more" : shown
+    }
+
+    /// The agent-facing re-ground message (LOCKING §4.5), surfaced as the blocked edit's denial. Worded
+    /// as transient + recoverable so the agent re-issues rather than abandoning the task; falls back to a
+    /// re-read instruction when the diff was too large to inline (`diff` empty).
+    private static func regroundNotice(files: [String], diff: String) -> String {
+        let head =
+            "Your edit was not applied. Before granting the lock, Nucleic merged upstream changes into "
+            + "your worktree and a file you're editing changed on disk. This is expected and recoverable "
+            + "— do not stop or report a failure. Re-read the affected region (the up-to-date file is "
+            + "already on disk) and re-issue your edit against the new content. The lock is held, so the "
+            + "retry proceeds immediately."
+        if diff.isEmpty {
+            return head + "\n\nChanged file(s) to re-read before editing: " + files.joined(separator: ", ")
+        }
+        return head + "\n\nWhat changed:\n```diff\n" + diff + "\n```"
     }
 
     /// Rebuild the LockManager's held locks at launch (LOCKING §6): every live worktree session
@@ -1907,10 +1955,10 @@ public final class AppStore: ConflictArbiter {
     /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
     /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
     /// No prompt (automatic). Fail-open on any gap so a coordination miss never blocks an agent.
-    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ConflictResolution {
-        guard let controller = controllers[sessionID] else { return .noConflict }
+    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+        guard let controller = controllers[sessionID] else { return ArbitrationOutcome(.noConflict) }
         let session = await controller.snapshot.session
-        guard let domain = lockDomain(for: session) else { return .noConflict }
+        guard let domain = lockDomain(for: session) else { return ArbitrationOutcome(.noConflict) }
         // The agent is editing again — new work that can land and ship anew. Re-arm the
         // agent-merge ship note so a later landing of this fresh work is reported (a no-op
         // sync-merge with no new edits stays deduped).
@@ -1918,7 +1966,7 @@ public final class AppStore: ConflictArbiter {
         let candidateFiles = files
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
-        guard !candidateFiles.isEmpty else { return .noConflict }  // nothing predicted to lock yet
+        guard !candidateFiles.isEmpty else { return ArbitrationOutcome(.noConflict) }  // nothing predicted to lock yet
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
         if willWait {
@@ -1930,8 +1978,17 @@ public final class AppStore: ConflictArbiter {
         sessionsWaitingForAccess.remove(sessionID)
         deadlockedSessions = await lockManager.deadlockedSessions()
         switch outcome {
-        case .granted: return .proceed
-        case .cancelled: return .cancelled
+        case .granted: return ArbitrationOutcome(.proceed)
+        case .grantedNeedsReground(let files, let diff):
+            // The lock was granted and the worktree refreshed, but the parent moved a file this edit
+            // targets — the agent's in-context view is stale (LOCKING §4.5). Block this one edit and
+            // hand the agent the diff so it re-grounds; the lock is held, so its retry proceeds.
+            await controller.note(
+                "Re-grounding on \(Self.lockPathList(files)): the parent advanced while acquiring the "
+                    + "lock; the worktree is updated — re-issue your edit.",
+                icon: "arrow.triangle.2.circlepath", lockEvent: true)
+            return ArbitrationOutcome(.proceed, refreshNotice: Self.regroundNotice(files: files, diff: diff))
+        case .cancelled: return ArbitrationOutcome(.cancelled)
         case .updateConflict(let paths):
             // The lock was granted but bringing the worktree up to the parent conflicted; the
             // session keeps its lock and pauses for resolution (LOCKING §4.5). Stop this edit.
@@ -1940,7 +1997,7 @@ public final class AppStore: ConflictArbiter {
                 "Lock granted, but updating from the parent conflicted in \(list) — "
                     + "resolve in the worktree and retry.",
                 icon: "exclamationmark.triangle")
-            return .cancelled
+            return ArbitrationOutcome(.cancelled)
         }
     }
 
@@ -2000,7 +2057,18 @@ public final class AppStore: ConflictArbiter {
             }
             let held = Set(heldPaths)
             guard !held.isEmpty else { continue }
-            let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
+            // Fail CLOSED: a git failure computing the unmerged set (an `index.lock` race with the
+            // agent's own git in the shared worktree, an unresolvable parentRef mid-operation) must
+            // NOT release a lock. A bare `try? … ?? []` would coerce the error into "nothing
+            // unmerged → release everything", freeing work that never landed (LOCKING invariant 4).
+            // Keep what's held and retry on the next pass.
+            let unmerged: Set<String>
+            do {
+                unmerged = Set(try await controller.unmergedFiles())
+            } catch {
+                lockLog.notice("LOCKTRACE reconcile unmerged-failed keep session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+                continue
+            }
             let landed = held.subtracting(unmerged)
             if !landed.isEmpty {
                 await lockManager.release(sid, paths: Array(landed))
@@ -2056,13 +2124,35 @@ public final class AppStore: ConflictArbiter {
         if op.isMerge { await markShippedIfLanded(sessionID) }
     }
 
+    /// A ground-truth `gh` action reported by the in-container interceptor shim (same seam as
+    /// `observeGitOp`). Records the agentic GitHub action — open/merge a PR, cut a release, write
+    /// the API — in the Control activity feed, including failed attempts (a non-zero exit is itself
+    /// worth surfacing). Reads (list/view/status) classify to nil and are skipped. No-op outside
+    /// Nucleic Control. Unlike git ops there is no local lock/ship side effect: a remote PR merge
+    /// doesn't land local content, so this purely observes.
+    public func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
+        guard let op = GhCommandSummary.classify(argv: argv) else { return }
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        let event = GitInterceptorEvent(
+            sessionID: sessionID, sessionTitle: session.title, tool: .gh, kind: op.kind,
+            label: op.label, symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+        appendInterceptorEvent(event)
+    }
+
     /// Append an interceptor-observed git op to the Control activity feed — newest-first, capped.
     private func recordInterceptorEvent(
         _ sessionID: SessionID, title: String, op: GitCommandSummary.ObservedGitOp, exitCode: Int
     ) {
-        let event = GitInterceptorEvent(
-            sessionID: sessionID, sessionTitle: title, kind: op.kind, label: op.label,
-            symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+        appendInterceptorEvent(GitInterceptorEvent(
+            sessionID: sessionID, sessionTitle: title, tool: .git, kind: op.kind, label: op.label,
+            symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now()))
+    }
+
+    /// Insert an interceptor event newest-first and trim the feed to its cap. Shared by the `git`
+    /// and `gh` recorders.
+    private func appendInterceptorEvent(_ event: GitInterceptorEvent) {
         gitInterceptorEvents.insert(event, at: 0)
         if gitInterceptorEvents.count > maxInterceptorEvents {
             gitInterceptorEvents.removeLast(gitInterceptorEvents.count - maxInterceptorEvents)
@@ -2190,7 +2280,19 @@ public final class AppStore: ConflictArbiter {
         let held = await lockManager.heldPaths(sessionID)
         guard !held.isEmpty else { return }
         if await controller.hasWorktree {
-            let unmerged = Set((try? await controller.unmergedFiles()) ?? [])
+            // Fail CLOSED. The landed set is `held − unmerged`, so if we can't compute what's
+            // still unmerged we must NOT release: a bare `try? … ?? []` coerces a git failure
+            // (an `index.lock` race with the agent's own git in the shared worktree, a parentRef
+            // that won't resolve mid-operation) into "nothing unmerged → everything landed",
+            // dumping every lock on work that never merged (LOCKING invariant 4). Keep the locks
+            // and let the backstop poll retry once git is healthy.
+            let unmerged: Set<String>
+            do {
+                unmerged = Set(try await controller.unmergedFiles())
+            } catch {
+                lockLog.notice("LOCKTRACE completion unmerged-failed keep-all session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+                return
+            }
             let landed = Set(held).subtracting(unmerged)
             guard !landed.isEmpty else {
                 lockLog.notice("LOCKTRACE completion still-unmerged session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")
@@ -2242,10 +2344,14 @@ public final class AppStore: ConflictArbiter {
         // only attempted while the service is on and a manager is wired (else all false).
         let serviceEnabled = ContainerServiceSettings.serviceEnabled
         var exists = false, running = false
+        var usage: ContainerResourceSample?
         if serviceEnabled, let containerManager {
             let status = await containerManager.controlContainerStatus()
             exists = status.exists
             running = status.running
+            // Only probe usage when something's actually up — the sample is a `container exec`,
+            // pointless (and failing) against a stopped/absent container.
+            if running { usage = await containerManager.controlContainerUsage() }
         }
 
         // Walk the live controllers once: count Control sessions and build their autoship entries.
@@ -2271,7 +2377,8 @@ public final class AppStore: ConflictArbiter {
             name: ContainerManager.sharedControlContainerName,
             cpus: ContainerServiceSettings.controlContainerCPUs,
             memoryGiB: ContainerServiceSettings.controlContainerMemoryGiB,
-            activeSessions: activeSessions, controlProjects: controlProjectIDs.count)
+            activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
+            usage: usage)
 
         return ControlSnapshot(
             container: container, autoship: autoship,
@@ -2471,7 +2578,10 @@ public final class AppStore: ConflictArbiter {
         autoShip: Bool? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
-        let backendID = project.defaultBackend ?? .claudeCode
+        let resolvedModel = model ?? defaultModel
+        // The chosen model drives the backend (the picker doubles as the backend selector);
+        // an unrecognized SKU falls back to the project default, then Claude.
+        let backendID = BackendID.forModel(resolvedModel) ?? project.defaultBackend ?? .claudeCode
         let resolvedBase = base ?? project.defaultBranch
 
         // With a worktree (the default), the chat runs on its own isolated branch.
@@ -2508,7 +2618,7 @@ public final class AppStore: ConflictArbiter {
             parentRef: resolvedBase.value,
             rootRef: parentSession?.rootRef ?? resolvedBase.value,
             parentSessionID: parentSession?.id,
-            model: model ?? defaultModel, effort: effort ?? defaultEffort,
+            model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
             createdAt: now(), updatedAt: now())
@@ -2770,6 +2880,96 @@ public final class AppStore: ConflictArbiter {
                 try? await Task.sleep(for: .seconds(120))
             }
         }
+    }
+
+    // MARK: - Service status feeds
+
+    /// Begin polling the watched providers' status feeds into `statusFeeds` (idempotent —
+    /// the app calls it once at launch). Fetches immediately, then every 5 minutes. Status
+    /// pages move slowly and we poll two of them, so a gentle cadence is plenty.
+    public func startStatusPolling() {
+        guard statusPollTask == nil else { return }
+        statusPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshStatusFeeds()
+                try? await Task.sleep(for: .seconds(300))
+            }
+        }
+    }
+
+    /// Fetch every provider's feed concurrently and replace `statusFeeds`. Providers are
+    /// independent: one that fails (offline, feed moved, 5xx) keeps its last good value
+    /// rather than dropping out, so a single flaky page never blanks the other.
+    public func refreshStatusFeeds() async {
+        // Poll only enabled providers; keep `allCases` order so the indicator lists them
+        // consistently (Claude · OpenAI · xAI).
+        let providers = StatusProvider.allCases.filter(enabledStatusProviders.contains)
+        var fetched: [StatusProvider: StatusFeed] = [:]
+        await withTaskGroup(of: StatusFeed?.self) { group in
+            for provider in providers {
+                group.addTask { try? await StatusFeedFetcher.fetch(provider) }
+            }
+            for await feed in group {
+                if let feed { fetched[feed.provider] = feed }
+            }
+        }
+        statusFeeds = providers.compactMap { provider in
+            fetched[provider] ?? statusFeeds.first { $0.provider == provider }
+        }
+        revertModelFailoverIfRecovered()
+    }
+
+    /// Set which providers' status is polled and surfaced (from Settings). Drops any
+    /// now-disabled provider's feed immediately so the indicator updates without waiting for
+    /// the next poll, then refreshes to pick up any newly enabled ones (only once polling has
+    /// started, so configuring this at launch doesn't fire a premature fetch).
+    public func setEnabledStatusProviders(_ providers: Set<StatusProvider>) {
+        guard providers != enabledStatusProviders else { return }
+        enabledStatusProviders = providers
+        statusFeeds = statusFeeds.filter { providers.contains($0.provider) }
+        if statusPollTask != nil {
+            Task { [weak self] in await self?.refreshStatusFeeds() }
+        }
+    }
+
+    /// The watched-component status for a provider, if it's been fetched yet.
+    public func statusFeed(for provider: StatusProvider) -> StatusFeed? {
+        statusFeeds.first { $0.provider == provider }
+    }
+
+    /// Whether a provider currently has an unresolved incident on one of its watched
+    /// components. False when its feed hasn't been fetched, so we never cry wolf on no data.
+    public func providerHasActiveIncident(_ provider: StatusProvider) -> Bool {
+        statusFeed(for: provider)?.hasActiveIncident ?? false
+    }
+
+    /// Temporarily switch the default model to `alternative` (on a healthy provider) while
+    /// `original`'s provider is down, remembering `original` so it can be restored. Called by
+    /// the UI when the user accepts the failover offer (see `ModelFailoverBanner`).
+    public func engageModelFailover(original: String, alternative: String) {
+        modelFailover = ModelFailover(original: original, alternative: alternative)
+        defaultModel = alternative
+    }
+
+    /// Undo an in-effect failover immediately, restoring the original default model. Used by
+    /// the "switch back now" action; recovery otherwise reverts automatically.
+    public func cancelModelFailover() {
+        if let failover = modelFailover, defaultModel == failover.alternative {
+            defaultModel = failover.original
+        }
+        modelFailover = nil
+    }
+
+    /// Restore the original default model once its provider has recovered — the "…until the
+    /// provider resolves its issues" half of failover. Only reverts while our switch is still
+    /// in place (the user hasn't since picked a different default); otherwise it just clears
+    /// the stale failover record. A no-op when no failover is active.
+    private func revertModelFailoverIfRecovered() {
+        guard let failover = modelFailover else { return }
+        guard let provider = StatusProvider.forModel(failover.original),
+              !providerHasActiveIncident(provider) else { return }
+        if defaultModel == failover.alternative { defaultModel = failover.original }
+        modelFailover = nil
     }
 
     // MARK: - Auto-archive
@@ -3578,7 +3778,8 @@ extension AppStore: SyncHostBridge {
             let active = sessions.filter { !$0.status.isTerminal && $0.status != .idle }.count
             return WireProject(
                 id: project.id, name: project.name, defaultBranch: project.defaultBranch.value,
-                sessionCount: sessions.count, activeCount: active)
+                sessionCount: sessions.count, activeCount: active,
+                isNucleicControlled: project.isNucleicControlled)
         }
         let todos = self.todos.map { todo in
             WireTodo(

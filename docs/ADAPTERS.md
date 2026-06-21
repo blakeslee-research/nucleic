@@ -333,6 +333,36 @@ Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle
   `capabilities.experimentalApi`; regenerate (`generate-json-schema`) against the pinned Codex
   release and keep a fixture. Capture one real run for verbatim byte-level confirmation.
 
+> **Implementation status (v0, M3 — live-validated against codex-cli 0.141.0).** Built and
+> tested in `Sources/NucleicCore/Codex/`: `CodexJSONRPC` (transport), `CodexAppServerDecoder`
+> (§2.5), `CodexDecisionMapping` (§2.4), `CodexAppServerBackend`, and the `CodexExecDecoder` /
+> `CodexExecBackend` unattended fallback (§3). The factory routes `.codex` → app-server and
+> `.codexExec` → exec; the model picker selects the backend (`BackendID.forModel`: `gpt-*` →
+> Codex). Both Codex backends use the **per-turn process model** (`start` opens a thread; each
+> `resume` re-spawns and `thread/resume`s by id) — `followUpWhileRunning = false`;
+> persistent-connection `turn/steer` follow-ups are a later optimization. Item types are
+> normalized onto Claude's tool vocabulary so the UI, `RiskClassifier`, and command summaries
+> are shared.
+>
+> **Validated live** (against `/opt/homebrew/bin/codex` 0.141.0): the whole protocol was
+> regenerated with `codex app-server generate-ts` and the wire shapes confirmed byte-for-byte —
+> the `jsonrpc` header IS omitted on the wire; `initialize`/`thread.start`/`turn.start` param
+> spelling; the `item/*` envelope is `{item, threadId, turnId}`; the v2 decision enum is
+> `accept`/`acceptForSession`/`decline`/`cancel` (command + file change have dedicated response
+> types; permissions returns `{permissions, scope}`); `PatchChangeKind` is a tagged object
+> `{type, move_path}`; `UserInput.text` carries `text_elements`; there is no `turn/failed`
+> (failure rides `turn/completed.turn.status="failed"` with `turn.error`); reasoning deltas are
+> `item/reasoning/textDelta`·`summaryTextDelta`. A real turn + a real resume were driven
+> end-to-end (agentMessage, `agentMessage/delta`, `tokenUsage`, `turn/completed`), and golden
+> captures are committed at `fixtures/codex-appserver/0.141.0/` and `fixtures/codex-exec/0.141.0/`.
+>
+> **Not yet built (follow-ups):** persistent-connection `turn/steer`; auto-approve wiring for
+> Codex (the app-server backend currently always runs `approvalPolicy:on-request`); and Codex
+> parity for Nucleic Control features (containers, conflict locks, git interceptor, `host_exec`),
+> which are tied to Claude's in-process MCP server and need a separate design for Codex's JSON-RPC
+> model — notably, `item/fileChange/requestApproval` params carry no path (only `itemId`), so
+> edit-conflict pre-checking needs item-id correlation.
+
 ---
 
 ## 3. CodexExecAdapter (unattended fallback)

@@ -140,7 +140,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             effort: resume.effort,
             autoApprove: resume.autoApprove,
             container: resume.container,
-            allowHostExec: resume.allowHostExec)
+            allowHostExec: resume.allowHostExec,
+            appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
     }
 
@@ -224,9 +225,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             if let conflictCoordinator {
                 let sid = run.sessionID
                 await approvalServer.registerConflict(token: token) { call in
-                    let resolution = await conflictCoordinator.arbitrate(
+                    // `check_conflict` is the agent's pre-edit probe — the lock for these files isn't
+                    // held yet, so update-on-grant hasn't run and `refreshNotice` is moot here; pass
+                    // the resolution through (the re-ground notice rides the actual-edit gate below).
+                    let outcome = await conflictCoordinator.arbitrate(
                         sessionID: sid, task: call.task, files: call.files)
-                    return MCPApprovalServer.ConflictReply(resolution: resolution)
+                    return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
                 }
             }
             // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
@@ -245,6 +249,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.container?.installGitInterceptor == true {
                 await approvalServer.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
+                }
+                // The sibling `gh` shim reports agentic GitHub actions (PR/release/API) to
+                // `POST /gh-event`. Same fire-and-forget contract as the git report.
+                await approvalServer.registerGhReport(token: token) { [weak self] call in
+                    Task { await self?.handleGhReport(call) }
                 }
                 // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
                 // under the same gate/token — every command the agent's shell ran, for the GUI feed
@@ -321,6 +330,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 if cspec.installGitInterceptor {
                     env["NUCLEIC_GIT_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.gitEventPath)"
                     env["NUCLEIC_GIT_HOOK_TOKEN"] = token
+                    // Sibling `gh` shim reports to the same server, different route + token reuse.
+                    env["NUCLEIC_GH_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.ghEventPath)"
+                    env["NUCLEIC_GH_HOOK_TOKEN"] = token
                     env["NUCLEIC_SESSION_ID"] = run.sessionID.rawValue
                     // The non-git command interceptor: where the shims + tracer report, the shared
                     // hook token, the list of shimmed commands (so the tracer skips them), and
@@ -409,7 +421,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                         .error(
                             AgentError(
                                 recoverable: false,
-                                message: "claude exited with status \(exitCode): \(stderrTail.joined())")),
+                                message: BackendDiagnostics.abnormalExitMessage(
+                                    tool: "claude", exitCode: exitCode,
+                                    stderrTail: stderrTail.joined(),
+                                    containerized: run.container != nil))),
                         nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =
@@ -478,9 +493,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // and free for a parallel session to edit, which surfaced as autoship merge
             // conflicts.) Re-arbitrating is cheap: a file this session already holds re-grants
             // instantly via the LockManager fast-path, and a contended file correctly blocks.
-            let resolution = await conflictCoordinator.arbitrate(
+            let outcome = await conflictCoordinator.arbitrate(
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths)
-            switch resolution {
+            switch outcome.resolution {
             case .deferred:
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and was added to the "
@@ -490,7 +505,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                     "This edit conflicts with another active Nucleic agent and the user cancelled "
                         + "it. Stop now and do not edit.")
             case .proceed, .noConflict:
-                // Lock granted (or nothing to lock) — let the edit through.
+                // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a
+                // file this edit targets, block THIS edit once with the re-ground notice (the scoped
+                // diff) so the agent re-issues against fresh content; the lock is held, so the retry
+                // re-grants instantly (no merge) and proceeds (LOCKING §4.5). Otherwise let it through.
+                if let notice = outcome.refreshNotice { return .deny(message: notice) }
                 break
             }
         }
@@ -659,6 +678,16 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeGitOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Forward a ground-truth `gh` action reported by the in-container interceptor shim to the host
+    /// via the shared `ConflictCoordinator` — the same seam as `handleGitReport`. `AppStore` records
+    /// the agentic GitHub action (open/merge a PR, cut a release, …) in the Control activity feed.
+    /// Best-effort: dropped when there's no coordinator (pipeline tests).
+    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGhOp(
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
     }
 

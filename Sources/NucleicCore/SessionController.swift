@@ -122,6 +122,82 @@ public actor SessionController {
         return sandbox.allowHostExec
     }
 
+    /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
+    /// uses, minus the side effects of building the spec). When false the agent runs on the host
+    /// and already has the full toolchain, so no build-environment guidance is needed.
+    private var isSandboxed: Bool {
+        guard ContainerServiceSettings.serviceEnabled else { return false }
+        guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
+        return true
+    }
+
+    /// System-prompt guidance appended to a sandboxed run so the agent knows how to build, run,
+    /// and test in the container — and, critically, that the Swift/Xcode toolchain is NOT in the
+    /// container but on the host, reachable via `host_exec`. Without it an agent that tries
+    /// `swift build` just hits "command not found" with no idea the host escape hatch exists.
+    /// `nil` for host runs (toolchain already present).
+    private var environmentSystemPrompt: String? {
+        guard isSandboxed else { return nil }
+        return Self.sandboxBuildGuidance(allowHostExec: allowsHostExec)
+    }
+
+    /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
+    /// mode, not an API effort level, so it resolves to its real effort (`xhigh`); every other
+    /// level passes through. The resolved value never flows back into `session.effort`, so the
+    /// UI keeps showing "Orchestra" (`OrchestrationMode`).
+    private var resolvedEffort: String? { OrchestrationMode.resolvedEffort(session.effort) }
+
+    /// Whether Orchestra is actually in effect this run: the user selected it AND the project
+    /// is Nucleic Control. Orchestra is gated to Control projects (the hardened, sandboxed
+    /// path), so a stray "orchestra" effort on a non-Control project — left over after a
+    /// project leaves control, or arriving from a remote — is demoted here so it never silently
+    /// grants fan-out consent off-control. (The effort still resolves to `xhigh`; only the
+    /// consent is withheld.)
+    private var orchestraActive: Bool {
+        OrchestrationMode.isOrchestra(session.effort) && project?.isNucleicControlled == true
+    }
+
+    /// The system prompt appended to a run: the sandbox build guidance (when sandboxed) plus,
+    /// when Orchestra is active (selected, on a Control project), the orchestration standing-
+    /// consent text. Re-applied on every start / resume because the CLI doesn't persist
+    /// `--append-system-prompt`, which keeps the consent in effect as Orchestra's per-turn reminder.
+    private var appendedSystemPrompt: String? {
+        OrchestrationMode.combinedSystemPrompt(
+            environment: environmentSystemPrompt,
+            effort: orchestraActive ? session.effort : nil)
+    }
+
+    /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
+    /// unit-tested without standing up a full controller. Describes the container's own toolchain
+    /// (Node/npm, Python/pip, make/gcc — see the sandbox image in `ContainerRuntime`) and routes
+    /// Swift/macOS builds to the host via `host_exec` when that's permitted.
+    static func sandboxBuildGuidance(allowHostExec: Bool) -> String {
+        let base = """
+            Build environment: you are running inside a Linux container sandbox, not on the macOS \
+            host. The container has Node/npm, Python 3 (python3/pip), and a C/C++ toolchain \
+            (make, gcc, g++) — use these to build and test JavaScript, Python, and C/C++ code \
+            directly. It does NOT have the Swift or Xcode toolchain installed.
+            """
+        if allowHostExec {
+            return base + " " + """
+                To build, compile, run, or test a Swift package or macOS app, use the `host_exec` \
+                tool — it runs a shell command on the macOS host (in this session's worktree) \
+                where Swift and Xcode live; each call is approval-gated. For example, build and \
+                test with `host_exec` running `swift build` / `swift test` (or the project's \
+                Makefile targets, e.g. `make` / `make test`, which themselves invoke swift). Do \
+                NOT run `swift`, `xcodebuild`, or swift-backed `make` targets directly in the \
+                container — those tools are not installed there and will fail with "command not \
+                found".
+                """
+        }
+        return base + " " + """
+            Host execution is disabled for this session, so the Swift/Xcode toolchain is \
+            unavailable: Swift packages and macOS apps cannot be built, run, or tested here. Do \
+            not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
+            task requires building or running a Swift/macOS target, say so rather than guessing.
+            """
+    }
+
     /// Build the sandbox `ContainerSpec` for this session when its project is effectively
     /// sandboxed; `nil` → run `claude` on the host (default).
     ///
@@ -215,7 +291,12 @@ public actor SessionController {
                let apiKey = ControlAPIKeyStore.load() {
                 env["ANTHROPIC_API_KEY"] = apiKey
             }
-            name = ContainerManager.sharedControlContainerName
+            // Pick the shared container by backend: with backend-splitting on, GPT/Codex sessions
+            // land in `nucleic-control-codex` and Claude in `nucleic-control`, so the two families
+            // can't kill each other's processes in one sandbox. Off → everything shares `nucleic-control`.
+            name = ContainerManager.sharedContainerName(
+                for: session.backend,
+                split: ContainerServiceSettings.splitControlContainersByBackend)
             image = ProjectSandbox.defaultImage
             cpus = ContainerServiceSettings.controlContainerCPUs
             memoryGiB = ContainerServiceSettings.controlContainerMemoryGiB
@@ -246,6 +327,14 @@ public actor SessionController {
         env["HOME"] = writablePath
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
+
+        // App-level GitHub credentials: write the configured token / SSH key into this session's
+        // bind-mounted claude-home and point the container's git/ssh at it (the files live in
+        // `writableHost`, visible inside the container at `writablePath`). No-op when unset.
+        env.merge(
+            GitHubCredentialProvisioner.provision(
+                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+        ) { _, new in new }
 
         return ContainerSpec(
             name: name,
@@ -364,11 +453,12 @@ public actor SessionController {
             worktree: worktreePath,
             prompt: prompt,
             model: session.model,
-            effort: session.effort,
+            effort: resolvedEffort,
             autoApprove: session.auto,
             approvalPolicy: .interactive,
             container: containerSpec(),
-            allowHostExec: allowsHostExec)
+            allowHostExec: allowsHostExec,
+            appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
 
@@ -383,7 +473,8 @@ public actor SessionController {
             backendSessionID: backendSessionID,
             worktree: worktreePath,
             container: containerSpec(),
-            allowHostExec: allowsHostExec)
+            allowHostExec: allowsHostExec,
+            appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
 
@@ -478,16 +569,18 @@ public actor SessionController {
             let spec = ResumeSpec(
                 sessionID: session.id, backendSessionID: backendSessionID,
                 worktree: worktreePath, prompt: input,
-                model: session.model, effort: session.effort, autoApprove: session.auto,
-                container: container, allowHostExec: allowsHostExec)
+                model: session.model, effort: resolvedEffort, autoApprove: session.auto,
+                container: container, allowHostExec: allowsHostExec,
+                appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
             // No turn has run yet → this message starts the session.
             let run = RunSpec(
                 sessionID: session.id, worktree: worktreePath, prompt: input,
-                model: session.model, effort: session.effort,
+                model: session.model, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
-                container: container, allowHostExec: allowsHostExec)
+                container: container, allowHostExec: allowsHostExec,
+                appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }
     }
@@ -906,13 +999,43 @@ public actor SessionController {
             onStash: onStash, onSync: onSync)
     }
 
-    /// Update-on-grant (LOCKING §4.5): merge the session's parent into its worktree so it sees
-    /// the latest before proceeding. `.clean` when up to date, merged cleanly, or worktree-less;
-    /// `.conflicted` (lock kept, session paused) on a real merge conflict.
-    func updateFromParent() async -> LockUpdateResult {
+    /// Update-on-grant (LOCKING §4.5): bring the session's worktree up to date before it proceeds,
+    /// reconciling against each ref in `updateOnGrantSources` in order — the fork base / cascade
+    /// parent (`parentTarget`), then the ship destination (`shipTarget`) when it diverges — scoped to
+    /// `requestedFiles` (the files it's acquiring). `.clean` when up to date, merged cleanly with none
+    /// of those files touched, or worktree-less; `.changed` (lock kept) when a reconciled ref moved one
+    /// of them — the host re-grounds the agent; `.conflicted` (lock kept, session paused) on the first
+    /// real merge conflict (any earlier clean merge stays applied).
+    func updateFromParent(requestedFiles: [String]) async -> LockUpdateResult {
         guard let (manager, worktree) = try? gitContext(), let project else { return .clean }
-        let conflicts = (try? await manager.updateFromParent(worktree, parentRef: parentTarget(project))) ?? []
-        return conflicts.isEmpty ? .clean : .conflicted(conflicts.map(\.path))
+        var movedFiles: [String] = []
+        var diffs: [String] = []
+        for ref in updateOnGrantSources(project) {
+            guard let update = try? await manager.updateFromParent(
+                worktree, parentRef: ref, requestedFiles: requestedFiles)
+            else { continue }
+            if !update.conflicts.isEmpty { return .conflicted(update.conflicts.map(\.path)) }
+            movedFiles.append(contentsOf: update.changedFiles)
+            if !update.diff.isEmpty { diffs.append(update.diff) }
+        }
+        let moved = Array(Set(movedFiles)).sorted()
+        if moved.isEmpty { return .clean }
+        return .changed(files: moved, diff: diffs.joined(separator: "\n"))
+    }
+
+    /// The refs update-on-grant (LOCKING §4.5) brings into the worktree, in order: `parentTarget`
+    /// — the fork base / cascade parent (§5.2), the anchor for the lock domain and release
+    /// accounting, and the primary source — then `shipTarget` when the two **diverge** (a per-session
+    /// `shipBranch` or the project's `autoShipBranch` is set). Reconciling against the ship
+    /// destination closes the freshness gap where a sibling shipped its work there and released its
+    /// lock, but the just-granted session — pulling only from `parentTarget` — could not see it (the
+    /// staleness would otherwise surface only at this session's own ship time). It front-loads the
+    /// same merge `WorktreeManager.resyncBranch` already runs *after* a ship. With no overrides the
+    /// two coincide and this is the single historical `git merge <parentRef>`.
+    private func updateOnGrantSources(_ project: Project) -> [GitRef] {
+        let parent = parentTarget(project)
+        let ship = shipTarget(project)
+        return parent == ship ? [parent] : [parent, ship]
     }
 
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered

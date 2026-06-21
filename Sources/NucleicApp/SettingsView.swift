@@ -44,7 +44,7 @@ struct SettingsView: View {
                 .tabItem { Label("Remote", systemImage: "iphone") }
                 .tag(5 as Int?)
         }
-        .frame(minWidth: 520, maxWidth: 520, minHeight: 420, maxHeight: .infinity)
+        .frame(minWidth: 520, maxWidth: 520, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: selection))
@@ -174,7 +174,7 @@ private struct SandboxSettingsTab: View {
                     .settingsCaption()
             }
 
-            Section("Per-session container") {
+            Section("Per-Session sandbox") {
                 Stepper("CPUs: \(sessionCPUs)", value: $sessionCPUs, in: 1...32)
                     .disabled(!containerServiceEnabled)
                 Stepper("Memory: \(sessionMemoryGiB) GB", value: $sessionMemoryGiB, in: 1...128)
@@ -186,8 +186,297 @@ private struct SandboxSettingsTab: View {
                      + "container service.")
                     .settingsCaption()
             }
+
+            GitHubAccessSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// App-level Git credentials injected into every sandboxed session so the agent's `git`
+/// and `gh` can reach GitHub (clone/fetch/push private repos, open PRs). One choice for all
+/// sandboxes — per-session containers and the shared Nucleic Control container alike. The
+/// secret lives in the login Keychain (via `GitHubCredentialStore`), never in UserDefaults;
+/// only the mode and the sign-commits flag are plain preferences. The Nucleic-managed key never
+/// surfaces its private half — only its public key can be copied or exported.
+private struct GitHubAccessSection: View {
+    @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
+    @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
+    @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
+    @AppStorage(GitHubCredentialSettings.gitForceSSHKey) private var gitForceSSH = false
+
+    /// Draft input for the secret being entered; never pre-filled from the Keychain (we don't
+    /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
+    @State private var tokenDraft = ""
+    @State private var keyDraft = ""
+    /// A filesystem path to load a key from (the file-picker fills this; it can also be typed).
+    @State private var pathDraft = ""
+    /// Passphrase for an encrypted key being saved. Taken verbatim (never trimmed).
+    @State private var passphraseDraft = ""
+    @State private var tokenStored = false
+    @State private var keyStored = false
+    @State private var passphraseStored = false
+    /// A validation complaint about the pasted/loaded SSH key (not a real private key, or
+    /// encrypted-without-a-passphrase).
+    @State private var keyWarning: String?
+    /// The Nucleic-managed public key, when one has been generated; drives the `.managed` UI.
+    @State private var managedPublicKey: String?
+    /// A failure from generating the managed key.
+    @State private var managedError: String?
+
+    private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
+
+    var body: some View {
+        Section("Git in Sandbox") {
+            Picker("Authentication", selection: $modeRaw) {
+                Text("None").tag(GitHubAuthMode.none.rawValue)
+                Text("Token (HTTPS)").tag(GitHubAuthMode.token.rawValue)
+                Text("SSH key").tag(GitHubAuthMode.ssh.rawValue)
+                Text("Nucleic-managed key").tag(GitHubAuthMode.managed.rawValue)
+            }
+            Text("Gives a sandboxed agent's git and gh access to GitHub — cloning, fetching, "
+                 + "pushing private repos, and opening PRs. Applies to every sandboxed session, "
+                 + "including Nucleic Control. The secret is kept in your login Keychain.")
+                .settingsCaption()
+
+            switch mode {
+            case .none:
+                EmptyView()
+            case .token:
+                tokenControls
+            case .ssh:
+                sshKeyEntry
+                sshOptions
+            case .managed:
+                managedKeyEntry
+                sshOptions
+            }
+        }
+        .onAppear {
+            refreshStoredFlags()
+            managedPublicKey = ManagedSSHKey.publicKey
+        }
+    }
+
+    // MARK: Token
+
+    @ViewBuilder private var tokenControls: some View {
+        tokenEntry(caption: "A fine-grained or classic PAT with repo access. Injected as the "
+                   + "github.com git credential and as GITHUB_TOKEN for gh.")
+    }
+
+    /// Save/clear UI for the stored PAT, with a context-specific `caption`. Backed by the one
+    /// Keychain token slot, so the same secret serves token mode (git + gh) and SSH mode (gh API).
+    @ViewBuilder private func tokenEntry(caption: String) -> some View {
+        if tokenStored {
+            storedRow(label: "Token saved") {
+                GitHubCredentialStore.deleteToken()
+                refreshStoredFlags()
+            }
+        } else {
+            SecureField("Personal access token", text: $tokenDraft)
+            Button("Save token") {
+                GitHubCredentialStore.saveToken(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                tokenDraft = ""
+                refreshStoredFlags()
+            }
+            .disabled(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        Text(caption).settingsCaption()
+    }
+
+    // MARK: SSH (user-supplied key)
+
+    @ViewBuilder private var sshKeyEntry: some View {
+        if keyStored {
+            storedRow(label: passphraseStored ? "SSH key saved (with passphrase)" : "SSH key saved") {
+                GitHubCredentialStore.deleteSSHPrivateKey()
+                GitHubCredentialStore.deleteSSHPassphrase()
+                refreshStoredFlags()
+            }
+        } else {
+            TextEditor(text: $keyDraft)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 90)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
+            HStack {
+                Button("Choose File…") { chooseKeyFile() }
+                TextField("or type a key path", text: $pathDraft)
+                    .textFieldStyle(.roundedBorder)
+                Button("Load") { loadKey(from: pathDraft) }
+                    .disabled(pathDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            SecureField("Passphrase (only if the key is encrypted)", text: $passphraseDraft)
+            if let keyWarning {
+                Label(keyWarning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Button("Save SSH key") { saveSSHKey() }
+                .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        Text("An OpenSSH private key (e.g. ed25519) registered with GitHub. Choose its file, type "
+             + "its path, or paste the key above. Passphrase-protected keys are supported — give "
+             + "the passphrase so the sandbox can unlock the key non-interactively; it's kept in "
+             + "your login Keychain.")
+            .settingsCaption()
+    }
+
+    private func saveSSHKey() {
+        let key = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.contains("PRIVATE KEY") else {
+            keyWarning = "That doesn't look like an OpenSSH private key (expected a "
+                + "“-----BEGIN … PRIVATE KEY-----” block)."
+            return
+        }
+        // Passphrases can contain meaningful whitespace, so take the field verbatim.
+        let passphrase = passphraseDraft
+        if key.contains("ENCRYPTED") && passphrase.isEmpty {
+            keyWarning = "This key is passphrase-protected. Enter its passphrase below so the "
+                + "sandbox can unlock it non-interactively."
+            return
+        }
+        keyWarning = nil
+        GitHubCredentialStore.saveSSHPrivateKey(key)
+        if passphrase.isEmpty {
+            GitHubCredentialStore.deleteSSHPassphrase()
+        } else {
+            GitHubCredentialStore.saveSSHPassphrase(passphrase)
+        }
+        keyDraft = ""
+        passphraseDraft = ""
+        pathDraft = ""
+        refreshStoredFlags()
+    }
+
+    /// Open a file picker for a private key and load its contents into the editor. `~/.ssh` is
+    /// hidden, so show hidden files.
+    private func chooseKeyFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.message = "Choose an OpenSSH private key"
+        if panel.runModal() == .OK, let url = panel.url { loadKey(from: url.path) }
+    }
+
+    /// Read a private key from `path` (tilde-expanded) into the editor, where the usual Save flow
+    /// validates it. We don't save straight from disk so the user can confirm/add a passphrase first.
+    private func loadKey(from path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        do {
+            keyDraft = try String(contentsOfFile: expanded, encoding: .utf8)
+            pathDraft = ""
+            keyWarning = nil
+        } catch {
+            keyWarning = "Couldn't read a key from \(expanded): \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Nucleic-managed key
+
+    @ViewBuilder private var managedKeyEntry: some View {
+        if let pub = managedPublicKey {
+            Label("Key generated", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Text(pub)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 4).fill(.quaternary.opacity(0.4)))
+            HStack {
+                Button("Copy public key") { copyToPasteboard(pub) }
+                Button("Export…") { exportPublicKey(pub) }
+                Spacer()
+                Button("Regenerate", role: .destructive) { generateManagedKey() }
+                Button("Remove", role: .destructive) {
+                    ManagedSSHKey.delete()
+                    managedPublicKey = nil
+                }
+            }
+        } else {
+            Button("Generate Nucleic-managed key") { generateManagedKey() }
+            if let managedError {
+                Label(managedError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        Text("Nucleic generates an ed25519 SSH key and keeps the private half in your login "
+             + "Keychain — it's never shown and never leaves the sandbox. Add the public key above "
+             + "to GitHub (Settings → SSH and GPG keys) as an authentication key, and as a signing "
+             + "key too if you enable signing below.")
+            .settingsCaption()
+    }
+
+    private func generateManagedKey() {
+        do {
+            managedPublicKey = try ManagedSSHKey.generate()
+            managedError = nil
+        } catch {
+            managedError = "Couldn't generate a key: \(error.localizedDescription)"
+        }
+    }
+
+    private func exportPublicKey(_ pub: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "nucleic-managed.pub"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            try? (pub + "\n").write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    // MARK: Shared SSH options (apply to both .ssh and .managed)
+
+    @ViewBuilder private var sshOptions: some View {
+        Toggle("Sign commits with this SSH key", isOn: $signCommits)
+        Text("Configures git in the sandbox to SSH-sign commits and tags with this key "
+             + "(gpg.format=ssh, commit.gpgsign=true). Add the key as a signing key on GitHub "
+             + "to get a “Verified” badge.")
+            .settingsCaption()
+
+        Toggle("Force gh to use SSH", isOn: $ghForceSSH)
+        Text("Sets the GitHub CLI's git_protocol to ssh in the sandbox, so gh's git operations "
+             + "(clone, checkout, the push in gh pr create) go over this key instead of HTTPS.")
+            .settingsCaption()
+
+        Toggle("Restrict git to SSH for GitHub", isOn: $gitForceSSH)
+        Text("Rewrites https://github.com/ remotes to SSH in the sandbox, so even an HTTPS-cloned "
+             + "repo pushes and fetches over this key.")
+            .settingsCaption()
+
+        Text("API token for gh (optional)")
+            .font(.callout.weight(.medium))
+        tokenEntry(caption: "gh authenticates its API (e.g. the metadata side of gh pr create) "
+                   + "with a token, not SSH — add a PAT here to let gh's API work while git stays "
+                   + "on SSH. Set as GITHUB_TOKEN; git never reads it.")
+    }
+
+    // MARK: Helpers
+
+    @ViewBuilder private func storedRow(label: String, clear: @escaping () -> Void) -> some View {
+        HStack {
+            Label(label, systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Spacer()
+            Button("Clear", role: .destructive, action: clear)
+        }
+    }
+
+    private func refreshStoredFlags() {
+        tokenStored = !(GitHubCredentialStore.loadToken() ?? "").isEmpty
+        keyStored = !(GitHubCredentialStore.loadSSHPrivateKey() ?? "").isEmpty
+        passphraseStored = !(GitHubCredentialStore.loadSSHPassphrase() ?? "").isEmpty
     }
 }
 
@@ -195,18 +484,25 @@ private struct SandboxSettingsTab: View {
 /// (shared sandbox container, the `git` interceptor, autoship-eligible). Requires the container
 /// service (Sandbox tab).
 private struct ControlSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
     @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
     private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
     @AppStorage(ContainerServiceSettings.controlContainerMemoryGiBKey)
-    private var controlMemoryGiB = ContainerServiceSettings.defaultControlContainerMemoryGiB
+    private var controlMemoryGiB = ContainerServiceSettings.recommendedControlContainerMemoryGiB()
     @AppStorage(ContainerServiceSettings.controlAuthModeKey)
     private var authMode = ControlAuthMode.oauth.rawValue
+    @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
+    private var splitContainersByBackend = false
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
     @State private var keySaved = ControlAPIKeyStore.hasKey
+
+    /// True while a force-recreation is in flight, to disable the button and show progress.
+    @State private var recreating = false
 
     var body: some View {
         Form {
@@ -282,9 +578,41 @@ private struct ControlSettingsTab: View {
                 Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...128)
                     .disabled(!containerServiceEnabled)
                 Text("Resources for the one shared container that serves every Nucleic Control "
-                     + "session at once — more generous by default. Takes effect for containers "
-                     + "created after the change (the shared container is rebuilt on the next "
-                     + "app launch). Requires the container service.")
+                     + "session at once — more generous by default (memory scales with this Mac's "
+                     + "RAM). If an agent is killed with \"status 137\", the container ran out of "
+                     + "memory: raise this, or run fewer sessions at once. Takes effect for "
+                     + "containers created after the change (the shared container is rebuilt on the "
+                     + "next app launch). Requires the container service.")
+                    .settingsCaption()
+
+                Toggle("Separate Claude and GPT sandboxes", isOn: $splitContainersByBackend)
+                    .disabled(!containerServiceEnabled)
+                Text("Run Claude and GPT (Codex) Control sessions in two separate shared containers "
+                     + "(nucleic-control and nucleic-control-codex) instead of one. The two model "
+                     + "families can turn competitive in a shared sandbox and kill each other's "
+                     + "processes; this isolates them. Takes effect for sessions started after the "
+                     + "change. Requires the container service.")
+                    .settingsCaption()
+            }
+
+            Section("Maintenance") {
+                Button(role: .destructive) {
+                    recreating = true
+                    Task {
+                        await store.recreateControlSandbox()
+                        recreating = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if recreating { ProgressView().controlSize(.small) }
+                        Text(recreating ? "Re-creating…" : "Force re-creation")
+                    }
+                }
+                .disabled(!containerServiceEnabled || recreating)
+                Text("Deletes the shared Nucleic Control container and its sandbox image, then "
+                     + "rebuilds both from scratch on the next Control session — use this to pick "
+                     + "up a new toolchain or recover a wedged container. A Control session that's "
+                     + "mid-turn will lose its container and need to retry.")
                     .settingsCaption()
             }
         }
@@ -390,9 +718,9 @@ private struct ChatSettingsTab: View {
     }
 }
 
-/// Per-agent configuration. Claude holds the defaults applied to new chats
-/// (synced to `AppStore` via `pushDefaults()`); Codex is a placeholder until its
-/// integration lands.
+/// Defaults applied to new chats (model/effort/auto/autoship), synced to `AppStore` via
+/// `pushDefaults()`. The default model also picks the backend (`BackendID.forModel`): a Claude
+/// SKU runs on Claude Code, a GPT SKU on Codex.
 private struct AgentsSettingsTab: View {
     @Environment(AppStore.self) private var store
 
@@ -400,10 +728,15 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
+    @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
+
+    /// Live install + auth state per provider, populated by an async probe on appearance and
+    /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
+    @State private var providers: [ProviderStatus] = []
 
     var body: some View {
         Form {
-            Section("Claude") {
+            Section("New chats") {
                 Picker("Default model", selection: $defaultModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
                         (Text(ModelCatalog.displayName(sku))
@@ -411,25 +744,57 @@ private struct AgentsSettingsTab: View {
                         ).tag(sku)
                     }
                 }
-                Picker("Default effort", selection: $defaultEffort) {
-                    ForEach(ModelCatalog.efforts, id: \.self) { Text($0).tag($0) }
+                Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
+                    ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text($0).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Text("Auto mode lets Claude auto-approve safe actions; destructive ones still ask.")
+                Text("Auto mode lets the agent auto-approve safe actions; destructive ones still ask.")
                     .settingsCaption()
                 Toggle("Autoship new chats", isOn: $defaultAutoShip)
                 Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode, and only takes effect in Nucleic Control projects.")
                     .settingsCaption()
             }
 
-            Section("Codex") {
-                Text("Codex agent support is coming soon.")
+            Section("Backend") {
+                ForEach(providers) { provider in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(provider.isConnected ? Color.green : Color.red)
+                            .frame(width: 8, height: 8)
+                        Text(provider.name)
+                        Spacer()
+                        Text(provider.isConnected ? "Connected" : "Not Connected")
+                            .foregroundStyle(.secondary)
+                    }
+                    .help(provider.detail)
+                }
+                Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server), and Grok models on Grok Build (grok -p). Pick any from the composer's model menu. Grok Build runs host-only and authenticates via the grok login or XAI_API_KEY.")
+                    .settingsCaption()
+            }
+            .task { providers = await ProviderAvailability.probeAll() }
+
+            Section("Service status") {
+                Picker("Show status indicator", selection: $statusVisibilityRaw) {
+                    ForEach(StatusIndicatorVisibility.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                ForEach(StatusProvider.allCases) { provider in
+                    Toggle("Monitor \(provider.displayName)", isOn: providerBinding(provider))
+                }
+                Text("Watch each provider's status page for incidents on the components you rely on. Turn off providers you don't use so their incidents aren't polled or shown.")
                     .settingsCaption()
             }
         }
         .formStyle(.grouped)
-        .onAppear { pushDefaults() }
-        .onChange(of: defaultModel) { _, _ in pushDefaults() }
+        .onAppear {
+            defaultEffort = ModelCatalog.clampedEffort(defaultEffort, for: defaultModel)
+            pushDefaults()
+        }
+        .onChange(of: defaultModel) { _, _ in
+            // A new default model may not support the stored effort (e.g. switching to Codex
+            // drops "max" → "xhigh").
+            defaultEffort = ModelCatalog.clampedEffort(defaultEffort, for: defaultModel)
+            pushDefaults()
+        }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
         .onChange(of: defaultAutoShip) { _, _ in
@@ -443,6 +808,19 @@ private struct AgentsSettingsTab: View {
         store.defaultEffort = defaultEffort
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
+    }
+
+    /// Toggle binding for one provider's status monitoring: reads/writes the live store set
+    /// (so the row reflects state immediately) and persists the choice for next launch.
+    private func providerBinding(_ provider: StatusProvider) -> Binding<Bool> {
+        Binding(
+            get: { store.enabledStatusProviders.contains(provider) },
+            set: { isOn in
+                UserDefaults.standard.set(isOn, forKey: StatusIndicatorSettings.providerKey(provider))
+                var enabled = store.enabledStatusProviders
+                if isOn { enabled.insert(provider) } else { enabled.remove(provider) }
+                store.setEnabledStatusProviders(enabled)
+            })
     }
 }
 

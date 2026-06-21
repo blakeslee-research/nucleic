@@ -46,8 +46,15 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
     public var perSessionContainers: Bool
 
-    /// The bundled default image tag, used when `image` is nil.
-    public static let defaultImage = "nucleic-sandbox:latest"
+    /// The bundled default image tag, used when `image` is nil. The tag is **content-versioned**:
+    /// `ensureDefaultImage()` skips the build whenever an image with this exact tag already exists,
+    /// so bump the version suffix whenever the embedded Dockerfile in `ContainerRuntime` changes —
+    /// otherwise installs that already built the previous image keep the stale toolchain. (`v2`
+    /// added the cross-language build tools: build-essential/make, python3/pip. `v3` added the
+    /// GitHub CLI `gh` plus `curl`.) Bumping it is what makes a relaunch pick up Dockerfile
+    /// changes: the new tag doesn't exist yet, so the next session builds it fresh and launch-time
+    /// reconcile prunes the superseded image.
+    public static let defaultImage = "nucleic-sandbox:v3"
     public static let defaultIdleTimeoutSeconds = 900
 
     public init(
@@ -131,8 +138,24 @@ public enum ContainerServiceSettings {
     public static let defaultContainerCPUs = 4
     public static let defaultContainerMemoryGiB = 4
     /// Shared primary control-container defaults (serves every control session) — more generous.
+    /// The memory constant is the documented floor; the *effective* default is host-aware (see
+    /// `recommendedControlContainerMemoryGiB`).
     public static let defaultControlContainerCPUs = 8
     public static let defaultControlContainerMemoryGiB = 8
+
+    /// Host-aware recommended memory (GiB) for the shared Nucleic Control container. It serves
+    /// *every* Control session's `claude` process at once, so a fixed 8 GiB is the most OOM-prone
+    /// limit in the app — when the combined RSS hits it, the in-VM Linux OOM-killer SIGKILLs a
+    /// process and the agent surfaces "exited with status 137". Scaling to half the host's physical
+    /// RAM (clamped to [4, 24] GiB) gives capable Macs real headroom while keeping small ones from
+    /// handing the VM more than the host can spare. The default argument reads the live host, so
+    /// call sites use `()`; tests pass an explicit `physicalBytes` to stay deterministic.
+    public static func recommendedControlContainerMemoryGiB(
+        physicalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        let physGiB = Int(physicalBytes / 1_073_741_824)
+        return min(24, max(4, physGiB / 2))
+    }
 
     /// Whether the container service is enabled app-wide.
     public static var serviceEnabled: Bool {
@@ -163,7 +186,9 @@ public enum ContainerServiceSettings {
         resource(controlContainerCPUsKey, default: defaultControlContainerCPUs)
     }
     public static var controlContainerMemoryGiB: Int {
-        resource(controlContainerMemoryGiBKey, default: defaultControlContainerMemoryGiB)
+        // Unset → the host-aware recommendation (not the flat floor), so the OOM-prone shared
+        // container gets headroom by default on capable hosts.
+        resource(controlContainerMemoryGiBKey, default: recommendedControlContainerMemoryGiB())
     }
 
     /// CPUs / memory (GiB) for a per-session container.
@@ -182,6 +207,18 @@ public enum ContainerServiceSettings {
     public static var controlAuthMode: ControlAuthMode {
         ControlAuthMode(rawValue: UserDefaults.standard.string(forKey: controlAuthModeKey) ?? "")
             ?? .oauth
+    }
+
+    /// When on, Claude and GPT (Codex) sessions get *separate* shared Nucleic Control containers
+    /// instead of all piling into the one `nucleic-control`. The two model families can otherwise
+    /// turn competitive in a shared sandbox — killing each other's processes — so this isolates
+    /// them into `nucleic-control` (Claude) and `nucleic-control-codex` (Codex). Off by default;
+    /// only consulted for shared-container control sessions (per-session containers are already
+    /// isolated). See `ContainerManager.sharedContainerName(for:split:)`.
+    public static let splitControlContainersByBackendKey = "nucleic.container.control.splitByBackend"
+
+    public static var splitControlContainersByBackend: Bool {
+        UserDefaults.standard.bool(forKey: splitControlContainersByBackendKey)
     }
 }
 

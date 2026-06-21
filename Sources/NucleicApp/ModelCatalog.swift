@@ -1,16 +1,134 @@
 import Foundation
+import NucleicCore
 
-/// Selectable Claude model SKUs and effort levels, plus the persistence keys for
-/// the per-app defaults applied to new chats.
+/// Selectable model SKUs and effort levels, plus the persistence keys for the per-app
+/// defaults applied to new chats. The chosen SKU also selects the backend
+/// (`BackendID.forModel`), and each model exposes only the effort levels it supports.
 enum ModelCatalog {
-    /// Full model SKUs the picker offers (not friendly aliases).
+    /// Full model SKUs the picker offers (not friendly aliases). The chosen SKU also selects
+    /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
+    /// on Codex (`codex app-server`), and the `grok-*` SKUs on Grok Build (`grok -p`).
     static let models: [String] = [
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "grok-4",
+        "grok-code-fast",
     ]
+    /// All effort levels, ordered lowest → highest. A given model supports a *prefix* of
+    /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
+
+    /// Grok's effort levels. xAI's concept is `reasoning_effort` — a coarse **thinking level**,
+    /// not Claude's five-step ladder — exposed by the CLI as `--reasoning-effort
+    /// none|low|medium|high` (default `high`). Presented under the "Reasoning" noun (see
+    /// `effortNoun`); the backend maps the selection onto the CLI value via
+    /// `GrokBuildBackend.grokReasoningEffort`.
+    static let grokEfforts: [String] = ["none", "low", "medium", "high"]
+
+    /// The effort levels `sku` actually supports. Grok exposes its own two-level `reasoning_effort`
+    /// (`grokEfforts`); Codex models top out at "xhigh" (confirmed from `codex model/list`:
+    /// gpt-5.x supports low/medium/high/xhigh); Claude models support the full range incl. "max".
+    static func efforts(for sku: String) -> [String] {
+        if BackendID.forModel(sku) == .grok { return grokEfforts }
+        guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
+            return efforts
+        }
+        return Array(efforts[...idx])
+    }
+
+    /// Highest effort `sku` supports, or `nil` for the full range.
+    private static func effortCap(for sku: String) -> String? {
+        BackendID.forModel(sku) == .codex ? "xhigh" : nil
+    }
+
+    /// Clamp `effort` to what `sku` supports, so switching to a model with a lower cap can't
+    /// leave an unsupported level selected (e.g. "max" carried onto a Codex model → "xhigh").
+    /// Orchestra is an orchestration mode, not an API level — valid for every model (it
+    /// resolves to a supported effort, `xhigh`, on the host), so it's always preserved.
+    static func clampedEffort(_ effort: String, for sku: String) -> String {
+        if isOrchestra(effort) { return effort }
+        let supported = efforts(for: sku)
+        return supported.contains(effort) ? effort : (supported.last ?? fallbackEffort)
+    }
+
+    /// The reasoning control's noun in the composer: Codex and Grok call it "Reasoning" (both
+    /// expose a `reasoning_effort`-style thinking level), Claude "Effort".
+    static func effortNoun(for sku: String) -> String {
+        switch BackendID.forModel(sku) {
+        case .codex, .grok: return "Reasoning"
+        default: return "Effort"
+        }
+    }
+
+    /// The picker's SKUs split into per-provider runs, preserving `models` order, so the
+    /// composer's model menu can set each provider apart with a divider (Claude, then GPT,
+    /// then Grok). Providers are contiguous in `models`, so a new group starts whenever the
+    /// inferred backend changes (`BackendID.forModel`).
+    static var modelGroups: [[String]] {
+        var groups: [[String]] = []
+        var current: [String] = []
+        var currentBackend: BackendID?
+        for sku in models {
+            let backend = BackendID.forModel(sku) ?? .claudeCode
+            if backend != currentBackend, !current.isEmpty {
+                groups.append(current)
+                current = []
+            }
+            currentBackend = backend
+            current.append(sku)
+        }
+        if !current.isEmpty { groups.append(current) }
+        return groups
+    }
+
+    /// The SKUs that run on `backend` — for the in-session model menu, where the backend is
+    /// fixed at creation and can't change. (The home composer offers all SKUs, since the model
+    /// chooses the backend.)
+    static func models(for backend: BackendID) -> [String] {
+        models.filter { sku in
+            let modelBackend = BackendID.forModel(sku) ?? .claudeCode
+            switch backend {
+            case .claudeCode: return modelBackend == .claudeCode
+            case .codex, .codexExec: return modelBackend == .codex
+            case .grok: return modelBackend == .grok
+            }
+        }
+    }
+
+    /// The "orchestra" orchestration mode (`OrchestrationMode`). It rides in the effort menu
+    /// like a level, but it isn't an API effort — it pairs `xhigh` with standing consent to
+    /// fan work out to parallel subagents. Kept out of `efforts` (the canonical API levels) so
+    /// it can be presented separately, below a divider, with its own purple treatment.
+    static let orchestraEffort = OrchestrationMode.effortSentinel
+
+    /// Whether `effort` selects orchestra.
+    static func isOrchestra(_ effort: String?) -> Bool { OrchestrationMode.isOrchestra(effort) }
+
+    /// A pretty, human label for an effort level — orchestra reads "Orchestra"; the plain API
+    /// levels keep their lowercase word (matching how they're shown in the menu today).
+    static func effortDisplayName(_ effort: String) -> String {
+        isOrchestra(effort) ? "Orchestra" : effort
+    }
+
+    /// One-line description of what orchestra does, for the menu item's help tooltip.
+    static let orchestraBlurb =
+        "Orchestra: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
+        + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
+
+    /// Why Orchestra may be unavailable: it's a Nucleic Control capability (the hardened,
+    /// sandboxed path), so it's only offered for projects under Nucleic Control. Shown as the
+    /// grayed annotation on the disabled menu item and as its tooltip.
+    static let orchestraRequiresControlNote = "Requires Nucleic Control"
+
+    /// Full explanation for the requirement tooltip.
+    static let orchestraRequiresControlHelp =
+        "Orchestra is a Nucleic Control capability — clone or move this project under Nucleic "
+        + "Control to enable it."
 
     /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet
     /// 4.6"). The two Opus 4.8 SKUs share the name "Opus 4.8"; their context window
@@ -22,6 +140,11 @@ enum ModelCatalog {
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
+        case "gpt-5.5": return "GPT-5.5"
+        case "gpt-5.4": return "GPT-5.4"
+        case "gpt-5.4-mini": return "GPT-5.4 Mini"
+        case "grok-4": return "Grok 4"
+        case "grok-code-fast": return "Grok Code Fast"
         default: return prettify(sku)
         }
     }
@@ -44,12 +167,30 @@ enum ModelCatalog {
     static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
 
+    /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
+    /// with its nearest-tier counterpart across the Claude ↔ GPT line, so when one provider
+    /// reports an incident the app can offer a like-for-like default on the other (Opus ↔
+    /// GPT-5.5, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-5.4 Mini). Nil for an unrecognized SKU.
+    static func crossProviderAlternative(for sku: String) -> String? {
+        switch sku {
+        case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
+        case "claude-sonnet-4-6": return "gpt-5.4"
+        case "claude-haiku-4-5": return "gpt-5.4-mini"
+        case "gpt-5.5": return "claude-opus-4-8[1m]"
+        case "gpt-5.4": return "claude-sonnet-4-6"
+        case "gpt-5.4-mini": return "claude-haiku-4-5"
+        default: return nil
+        }
+    }
+
     /// Approximate input context-window size (tokens) for a model SKU, used by the
     /// composer's session context-usage indicator. The `[1m]` variant gets the 1M
     /// window; standard Opus 4.8 gets 256K; every other Claude model uses 200K.
     static func contextWindow(for sku: String) -> Int {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
+        if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
+        if sku.hasPrefix("grok") { return 256_000 }  // grok-4 / grok-code window (inferred)
         return 200_000
     }
 

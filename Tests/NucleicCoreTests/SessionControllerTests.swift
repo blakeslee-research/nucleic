@@ -92,6 +92,32 @@ struct SessionControllerTests {
         #expect(snap.pendingApprovals.isEmpty)
     }
 
+    @Test func orchestraConsentIsGatedOnNucleicControl() async throws {
+        // Run one Orchestra turn against `project` and report the effort + appended prompt the
+        // controller handed the backend.
+        func orchestraRun(on project: Project) async throws -> (effort: String?, prompt: String?) {
+            let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+            let (controller, _, cleanup) = try makeController(backend: backend, project: project)
+            defer { cleanup() }
+            await controller.setEffort(OrchestrationMode.effortSentinel)
+            await controller.start(prompt: AgentInput(text: "hi"))
+            await controller.join()
+            return (backend.lastRun?.effort, backend.lastRun?.appendSystemPrompt)
+        }
+
+        // Control project → Orchestra honored: the sentinel resolves to xhigh and the standing-
+        // consent text rides along on the appended system prompt.
+        let onControl = try await orchestraRun(on: controlledProject())
+        #expect(onControl.effort == "xhigh")
+        #expect(onControl.prompt?.lowercased().contains("standing consent") == true)
+
+        // Non-control project → consent withheld. The effort still resolves to xhigh (a valid
+        // level), but the fan-out grant must never reach a project that isn't Nucleic Control.
+        let offControl = try await orchestraRun(on: uncontrolledProject())
+        #expect(offControl.effort == "xhigh")
+        #expect(offControl.prompt?.lowercased().contains("standing consent") != true)
+    }
+
     @Test func persistsCanonicalTranscriptJSONL() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
         let (controller, url, cleanup) = try makeController(backend: backend)
@@ -779,6 +805,93 @@ struct SessionControllerTests {
 
         // Nothing was edited, so there is nothing to ship — the gate skips this turn.
         #expect(try await controller.unmergedFiles().isEmpty)
+    }
+
+    /// Update-on-grant reconciles against the ship destination too (LOCKING §4.5). When a session's
+    /// `shipTarget` (here the project's `autoShipBranch`) diverges from its `parentTarget` (the fork
+    /// base), a grant pulls BOTH in: the parent branch's own advances *and* a sibling's work that
+    /// landed on the ship branch — so the just-granted session is not left stale on the fork base.
+    @Test func updateFromParentReconcilesShipTargetWhenDivergent() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager(now: { fixedNow })
+
+        // A sibling's work lives on a separate ship branch ("staging"), forked from main's initial
+        // commit — main itself never gets `sibling.txt`.
+        try await repo.run(["checkout", "-b", "staging"])
+        try repo.write("sibling.txt", "sibling work\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "sibling ships to staging"])
+        try await repo.run(["checkout", "main"])
+
+        // This session forks from main (parentTarget = main) but ships to staging (shipTarget).
+        let project = Project(
+            name: "test", rootPath: repo.root, defaultBranch: "main", autoShipBranch: "staging")
+        let worktree = try await manager.create(
+            for: .generate(), in: project, base: "main", slug: "granted")
+
+        // The parent (main) also advances after the fork with an unrelated file.
+        try repo.write("parent.txt", "parent work\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "parent advances main"])
+
+        let (controller, _, cleanup) = try makeController(
+            backend: ScriptedBackend { _, _ in },
+            worktreeManager: manager, project: project, worktree: worktree)
+        defer { cleanup() }
+
+        let result = await controller.updateFromParent(requestedFiles: [])
+        #expect(result == .clean)
+        #expect(repo.read("parent.txt", in: worktree.path) == "parent work\n")   // from parentTarget (main)
+        #expect(repo.read("sibling.txt", in: worktree.path) == "sibling work\n") // from shipTarget (staging)
+    }
+
+    /// A conflict against the *ship* target (the second reconciled ref) surfaces as `.conflicted`
+    /// holding the lock, while the clean `parentTarget` merge already applied stays in place — the
+    /// first-conflict-wins, monotonic-progress contract of `updateOnGrantSources` (LOCKING §4.5).
+    @Test func updateFromParentShipTargetConflictSurfacesAndKeepsParentMerge() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager(now: { fixedNow })
+
+        // Seed a shared base for the contended file on main (the fork base), plus a separate ship
+        // branch that diverges that file — so a later worktree edit collides with staging, not main.
+        try repo.write("hot.txt", "base\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "seed hot.txt on main"])
+        try await repo.run(["checkout", "-b", "staging"])
+        try repo.write("hot.txt", "staging change\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "staging diverges hot.txt"])
+        try await repo.run(["checkout", "main"])
+
+        let project = Project(
+            name: "test", rootPath: repo.root, defaultBranch: "main", autoShipBranch: "staging")
+        // Fork the worktree from main BEFORE main advances, so the parentTarget merge actually
+        // brings `parent.txt` in (rather than it already being present at the fork point).
+        let worktree = try await manager.create(
+            for: .generate(), in: project, base: "main", slug: "granted")
+
+        // main advances an unrelated file (its own clean parentTarget merge, to verify it sticks).
+        try repo.write("parent.txt", "parent work\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "parent advances main"])
+
+        // The session commits its own conflicting edit to hot.txt (committed, so the merge reaches a
+        // real content conflict rather than a dirty-tree refusal).
+        try repo.write("hot.txt", "local change\n", in: worktree.path)
+        try await repo.run(["add", "-A"], in: worktree.path)
+        try await repo.run(["commit", "-m", "local edits hot.txt"], in: worktree.path)
+
+        let (controller, _, cleanup) = try makeController(
+            backend: ScriptedBackend { _, _ in },
+            worktreeManager: manager, project: project, worktree: worktree)
+        defer { cleanup() }
+
+        let result = await controller.updateFromParent(requestedFiles: [])
+        #expect(result == .conflicted(["hot.txt"]))                              // ship-target merge conflicted
+        #expect(repo.read("parent.txt", in: worktree.path) == "parent work\n")   // parentTarget merge stuck
+        #expect(repo.read("hot.txt", in: worktree.path) == "local change\n")     // conflict aborted, edit intact
     }
 }
 

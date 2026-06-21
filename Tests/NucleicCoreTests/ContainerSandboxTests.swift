@@ -77,6 +77,49 @@ struct ContainerSandboxTests {
         #expect(names == ["nucleic-abc12345", "nucleic-def67890"])
     }
 
+    // MARK: - image-list parsing (stale-image prune)
+
+    @Test func parseSandboxImageReferencesHandlesCombinedAndSplitColumns() {
+        let runtime = ContainerRuntime()
+
+        // Combined `name:tag` reference column — only nucleic-sandbox entries are picked.
+        let combined = """
+            NAME                   TAG    SIZE
+            nucleic-sandbox:v2     v2     1.2GB
+            nucleic-sandbox:v3     v3     1.3GB
+            node:22-bookworm-slim  -      300MB
+            """
+        #expect(Set(runtime.parseSandboxImageReferences(combined))
+            == ["nucleic-sandbox:v2", "nucleic-sandbox:v3"])
+
+        // Split `NAME TAG` columns — reconstructed into `name:tag`, header row ignored.
+        let split = """
+            NAME             TAG
+            nucleic-sandbox  v2
+            nucleic-sandbox  v3
+            ubuntu           latest
+            """
+        #expect(Set(runtime.parseSandboxImageReferences(split))
+            == ["nucleic-sandbox:v2", "nucleic-sandbox:v3"])
+    }
+
+    @Test func pruneTargetsOnlySupersededSandboxImages() {
+        let runtime = ContainerRuntime()
+        // Whatever the current default tag is, it must never be in the to-prune set; older
+        // versions must be.
+        let current = ProjectSandbox.defaultImage  // e.g. "nucleic-sandbox:v3"
+        let output = """
+            NAME                 TAG
+            nucleic-sandbox:v2   v2
+            \(current)           x
+            other-image:latest   latest
+            """
+        let refs = Set(runtime.parseSandboxImageReferences(output))
+        let toPrune = refs.filter { $0 != current }
+        #expect(toPrune == ["nucleic-sandbox:v2"])
+        #expect(refs.contains(current))
+    }
+
     // MARK: - stable naming
 
     @Test func containerNameDerivesFromSessionShortID() {
@@ -153,6 +196,29 @@ struct ContainerSandboxTests {
         #expect(Set(runtime.parseContainerNames(output)) == ["nucleic-abc12345"])
     }
 
+    /// The split-out Codex control container must be just as reconcile-safe as the Claude one:
+    /// distinct, never parsed as a per-session container, and in the lifecycle sweep set.
+    @Test func codexControlContainerNameIsReconcileSafe() {
+        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex")
+        #expect(ContainerManager.codexControlContainerName != ContainerManager.sharedControlContainerName)
+        #expect(!ContainerRuntime.isContainerName(ContainerManager.codexControlContainerName))
+        #expect(ContainerManager.allSharedControlContainerNames ==
+            ["nucleic-control", "nucleic-control-codex"])
+    }
+
+    /// With splitting off, every backend shares `nucleic-control`; with it on, only the GPT/Codex
+    /// family moves to `nucleic-control-codex` while Claude stays on `nucleic-control`.
+    @Test func sharedContainerNameSplitsCodexFromClaude() {
+        // Splitting off → one shared container regardless of backend.
+        for backend in [BackendID.claudeCode, .codex, .codexExec] {
+            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control")
+        }
+        // Splitting on → Codex family diverges; Claude stays put.
+        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control")
+        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex")
+        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex")
+    }
+
     // MARK: - Nucleic Control sandbox defaulting
 
     private func controlProject(perSession: Bool = false, sandbox: ProjectSandbox? = nil) -> Project {
@@ -203,6 +269,63 @@ struct ContainerSandboxTests {
         let decoded = try! JSONDecoder().decode(ProjectSandbox.self, from: legacy)
         #expect(decoded.enabled == true)
         #expect(decoded.perSessionContainers == false)
+    }
+
+    // MARK: - resource monitor (CPU / RAM sampling)
+
+    @Test func parseResourceSampleComputesCPUDeltaAndMemory() throws {
+        // CPU window: total 100→300 (Δ200), idle 80→230 (Δ150) → busy Δ50 → 25%.
+        // Mem: 8 GiB total, 2 GiB available → 6 GiB used (kB → bytes).
+        let output = """
+            CPU1 100 80
+            CPU2 300 230
+            MEM 8388608 2097152
+            """
+        let s = try #require(ContainerRuntime.parseResourceSample(output))
+        #expect(abs(s.cpuPercent - 25) < 0.0001)
+        #expect(s.memoryTotalBytes == 8 * 1024 * 1024 * 1024)
+        #expect(s.memoryUsedBytes == 6 * 1024 * 1024 * 1024)
+        #expect(abs(s.memoryPercent - 75) < 0.0001)
+    }
+
+    @Test func parseResourceSampleHandlesIdleAndDegenerateInput() {
+        // Fully idle window (all the elapsed ticks were idle) → 0% CPU, not a divide-by-zero.
+        let idle = ContainerRuntime.parseResourceSample("CPU1 100 100\nCPU2 200 200\nMEM 1000 400")
+        #expect(idle?.cpuPercent == 0)
+        // No elapsed ticks at all (counters unchanged) → 0%, still a valid sample.
+        let flat = ContainerRuntime.parseResourceSample("CPU1 500 100\nCPU2 500 100\nMEM 1000 250")
+        #expect(flat?.cpuPercent == 0)
+        #expect(abs((flat?.memoryPercent ?? 0) - 75) < 0.0001)
+        // Missing the MEM line (or any required field) → nil, so the monitor hides.
+        #expect(ContainerRuntime.parseResourceSample("CPU1 100 80\nCPU2 300 230") == nil)
+        #expect(ContainerRuntime.parseResourceSample("garbage") == nil)
+        // Zero MemTotal can't be a denominator → nil rather than NaN.
+        #expect(ContainerRuntime.parseResourceSample("CPU1 1 0\nCPU2 2 0\nMEM 0 0") == nil)
+    }
+
+    @Test func resourceSampleClampsCPUAndPercent() {
+        // The initializer clamps CPU into 0…100 and memoryPercent never exceeds 100.
+        let over = ContainerResourceSample(
+            cpuPercent: 250, memoryUsedBytes: 9_000_000_000, memoryTotalBytes: 8_000_000_000)
+        #expect(over.cpuPercent == 100)
+        #expect(over.memoryPercent == 100)
+        let under = ContainerResourceSample(cpuPercent: -5, memoryUsedBytes: 0, memoryTotalBytes: 0)
+        #expect(under.cpuPercent == 0)
+        #expect(under.memoryPercent == 0)  // zero total → 0, not a crash
+    }
+
+    // MARK: - host-aware control container memory
+
+    @Test func recommendedControlMemoryScalesWithHostRAMClamped() {
+        func gib(_ n: UInt64) -> UInt64 { n * 1_073_741_824 }
+        // Half the host RAM, clamped to [4, 24] GiB.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 4)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 8)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(32)) == 16)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 24)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(256)) == 24)
+        // Floor holds even on a tiny host so we never emit `--memory 0g`.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(2)) == 4)
     }
 
     // MARK: - container resource limits (CPUs / memory)
@@ -264,6 +387,30 @@ struct ContainerSandboxTests {
 
         // Not a git subcommand we model → nil.
         #expect(GitCommandSummary.classify(argv: ["frobnicate"]) == nil)
+    }
+
+    // MARK: - sandbox build-environment guidance
+
+    /// With host-exec available the guidance must (a) state the container lacks the Swift/Xcode
+    /// toolchain and (b) route Swift/macOS builds to the `host_exec` tool — otherwise an agent
+    /// runs `swift build` in the container and only learns "command not found".
+    @Test func sandboxBuildGuidanceRoutesSwiftToHostWhenHostExecAllowed() {
+        let text = SessionController.sandboxBuildGuidance(allowHostExec: true)
+        #expect(text.contains("host_exec"))
+        #expect(text.contains("Swift"))
+        #expect(text.contains("swift build"))
+        // The in-container toolchain is advertised so non-Swift work stays in the sandbox.
+        #expect(text.contains("Node/npm"))
+        #expect(text.contains("make"))
+    }
+
+    /// Without host-exec there is no way to reach the host toolchain, so the guidance must say
+    /// Swift/macOS targets can't be built here rather than point at a tool that isn't exposed.
+    @Test func sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec() {
+        let text = SessionController.sandboxBuildGuidance(allowHostExec: false)
+        #expect(!text.contains("host_exec"))
+        #expect(text.contains("cannot be built"))
+        #expect(text.contains("Node/npm"))
     }
 
     // MARK: - approval MCP URL host rewrite

@@ -20,6 +20,12 @@ struct NucleicApp: App {
         if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]) {
             unsetenv("ANTHROPIC_API_KEY")
         }
+        // Same hazard for Grok Build, which prefers XAI_API_KEY over the `grok` login: a blank
+        // key inherited from the launchd environment would make every grok session attempt
+        // empty-key auth and 401. Purge a blank key; a real one is left intact (GROK_ADAPTER §4).
+        if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment["XAI_API_KEY"]) {
+            unsetenv("XAI_API_KEY")
+        }
 
         // Show a Dock icon + foreground window when launched from the terminal.
         NSApplication.shared.setActivationPolicy(.regular)
@@ -40,16 +46,34 @@ struct NucleicApp: App {
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager, conflictCoordinator: conflictCoordinator
-            ) { _ in
-                // Each chat turn is a single-shot run (stdin closed), with follow-ups
-                // resumed via --resume. This is the only reliable way to use the
-                // approval server: Claude's streaming-input mode hangs alongside
-                // --permission-prompt-tool. Approval server is authoritative
-                // (--permission-mode default); child is hermetic (--strict-mcp-config).
-                ClaudeCodeBackend(
-                    configuration: .init(closeStdinAfterPrompt: true),
-                    containerManager: containerManager,
-                    conflictCoordinator: conflictCoordinator)
+            ) { session in
+                switch session.backend {
+                case .codex:
+                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
+                    // §2). Nucleic Control features (conflict locks, git interceptor, host_exec,
+                    // containers) are Claude-only in v0 and layer on later.
+                    return CodexAppServerBackend()
+                case .codexExec:
+                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3).
+                    return CodexExecBackend()
+                case .claudeCode:
+                    // Each chat turn is a single-shot run (stdin closed), with follow-ups
+                    // resumed via --resume. This is the only reliable way to use the
+                    // approval server: Claude's streaming-input mode hangs alongside
+                    // --permission-prompt-tool. Approval server is authoritative
+                    // (--permission-mode default); child is hermetic (--strict-mcp-config).
+                    return ClaudeCodeBackend(
+                        configuration: .init(closeStdinAfterPrompt: true),
+                        containerManager: containerManager,
+                        conflictCoordinator: conflictCoordinator)
+                case .grok:
+                    // Grok Build (`grok -p --output-format streaming-json`): interactive
+                    // approvals bridged through a generated PreToolUse hook → the shared
+                    // approval server, suspending on the same ApprovalCoordinator as Claude
+                    // (GROK_ADAPTER §3–4, Tier A). Host-only in v1; the conflict coordinator
+                    // joins grok sessions to the lock system + Nucleic Control autoship.
+                    return GrokBuildBackend(conflictCoordinator: conflictCoordinator)
+                }
             }
             store.intelligence = AppleIntelligenceProvider()
             store.defaultModel = ModelCatalog.storedDefaultModel
@@ -60,6 +84,7 @@ struct NucleicApp: App {
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
+            store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")
@@ -77,6 +102,7 @@ struct NucleicApp: App {
                     await store.loadSessions()
                     await store.loadTodos()
                     store.startQuotaPolling()
+                    store.startStatusPolling()
                     store.startAutoArchivePolling()
                 }
         }
