@@ -951,7 +951,9 @@ struct SessionDetailView: View {
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     // An archived chat is inert, so don't glow even if its effort was orchestra.
-                    .orchestraGlow(active: isOrchestra && !isArchived)
+                    // Cap the pulse below the home screen's full swell so the glow stays a calm
+                    // presence while you're reading a conversation.
+                    .orchestraGlow(active: isOrchestra && !isArchived, peakBrightness: 0.6)
                 if isArchived {
                     // Read-only chat: the send/cmd-return control is replaced by Unarchive,
                     // the only way to make the composer and messages interactive again.
