@@ -44,7 +44,7 @@ struct SettingsView: View {
                 .tabItem { Label("Remote", systemImage: "iphone") }
                 .tag(5 as Int?)
         }
-        .frame(minWidth: 520, maxWidth: 520, minHeight: 420, maxHeight: .infinity)
+        .frame(minWidth: 520, maxWidth: 520, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: selection))
@@ -730,6 +730,10 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
 
+    /// Live install + auth state per provider, populated by an async probe on appearance and
+    /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
+    @State private var providers: [ProviderStatus] = []
+
     var body: some View {
         Form {
             Section("New chats") {
@@ -752,9 +756,22 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Backend") {
+                ForEach(providers) { provider in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(provider.isConnected ? Color.green : Color.red)
+                            .frame(width: 8, height: 8)
+                        Text(provider.name)
+                        Spacer()
+                        Text(provider.isConnected ? "Connected" : "Not Connected")
+                            .foregroundStyle(.secondary)
+                    }
+                    .help(provider.detail)
+                }
                 Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server), and Grok models on Grok Build (grok -p). Pick any from the composer's model menu. Grok Build runs host-only and authenticates via the grok login or XAI_API_KEY.")
                     .settingsCaption()
             }
+            .task { providers = await ProviderAvailability.probeAll() }
 
             Section("Service status") {
                 Picker("Show status indicator", selection: $statusVisibilityRaw) {
