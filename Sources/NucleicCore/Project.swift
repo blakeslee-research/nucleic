@@ -190,6 +190,18 @@ public enum ContainerServiceSettings {
         ControlAuthMode(rawValue: UserDefaults.standard.string(forKey: controlAuthModeKey) ?? "")
             ?? .oauth
     }
+
+    /// When on, Claude and GPT (Codex) sessions get *separate* shared Nucleic Control containers
+    /// instead of all piling into the one `nucleic-control`. The two model families can otherwise
+    /// turn competitive in a shared sandbox — killing each other's processes — so this isolates
+    /// them into `nucleic-control` (Claude) and `nucleic-control-codex` (Codex). Off by default;
+    /// only consulted for shared-container control sessions (per-session containers are already
+    /// isolated). See `ContainerManager.sharedContainerName(for:split:)`.
+    public static let splitControlContainersByBackendKey = "nucleic.container.control.splitByBackend"
+
+    public static var splitControlContainersByBackend: Bool {
+        UserDefaults.standard.bool(forKey: splitControlContainersByBackendKey)
+    }
 }
 
 /// A registered git repository plus per-project configuration.

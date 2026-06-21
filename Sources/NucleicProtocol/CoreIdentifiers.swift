@@ -64,6 +64,16 @@ public enum BackendID: String, Sendable, Codable {
         }
         return nil
     }
+
+    /// True for the OpenAI/Codex backends (`codex`, `codexExec`) — the GPT-family agents,
+    /// as opposed to `claudeCode`. Used to bucket sessions when keeping Claude and GPT agents
+    /// in separate sandboxes (the two can otherwise compete and kill each other's processes).
+    public var isCodexFamily: Bool {
+        switch self {
+        case .codex, .codexExec: return true
+        case .claudeCode: return false
+        }
+    }
 }
 
 public struct ProjectID: Hashable, Sendable, Codable, CustomStringConvertible {

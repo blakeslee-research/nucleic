@@ -196,6 +196,29 @@ struct ContainerSandboxTests {
         #expect(Set(runtime.parseContainerNames(output)) == ["nucleic-abc12345"])
     }
 
+    /// The split-out Codex control container must be just as reconcile-safe as the Claude one:
+    /// distinct, never parsed as a per-session container, and in the lifecycle sweep set.
+    @Test func codexControlContainerNameIsReconcileSafe() {
+        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex")
+        #expect(ContainerManager.codexControlContainerName != ContainerManager.sharedControlContainerName)
+        #expect(!ContainerRuntime.isContainerName(ContainerManager.codexControlContainerName))
+        #expect(ContainerManager.allSharedControlContainerNames ==
+            ["nucleic-control", "nucleic-control-codex"])
+    }
+
+    /// With splitting off, every backend shares `nucleic-control`; with it on, only the GPT/Codex
+    /// family moves to `nucleic-control-codex` while Claude stays on `nucleic-control`.
+    @Test func sharedContainerNameSplitsCodexFromClaude() {
+        // Splitting off → one shared container regardless of backend.
+        for backend in [BackendID.claudeCode, .codex, .codexExec] {
+            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control")
+        }
+        // Splitting on → Codex family diverges; Claude stays put.
+        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control")
+        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex")
+        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex")
+    }
+
     // MARK: - Nucleic Control sandbox defaulting
 
     private func controlProject(perSession: Bool = false, sandbox: ProjectSandbox? = nil) -> Project {

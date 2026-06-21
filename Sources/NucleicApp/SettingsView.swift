@@ -363,6 +363,8 @@ private struct ControlSettingsTab: View {
     private var controlMemoryGiB = ContainerServiceSettings.defaultControlContainerMemoryGiB
     @AppStorage(ContainerServiceSettings.controlAuthModeKey)
     private var authMode = ControlAuthMode.oauth.rawValue
+    @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
+    private var splitContainersByBackend = false
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
@@ -448,6 +450,15 @@ private struct ControlSettingsTab: View {
                      + "session at once — more generous by default. Takes effect for containers "
                      + "created after the change (the shared container is rebuilt on the next "
                      + "app launch). Requires the container service.")
+                    .settingsCaption()
+
+                Toggle("Separate Claude and GPT sandboxes", isOn: $splitContainersByBackend)
+                    .disabled(!containerServiceEnabled)
+                Text("Run Claude and GPT (Codex) Control sessions in two separate shared containers "
+                     + "(nucleic-control and nucleic-control-codex) instead of one. The two model "
+                     + "families can turn competitive in a shared sandbox and kill each other's "
+                     + "processes; this isolates them. Takes effect for sessions started after the "
+                     + "change. Requires the container service.")
                     .settingsCaption()
             }
 

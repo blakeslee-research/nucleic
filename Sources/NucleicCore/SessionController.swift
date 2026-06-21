@@ -279,7 +279,12 @@ public actor SessionController {
                let apiKey = ControlAPIKeyStore.load() {
                 env["ANTHROPIC_API_KEY"] = apiKey
             }
-            name = ContainerManager.sharedControlContainerName
+            // Pick the shared container by backend: with backend-splitting on, GPT/Codex sessions
+            // land in `nucleic-control-codex` and Claude in `nucleic-control`, so the two families
+            // can't kill each other's processes in one sandbox. Off → everything shares `nucleic-control`.
+            name = ContainerManager.sharedContainerName(
+                for: session.backend,
+                split: ContainerServiceSettings.splitControlContainersByBackend)
             image = ProjectSandbox.defaultImage
             cpus = ContainerServiceSettings.controlContainerCPUs
             memoryGiB = ContainerServiceSettings.controlContainerMemoryGiB
