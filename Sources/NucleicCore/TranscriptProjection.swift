@@ -163,6 +163,15 @@ public enum TranscriptProjection {
     private static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
         var items: [TranscriptItem] = []
         var indexByKey: [String: Int] = [:]
+        // Tool calls made *inside* a spawned subagent arrive in this same stream tagged with a
+        // `parentToolCallID` (Claude's `parent_tool_use_id`, Grok's `parent_id`). They're the
+        // subagent's own work, not the main agent's turn: rendering them as top-level rows both
+        // clutters the transcript and — by interleaving with the parent `Task` spawns — breaks
+        // the run of all-subagent calls that drives the orchestration card, dropping it back to a
+        // generic tool block. Hold their ids here so the call, its result, and any inferred file
+        // change are all dropped, leaving the subagent/orchestration cards to form from the
+        // `Task` spawns alone (each spawn's own result still lands — it carries no parent).
+        var subagentInnerToolIDs: Set<String> = []
 
         func upsert(_ key: String, make: () -> TranscriptItem, update: (inout TranscriptItem) -> Void) {
             if let i = indexByKey[key] {
@@ -196,10 +205,18 @@ public enum TranscriptProjection {
                         : .thinking(id: id, text: chunk.text, partial: false)
                 }
             case .toolCallStarted(let call):
+                if call.parentToolCallID != nil {
+                    subagentInnerToolIDs.insert(call.toolCallID)
+                    break  // subagent-internal — hidden from the top-level transcript
+                }
                 upsert("tool-\(call.toolCallID)") {
                     .tool(id: call.toolCallID, call: call, result: nil, finished: false)
                 } update: { _ in }
             case .toolCallCompleted(let call):
+                if call.parentToolCallID != nil {
+                    subagentInnerToolIDs.insert(call.toolCallID)
+                    break  // subagent-internal — hidden from the top-level transcript
+                }
                 // Completion carries the authoritative (fully-streamed) input;
                 // preserve any result that already landed.
                 upsert("tool-\(call.toolCallID)") {
@@ -209,6 +226,10 @@ public enum TranscriptProjection {
                     item = .tool(id: call.toolCallID, call: call, result: existing, finished: true)
                 }
             case .toolResult(let result):
+                // A subagent's internal tool result has no top-level row to fold into (its
+                // call was hidden), so drop it too — otherwise it would fall through to a
+                // standalone result row.
+                if subagentInnerToolIDs.contains(result.toolCallID) { break }
                 // Fold the result into its tool call so it renders inside that
                 // call's collapsible row. If the call isn't in view (e.g. a
                 // replayed transcript), fall back to a standalone row.
@@ -221,13 +242,14 @@ public enum TranscriptProjection {
             case .fileChange(let change):
                 // An edit tool's inferred file change just repeats the path already on
                 // that tool's row — fold it in (drop the separate purple "Update <path>"
-                // line) when it belongs to a call in view. A change with no matching call
+                // line) when it belongs to a call in view. A change from inside a subagent
+                // is hidden with the rest of its inner work; one with no matching call
                 // (other backends, or a replayed transcript) stays a standalone row.
-                if let id = change.toolCallID, indexByKey["tool-\(id)"] != nil {
-                    break
-                } else {
-                    items.append(.event(event))
+                if let id = change.toolCallID {
+                    if subagentInnerToolIDs.contains(id) { break }
+                    if indexByKey["tool-\(id)"] != nil { break }
                 }
+                items.append(.event(event))
             case .toolCallInputDelta:
                 break  // tool name shows on start; full input fills in on completion
             default:
