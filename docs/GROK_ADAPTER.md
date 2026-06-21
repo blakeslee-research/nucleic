@@ -273,14 +273,25 @@ are **centralized so a real capture is a local re-pin**, not a rewrite:
 - **Phase 7 — tests.** `fake-grok` stub replays a streaming-json fixture and performs the real
   `/grok-hook` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
 
-**Resolved against the real CLI:** the hook-config crash (`.grok/` project-local discovery, no
-flag) and the reasoning-effort mechanism (`--reasoning-effort none|low|medium|high`, default
-`high`).
+**Resolved against the real CLI (`grok --help`, captured 2026-06-21):**
+- **Invocation** — headless is `grok -p/--single "<prompt>"` (prints to stdout and exits);
+  `--output-format streaming-json` ✅ (`plain|json|streaming-json`).
+- **Resume** — `-r/--resume [<id>]` ✅ (the `--session` guess was wrong and would have been
+  rejected; fixed).
+- **Permission mode** — `--permission-mode` accepts `default|acceptEdits|auto|dontAsk|
+  bypassPermissions|plan` ✅; v1 uses `dontAsk` (headless auto-approve; the PreToolUse hook,
+  which runs first in the gating order, stays the human gate).
+- **Effort** — Grok has BOTH `--effort low|medium|high|xhigh|max` (the plan's "no `--effort`"
+  claim was wrong) AND `--reasoning-effort` (reasoning models). Per project decision the picker
+  drives `--reasoning-effort none|low|medium|high` (default `high`); `--effort` is left unused.
+- **Hook discovery** — project-local `.grok/` (no flag); verify with `grok inspect`.
 
-**Still open (the spike settles these):** stdin follow-ups (assumed single-shot-per-turn, resume
-via `--session`), partial/delta event existence (`model.delta` decoded speculatively), the exact
-streaming-json field names + PreToolUse hook stdin/stdout contract, the right `--permission-mode`
-value for headless Tier A, and sandbox auth seeding (deferred — host-only).
+**Still open (a streaming-json capture settles these):** the exact `session.*`/`model.*`/`tool.*`
+field names and the PreToolUse hook stdin/stdout contract (both decoded/emitted speculatively);
+whether `dontAsk` actually lets the hook gate (the Tier-A assumption); the headless background
+wait (`--background-wait-timeout` defaults to 600s — a turn that leaves a persistent monitor can
+appear to hang; `--no-wait-for-background` is the escape hatch); real model IDs (`grok models`);
+and sandbox auth seeding (deferred — host-only).
 
 ---
 
