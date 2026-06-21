@@ -38,12 +38,12 @@ enum ModelCatalog {
 
     /// Clamp `effort` to what `sku` supports, so switching to a model with a lower cap can't
     /// leave an unsupported level selected (e.g. "max" carried onto a Codex model → "xhigh").
-    /// Ultracode is preserved on the Claude models that support it, but drops to the model's
+    /// Orchestra is preserved on the Claude models that support it, but drops to the model's
     /// top API level on a model that doesn't (Codex), mirroring the menu's per-model gating.
     static func clampedEffort(_ effort: String, for sku: String) -> String {
         let supported = efforts(for: sku)
-        if isUltracode(effort) {
-            return supportsUltracode(sku) ? effort : (supported.last ?? fallbackEffort)
+        if isOrchestra(effort) {
+            return supportsOrchestra(sku) ? effort : (supported.last ?? fallbackEffort)
         }
         return supported.contains(effort) ? effort : (supported.last ?? fallbackEffort)
     }
@@ -53,9 +53,9 @@ enum ModelCatalog {
         BackendID.forModel(sku) == .codex ? "Reasoning" : "Effort"
     }
 
-    /// Whether `sku` can run in ultracode (orchestration) mode. It's a Claude-Code feature
+    /// Whether `sku` can run in orchestra (orchestration) mode. It's a Claude-Code feature
     /// (xhigh + standing fan-out consent), so it's offered only for Claude models, not Codex.
-    static func supportsUltracode(_ sku: String) -> Bool {
+    static func supportsOrchestra(_ sku: String) -> Bool {
         BackendID.forModel(sku) != .codex
     }
 
@@ -72,24 +72,24 @@ enum ModelCatalog {
         }
     }
 
-    /// The "ultracode" orchestration mode (`OrchestrationMode`). It rides in the effort menu
+    /// The "orchestra" orchestration mode (`OrchestrationMode`). It rides in the effort menu
     /// like a level, but it isn't an API effort — it pairs `xhigh` with standing consent to
     /// fan work out to parallel subagents. Kept out of `efforts` (the canonical API levels) so
     /// it can be presented separately, below a divider, with its own purple treatment.
-    static let ultracodeEffort = OrchestrationMode.effortSentinel
+    static let orchestraEffort = OrchestrationMode.effortSentinel
 
-    /// Whether `effort` selects ultracode.
-    static func isUltracode(_ effort: String?) -> Bool { OrchestrationMode.isUltracode(effort) }
+    /// Whether `effort` selects orchestra.
+    static func isOrchestra(_ effort: String?) -> Bool { OrchestrationMode.isOrchestra(effort) }
 
-    /// A pretty, human label for an effort level — ultracode reads "Ultracode"; the plain API
+    /// A pretty, human label for an effort level — orchestra reads "Orchestra"; the plain API
     /// levels keep their lowercase word (matching how they're shown in the menu today).
     static func effortDisplayName(_ effort: String) -> String {
-        isUltracode(effort) ? "Ultracode" : effort
+        isOrchestra(effort) ? "Orchestra" : effort
     }
 
-    /// One-line description of what ultracode does, for the menu item's help tooltip.
-    static let ultracodeBlurb =
-        "Ultracode: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
+    /// One-line description of what orchestra does, for the menu item's help tooltip.
+    static let orchestraBlurb =
+        "Orchestra: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
         + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
 
     /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet

@@ -1010,7 +1010,7 @@ private struct NonResponsePadding: ViewModifier {
 // MARK: - Subagent & multi-agent cards
 //
 // Claude Code spawns subagents through the `Task` tool. Nucleic surfaces that delegated
-// work in the ultracode purple so it reads distinctly from the agent's own tool calls: a
+// work in the orchestra purple so it reads distinctly from the agent's own tool calls: a
 // lone `Task` becomes a `SubagentCard`, and a parallel wave of them becomes an
 // `OrchestrationCard`. Both build entirely from the existing tool-call/result events
 // (`ToolCall.parentToolCallID` already links a subagent's inner calls to its parent), so
@@ -1035,10 +1035,10 @@ private enum SubagentRunState {
     }
 
     /// Status tint: done/failed reuse the shared palette so they match the rest of the app;
-    /// a still-running subagent glows in the ultracode purple.
+    /// a still-running subagent glows in the orchestra purple.
     func color(_ palette: AppPalette) -> Color {
         switch self {
-        case .running: AppTheme.ultracode
+        case .running: AppTheme.orchestra
         case .done: palette.success
         case .failed: palette.danger
         }
@@ -1093,7 +1093,7 @@ private struct SubagentStatusGlyph: View {
     var body: some View {
         Group {
             switch state {
-            case .running: ProgressView().controlSize(.mini).tint(AppTheme.ultracode)
+            case .running: ProgressView().controlSize(.mini).tint(AppTheme.orchestra)
             case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.success)
             case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(palette.danger)
             }
@@ -1122,7 +1122,7 @@ private struct SubagentStatusChip: View {
 
 /// One delegated subagent (`Task`), as a purple card: its type and the task it was given, a
 /// live Working / Done / Failed status, and — once it reports back — its findings, collapsed
-/// by default. Mirrors the other transcript cards (GitBlockCard et al.) in the ultracode hue.
+/// by default. Mirrors the other transcript cards (GitBlockCard et al.) in the orchestra hue.
 private struct SubagentCard: View {
     @Environment(\.appPalette) private var palette
     let call: ToolCall
@@ -1130,7 +1130,7 @@ private struct SubagentCard: View {
     let finished: Bool
     @State private var expanded = false
 
-    private let accent = AppTheme.ultracode
+    private let accent = AppTheme.orchestra
     private var state: SubagentRunState { SubagentRunState(result: result) }
     private var report: String? { Subagent.report(result) }
 
@@ -1187,7 +1187,7 @@ private struct SubagentCard: View {
 }
 
 /// A multi-agent fan-out: a wave of two or more subagents (`Task` calls) spawned together,
-/// the visual centerpiece of ultracode's orchestration. The header sums up the wave (count +
+/// the visual centerpiece of orchestra's orchestration. The header sums up the wave (count +
 /// overall status); collapsed, each subagent is a one-line status row; expanded, each shows
 /// its task and returned report. Purple throughout to mark it as orchestration work.
 private struct OrchestrationCard: View {
@@ -1195,7 +1195,7 @@ private struct OrchestrationCard: View {
     let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
     @State private var expanded = false
 
-    private let accent = AppTheme.ultracode
+    private let accent = AppTheme.orchestra
 
     /// Overall wave status: failed if any subagent failed, else running if any is still
     /// working, else done.

@@ -210,7 +210,7 @@ struct HomeView: View {
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                    .ultracodeGlow(active: isUltracode)
+                    .orchestraGlow(active: isOrchestra)
                 Button(action: start) {
                     SubmitKeyIcon(mode: submitMode)
                 }
@@ -283,8 +283,8 @@ struct HomeView: View {
         .help("Model for the new chat")
     }
 
-    /// Whether the chat about to start runs in ultracode (orchestration) mode.
-    private var isUltracode: Bool { ModelCatalog.isUltracode(effectiveEffort) }
+    /// Whether the chat about to start runs in orchestra (orchestration) mode.
+    private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
     private var effortMenu: some View {
         Menu {
@@ -293,37 +293,37 @@ struct HomeView: View {
                     choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
-            // Ultracode sits below the API levels, set apart: it isn't an effort level but an
+            // Orchestra sits below the API levels, set apart: it isn't an effort level but an
             // orchestration mode (xhigh + standing consent to fan out to subagents). Offered
             // only for Claude models — it's a Claude Code feature.
-            if ModelCatalog.supportsUltracode(effectiveModel) {
+            if ModelCatalog.supportsOrchestra(effectiveModel) {
                 Divider()
-                Button { effortOverride = ModelCatalog.ultracodeEffort } label: {
-                    ultracodeMenuItem
+                Button { effortOverride = ModelCatalog.orchestraEffort } label: {
+                    orchestraMenuItem
                 }
             }
         } label: {
-            if isUltracode {
-                UltracodeEffortLabel()
+            if isOrchestra {
+                OrchestraEffortLabel()
             } else {
                 Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
             }
         }
         .menuStyle(.button)
         .fixedSize()
-        .help(isUltracode ? ModelCatalog.ultracodeBlurb : "Reasoning effort for the new chat")
+        .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the new chat")
     }
 
-    /// The Ultracode row in an effort menu: a sparkles glyph (a checkmark when it's the
-    /// selected mode), "Ultracode", and the "(default)" suffix when it's the app default.
+    /// The Orchestra row in an effort menu: a sparkles glyph (a checkmark when it's the
+    /// selected mode), "Orchestra", and the "(default)" suffix when it's the app default.
     @ViewBuilder
-    private var ultracodeMenuItem: some View {
-        let selected = isUltracode
-        let isDefault = ModelCatalog.isUltracode(defaultEffort)
+    private var orchestraMenuItem: some View {
+        let selected = isOrchestra
+        let isDefault = ModelCatalog.isOrchestra(defaultEffort)
         Label {
-            Text("Ultracode") + (isDefault ? Text("  (default)") : Text(""))
+            Text("Orchestra") + (isDefault ? Text("  (default)") : Text(""))
         } icon: {
-            Image(systemName: selected ? "checkmark" : UltracodeStyle.symbol)
+            Image(systemName: selected ? "checkmark" : OrchestraStyle.symbol)
         }
     }
 

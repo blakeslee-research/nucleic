@@ -141,16 +141,16 @@ public actor SessionController {
         return Self.sandboxBuildGuidance(allowHostExec: allowsHostExec)
     }
 
-    /// The effort actually sent to the backend. `ultracode` is a Nucleic-only orchestration
+    /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
     /// mode, not an API effort level, so it resolves to its real effort (`xhigh`); every other
     /// level passes through. The resolved value never flows back into `session.effort`, so the
-    /// UI keeps showing "Ultracode" (`OrchestrationMode`).
+    /// UI keeps showing "Orchestra" (`OrchestrationMode`).
     private var resolvedEffort: String? { OrchestrationMode.resolvedEffort(session.effort) }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed) plus,
-    /// in ultracode mode, the orchestration standing-consent text. Re-applied on every start /
+    /// in orchestra mode, the orchestration standing-consent text. Re-applied on every start /
     /// resume because the CLI doesn't persist `--append-system-prompt`, which keeps the consent
-    /// in effect as ultracode's per-turn reminder.
+    /// in effect as orchestra's per-turn reminder.
     private var appendedSystemPrompt: String? {
         OrchestrationMode.combinedSystemPrompt(environment: environmentSystemPrompt, effort: session.effort)
     }

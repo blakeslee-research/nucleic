@@ -43,12 +43,12 @@ enum AppTheme {
     static let primaryText = dynamic(
         light: NSColor(srgbRed: 0.24, green: 0.24, blue: 0.27, alpha: 1),
         dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1))
-    /// The signature ultracode purple — the orchestration mode's accent for the effort
+    /// The signature orchestra purple — the orchestration mode's accent for the effort
     /// pill, the composer's animated glow, and the multi-agent transcript cards. A vivid
     /// violet in light mode; a softer, brighter lavender in dark so it glows without
     /// burning. Mode-independent (a brand color, not a categorical status), so it lives
     /// here next to the other app surfaces rather than in the color-vision palette.
-    static let ultracode = dynamic(
+    static let orchestra = dynamic(
         light: NSColor(srgbRed: 0.55, green: 0.28, blue: 0.95, alpha: 1),
         dark: NSColor(srgbRed: 0.72, green: 0.55, blue: 1.0, alpha: 1))
 

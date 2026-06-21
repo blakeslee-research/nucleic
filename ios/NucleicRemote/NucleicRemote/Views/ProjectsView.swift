@@ -66,7 +66,7 @@ struct ProjectDetailView: View {
                     HStack(alignment: .bottom, spacing: 8) {
                         TextField("Start a chat in \(project.name)…", text: $draft, axis: .vertical)
                             .textFieldStyle(.roundedBorder).lineLimit(1...4)
-                            .ultracodeGlow(active: MobileEfforts.isUltracode(effort))
+                            .orchestraGlow(active: MobileEfforts.isOrchestra(effort))
                         Button {
                             store.startChat(in: project.id, message: draft, effort: effort)
                             draft = ""

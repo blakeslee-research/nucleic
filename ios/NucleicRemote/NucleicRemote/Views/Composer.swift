@@ -40,7 +40,7 @@ struct StartChatComposer: View {
                 TextField("Describe a task…", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...5)
-                    .ultracodeGlow(active: MobileEfforts.isUltracode(effort))
+                    .orchestraGlow(active: MobileEfforts.isOrchestra(effort))
                 Button {
                     if let project = selected {
                         store.startChat(in: project.id, message: draft, effort: effort, auto: auto)

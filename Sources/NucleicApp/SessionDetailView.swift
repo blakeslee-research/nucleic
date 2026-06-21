@@ -263,8 +263,8 @@ struct SessionDetailView: View {
         .help("Model for the next turn")
     }
 
-    /// Whether the next turn runs in ultracode (orchestration) mode.
-    private var isUltracode: Bool { ModelCatalog.isUltracode(effectiveEffort) }
+    /// Whether the next turn runs in orchestra (orchestration) mode.
+    private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
     private var effortMenu: some View {
         Menu {
@@ -273,19 +273,19 @@ struct SessionDetailView: View {
                     choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
-            // Ultracode is an orchestration mode, not an API level — set it apart below the
+            // Orchestra is an orchestration mode, not an API level — set it apart below the
             // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
             // Offered only for Claude models — it's a Claude Code feature.
-            if ModelCatalog.supportsUltracode(effectiveModel) {
+            if ModelCatalog.supportsOrchestra(effectiveModel) {
                 Divider()
-                Button { Task { await store.setOpenSessionEffort(ModelCatalog.ultracodeEffort) } } label: {
-                    ultracodeMenuItem
+                Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
+                    orchestraMenuItem
                 }
             }
         } label: {
             Group {
-                if isUltracode {
-                    UltracodeEffortLabel()
+                if isOrchestra {
+                    OrchestraEffortLabel()
                 } else {
                     Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
                 }
@@ -298,21 +298,21 @@ struct SessionDetailView: View {
         .buttonStyle(.plain)
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(
-            isUltracode ? AnyShapeStyle(AppTheme.ultracode.opacity(0.6)) : AnyShapeStyle(.quaternary),
+            isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(.quaternary),
             lineWidth: 1))
         .fixedSize()
-        .help(isUltracode ? ModelCatalog.ultracodeBlurb : "Reasoning effort for the next turn")
+        .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the next turn")
     }
 
-    /// The Ultracode row in the effort menu: a sparkles glyph (checkmark when selected),
-    /// "Ultracode", and "(default)" when it's the app default.
+    /// The Orchestra row in the effort menu: a sparkles glyph (checkmark when selected),
+    /// "Orchestra", and "(default)" when it's the app default.
     @ViewBuilder
-    private var ultracodeMenuItem: some View {
-        let isDefault = ModelCatalog.isUltracode(defaultEffort)
+    private var orchestraMenuItem: some View {
+        let isDefault = ModelCatalog.isOrchestra(defaultEffort)
         Label {
-            Text("Ultracode") + (isDefault ? Text("  (default)") : Text(""))
+            Text("Orchestra") + (isDefault ? Text("  (default)") : Text(""))
         } icon: {
-            Image(systemName: isUltracode ? "checkmark" : UltracodeStyle.symbol)
+            Image(systemName: isOrchestra ? "checkmark" : OrchestraStyle.symbol)
         }
     }
 
@@ -927,8 +927,8 @@ struct SessionDetailView: View {
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                    // An archived chat is inert, so don't glow even if its effort was ultracode.
-                    .ultracodeGlow(active: isUltracode && !isArchived)
+                    // An archived chat is inert, so don't glow even if its effort was orchestra.
+                    .orchestraGlow(active: isOrchestra && !isArchived)
                 if isArchived {
                     // Read-only chat: the send/cmd-return control is replaced by Unarchive,
                     // the only way to make the composer and messages interactive again.
