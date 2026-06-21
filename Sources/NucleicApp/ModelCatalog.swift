@@ -1,4 +1,5 @@
 import Foundation
+import NucleicCore
 
 /// Selectable Claude model SKUs and effort levels, plus the persistence keys for
 /// the per-app defaults applied to new chats.
@@ -16,6 +17,26 @@ enum ModelCatalog {
         "gpt-5.4-mini",
     ]
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
+
+    /// The "ultracode" orchestration mode (`OrchestrationMode`). It rides in the effort menu
+    /// like a level, but it isn't an API effort — it pairs `xhigh` with standing consent to
+    /// fan work out to parallel subagents. Kept out of `efforts` (the canonical API levels) so
+    /// it can be presented separately, below a divider, with its own purple treatment.
+    static let ultracodeEffort = OrchestrationMode.effortSentinel
+
+    /// Whether `effort` selects ultracode.
+    static func isUltracode(_ effort: String?) -> Bool { OrchestrationMode.isUltracode(effort) }
+
+    /// A pretty, human label for an effort level — ultracode reads "Ultracode"; the plain API
+    /// levels keep their lowercase word (matching how they're shown in the menu today).
+    static func effortDisplayName(_ effort: String) -> String {
+        isUltracode(effort) ? "Ultracode" : effort
+    }
+
+    /// One-line description of what ultracode does, for the menu item's help tooltip.
+    static let ultracodeBlurb =
+        "Ultracode: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
+        + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
 
     /// A pretty, human label for a model SKU (e.g. "claude-sonnet-4-6" → "Sonnet
     /// 4.6"). The two Opus 4.8 SKUs share the name "Opus 4.8"; their context window

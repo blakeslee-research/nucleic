@@ -55,9 +55,16 @@ struct TranscriptRow: View {
         case .tool(_, let call, let result, let finished):
             toolRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
         case .toolGroup(_, let signature, let calls):
-            // The block supplies the single rounded container + padding; its inner
-            // rows render chrome-less so they read as one contiguous card.
-            ToolGroupRow(signature: signature, calls: calls).modifier(NonResponsePadding())
+            // A run made entirely of subagent spawns is a multi-agent fan-out — render it
+            // as the purple orchestration card (parallel subagents with live status) rather
+            // than the generic tool block.
+            if calls.allSatisfy({ Self.isSubagentCall($0.call) }) {
+                OrchestrationCard(calls: calls).modifier(NonResponsePadding())
+            } else {
+                // The block supplies the single rounded container + padding; its inner
+                // rows render chrome-less so they read as one contiguous card.
+                ToolGroupRow(signature: signature, calls: calls).modifier(NonResponsePadding())
+            }
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
         }
@@ -75,10 +82,21 @@ struct TranscriptRow: View {
             card
         } else if let card = gitCommitCard(call: call, result: result) {
             card
+        } else if Self.isSubagentCall(call) {
+            // A lone subagent spawn renders as its own purple subagent card (type, task, and
+            // running/done/failed status), making delegated work read distinctly from the
+            // agent's own tool calls.
+            SubagentCard(call: call, result: result, finished: finished)
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
                         worktreeRoot: store.openSession?.worktreePath)
         }
+    }
+
+    /// Whether `call` spawns a subagent — Claude Code's `Task` tool (and the `Agent` alias).
+    /// These get the dedicated subagent / orchestration cards instead of a generic tool row.
+    static func isSubagentCall(_ call: ToolCall) -> Bool {
+        call.name == "Task" || call.name == "Agent"
     }
 
     /// A git commit pipeline renders as the same structured card the approval shows — subject,
@@ -986,5 +1004,279 @@ private struct ToolGroupRow: View {
 private struct NonResponsePadding: ViewModifier {
     func body(content: Content) -> some View {
         content.padding(.vertical, 8)
+    }
+}
+
+// MARK: - Subagent & multi-agent cards
+//
+// Claude Code spawns subagents through the `Task` tool. Nucleic surfaces that delegated
+// work in the ultracode purple so it reads distinctly from the agent's own tool calls: a
+// lone `Task` becomes a `SubagentCard`, and a parallel wave of them becomes an
+// `OrchestrationCard`. Both build entirely from the existing tool-call/result events
+// (`ToolCall.parentToolCallID` already links a subagent's inner calls to its parent), so
+// no protocol or projection changes are needed.
+
+/// The lifecycle state of a spawned subagent, read from its `Task` tool result: no result
+/// yet → still working; an error result → failed; otherwise → done.
+private enum SubagentRunState {
+    case running, done, failed
+
+    init(result: ToolResult?) {
+        guard let result else { self = .running; return }
+        self = result.isError ? .failed : .done
+    }
+
+    var label: String {
+        switch self {
+        case .running: "Working"
+        case .done: "Done"
+        case .failed: "Failed"
+        }
+    }
+
+    /// Status tint: done/failed reuse the shared palette so they match the rest of the app;
+    /// a still-running subagent glows in the ultracode purple.
+    func color(_ palette: AppPalette) -> Color {
+        switch self {
+        case .running: AppTheme.ultracode
+        case .done: palette.success
+        case .failed: palette.danger
+        }
+    }
+}
+
+/// Pulls the human-facing bits out of a `Task` tool call so the subagent cards agree on what
+/// to show.
+private enum Subagent {
+    /// The subagent flavor (`subagent_type`: "Explore", "general-purpose", …), or nil.
+    static func type(_ call: ToolCall) -> String? {
+        let raw = call.input["subagent_type"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// The one-line task the parent handed the subagent (`description`), falling back to the
+    /// full `prompt`, then a generic label.
+    static func taskLabel(_ call: ToolCall) -> String {
+        if let description = call.input["description"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
+            return description
+        }
+        if let prompt = call.input["prompt"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+            return prompt
+        }
+        return "Subagent task"
+    }
+
+    /// "Explore — find the composer", joining the flavor and task for a compact one-liner.
+    static func headline(_ call: ToolCall) -> String {
+        let label = taskLabel(call)
+        if let type = type(call) { return "\(type) — \(label)" }
+        return label
+    }
+
+    /// The subagent's returned report, or nil while it's still working / reported nothing.
+    static func report(_ result: ToolResult?) -> String? {
+        guard let result else { return nil }
+        let text = TranscriptRow.resultText(result.content)
+        return text.isEmpty ? nil : text
+    }
+}
+
+/// A small leading status glyph for a subagent — a purple spinner while it works, a green
+/// check or red cross once it settles.
+private struct SubagentStatusGlyph: View {
+    @Environment(\.appPalette) private var palette
+    let state: SubagentRunState
+
+    var body: some View {
+        Group {
+            switch state {
+            case .running: ProgressView().controlSize(.mini).tint(AppTheme.ultracode)
+            case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.success)
+            case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(palette.danger)
+            }
+        }
+        .font(.caption)
+        .frame(width: 16)
+    }
+}
+
+/// A status pill (spinner / check / cross + word) for the header of a subagent card.
+private struct SubagentStatusChip: View {
+    @Environment(\.appPalette) private var palette
+    let state: SubagentRunState
+
+    var body: some View {
+        HStack(spacing: 4) {
+            SubagentStatusGlyph(state: state).frame(width: 14)
+            Text(state.label)
+        }
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(state.color(palette))
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(state.color(palette).opacity(0.14), in: Capsule())
+    }
+}
+
+/// One delegated subagent (`Task`), as a purple card: its type and the task it was given, a
+/// live Working / Done / Failed status, and — once it reports back — its findings, collapsed
+/// by default. Mirrors the other transcript cards (GitBlockCard et al.) in the ultracode hue.
+private struct SubagentCard: View {
+    @Environment(\.appPalette) private var palette
+    let call: ToolCall
+    let result: ToolResult?
+    let finished: Bool
+    @State private var expanded = false
+
+    private let accent = AppTheme.ultracode
+    private var state: SubagentRunState { SubagentRunState(result: result) }
+    private var report: String? { Subagent.report(result) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard report != nil else { return }
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                }
+            if expanded, let report {
+                Divider().overlay(accent.opacity(0.2))
+                Text(report)
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.primaryText)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+            }
+        }
+        .background(accent.opacity(0.08))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.22), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: "person.2.fill")
+                    .font(.body)
+                    .foregroundStyle(accent)
+                    .frame(width: 18)
+                (Text("Subagent")
+                    + (Subagent.type(call).map { Text(" · \($0)").foregroundColor(.secondary) } ?? Text("")))
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(AppTheme.primaryText)
+                Spacer(minLength: 6)
+                SubagentStatusChip(state: state)
+                if report != nil {
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Text(Subagent.taskLabel(call))
+                .font(.callout)
+                .foregroundStyle(AppTheme.primaryText)
+                .lineLimit(expanded ? nil : 2)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+}
+
+/// A multi-agent fan-out: a wave of two or more subagents (`Task` calls) spawned together,
+/// the visual centerpiece of ultracode's orchestration. The header sums up the wave (count +
+/// overall status); collapsed, each subagent is a one-line status row; expanded, each shows
+/// its task and returned report. Purple throughout to mark it as orchestration work.
+private struct OrchestrationCard: View {
+    @Environment(\.appPalette) private var palette
+    let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
+    @State private var expanded = false
+
+    private let accent = AppTheme.ultracode
+
+    /// Overall wave status: failed if any subagent failed, else running if any is still
+    /// working, else done.
+    private var overall: SubagentRunState {
+        let states = calls.map { SubagentRunState(result: $0.result) }
+        if states.contains(where: { if case .failed = $0 { true } else { false } }) { return .failed }
+        if states.contains(where: { if case .running = $0 { true } else { false } }) { return .running }
+        return .done
+    }
+
+    private var doneCount: Int { calls.filter { $0.result != nil }.count }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                }
+            ForEach(Array(calls.enumerated()), id: \.element.call.toolCallID) { _, entry in
+                Divider().overlay(accent.opacity(0.18))
+                if expanded {
+                    expandedRow(entry)
+                } else {
+                    collapsedRow(entry)
+                }
+            }
+        }
+        .background(accent.opacity(0.08))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.22), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "rectangle.3.group.fill")
+                .font(.body)
+                .foregroundStyle(accent)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Multi-agent fan-out")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(AppTheme.primaryText)
+                Text("\(calls.count) subagents · \(doneCount) done")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 6)
+            SubagentStatusChip(state: overall)
+            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    /// Collapsed: one line per subagent — status glyph + "Type — task", truncated.
+    private func collapsedRow(_ entry: (call: ToolCall, result: ToolResult?, finished: Bool)) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            SubagentStatusGlyph(state: SubagentRunState(result: entry.result))
+            Text(Subagent.headline(entry.call))
+                .font(.callout)
+                .foregroundStyle(AppTheme.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 6)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    /// Expanded: the same status line plus the subagent's returned report beneath it.
+    private func expandedRow(_ entry: (call: ToolCall, result: ToolResult?, finished: Bool)) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            collapsedRow(entry)
+            if let report = Subagent.report(entry.result) {
+                Text(report)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.bottom, 8)
+            }
+        }
     }
 }
