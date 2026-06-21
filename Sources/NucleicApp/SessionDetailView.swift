@@ -1235,6 +1235,24 @@ struct ApprovalBar: View {
         return block
     }
 
+    /// The shell command of a `host_exec` request, when this is one — rendered as a structured
+    /// card (tool identity + pretty command block) instead of the raw `{"command": …}` JSON the
+    /// generic detail box would otherwise show. Nil for any other tool. The command escapes the
+    /// sandbox onto the host, so naming the tool and showing the command in full both matter.
+    private var hostExecCommand: String? {
+        guard request.toolName == MCPApprovalServer.qualifiedHostExecToolName,
+              let command = request.input["command"]?.stringValue,
+              !command.isEmpty
+        else { return nil }
+        return command
+    }
+
+    /// Whether a structured card carries the request's detail — when one does, the title row
+    /// just states the gate and the card supplies the specifics.
+    private var showsCard: Bool {
+        gitBlock != nil || shellBlock != nil || hostExecCommand != nil
+    }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -1246,13 +1264,17 @@ struct ApprovalBar: View {
                     // A commit headline / step list lives in the card below, so when one shows
                     // the title row just states the gate; everything else shows its own
                     // one-line summary.
-                    Text(gitBlock == nil && shellBlock == nil ? request.title : "Permission requested")
+                    Text(showsCard ? "Permission requested" : request.title)
                         .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    Text("\(request.toolName) · \(request.risk.rawValue)")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                    // The host-exec card names the tool in its own header, so the generic
+                    // `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
+                    if hostExecCommand == nil {
+                        Text("\(request.toolName) · \(request.risk.rawValue)")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -1264,6 +1286,11 @@ struct ApprovalBar: View {
                 // A mixed `rm`/`git` pipeline as a step list, destructive deletes flagged; the
                 // literal command stays one tap away under "Show command".
                 CommandStepsCard(block: shellBlock, rawCommand: detail, tint: palette.attention)
+            } else if let hostExecCommand {
+                // A `host_exec` call: name the tool being invoked and show the command it wants
+                // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
+                HostExecCard(
+                    command: hostExecCommand, toolName: request.toolName, tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
