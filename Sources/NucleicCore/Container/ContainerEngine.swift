@@ -140,38 +140,23 @@ public actor ContainerEngine {
 
     // MARK: - Capability
 
-    /// Whether the in-process container runtime can run on this machine: Apple silicon plus a
-    /// findable Linux kernel. `true` iff ``unsupportedReason`` is `nil`.
+    /// Whether the in-process container runtime can run on this machine. `true` iff
+    /// ``unsupportedReason`` is `nil`.
     public static var isSupported: Bool { unsupportedReason == nil }
 
-    /// A specific, actionable reason the runtime is unavailable, or `nil` when supported. Covers the
-    /// two things this static check *can* detect — the CPU architecture and the kernel. It does NOT
-    /// cover the virtualization *entitlement* (undetectable here; a missing one surfaces as a
-    /// `startFailed` when the first VM boots) or network reachability (the vminitd initfs and the
-    /// sandbox image are pulled lazily, so a missing network is a pull error on first use, not an
-    /// unsupported machine). The deployment floor (macOS 26) is enforced by the build itself.
+    /// A specific, actionable reason the runtime is unavailable, or `nil` when supported. The only
+    /// thing this static check gates on is the CPU architecture (Apple silicon). Everything else is
+    /// acquired automatically on first use — the kernel, the vminitd initfs, and the sandbox image
+    /// all download + cache in the background — so a missing network surfaces as a pull error then,
+    /// not as an "unsupported machine". It also can't detect the virtualization *entitlement*
+    /// (undetectable here; a missing one surfaces as a `startFailed` when the first VM boots). The
+    /// deployment floor (macOS 26) is enforced by the build itself.
     public static var unsupportedReason: String? {
-        #if !arch(arm64)
-        return "Container sandboxing requires Apple silicon."
-        #else
-        if Self.kernelURL == nil {
-            return "The Linux kernel isn't bundled with this build — run scripts/fetch-kernel.sh "
-                + "to stage it (or set NUCLEIC_KERNEL_PATH for a bare `swift run` build)."
-        }
+        #if arch(arm64)
         return nil
+        #else
+        return "It requires Apple silicon."
         #endif
-    }
-
-    // MARK: - Bundled assets
-
-    /// The bundled arm64 Linux kernel (`vmlinux-arm64`) — the one binary that ships in the app
-    /// (stable; staged by `scripts/fetch-kernel.sh`). Overridable via `NUCLEIC_KERNEL_PATH` for
-    /// `swift run` dev builds where the app bundle's Resources aren't assembled.
-    static var kernelURL: URL? {
-        if let p = ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_PATH"] {
-            return URL(fileURLWithPath: p)
-        }
-        return Bundle.main.url(forResource: "vmlinux-arm64", withExtension: nil)
     }
 
     private static func defaultStorageRoot() -> URL {
@@ -184,16 +169,17 @@ public actor ContainerEngine {
 
     // MARK: - Shared runtime (lazy)
 
-    /// Build (once) the shared VM manager from the bundled kernel + the runtime-pulled vminitd
-    /// initfs. Mirrors the wiring `apple/container`'s `RuntimeService` uses: a couple of hardening
-    /// args appended to the kernel command line, then `VZVirtualMachineManager(kernel:initialFilesystem:)`.
-    /// Async because the initfs is pulled on first use. Internal (not private) so the extension file
-    /// can reuse the same manager.
+    /// Build (once) the shared VM manager from the kernel + vminitd initfs — both acquired
+    /// automatically on first use (the kernel is downloaded/reused, the initfs pulled). Mirrors the
+    /// wiring `apple/container`'s `RuntimeService` uses: a couple of hardening args appended to the
+    /// kernel command line, then `VZVirtualMachineManager(kernel:initialFilesystem:)`. Internal (not
+    /// private) so the extension file can reuse the same manager.
     func sharedVMM() async throws -> VirtualMachineManager {
         if let vmm { return vmm }
-        guard Self.isSupported, let kernelURL = Self.kernelURL else {
-            throw ContainerError.unavailable("needs Apple silicon plus the bundled Linux kernel")
+        guard Self.isSupported else {
+            throw ContainerError.unavailable("requires Apple silicon")
         }
+        let kernelURL = try await ensureKernel()
         let initfs = try await ensureInitfs()
         var kernel = Kernel(path: kernelURL, platform: .linuxArm)
         // Match the CLI's guest hardening (see apple/container RuntimeService).
@@ -202,6 +188,94 @@ public actor ContainerEngine {
         let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: initfs)
         self.vmm = vmm
         return vmm
+    }
+
+    /// Resolve the Linux kernel, acquiring it automatically the first time so users run no setup
+    /// step. Resolution order (first hit wins, cached after):
+    ///   1. `NUCLEIC_KERNEL_PATH` env (dev override).
+    ///   2. The engine's on-disk cache.
+    ///   3. A kernel bundled in the app's Resources (optional dev/offline fast-path).
+    ///   4. Apple `container` CLI's installed kernel, if present — reused with no download.
+    ///   5. Download the kernel release asset from `ProjectSandbox.kernelReleaseRepo` (private repo
+    ///      → authenticated with the app's GitHub token, the same one used for the sandbox image).
+    private func ensureKernel() async throws -> URL {
+        if let p = ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_PATH"],
+            FileManager.default.fileExists(atPath: p)
+        {
+            return URL(fileURLWithPath: p)
+        }
+        let dir = storageRoot.appendingPathComponent("kernel", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let cacheURL = dir.appendingPathComponent("vmlinux-arm64")
+        if FileManager.default.fileExists(atPath: cacheURL.path) { return cacheURL }
+
+        // `NUCLEIC_KERNEL_NO_REUSE` forces the download path, skipping the local fast-paths — for
+        // testing the download, or when a local/CLI kernel is present but incompatible.
+        if ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_NO_REUSE"] == nil {
+            // Bundled (optional) — copy into the cache so the path is stable.
+            if let bundled = Bundle.main.url(forResource: "vmlinux-arm64", withExtension: nil),
+                (try? FileManager.default.copyItem(at: bundled, to: cacheURL)) != nil
+            {
+                return cacheURL
+            }
+            // Opportunistic: reuse Apple `container` CLI's kernel if it's already on disk (no download).
+            let cliKernel = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Library/Application Support/com.apple.container/kernels/default.kernel-arm64")
+                .resolvingSymlinksInPath()
+            if FileManager.default.fileExists(atPath: cliKernel.path),
+                (try? FileManager.default.copyItem(at: cliKernel, to: cacheURL)) != nil
+            {
+                return cacheURL
+            }
+        }
+        // Download it (background, one-time, cached).
+        try await downloadKernel(to: cacheURL)
+        return cacheURL
+    }
+
+    /// Download the kernel release asset to `dest`, authenticated with the app's GitHub token (the
+    /// asset lives on a private repo). Resolves the asset by tag + name, then fetches its bytes.
+    private func downloadKernel(to dest: URL) async throws {
+        guard let token = ProcessInfo.processInfo.environment["NUCLEIC_REGISTRY_TOKEN"].flatMap({ $0.isEmpty ? nil : $0 })
+            ?? GitHubCredentialStore.loadToken(), !token.isEmpty
+        else {
+            throw ContainerError.unavailable(
+                "the sandbox kernel downloads on first use, but no GitHub token is configured to "
+                + "fetch it from \(ProjectSandbox.kernelReleaseRepo). Add a token (Settings → Git "
+                + "access, `repo` scope), or set NUCLEIC_KERNEL_PATH to a local kernel.")
+        }
+
+        func authed(_ url: URL, accept: String) -> URLRequest {
+            var r = URLRequest(url: url)
+            r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            r.setValue(accept, forHTTPHeaderField: "Accept")
+            r.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+            return r
+        }
+
+        // 1. Resolve the asset's API URL by release tag + asset name.
+        let relURL = URL(string:
+            "https://api.github.com/repos/\(ProjectSandbox.kernelReleaseRepo)/releases/tags/\(ProjectSandbox.kernelReleaseTag)")!
+        let (relData, relResp) = try await URLSession.shared.data(for: authed(relURL, accept: "application/vnd.github+json"))
+        guard (relResp as? HTTPURLResponse)?.statusCode == 200,
+            let json = try? JSONSerialization.jsonObject(with: relData) as? [String: Any],
+            let assets = json["assets"] as? [[String: Any]],
+            let asset = assets.first(where: { ($0["name"] as? String) == ProjectSandbox.kernelAssetName }),
+            let assetURLString = asset["url"] as? String, let assetURL = URL(string: assetURLString)
+        else {
+            throw ContainerError.imagePullFailed(
+                "kernel release \(ProjectSandbox.kernelReleaseTag) / asset "
+                + "\(ProjectSandbox.kernelAssetName) not found in \(ProjectSandbox.kernelReleaseRepo)")
+        }
+
+        // 2. Download the asset bytes (octet-stream; URLSession follows the redirect to storage).
+        let (tmpFile, dlResp) = try await URLSession.shared.download(for: authed(assetURL, accept: "application/octet-stream"))
+        guard (dlResp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw ContainerError.imagePullFailed(
+                "kernel download failed (HTTP \((dlResp as? HTTPURLResponse)?.statusCode ?? -1))")
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: tmpFile, to: dest)
     }
 
     /// The vminitd initial filesystem, pulled (once, from `vminitReference`) and materialized to a
@@ -235,24 +309,29 @@ public actor ContainerEngine {
         return store
     }
 
-    /// HTTP Basic credentials for pulling `reference` from a private registry, or `nil` for an
-    /// anonymous pull (public images — including Apple's vminitd). This lets the `nucleic-sandbox`
-    /// GHCR package stay private.
+    /// HTTP Basic credentials for pulling `reference`, or `nil` for an anonymous pull. Credentials
+    /// are scoped to the **registry that hosts the sandbox image** (the host of
+    /// `ProjectSandbox.defaultImage`) — so they're never attached to a *different* registry such as
+    /// `docker.io`, which pulls public bases anonymously and rejects unrelated credentials (401).
+    /// This lets the `nucleic-sandbox` package stay private without breaking public base-image pulls.
     ///
-    /// Token precedence: the `NUCLEIC_REGISTRY_TOKEN` env (any registry), else — for `ghcr.io`
-    /// references — the app's GitHub token (`GitHubCredentialStore`, which needs `read:packages`).
-    /// Username: the `NUCLEIC_REGISTRY_USER` env, else the configured `registryUsername`, else the
-    /// reference's owner segment (GHCR ignores the username when the token is valid). No token →
-    /// `nil` (anonymous), so public pulls are never broken by an absent or mismatched credential.
+    /// Token precedence (for that host): the `NUCLEIC_REGISTRY_TOKEN` env, else — when the private
+    /// host is `ghcr.io` — the app's GitHub token (`GitHubCredentialStore`, needs `read:packages`).
+    /// Username: `NUCLEIC_REGISTRY_USER` env, else the configured `registryUsername`, else the
+    /// reference's owner segment (GHCR ignores the username when the token is valid).
     func registryAuth(for reference: String) -> (any ContainerizationOCI.Authentication)? {
         let env = ProcessInfo.processInfo.environment
         let segments = reference.split(separator: "/").map(String.init)
         let host = segments.first ?? ""
 
+        // Only authenticate against the registry our private sandbox image lives on.
+        let privateHost = ProjectSandbox.defaultImage.split(separator: "/").first.map(String.init) ?? "ghcr.io"
+        guard host == privateHost else { return nil }
+
         let token: String?
         if let t = env["NUCLEIC_REGISTRY_TOKEN"], !t.isEmpty {
             token = t
-        } else if host == "ghcr.io", let t = GitHubCredentialStore.loadToken(), !t.isEmpty {
+        } else if privateHost == "ghcr.io", let t = GitHubCredentialStore.loadToken(), !t.isEmpty {
             token = t
         } else {
             token = nil
