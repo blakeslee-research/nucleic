@@ -241,6 +241,37 @@ samples. **Settle Tier A vs B here.**
 _Placeholder. After the live capture, retag each §2 item ✅ here with verbatim native samples and
 record the Tier A/B decision, exactly as [M0_RESULTS](M0_RESULTS.md) did for Claude._
 
+### 6.1 Implementation status — adapter landed ahead of the spike (🟡/🔴 pending validation)
+
+The Tier-A adapter is implemented against the inferred schemas so the wiring, decoder, approval
+bridge, and tests exist and pass hermetically; the §2 unknowns remain the validation backlog and
+are **centralized so a real capture is a local re-pin**, not a rewrite:
+
+- **Phase 1 — identifiers.** `BackendID.grok` added (`forModel("grok-*") → .grok`); persistence,
+  sync wire, and `StatusFeed`/`xAI` failover route it automatically.
+- **Phase 2 — decoder.** [`GrokStreamDecoder`](../Sources/NucleicCore/Grok/GrokStreamDecoder.swift)
+  maps the inferred `session.*`/`model.*`/`tool.*` vocab → `AgentEvent`s, lenient (`.raw` on
+  drift). Golden fixtures under `fixtures/grok/0.1.0/`; unit tests in
+  `Tests/NucleicCoreTests/GrokStreamDecoderTests.swift`. **🔴 the per-event field names are
+  inferred** — re-record from a live capture and re-assert.
+- **Phase 3 — backend.** [`GrokBuildBackend`](../Sources/NucleicCore/Grok/GrokBuildBackend.swift),
+  an actor mirroring `ClaudeCodeBackend`. **Tier A** approvals: a generated PreToolUse hook
+  ([`GrokHookConfig`](../Sources/NucleicCore/Grok/GrokHookConfig.swift)) POSTs to the new
+  `MCPApprovalServer` `/grok-hook` route, which suspends on the same `ApprovalCoordinator`. Joins
+  the conflict-lock system like Claude. **🔴 the hook stdin/stdout contract and how Grok is
+  pointed at the hook config (`GROK_CONFIG_DIR` env vs `--hooks-config` flag) are inferred** —
+  both are set, and the contract is Claude-Code-compatible; prune after the spike.
+- **Phase 4 — auth.** Blank-`XAI_API_KEY` purge added to `NucleicApp` init (host-only v1).
+- **Phase 5 — catalog.** `grok-4` / `grok-code-fast` SKUs added; the picker doubles as the
+  backend selector.
+- **Phase 6 — wiring.** Factory dispatches `.grok → GrokBuildBackend`; Settings names Grok Build.
+- **Phase 7 — tests.** `fake-grok` stub replays a streaming-json fixture and performs the real
+  `/grok-hook` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
+
+**Still open (the spike settles these):** stdin follow-ups (assumed single-shot-per-turn, resume
+via `--session`), partial/delta event existence (`model.delta` decoded speculatively), sandbox
+auth seeding (deferred — host-only), and the exact `--permission-mode`/hook-config flags.
+
 ---
 
 ## 7. Effort & risk

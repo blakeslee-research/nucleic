@@ -49,14 +49,20 @@ public enum BackendID: String, Sendable, Codable {
     case claudeCode
     case codex
     case codexExec
+    /// xAI's Grok Build terminal coding agent (`grok -p --output-format streaming-json`),
+    /// a sibling of `claudeCode`: same CLI shape, interactive approvals bridged through a
+    /// generated PreToolUse hook (GROK_ADAPTER §3–4). (A non-interactive `grokExec` Tier-B
+    /// fallback is reserved but not implemented; Tier A is the shipped path.)
+    case grok
 
     /// Infer the backend from a model SKU so the model picker doubles as the backend
     /// selector: Claude SKUs → `claudeCode`, OpenAI/Codex SKUs (`gpt-*`, `o3*`, `o4*`, or
-    /// anything containing `codex`) → `codex`. `nil` when unrecognized, so callers fall back
-    /// to the project/app default.
+    /// anything containing `codex`) → `codex`, xAI SKUs (`grok-*`) → `grok`. `nil` when
+    /// unrecognized, so callers fall back to the project/app default.
     public static func forModel(_ model: String?) -> BackendID? {
         guard let model = model?.lowercased() else { return nil }
         if model.hasPrefix("claude") { return .claudeCode }
+        if model.hasPrefix("grok") { return .grok }
         if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
             || model.contains("codex")
         {
@@ -66,12 +72,13 @@ public enum BackendID: String, Sendable, Codable {
     }
 
     /// True for the OpenAI/Codex backends (`codex`, `codexExec`) — the GPT-family agents,
-    /// as opposed to `claudeCode`. Used to bucket sessions when keeping Claude and GPT agents
-    /// in separate sandboxes (the two can otherwise compete and kill each other's processes).
+    /// as opposed to `claudeCode`/`grok`. Used to bucket sessions when keeping Claude and GPT
+    /// agents in separate sandboxes (the two can otherwise compete and kill each other's
+    /// processes). Grok is not part of this family (it runs host-only in v1).
     public var isCodexFamily: Bool {
         switch self {
         case .codex, .codexExec: return true
-        case .claudeCode: return false
+        case .claudeCode, .grok: return false
         }
     }
 }

@@ -297,11 +297,15 @@ struct HomeView: View {
 
     private var modelMenu: some View {
         Menu {
-            ForEach(ModelCatalog.models, id: \.self) { sku in
-                Button { modelOverride = sku } label: {
-                    choiceLabel(ModelCatalog.displayName(sku),
-                                badge: ModelCatalog.contextBadge(for: sku),
-                                isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
+            // Group the SKUs by provider (Claude, GPT, Grok), set apart with a divider.
+            ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
+                if index > 0 { Divider() }
+                ForEach(group, id: \.self) { sku in
+                    Button { modelOverride = sku } label: {
+                        choiceLabel(ModelCatalog.displayName(sku),
+                                    badge: ModelCatalog.contextBadge(for: sku),
+                                    isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
+                    }
                 }
             }
         } label: {

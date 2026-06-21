@@ -91,13 +91,12 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
     /// The provider that serves a model SKU, via its backend: Claude SKUs (`claude-*`) map to
     /// `.claude`, GPT/Codex SKUs (`gpt-*`, `o3*`, `o4*`, `*codex*`) to `.openai`, and Grok SKUs
     /// (`grok-*`) to `.xai`. Nil for an unrecognized SKU. Lets the status feeds drive model
-    /// failover (see `ModelFailover`). Grok model/backend wiring lands separately; this mapping
-    /// is ready for it.
+    /// failover (see `ModelFailover`).
     public static func forModel(_ model: String?) -> StatusProvider? {
-        if model?.lowercased().hasPrefix("grok") == true { return .xai }
         switch BackendID.forModel(model) {
         case .claudeCode: return .claude
         case .codex, .codexExec: return .openai
+        case .grok: return .xai
         case nil: return nil
         }
     }

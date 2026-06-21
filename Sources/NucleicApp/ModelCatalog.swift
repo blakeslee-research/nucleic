@@ -7,7 +7,7 @@ import NucleicCore
 enum ModelCatalog {
     /// Full model SKUs the picker offers (not friendly aliases). The chosen SKU also selects
     /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
-    /// on Codex (`codex app-server`).
+    /// on Codex (`codex app-server`), and the `grok-*` SKUs on Grok Build (`grok -p`).
     static let models: [String] = [
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
@@ -16,6 +16,8 @@ enum ModelCatalog {
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
+        "grok-4",
+        "grok-code-fast",
     ]
     /// All effort levels, ordered lowest → highest. A given model supports a *prefix* of
     /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
@@ -51,6 +53,27 @@ enum ModelCatalog {
         BackendID.forModel(sku) == .codex ? "Reasoning" : "Effort"
     }
 
+    /// The picker's SKUs split into per-provider runs, preserving `models` order, so the
+    /// composer's model menu can set each provider apart with a divider (Claude, then GPT,
+    /// then Grok). Providers are contiguous in `models`, so a new group starts whenever the
+    /// inferred backend changes (`BackendID.forModel`).
+    static var modelGroups: [[String]] {
+        var groups: [[String]] = []
+        var current: [String] = []
+        var currentBackend: BackendID?
+        for sku in models {
+            let backend = BackendID.forModel(sku) ?? .claudeCode
+            if backend != currentBackend, !current.isEmpty {
+                groups.append(current)
+                current = []
+            }
+            currentBackend = backend
+            current.append(sku)
+        }
+        if !current.isEmpty { groups.append(current) }
+        return groups
+    }
+
     /// The SKUs that run on `backend` — for the in-session model menu, where the backend is
     /// fixed at creation and can't change. (The home composer offers all SKUs, since the model
     /// chooses the backend.)
@@ -60,6 +83,7 @@ enum ModelCatalog {
             switch backend {
             case .claudeCode: return modelBackend == .claudeCode
             case .codex, .codexExec: return modelBackend == .codex
+            case .grok: return modelBackend == .grok
             }
         }
     }
@@ -107,6 +131,8 @@ enum ModelCatalog {
         case "gpt-5.5": return "GPT-5.5"
         case "gpt-5.4": return "GPT-5.4"
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
+        case "grok-4": return "Grok 4"
+        case "grok-code-fast": return "Grok Code Fast"
         default: return prettify(sku)
         }
     }
@@ -152,6 +178,7 @@ enum ModelCatalog {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
+        if sku.hasPrefix("grok") { return 256_000 }  // grok-4 / grok-code window (inferred)
         return 200_000
     }
 
