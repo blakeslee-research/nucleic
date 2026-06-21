@@ -458,6 +458,18 @@ public actor ContainerRuntime {
         _ = try? await run(["stop", name])
     }
 
+    /// Stop then start the container in place — a fresh VM boot that reclaims the memory Apple's
+    /// `container` doesn't relinquish to the host while running, *without* deleting it. Far lighter
+    /// than `remove` + recreate: the image, bind mounts, and the per-container instrumentation (the
+    /// git/gh/command shims under `/usr/local/bin`) all live in the container's own filesystem and
+    /// survive a stop/start, so nothing needs re-seeding. The gateway IP can change across the
+    /// reboot, so its cache is dropped. Best-effort.
+    public func restart(name: String) async {
+        gatewayCache[name] = nil
+        _ = try? await run(["stop", name])
+        _ = try? await run(["start", name])
+    }
+
     /// Stop and delete the container. Returns `true` if it's gone afterward (including the
     /// case where it never existed), `false` if it stubbornly remains — so callers can warn
     /// the user instead of silently leaking a container.

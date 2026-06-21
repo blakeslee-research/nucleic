@@ -209,6 +209,20 @@ public actor ContainerManager {
         await runtime.removeDefaultImage()
     }
 
+    /// Restart the shared control container(s) in place to reclaim the VM memory Apple's `container`
+    /// holds onto while running (per the container docs — freed pages aren't returned to the host
+    /// until a restart). Keeps the built image and the per-container instrumentation, so it's much
+    /// lighter than `recreateShared`. Skips any container with a turn in flight, so live work isn't
+    /// yanked — the user can retry once it's idle. Re-arms nothing; the next turn's `ensureRunning`
+    /// takes over the idle bookkeeping.
+    public func restartShared() async {
+        for name in Self.allSharedControlContainerNames {
+            guard (active[name] ?? 0) == 0 else { continue }
+            cancelIdleTimer(name)
+            await runtime.restart(name: name)
+        }
+    }
+
     // MARK: - Idle timer
 
     private func armIdleTimer(_ name: String) {

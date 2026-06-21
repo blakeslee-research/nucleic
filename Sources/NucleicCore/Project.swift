@@ -143,19 +143,22 @@ public enum ContainerServiceSettings {
     public static let defaultControlContainerCPUs = 8
     public static let defaultControlContainerMemoryGiB = 8
 
-    /// Host-aware recommended memory (GiB) for the shared Nucleic Control container. It serves
-    /// *every* Control session's `claude` process at once, so a fixed 8 GiB is the most OOM-prone
-    /// limit in the app — when the combined RSS hits it, the in-VM Linux OOM-killer SIGKILLs a
-    /// process and the agent surfaces "exited with status 137". Scales to a *quarter* of the host's
-    /// physical RAM, clamped to [8, 16] GiB: more headroom than the flat 8 on capable Macs, but
-    /// deliberately conservative — handing the VM too large a slice causes *host* memory pressure,
-    /// and a VM the OS then kills takes every session down at once (the worse failure). The default
-    /// argument reads the live host, so call sites use `()`; tests pass `physicalBytes` explicitly.
+    /// Default memory (GiB) for the shared Nucleic Control container: the host's *total* physical
+    /// RAM. It serves every Control session's `claude` process at once, so a fixed 8 GiB is the
+    /// most OOM-prone limit in the app — the in-VM Linux OOM-killer SIGKILLs a process the moment
+    /// the combined RSS hits the ceiling ("exited with status 137"). `--memory` is a *ceiling*, not
+    /// a reservation: Apple's `container` VM only consumes what it actually uses, so setting it to
+    /// the full system RAM just stops the in-VM OOM-killer from firing prematurely. The trade-off
+    /// (Apple's docs): the VM doesn't relinquish freed pages to the host while running, so a
+    /// long-lived busy container's footprint only ratchets up — reclaim it with `restartShared`
+    /// (Settings → Control → "Restart container"). The default argument reads the live host, so
+    /// call sites use `()`; tests pass `physicalBytes` explicitly.
     public static func recommendedControlContainerMemoryGiB(
         physicalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> Int {
         let physGiB = Int(physicalBytes / 1_073_741_824)
-        return min(16, max(8, physGiB / 4))
+        // = total system memory; fall back to the documented floor only on a bogus (0) reading.
+        return physGiB > 0 ? physGiB : defaultControlContainerMemoryGiB
     }
 
     /// Whether the container service is enabled app-wide.

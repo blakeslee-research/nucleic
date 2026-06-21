@@ -344,17 +344,17 @@ struct ContainerSandboxTests {
 
     // MARK: - host-aware control container memory
 
-    @Test func recommendedControlMemoryScalesWithHostRAMClamped() {
+    @Test func recommendedControlMemoryEqualsTotalSystemRAM() {
         func gib(_ n: UInt64) -> UInt64 { n * 1_073_741_824 }
-        // A quarter of host RAM, clamped to [8, 16] GiB — conservative so a too-large VM doesn't
-        // cause host memory pressure (which would kill the whole container).
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 8)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(32)) == 8)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(48)) == 12)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 16)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(256)) == 16)
-        // Floor holds on small hosts; never below the documented 8 GiB pool default.
+        // The default is the host's full physical RAM — `--memory` is a ceiling the VM grows into,
+        // not a reservation, so a high cap just stops the in-VM OOM-killer firing prematurely.
         #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 8)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 16)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(36)) == 36)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 64)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(128)) == 128)
+        // A bogus 0 reading falls back to the documented 8 GiB rather than emitting `--memory 0g`.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: 0) == 8)
     }
 
     // MARK: - container resource limits (CPUs / memory)

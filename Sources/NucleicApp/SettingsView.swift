@@ -503,6 +503,14 @@ private struct ControlSettingsTab: View {
 
     /// True while a force-recreation is in flight, to disable the button and show progress.
     @State private var recreating = false
+    /// True while a memory-reclaiming restart is in flight.
+    @State private var restarting = false
+
+    /// Upper bound for the memory stepper: this Mac's total physical RAM. `--memory` is a ceiling
+    /// the VM grows into, so allocating more than the host has would be meaningless.
+    private var maxControlMemoryGiB: Int {
+        max(1, Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824))
+    }
 
     var body: some View {
         Form {
@@ -575,14 +583,15 @@ private struct ControlSettingsTab: View {
             Section("Nucleic Control container") {
                 Stepper("CPUs: \(controlCPUs)", value: $controlCPUs, in: 1...32)
                     .disabled(!containerServiceEnabled)
-                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...128)
+                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...maxControlMemoryGiB)
                     .disabled(!containerServiceEnabled)
                 Text("Resources for the one shared container that serves every Nucleic Control "
-                     + "session at once — more generous by default (memory scales with this Mac's "
-                     + "RAM). If an agent is killed with \"status 137\" and the error confirms the "
-                     + "container hit its memory limit, raise this or run fewer sessions at once. "
-                     + "Takes effect for containers created after the change (the shared container "
-                     + "is rebuilt on the next app launch). Requires the container service.")
+                     + "session at once. Memory defaults to this Mac's full RAM (\(maxControlMemoryGiB) "
+                     + "GB) — it's a ceiling the VM grows into, not a reservation, so a high value "
+                     + "just keeps the in-VM out-of-memory killer from cutting agents off (\"status "
+                     + "137\") prematurely. Note: the VM doesn't return freed memory to the host "
+                     + "while running, so use \"Restart container\" below to reclaim it. Takes effect "
+                     + "for containers created after the change. Requires the container service.")
                     .settingsCaption()
 
                 Toggle("Separate Claude and GPT sandboxes", isOn: $splitContainersByBackend)
@@ -596,6 +605,25 @@ private struct ControlSettingsTab: View {
             }
 
             Section("Maintenance") {
+                Button {
+                    restarting = true
+                    Task {
+                        await store.restartControlSandbox()
+                        restarting = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if restarting { ProgressView().controlSize(.small) }
+                        Text(restarting ? "Restarting…" : "Restart container")
+                    }
+                }
+                .disabled(!containerServiceEnabled || restarting || recreating)
+                Text("Reboots the shared Nucleic Control container in place to reclaim memory the VM "
+                     + "is holding (Apple's `container` doesn't return freed memory to the host while "
+                     + "running). Keeps the image and instrumentation, so it's quick. Skips the "
+                     + "container while a session is mid-turn — retry once it's idle.")
+                    .settingsCaption()
+
                 Button(role: .destructive) {
                     recreating = true
                     Task {
@@ -608,7 +636,7 @@ private struct ControlSettingsTab: View {
                         Text(recreating ? "Re-creating…" : "Force re-creation")
                     }
                 }
-                .disabled(!containerServiceEnabled || recreating)
+                .disabled(!containerServiceEnabled || recreating || restarting)
                 Text("Deletes the shared Nucleic Control container and its sandbox image, then "
                      + "rebuilds both from scratch on the next Control session — use this to pick "
                      + "up a new toolchain or recover a wedged container. A Control session that's "
