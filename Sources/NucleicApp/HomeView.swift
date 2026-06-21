@@ -210,6 +210,7 @@ struct HomeView: View {
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    .ultracodeGlow(active: isUltracode)
                 Button(action: start) {
                     SubmitKeyIcon(mode: submitMode)
                 }
@@ -282,6 +283,9 @@ struct HomeView: View {
         .help("Model for the new chat")
     }
 
+    /// Whether the chat about to start runs in ultracode (orchestration) mode.
+    private var isUltracode: Bool { ModelCatalog.isUltracode(effectiveEffort) }
+
     private var effortMenu: some View {
         Menu {
             ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
@@ -289,12 +293,38 @@ struct HomeView: View {
                     choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
+            // Ultracode sits below the API levels, set apart: it isn't an effort level but an
+            // orchestration mode (xhigh + standing consent to fan out to subagents). Offered
+            // only for Claude models — it's a Claude Code feature.
+            if ModelCatalog.supportsUltracode(effectiveModel) {
+                Divider()
+                Button { effortOverride = ModelCatalog.ultracodeEffort } label: {
+                    ultracodeMenuItem
+                }
+            }
         } label: {
-            Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
+            if isUltracode {
+                UltracodeEffortLabel()
+            } else {
+                Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
+            }
         }
         .menuStyle(.button)
         .fixedSize()
-        .help("Reasoning effort for the new chat")
+        .help(isUltracode ? ModelCatalog.ultracodeBlurb : "Reasoning effort for the new chat")
+    }
+
+    /// The Ultracode row in an effort menu: a sparkles glyph (a checkmark when it's the
+    /// selected mode), "Ultracode", and the "(default)" suffix when it's the app default.
+    @ViewBuilder
+    private var ultracodeMenuItem: some View {
+        let selected = isUltracode
+        let isDefault = ModelCatalog.isUltracode(defaultEffort)
+        Label {
+            Text("Ultracode") + (isDefault ? Text("  (default)") : Text(""))
+        } icon: {
+            Image(systemName: selected ? "checkmark" : UltracodeStyle.symbol)
+        }
     }
 
     /// Auto-approve mode for the chat about to be started; defaults to the app-wide

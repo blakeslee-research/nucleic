@@ -263,6 +263,9 @@ struct SessionDetailView: View {
         .help("Model for the next turn")
     }
 
+    /// Whether the next turn runs in ultracode (orchestration) mode.
+    private var isUltracode: Bool { ModelCatalog.isUltracode(effectiveEffort) }
+
     private var effortMenu: some View {
         Menu {
             ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
@@ -270,18 +273,47 @@ struct SessionDetailView: View {
                     choiceLabel(level, isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
             }
+            // Ultracode is an orchestration mode, not an API level — set it apart below the
+            // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
+            // Offered only for Claude models — it's a Claude Code feature.
+            if ModelCatalog.supportsUltracode(effectiveModel) {
+                Divider()
+                Button { Task { await store.setOpenSessionEffort(ModelCatalog.ultracodeEffort) } } label: {
+                    ultracodeMenuItem
+                }
+            }
         } label: {
-            Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
+            Group {
+                if isUltracode {
+                    UltracodeEffortLabel()
+                } else {
+                    Text("\(ModelCatalog.effortNoun(for: effectiveModel)): \(effectiveEffort)")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(
+            isUltracode ? AnyShapeStyle(AppTheme.ultracode.opacity(0.6)) : AnyShapeStyle(.quaternary),
+            lineWidth: 1))
         .fixedSize()
-        .help("Reasoning effort for the next turn")
+        .help(isUltracode ? ModelCatalog.ultracodeBlurb : "Reasoning effort for the next turn")
+    }
+
+    /// The Ultracode row in the effort menu: a sparkles glyph (checkmark when selected),
+    /// "Ultracode", and "(default)" when it's the app default.
+    @ViewBuilder
+    private var ultracodeMenuItem: some View {
+        let isDefault = ModelCatalog.isUltracode(defaultEffort)
+        Label {
+            Text("Ultracode") + (isDefault ? Text("  (default)") : Text(""))
+        } icon: {
+            Image(systemName: isUltracode ? "checkmark" : UltracodeStyle.symbol)
+        }
     }
 
     private var autoToggle: some View {
@@ -895,6 +927,8 @@ struct SessionDetailView: View {
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    // An archived chat is inert, so don't glow even if its effort was ultracode.
+                    .ultracodeGlow(active: isUltracode && !isArchived)
                 if isArchived {
                     // Read-only chat: the send/cmd-return control is replaced by Unarchive,
                     // the only way to make the composer and messages interactive again.

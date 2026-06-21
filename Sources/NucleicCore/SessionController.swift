@@ -141,6 +141,20 @@ public actor SessionController {
         return Self.sandboxBuildGuidance(allowHostExec: allowsHostExec)
     }
 
+    /// The effort actually sent to the backend. `ultracode` is a Nucleic-only orchestration
+    /// mode, not an API effort level, so it resolves to its real effort (`xhigh`); every other
+    /// level passes through. The resolved value never flows back into `session.effort`, so the
+    /// UI keeps showing "Ultracode" (`OrchestrationMode`).
+    private var resolvedEffort: String? { OrchestrationMode.resolvedEffort(session.effort) }
+
+    /// The system prompt appended to a run: the sandbox build guidance (when sandboxed) plus,
+    /// in ultracode mode, the orchestration standing-consent text. Re-applied on every start /
+    /// resume because the CLI doesn't persist `--append-system-prompt`, which keeps the consent
+    /// in effect as ultracode's per-turn reminder.
+    private var appendedSystemPrompt: String? {
+        OrchestrationMode.combinedSystemPrompt(environment: environmentSystemPrompt, effort: session.effort)
+    }
+
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
     /// (Node/npm, Python/pip, make/gcc — see the sandbox image in `ContainerRuntime`) and routes
@@ -422,12 +436,12 @@ public actor SessionController {
             worktree: worktreePath,
             prompt: prompt,
             model: session.model,
-            effort: session.effort,
+            effort: resolvedEffort,
             autoApprove: session.auto,
             approvalPolicy: .interactive,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
-            appendSystemPrompt: environmentSystemPrompt)
+            appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
 
@@ -443,7 +457,7 @@ public actor SessionController {
             worktree: worktreePath,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
-            appendSystemPrompt: environmentSystemPrompt)
+            appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
 
@@ -538,18 +552,18 @@ public actor SessionController {
             let spec = ResumeSpec(
                 sessionID: session.id, backendSessionID: backendSessionID,
                 worktree: worktreePath, prompt: input,
-                model: session.model, effort: session.effort, autoApprove: session.auto,
+                model: session.model, effort: resolvedEffort, autoApprove: session.auto,
                 container: container, allowHostExec: allowsHostExec,
-                appendSystemPrompt: environmentSystemPrompt)
+                appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
             // No turn has run yet → this message starts the session.
             let run = RunSpec(
                 sessionID: session.id, worktree: worktreePath, prompt: input,
-                model: session.model, effort: session.effort,
+                model: session.model, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
-                appendSystemPrompt: environmentSystemPrompt)
+                appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }
     }
