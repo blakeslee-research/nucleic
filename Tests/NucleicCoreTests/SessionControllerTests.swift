@@ -814,7 +814,7 @@ struct SessionControllerTests {
             worktreeManager: manager, project: project, worktree: worktree)
         defer { cleanup() }
 
-        let result = await controller.updateFromParent()
+        let result = await controller.updateFromParent(requestedFiles: [])
         #expect(result == .clean)
         #expect(repo.read("parent.txt", in: worktree.path) == "parent work\n")   // from parentTarget (main)
         #expect(repo.read("sibling.txt", in: worktree.path) == "sibling work\n") // from shipTarget (staging)
@@ -862,7 +862,7 @@ struct SessionControllerTests {
             worktreeManager: manager, project: project, worktree: worktree)
         defer { cleanup() }
 
-        let result = await controller.updateFromParent()
+        let result = await controller.updateFromParent(requestedFiles: [])
         #expect(result == .conflicted(["hot.txt"]))                              // ship-target merge conflicted
         #expect(repo.read("parent.txt", in: worktree.path) == "parent work\n")   // parentTarget merge stuck
         #expect(repo.read("hot.txt", in: worktree.path) == "local change\n")     // conflict aborted, edit intact
