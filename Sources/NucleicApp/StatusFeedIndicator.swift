@@ -1,88 +1,139 @@
 import SwiftUI
 import NucleicCore
 
-/// A compact, account-wide service-status pill: one glyph summarizing the health of the
-/// watched provider components (Claude Code / Claude API and Codex / OpenAI APIs), plus a
-/// count when something's wrong. Calm and quiet (a check, in `success` or muted) while
-/// everything is operational; it escalates to an amber warning with the active-incident
-/// count the moment a watched component has an unresolved incident. Hovering reveals a
-/// per-component breakdown plus a few recent resolved incidents for context.
+/// A compact, account-wide service-status pill with a rich popover. Calm and quiet (a check,
+/// in `success` or muted) while every watched provider component is operational; when any has
+/// an unresolved incident it turns amber and names the affected providers (e.g. "Claude,
+/// OpenAI"). Clicking — or hovering briefly — opens an elegant panel listing the **current**
+/// incidents (active only), grouped by provider, each linking to its status page.
 ///
-/// Reads `AppStore.statusFeeds` (refreshed by `startStatusPolling()`); before the first
-/// fetch it shows a muted "Status" placeholder so it's never blank. Mirrors how
-/// `QuotaIndicator` sits beside the composer.
+/// Reads `AppStore.statusFeeds` (refreshed by `startStatusPolling()`); before the first fetch
+/// it shows a muted "Status" placeholder so it's never blank. Mirrors how `QuotaIndicator`
+/// sits beside the composer.
 struct StatusFeedIndicator: View {
     @Environment(AppStore.self) private var store
     /// Passed in rather than read from `\.appPalette` for the same reason `QuotaIndicator`
     /// takes it: the palette environment isn't reliably injected at every host.
     let palette: AppPalette
-    /// When true, render the calm/operational state in `.secondary` to sit quietly beside
-    /// the composer's branch label. Active incidents always render in their warning color so
-    /// a problem still reads loudly.
+    /// When true, render the calm/operational state in `.secondary` to sit quietly beside the
+    /// composer's branch label. Active incidents always render amber so a problem reads loudly.
     var monochrome: Bool = false
 
-    /// How many recent resolved incidents the hover tooltip lists for context.
-    private let recentLimit = 5
+    @State private var showingPopover = false
+    @State private var hovering = false
 
     var body: some View {
-        content
+        Button { showingPopover.toggle() } label: { pill }
+            .buttonStyle(.plain)
             .font(.caption)
-            .help(helpText(feeds: store.statusFeeds))
+            .onHover { hovering = $0 }
+            // Debounce hover-to-open so brushing past the pill doesn't pop the panel; the
+            // task auto-cancels when `hovering` flips back, so leaving early won't open it.
+            .task(id: hovering) {
+                guard hovering else { return }
+                try? await Task.sleep(for: .milliseconds(450))
+                if hovering { showingPopover = true }
+            }
+            .popover(isPresented: $showingPopover, arrowEdge: .top) { popover }
     }
 
+    // MARK: - Pill
+
     @ViewBuilder
-    private var content: some View {
+    private var pill: some View {
         let feeds = store.statusFeeds
-        let activeCount = feeds.flatMap(\.activeIncidents).count
+        let activeProviders = feeds.filter(\.hasActiveIncident).map(\.provider.displayName)
         if feeds.isEmpty {
             Label("Status", systemImage: "dot.radiowaves.up.forward")
                 .foregroundStyle(.secondary)
-        } else if activeCount == 0 {
+        } else if activeProviders.isEmpty {
             Label("Operational", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(monochrome ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.success))
         } else {
-            Label("\(activeCount) incident\(activeCount == 1 ? "" : "s")",
-                  systemImage: "exclamationmark.triangle.fill")
+            // The warning names the providers with active incidents rather than a bare count.
+            Label(activeProviders.joined(separator: ", "), systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(palette.attention)
         }
     }
 
-    /// A plain-text breakdown for the hover tooltip: each provider's watched components with
-    /// their live state, then a short "Recent" list of resolved incidents.
-    private func helpText(feeds: [StatusFeed]) -> String {
-        guard !feeds.isEmpty else { return "Checking service status…" }
-        let now = Date()
-        var lines: [String] = []
+    // MARK: - Popover (current events only)
 
-        for feed in feeds {
-            lines.append(feed.provider.displayName)
-            for component in feed.provider.watched {
-                let active = feed.incidents.first {
-                    !$0.isResolved && $0.components.contains(component.name)
-                }
-                if let incident = active {
-                    lines.append("  ⚠ \(component.name) — \(incident.state ?? "active") · \(incident.title)")
-                } else {
-                    lines.append("  • \(component.name) — operational")
+    @ViewBuilder
+    private var popover: some View {
+        let feeds = store.statusFeeds
+        let active = feeds.filter(\.hasActiveIncident)
+        VStack(alignment: .leading, spacing: 14) {
+            header(active: active, hasData: !feeds.isEmpty)
+            if feeds.isEmpty {
+                Text("Checking service status…")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if active.isEmpty {
+                Text(StatusProvider.allCases.map(\.displayName).joined(separator: " · "))
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 18) {
+                    ForEach(active, id: \.provider) { incidentGroup($0) }
                 }
             }
         }
+        .padding(18)
+        .frame(width: 340, alignment: .leading)
+    }
 
-        let recent = feeds.flatMap(\.incidents)
-            .filter(\.isResolved)
-            .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
-            .prefix(recentLimit)
-        if !recent.isEmpty {
-            lines.append("")
-            lines.append("Recent")
-            for incident in recent {
-                let components = incident.components.joined(separator: ", ")
-                let when = incident.updatedAt
-                    .map { " · " + Self.relative.localizedString(for: $0, relativeTo: now) } ?? ""
-                lines.append("  • \(components) · \(incident.title)\(when)")
+    private func header(active: [StatusFeed], hasData: Bool) -> some View {
+        let ok = active.isEmpty
+        let icon = !hasData ? "dot.radiowaves.up.forward" : (ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+        let tint: AnyShapeStyle = !hasData
+            ? AnyShapeStyle(.secondary)
+            : (ok ? AnyShapeStyle(palette.success) : AnyShapeStyle(palette.attention))
+        let title = !hasData ? "Service status" : (ok ? "All systems operational" : "Active incidents")
+        return HStack(spacing: 8) {
+            Image(systemName: icon).foregroundStyle(tint).font(.title3)
+            Text(title).font(.headline)
+        }
+    }
+
+    private func incidentGroup(_ feed: StatusFeed) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(feed.provider.displayName)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(feed.activeIncidents) { incident in
+                HStack(alignment: .top, spacing: 9) {
+                    Circle().fill(palette.attention).frame(width: 7, height: 7).padding(.top, 5)
+                    VStack(alignment: .leading, spacing: 3) {
+                        incidentTitle(incident)
+                        Text(metaLine(incident))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
         }
-        return lines.joined(separator: "\n")
+    }
+
+    /// The incident title, linking to its status-page entry when the feed provides one.
+    @ViewBuilder
+    private func incidentTitle(_ incident: StatusIncident) -> some View {
+        if let url = incident.url {
+            Link(incident.title, destination: url)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text(incident.title)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// "Claude API · Investigating · 12m ago" — affected component(s), live state, and how
+    /// long since the last update.
+    private func metaLine(_ incident: StatusIncident) -> String {
+        var parts = [incident.components.joined(separator: ", ")]
+        if let state = incident.state { parts.append(state) }
+        if let updatedAt = incident.updatedAt {
+            parts.append(Self.relative.localizedString(for: updatedAt, relativeTo: Date()))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private static let relative: RelativeDateTimeFormatter = {
