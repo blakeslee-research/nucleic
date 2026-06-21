@@ -431,15 +431,19 @@ fixtures/codex-exec/<version>/        01-turn.jsonl    02-file-change.jsonl   # 
 
 Despite wildly different wire formats, everything converges by design:
 
-| Concern | Claude | Codex app-server | Above the adapter |
-| --- | --- | --- | --- |
-| Transport | NDJSON stdout + HTTP-MCP callback | JSON-RPC stdio (duplex) | — |
-| Approval trigger | MCP `tools/call(approve)` | `…/requestApproval` request | `ApprovalCoordinator.await` |
-| Approval reply | `{behavior,…}` text | `{decision}` result | one `Decision` |
-| Events | message/stream_event | thread/turn/item | one `AgentEvent` stream |
-| Interrupt | SIGINT | `turn/interrupt {threadId,turnId}` | `interrupt()` |
-| Resume | `--resume <id>` | `thread/resume {threadId}` | `ResumeSpec` |
+| Concern | Claude | Codex app-server | Grok (ACP) | Above the adapter |
+| --- | --- | --- | --- | --- |
+| Transport | NDJSON stdout + HTTP-MCP callback | JSON-RPC stdio (duplex) | JSON-RPC stdio (duplex) | — |
+| Approval trigger | MCP `tools/call(approve)` | `…/requestApproval` request | `session/request_permission` request | `ApprovalCoordinator.await` |
+| Approval reply | `{behavior,…}` text | `{decision}` result | `{outcome:{selected,optionId}}` result | one `Decision` |
+| Events | message/stream_event | thread/turn/item | `session/update` notifications | one `AgentEvent` stream |
+| Interrupt | SIGINT | `turn/interrupt {threadId,turnId}` | `session/cancel {sessionId}` | `interrupt()` |
+| Resume | `--resume <id>` | `thread/resume {threadId}` | `session/load {sessionId}` | `ResumeSpec` |
 
 All cells above are now source-confirmed (Claude via SDK docs/`.d.ts`; Codex via repo source at
-`7a19b14`). The `ApprovalCoordinator.await(...) -> Decision` suspension point is the single seam
-that makes two completely different approval mechanisms look identical to the rest of the app.
+`7a19b14`; Grok via the published Agent Client Protocol schema + xAI's `grok agent stdio` docs).
+The `ApprovalCoordinator.await(...) -> Decision` suspension point is the single seam that makes
+these completely different approval mechanisms look identical to the rest of the app — and Grok,
+like Codex, is a JSON-RPC backend whose approvals arrive as server→client *requests*, so both
+share the [`JSONRPCConnection`](../Sources/NucleicCore/JSONRPCConnection.swift) transport (Codex
+omits the `"jsonrpc"` header per its confirmed dialect; ACP includes it).

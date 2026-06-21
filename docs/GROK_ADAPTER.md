@@ -11,6 +11,30 @@ see [M0_RESULTS](M0_RESULTS.md)). Treat 🔴/🟡 as the validation backlog, not
 
 ---
 
+> ## ⚑ Update (2026-06-21): shipped on ACP, not streaming-json + hooks
+>
+> This doc was written for `grok -p --output-format streaming-json` with a generated **PreToolUse
+> hook** bridging approvals over HTTP (Tier A, below). **That design has been replaced.** Grok now
+> ships [`agent` mode — `grok agent stdio` — which is **ACP** (the Agent Client Protocol): standards
+> JSON-RPC 2.0 over stdio, baked into the binary]. So the Grok backend is now a near-twin of the
+> **Codex app-server** adapter, not of Claude:
+>
+> - Transport: the shared [`JSONRPCConnection`](../Sources/NucleicCore/JSONRPCConnection.swift)
+>   (the same one Codex uses; ACP sets `includeVersionHeader: true`). No more streaming-json decoder.
+> - Approvals: native `session/request_permission` server→client *requests* — **the entire
+>   `/grok-hook` HTTP bridge, the generated `.grok/` PreToolUse script, and the inferred
+>   streaming-json event vocab are gone.** No more 🔴-inferred wire format here; ACP is a published
+>   schema.
+> - Implemented in [`Sources/NucleicCore/Grok/`](../Sources/NucleicCore/Grok): `GrokACPBackend`,
+>   `GrokACPDecoder` (`session/update` → `AgentEvent`), `GrokACPDecisionMapping` (`Decision` → ACP
+>   permission outcome). Tests: `GrokACPDecoderTests`, `FakeGrokContractTests` (a full ACP
+>   round-trip against the `fake-grok` stub); fixtures under `fixtures/grok/acp/`.
+>
+> The §3 mapping table, §4 approval tier, and §6.1 status below are updated to ACP; the rest of the
+> doc is retained as historical context for the original streaming-json plan.
+
+---
+
 ## 0. Verdict — clean fit
 
 The codebase was designed for this. There is a documented
@@ -93,16 +117,25 @@ a §6 addendum here that retags each item ✅ with verbatim samples, plus the Ti
 ## 3. Architecture mapping
 
 Everything converges on the same `AgentBackend` → `AgentEvent` stream →
-`ApprovalCoordinator.await` seam. The Grok adapter is a sibling of `ClaudeCodeBackend`:
+`ApprovalCoordinator.await` seam. **As shipped (ACP), the Grok adapter is a sibling of
+`CodexAppServerBackend`** (both are JSON-RPC stdio backends whose approvals arrive as
+server→client requests):
 
-| Concern | Claude (today) | Grok (proposed) |
+| Concern | Codex app-server (today) | Grok ACP (shipped) |
 | --- | --- | --- |
-| Invocation | `claude -p --output-format stream-json --input-format stream-json --permission-prompt-tool …` | `grok -p --output-format streaming-json --permission-mode default` + generated hook config |
-| Stream decode | `ClaudeStreamDecoder` (Anthropic schema) | **new** `GrokStreamDecoder` (xAI `session.*`/`tool.*`/`model.*`) → same `AgentEvent` kinds |
-| Approval bridge | in-process MCP server + `--permission-prompt-tool` | **PreToolUse hook → same local HTTP server**, suspends on the same `ApprovalCoordinator` |
-| Resume | `--resume <id>` | `--session <id>` |
-| Interrupt / shutdown | SIGINT / SIGTERM | identical (shared `ProcessHost`) |
-| Auth | OAuth Keychain / `ANTHROPIC_API_KEY` | `grok` login (`~/.grok`) / `XAI_API_KEY` |
+| Invocation | `codex app-server` | `grok agent stdio` |
+| Transport | `JSONRPCConnection` (header omitted) | `JSONRPCConnection` (`includeVersionHeader: true`) |
+| Stream decode | `CodexAppServerDecoder` (thread/turn/item) | **new** `GrokACPDecoder` (`session/update` variants) → same `AgentEvent` kinds |
+| Approval bridge | `…/requestApproval` request → `ApprovalCoordinator` | `session/request_permission` request → same `ApprovalCoordinator` |
+| Approval reply | `{decision}` | `{outcome:{selected,optionId}}` (`GrokACPDecisionMapping`) |
+| Resume | `thread/resume {threadId}` | `session/load {sessionId}` (iff `agentCapabilities.loadSession`) |
+| Interrupt | `turn/interrupt {threadId,turnId}` | `session/cancel {sessionId}` |
+| Auth | inherited | `authenticate {methodId}` if `authMethods` non-empty; else `grok` login (`~/.grok`) / `XAI_API_KEY` |
+
+> _Historical (original plan): Grok was to be a sibling of `ClaudeCodeBackend` —
+> `grok -p --output-format streaming-json --permission-mode default` decoded by a
+> `GrokStreamDecoder`, with a generated PreToolUse hook POSTing to the in-process MCP server.
+> ACP superseded this; see the update note at the top._
 
 **Reused unchanged:** [`ProcessHost`](../Sources/NucleicCore/ProcessHost.swift),
 [`ApprovalCoordinator`](../Sources/NucleicCore/ApprovalCoordinator.swift), the HTTP host inside
@@ -115,6 +148,13 @@ approval-callback endpoint, and the catalog/UI/factory glue.
 ---
 
 ## 4. The pivotal decision — approval tier
+
+> **Shipped resolution (ACP): neither tier — native permission requests.** The hook-vs-fixed-policy
+> tradeoff below was moot once Grok shipped ACP: approvals arrive as native
+> `session/request_permission` server→client *requests*, answered with a `{outcome:{selected,
+> optionId}}` result (`GrokACPDecisionMapping`) — full interactive approvals
+> (`interactiveApprovals: true`) with no hook and no HTTP bridge. `canModifyToolInput` is `false`
+> (ACP's permission outcome can't rewrite tool input). The tier analysis below is historical.
 
 This determines scope. **Target the interactive hook bridge (Tier A), with a non-interactive
 fallback (Tier B) for v1 if the spike forces it.**
@@ -243,6 +283,12 @@ _Placeholder. After the live capture, retag each §2 item ✅ here with verbatim
 record the Tier A/B decision, exactly as [M0_RESULTS](M0_RESULTS.md) did for Claude._
 
 ### 6.1 Implementation status — adapter landed ahead of the spike (🟡/🔴 pending validation)
+
+> **Superseded by the ACP migration (2026-06-21).** Everything in this subsection describes the
+> original streaming-json + PreToolUse-hook adapter, which has been **replaced** by the ACP backend
+> (`GrokACPBackend`/`GrokACPDecoder`/`GrokACPDecisionMapping`; see the update note at the top of
+> this doc and §3/§4). The 🔴-inferred streaming-json/hook unknowns below no longer apply — ACP is a
+> published schema and the wire shapes are pinned to it. Retained as historical context.
 
 The Tier-A adapter is implemented against the inferred schemas so the wiring, decoder, approval
 bridge, and tests exist and pass hermetically; the §2 unknowns remain the validation backlog and

@@ -194,12 +194,6 @@ public actor MCPApprovalServer {
 
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
-    /// Grok's PreToolUse hook POSTs here (not JSON-RPC). The handler suspends on the same
-    /// `ApprovalCoordinator` as the MCP `approve` tool and returns the same `Reply`; the
-    /// generated hook script translates that into Grok's stdout allow/deny JSON
-    /// (GROK_ADAPTER §3–4, Tier A). Identical signature to `Handler` — the gated call is the
-    /// same `ApprovalCall` — so `GrokBuildBackend` reuses its `handleApprovalCall` verbatim.
-    public typealias GrokHookHandler = @Sendable (ApprovalCall) async -> Reply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -209,10 +203,6 @@ public actor MCPApprovalServer {
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
 
-    /// The dedicated POST path Grok's generated PreToolUse hook script reports to — bearer-token
-    /// gated like the MCP route, but a plain JSON POST (`{tool_name,input,tool_call_id}`) rather
-    /// than JSON-RPC, returning the `Reply` wire JSON (`{behavior,…}`) the hook script forwards.
-    public static let grokHookPath = "/grok-hook"
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
     public static let gitEventPath = "/git-event"
@@ -235,7 +225,6 @@ public actor MCPApprovalServer {
 
     private var listener: NWListener?
     private var handlers: [String: Handler] = [:]
-    private var grokHookHandlers: [String: GrokHookHandler] = [:]
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -291,7 +280,6 @@ public actor MCPApprovalServer {
         for task in connectionTasks.values { task.cancel() }
         connectionTasks.removeAll()
         handlers.removeAll()
-        grokHookHandlers.removeAll()
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
         gitReportHandlers.removeAll()
@@ -301,12 +289,6 @@ public actor MCPApprovalServer {
 
     public func register(token: String, handler: @escaping Handler) {
         handlers[token] = handler
-    }
-
-    /// Register the per-session Grok PreToolUse-hook handler under the same bearer token. Called
-    /// for the `POST /grok-hook` route the generated hook script uses (GROK_ADAPTER §3, Tier A).
-    public func registerGrokHook(token: String, handler: @escaping GrokHookHandler) {
-        grokHookHandlers[token] = handler
     }
 
     /// Register the per-session `check_conflict` handler under the same bearer token.
@@ -339,7 +321,6 @@ public actor MCPApprovalServer {
 
     public func unregister(token: String) {
         handlers.removeValue(forKey: token)
-        grokHookHandlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -504,10 +485,6 @@ public actor MCPApprovalServer {
                 status: 405, statusText: "Method Not Allowed", contentType: nil, body: Data())
         }
 
-        // Grok's PreToolUse hook posts here (not JSON-RPC). Route before MCP dispatch.
-        if request.path == Self.grokHookPath {
-            return await handleGrokHook(request)
-        }
         // The `git` / `gh` interceptor shims post here (not JSON-RPC). Route before MCP dispatch.
         if request.path == Self.gitEventPath {
             return handleGitEvent(request)
@@ -666,34 +643,6 @@ public actor MCPApprovalServer {
         default:
             return rpcError(id: id, code: -32601, message: "Method not found: \(method)")
         }
-    }
-
-    /// Handle a `POST /grok-hook` from Grok's generated PreToolUse hook script (GROK_ADAPTER §3,
-    /// Tier A): bearer-token gated like the MCP route, with a plain JSON body
-    /// `{tool_name, input, tool_call_id}`. This `await` is the bridge — it suspends the HTTP
-    /// response until the human answers (`ApprovalCoordinator`), exactly like the MCP `approve`
-    /// tool — then returns the `Reply` wire JSON (`{behavior,…}`) the hook script reads and
-    /// translates into Grok's stdout allow/deny decision. An unknown token → 401 (no handler ⇒
-    /// the bridge is gone, never a silent allow); a malformed/empty body surfaces as an `unknown`
-    /// tool the human must approve, exactly as the MCP `approve` path treats a missing tool name.
-    private func handleGrokHook(_ request: HTTPRequest) async -> HTTPResponse {
-        let authorization = request.headers["authorization"] ?? ""
-        let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
-        guard let handler = grokHookHandlers[token] else {
-            return HTTPResponse(
-                status: 401, statusText: "Unauthorized", contentType: "application/json",
-                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
-        }
-        let body = try? JSONValue(parsing: request.body)
-        let arguments = body ?? .object([:])
-        let call = ApprovalCall(
-            toolName: arguments["tool_name"]?.stringValue ?? "unknown",
-            input: arguments["input"] ?? arguments["tool_input"] ?? .object([:]),
-            toolUseID: arguments["tool_call_id"]?.stringValue ?? arguments["tool_use_id"]?.stringValue)
-        let reply = await handler(call)
-        return HTTPResponse(
-            status: 200, statusText: "OK", contentType: "application/json",
-            body: Data(reply.wireJSON().utf8))
     }
 
     /// Handle a `POST /git-event` from the in-container `git` interceptor shim: bearer-token

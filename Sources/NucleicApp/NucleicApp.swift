@@ -67,12 +67,11 @@ struct NucleicApp: App {
                         containerManager: containerManager,
                         conflictCoordinator: conflictCoordinator)
                 case .grok:
-                    // Grok Build (`grok -p --output-format streaming-json`): interactive
-                    // approvals bridged through a generated PreToolUse hook → the shared
-                    // approval server, suspending on the same ApprovalCoordinator as Claude
-                    // (GROK_ADAPTER §3–4, Tier A). Host-only in v1; the conflict coordinator
-                    // joins grok sessions to the lock system + Nucleic Control autoship.
-                    return GrokBuildBackend(conflictCoordinator: conflictCoordinator)
+                    // Grok over ACP (`grok agent stdio`): standards JSON-RPC over stdio with a
+                    // native `session/request_permission` approval request, suspending on the same
+                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4). Host-only in v1; the
+                    // conflict coordinator joins grok sessions to the lock system + autoship.
+                    return GrokACPBackend(conflictCoordinator: conflictCoordinator)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()

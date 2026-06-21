@@ -1,7 +1,8 @@
 import Foundation
 
 /// `AgentBackend` over the Codex CLI's `app-server` (ADAPTERS §2; BACKEND_PROTOCOL §7.2).
-/// Spawns `codex app-server`, speaks JSON-RPC 2.0 over its stdio (`CodexJSONRPC`),
+/// Spawns `codex app-server`, speaks JSON-RPC 2.0 over its stdio (`JSONRPCConnection`, with the
+/// `"jsonrpc"` header omitted — codex's confirmed dialect),
 /// normalizes `thread/`·`turn/`·`item/` notifications into `AgentEvent`s
 /// (`CodexAppServerDecoder`), and answers interactive approvals — which the server sends
 /// as JSON-RPC server→client requests — through the shared `ApprovalCoordinator`, exactly
@@ -59,7 +60,7 @@ public actor CodexAppServerBackend: AgentBackend {
     public let approvals: ApprovalCoordinator
 
     private var handle: (any ProcessHandle)?
-    private var rpc: CodexJSONRPC?
+    private var rpc: JSONRPCConnection?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     private var provisionalSeq: UInt64 = 0
@@ -172,7 +173,7 @@ public actor CodexAppServerBackend: AgentBackend {
             }
 
             // 2. JSON-RPC client + inbound (approval) request handler.
-            let rpc = CodexJSONRPC(handle: handle)
+            let rpc = JSONRPCConnection(handle: handle)
             self.rpc = rpc
             await rpc.start { [weak self] request in
                 await self?.handleInboundRequest(request)
@@ -352,7 +353,7 @@ public actor CodexAppServerBackend: AgentBackend {
 
     // MARK: - Approval bridge (server→client requests, ADAPTERS §2.4)
 
-    private func handleInboundRequest(_ request: CodexJSONRPC.InboundRequest) async {
+    private func handleInboundRequest(_ request: JSONRPCConnection.InboundRequest) async {
         guard let rpc else { return }
         switch request.method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
@@ -370,7 +371,7 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     private func handleReviewApproval(
-        _ request: CodexJSONRPC.InboundRequest, rpc: CodexJSONRPC, legacy: Bool
+        _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection, legacy: Bool
     ) async {
         let fields = Self.reviewApprovalFields(request)
         func reply(for decision: Decision) -> JSONValue {
@@ -408,7 +409,7 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     private func handlePermissionsApproval(
-        _ request: CodexJSONRPC.InboundRequest, rpc: CodexJSONRPC
+        _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection
     ) async {
         let requested = request.params["permissions"] ?? .object([:])
         let approval = ApprovalRequest(
@@ -439,7 +440,7 @@ public actor CodexAppServerBackend: AgentBackend {
     /// approval becomes a `Bash{command}` call (shared risk classifier + command-summary UI);
     /// a file-change approval carries no path in its params (it references the already-announced
     /// `fileChange` item by id), so it surfaces as a `.write` with an explanatory title.
-    static func reviewApprovalFields(_ request: CodexJSONRPC.InboundRequest)
+    static func reviewApprovalFields(_ request: JSONRPCConnection.InboundRequest)
         -> (toolName: String, input: JSONValue, title: String, risk: Risk)
     {
         let p = request.params

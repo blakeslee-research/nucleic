@@ -1,20 +1,23 @@
 import Foundation
 
-/// A small JSON-RPC 2.0 client layered over a `ProcessHandle`'s stdio (ADAPTERS §0.2),
-/// the transport for `codex app-server`. Three message classes flow over one
-/// newline-delimited (JSONL) channel:
+/// A small JSON-RPC 2.0 client layered over a `ProcessHandle`'s stdio (ADAPTERS §0.2), shared by
+/// the two duplex-stdio backends:
 ///
-///  - outbound **requests** (`id` + `method`) → correlated to an `await`ed continuation
-///    by `id`;
+///  - **`codex app-server`** ([`CodexAppServerBackend`](Codex/CodexAppServerBackend.swift)) —
+///    `includeVersionHeader: false`: codex omits the `"jsonrpc":"2.0"` header on the wire (its
+///    source-confirmed dialect — it neither emits nor requires it), so we match that exactly.
+///  - **`grok agent stdio`** ([`GrokACPBackend`](Grok/GrokACPBackend.swift)) —
+///    `includeVersionHeader: true`: the Agent Client Protocol is *standards* JSON-RPC 2.0, so the
+///    header is present on every message.
+///
+/// Three message classes flow over one newline-delimited (JSONL) channel:
+///
+///  - outbound **requests** (`id` + `method`) → correlated to an `await`ed continuation by `id`;
 ///  - inbound **notifications** (`method`, no `id`) → published on `notifications`;
-///  - inbound **server→client requests** (`id` + `method`) → dispatched to the handler
-///    registered in `start`, which must reply with a `result` keyed by the same `id`.
-///    **Approvals arrive this way** (ADAPTERS §2.4).
-///
-/// Per ADAPTERS §2.2 the `"jsonrpc":"2.0"` header is omitted on the wire — we match
-/// that dialect exactly (omitting it is the source-confirmed shape; codex neither emits
-/// nor requires it).
-public actor CodexJSONRPC {
+///  - inbound **server→client requests** (`id` + `method`) → dispatched to the handler registered
+///    in `start`, which must reply with a `result` keyed by the same `id`. **Approvals arrive this
+///    way** — codex's `…/requestApproval` and ACP's `session/request_permission` alike (ADAPTERS §2.4).
+public actor JSONRPCConnection {
     public struct Notification: Sendable, Equatable {
         public let method: String
         public let params: JSONValue
@@ -45,18 +48,22 @@ public actor CodexJSONRPC {
     }
 
     private let handle: any ProcessHandle
+    /// Emit the `"jsonrpc":"2.0"` header on outbound messages (standards JSON-RPC, e.g. ACP).
+    /// Off for codex app-server, whose confirmed dialect omits it.
+    private let includeVersionHeader: Bool
     private var nextID = 0
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var notificationContinuation: AsyncStream<Notification>.Continuation?
-    /// Buffered (unbounded) so notifications that arrive during `initialize`/`thread.start`
+    /// Buffered (unbounded) so notifications that arrive during `initialize`/`session/new`
     /// — before the backend begins draining — are never dropped.
     public nonisolated let notifications: AsyncStream<Notification>
     private var requestHandler: (@Sendable (InboundRequest) async -> Void)?
     private var readTask: Task<Void, Never>?
     private var closed = false
 
-    public init(handle: any ProcessHandle) {
+    public init(handle: any ProcessHandle, includeVersionHeader: Bool = false) {
         self.handle = handle
+        self.includeVersionHeader = includeVersionHeader
         var captured: AsyncStream<Notification>.Continuation!
         self.notifications = AsyncStream(bufferingPolicy: .unbounded) { captured = $0 }
         self.notificationContinuation = captured
@@ -90,6 +97,7 @@ public actor CodexJSONRPC {
         nextID += 1
         let id = nextID
         var fields: [String: JSONValue] = ["id": .number(Double(id)), "method": .string(method)]
+        if includeVersionHeader { fields["jsonrpc"] = .string("2.0") }
         if let params { fields["params"] = params }
         let payload = JSONValue.object(fields)
         return try await withCheckedThrowingContinuation { continuation in
@@ -106,19 +114,24 @@ public actor CodexJSONRPC {
     /// Fire a notification (no response expected).
     public func notify(_ method: String, params: JSONValue? = nil) throws {
         var fields: [String: JSONValue] = ["method": .string(method)]
+        if includeVersionHeader { fields["jsonrpc"] = .string("2.0") }
         if let params { fields["params"] = params }
         try handle.writeLine(JSONValue.object(fields).encodedData())
     }
 
     /// Answer an inbound server→client request with a `result`.
     public func reply(to id: JSONValue, result: JSONValue) throws {
-        try handle.writeLine(JSONValue.object(["id": id, "result": result]).encodedData())
+        var fields: [String: JSONValue] = ["id": id, "result": result]
+        if includeVersionHeader { fields["jsonrpc"] = .string("2.0") }
+        try handle.writeLine(JSONValue.object(fields).encodedData())
     }
 
     /// Answer an inbound server→client request with an `error`.
     public func replyError(to id: JSONValue, code: Int, message: String) throws {
         let error = JSONValue.object(["code": .number(Double(code)), "message": .string(message)])
-        try handle.writeLine(JSONValue.object(["id": id, "error": error]).encodedData())
+        var fields: [String: JSONValue] = ["id": id, "error": error]
+        if includeVersionHeader { fields["jsonrpc"] = .string("2.0") }
+        try handle.writeLine(JSONValue.object(fields).encodedData())
     }
 
     // MARK: - Inbound
@@ -158,6 +171,16 @@ public actor CodexJSONRPC {
         } else {
             continuation.resume(returning: object["result"] ?? .null)
         }
+    }
+
+    /// Finish the notification stream *without* failing in-flight requests or stopping the read
+    /// loop. The ACP turn terminal is the `session/prompt` *response*, not a notification, so the
+    /// backend awaits that response and then calls this — the unbounded buffer guarantees every
+    /// already-yielded `session/update` is still delivered to the drain loop before it ends, so no
+    /// trailing chunk is dropped. Idempotent.
+    public func endNotifications() {
+        notificationContinuation?.finish()
+        notificationContinuation = nil
     }
 
     /// Stream closed (peer exited or read error): fail every in-flight request and

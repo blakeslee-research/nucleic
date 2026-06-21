@@ -49,10 +49,9 @@ public enum BackendID: String, Sendable, Codable {
     case claudeCode
     case codex
     case codexExec
-    /// xAI's Grok Build terminal coding agent (`grok -p --output-format streaming-json`),
-    /// a sibling of `claudeCode`: same CLI shape, interactive approvals bridged through a
-    /// generated PreToolUse hook (GROK_ADAPTER §3–4). (A non-interactive `grokExec` Tier-B
-    /// fallback is reserved but not implemented; Tier A is the shipped path.)
+    /// xAI's Grok coding agent over **ACP** (`grok agent stdio`) — standards JSON-RPC 2.0 over
+    /// stdio, baked into the binary. A sibling of `codex`: interactive approvals arrive as native
+    /// `session/request_permission` requests (GROK_ADAPTER §3–4). Host-only in v1.
     case grok
 
     /// Infer the backend from a model SKU so the model picker doubles as the backend
