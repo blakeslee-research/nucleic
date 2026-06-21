@@ -476,6 +476,22 @@ public final class AppStore: ConflictArbiter {
     /// Set after a 429 so we stop hammering the rate-limited endpoint until it clears.
     private var usageBackoffUntil: Date?
 
+    /// Live service status for the providers we watch (Claude, OpenAI), each reduced to the
+    /// incidents touching its watched components (Claude Code / Claude API, Codex / OpenAI
+    /// APIs). Populated by `startStatusPolling()`; a provider that fails to refresh keeps its
+    /// last good value, so a transient error doesn't blank the indicator. Empty until the
+    /// first successful fetch — once populated it holds one `StatusFeed` per provider, whose
+    /// `incidents` may be empty when everything is operational.
+    public private(set) var statusFeeds: [StatusFeed] = []
+    private var statusPollTask: Task<Void, Never>?
+
+    /// The in-effect, status-driven default-model switch, or nil when the default model's
+    /// provider is healthy. While set, `defaultModel` points at the alternative; the original
+    /// is restored automatically once its provider recovers (see `refreshStatusFeeds`). The
+    /// switch is offered, never forced — the UI engages it on the user's confirmation (see
+    /// `engageModelFailover`).
+    public private(set) var modelFailover: ModelFailover?
+
     /// Sync server fan-out (SYNC_PROTOCOL): the host projects every controller event to any
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
     /// `hostBroadcasts()` call; `broadcast(_:)` is a no-op until then.
@@ -2859,6 +2875,80 @@ public final class AppStore: ConflictArbiter {
                 try? await Task.sleep(for: .seconds(120))
             }
         }
+    }
+
+    // MARK: - Service status feeds
+
+    /// Begin polling the watched providers' status feeds into `statusFeeds` (idempotent —
+    /// the app calls it once at launch). Fetches immediately, then every 5 minutes. Status
+    /// pages move slowly and we poll two of them, so a gentle cadence is plenty.
+    public func startStatusPolling() {
+        guard statusPollTask == nil else { return }
+        statusPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshStatusFeeds()
+                try? await Task.sleep(for: .seconds(300))
+            }
+        }
+    }
+
+    /// Fetch every provider's feed concurrently and replace `statusFeeds`. Providers are
+    /// independent: one that fails (offline, feed moved, 5xx) keeps its last good value
+    /// rather than dropping out, so a single flaky page never blanks the other.
+    public func refreshStatusFeeds() async {
+        var fetched: [StatusProvider: StatusFeed] = [:]
+        await withTaskGroup(of: StatusFeed?.self) { group in
+            for provider in StatusProvider.allCases {
+                group.addTask { try? await StatusFeedFetcher.fetch(provider) }
+            }
+            for await feed in group {
+                if let feed { fetched[feed.provider] = feed }
+            }
+        }
+        statusFeeds = StatusProvider.allCases.compactMap { provider in
+            fetched[provider] ?? statusFeeds.first { $0.provider == provider }
+        }
+        revertModelFailoverIfRecovered()
+    }
+
+    /// The watched-component status for a provider, if it's been fetched yet.
+    public func statusFeed(for provider: StatusProvider) -> StatusFeed? {
+        statusFeeds.first { $0.provider == provider }
+    }
+
+    /// Whether a provider currently has an unresolved incident on one of its watched
+    /// components. False when its feed hasn't been fetched, so we never cry wolf on no data.
+    public func providerHasActiveIncident(_ provider: StatusProvider) -> Bool {
+        statusFeed(for: provider)?.hasActiveIncident ?? false
+    }
+
+    /// Temporarily switch the default model to `alternative` (on a healthy provider) while
+    /// `original`'s provider is down, remembering `original` so it can be restored. Called by
+    /// the UI when the user accepts the failover offer (see `ModelFailoverBanner`).
+    public func engageModelFailover(original: String, alternative: String) {
+        modelFailover = ModelFailover(original: original, alternative: alternative)
+        defaultModel = alternative
+    }
+
+    /// Undo an in-effect failover immediately, restoring the original default model. Used by
+    /// the "switch back now" action; recovery otherwise reverts automatically.
+    public func cancelModelFailover() {
+        if let failover = modelFailover, defaultModel == failover.alternative {
+            defaultModel = failover.original
+        }
+        modelFailover = nil
+    }
+
+    /// Restore the original default model once its provider has recovered — the "…until the
+    /// provider resolves its issues" half of failover. Only reverts while our switch is still
+    /// in place (the user hasn't since picked a different default); otherwise it just clears
+    /// the stale failover record. A no-op when no failover is active.
+    private func revertModelFailoverIfRecovered() {
+        guard let failover = modelFailover else { return }
+        guard let provider = StatusProvider.forModel(failover.original),
+              !providerHasActiveIncident(provider) else { return }
+        if defaultModel == failover.alternative { defaultModel = failover.original }
+        modelFailover = nil
     }
 
     // MARK: - Auto-archive

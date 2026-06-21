@@ -129,6 +129,22 @@ enum ModelCatalog {
     static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
 
+    /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
+    /// with its nearest-tier counterpart across the Claude ↔ GPT line, so when one provider
+    /// reports an incident the app can offer a like-for-like default on the other (Opus ↔
+    /// GPT-5.5, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-5.4 Mini). Nil for an unrecognized SKU.
+    static func crossProviderAlternative(for sku: String) -> String? {
+        switch sku {
+        case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
+        case "claude-sonnet-4-6": return "gpt-5.4"
+        case "claude-haiku-4-5": return "gpt-5.4-mini"
+        case "gpt-5.5": return "claude-opus-4-8[1m]"
+        case "gpt-5.4": return "claude-sonnet-4-6"
+        case "gpt-5.4-mini": return "claude-haiku-4-5"
+        default: return nil
+        }
+    }
+
     /// Approximate input context-window size (tokens) for a model SKU, used by the
     /// composer's session context-usage indicator. The `[1m]` variant gets the 1M
     /// window; standard Opus 4.8 gets 256K; every other Claude model uses 200K.

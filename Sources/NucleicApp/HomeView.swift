@@ -82,6 +82,11 @@ struct HomeView: View {
                         }
                     }
 
+                    // Offers to ride out a provider outage on a comparable model from another
+                    // provider (and to switch back on recovery). Hidden unless the default
+                    // model's provider is reporting an incident or a failover is in effect.
+                    ModelFailoverBanner()
+
                     dashboardRow
 
                     HStack(spacing: 16) {
@@ -204,6 +209,9 @@ struct HomeView: View {
                     ? "Run on an isolated worktree branched from \(effectiveBranch)."
                     : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                 Spacer()
+                // Provider service status (Claude / OpenAI watched components) — a glanceable
+                // health pill on the dashboard, expanding to a per-component breakdown on hover.
+                StatusFeedIndicator(palette: composerPalette)
             }
             .font(.callout)
             HStack(alignment: .bottom, spacing: 8) {

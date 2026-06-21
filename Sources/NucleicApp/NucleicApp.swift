@@ -88,6 +88,7 @@ struct NucleicApp: App {
                     await store.loadSessions()
                     await store.loadTodos()
                     store.startQuotaPolling()
+                    store.startStatusPolling()
                     store.startAutoArchivePolling()
                 }
         }
