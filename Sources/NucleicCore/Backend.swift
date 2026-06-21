@@ -284,28 +284,78 @@ public enum BackendError: Error, Sendable {
 /// Shared diagnostics for the agent backends (Claude/Codex), so an abnormal CLI exit reads the
 /// same way no matter which backend spawned it.
 public enum BackendDiagnostics {
-    /// Build the user-facing message for an abnormal (non-zero) CLI exit. The status-137 case is
-    /// called out explicitly: `137 = 128 + 9` (SIGKILL). When the agent runs inside a sandbox
-    /// container that almost always means the container hit its `--memory` ceiling and the in-VM
-    /// Linux OOM-killer killed it — nothing on the host is killing the process (in a *shared*
-    /// sandbox a competing agent's process can also be the killer). Both point at the same lever:
-    /// more container memory (Settings → Sandbox) or fewer concurrent sessions. Without the
-    /// container context (host-spawned) we still name the SIGKILL so "status 137" isn't a dead end.
+    /// True for the exit codes that mean "killed by SIGKILL": `137 = 128 + 9`, or a bare `-9`
+    /// (Foundation reports a process killed by signal N as `-N` when the wrapper itself is signalled).
+    public static func isSIGKILL(_ exitCode: Int32) -> Bool { exitCode == 137 || exitCode == -9 }
+
+    /// Fallback message for an abnormal (non-zero) CLI exit when no container post-mortem is
+    /// available — host-spawned agents, or a containerized exit we couldn't probe. Deliberately
+    /// does NOT assert OOM: a SIGKILL has several causes (see `containerKillMessage`), so it only
+    /// names the signal. Containerized 137s should go through `containerKillMessage` instead, which
+    /// checks what actually happened.
     public static func abnormalExitMessage(
         tool: String, exitCode: Int32, stderrTail: String, containerized: Bool
     ) -> String {
-        let tail = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = tail.isEmpty ? "" : ": \(tail)"
-        // 137 = 128 + SIGKILL(9). A bare `Process.terminationStatus` of -9 (when the wrapper itself
-        // is signalled rather than its child) means the same thing; treat both as an OOM kill.
-        if exitCode == 137 || exitCode == -9 {
-            if containerized {
-                return "\(tool) was killed (SIGKILL, status 137) — the sandbox container ran out of "
-                    + "memory. Raise the container's memory in Settings → Sandbox, or run fewer "
-                    + "sessions at once\(suffix.isEmpty ? "." : suffix)"
-            }
-            return "\(tool) was killed (SIGKILL, status 137) — most likely out of memory\(suffix.isEmpty ? "." : suffix)"
+        let suffix = stderrSuffix(stderrTail, joiner: ": ", emptyEnd: "")
+        if isSIGKILL(exitCode) {
+            let lever = containerized
+                ? " — the sandbox may have run out of memory or been stopped"
+                : " — possibly out of memory"
+            return "\(tool) was killed (SIGKILL, status 137)\(lever)\(suffix.isEmpty ? "." : suffix)"
         }
         return "\(tool) exited with status \(exitCode)\(suffix)"
+    }
+
+    /// Build the message for a containerized agent killed by SIGKILL, from a kill-time post-mortem
+    /// of the container (`ContainerRuntime.diagnoseKill`). Reports what actually happened instead of
+    /// assuming OOM — because the symptom "all sessions in the container die at once with memory
+    /// low" is the container going *down*, not a per-process OOM:
+    ///   • container gone   → it was stopped/restarted/crashed (kills every session at once); not memory.
+    ///   • `oom_kill` > 0   → a real kernel OOM kill (memory can read low now — the kill freed it).
+    ///   • memory near full → most likely OOM even without the counter.
+    ///   • healthy + low    → something *else* killed it (a competing agent, a brief spike); not memory.
+    public static func containerKillMessage(
+        tool: String, diagnosis: ContainerKillDiagnosis, stderrTail: String
+    ) -> String {
+        let suffix = stderrSuffix(stderrTail, joiner: " — ", emptyEnd: "")
+        let head = "\(tool) was killed (SIGKILL, status 137)"
+
+        if !diagnosis.containerRunning {
+            return head + " — the sandbox container is no longer running. It was stopped, restarted, "
+                + "or crashed, which takes down every session inside it at once. This usually isn't "
+                + "an out-of-memory problem — check the container runtime, not the memory limit." + suffix
+        }
+        if let oom = diagnosis.oomKills, oom > 0 {
+            let n = oom == 1 ? "a process" : "\(oom) processes"
+            return head + " — the sandbox container's kernel has OOM-killed \(n), so it did hit its "
+                + "memory limit" + memNote(diagnosis.sample, prefix: " (memory reads ", suffix: " now — "
+                + "the kill already freed it)") + ". Raise the container's memory in Settings → "
+                + "Sandbox, or run fewer sessions at once." + suffix
+        }
+        if let s = diagnosis.sample, s.memoryPercent >= 85 {
+            return head + " — the sandbox container's memory is nearly full"
+                + memNote(s, prefix: " (", suffix: ")") + ", most likely out of memory. Raise the "
+                + "container's memory in Settings → Sandbox, or run fewer sessions at once." + suffix
+        }
+        return head + " — but the sandbox container is still running and healthy"
+            + memNote(diagnosis.sample, prefix: " (memory only ", suffix: ")") + ", so this is NOT an "
+            + "out-of-memory kill. Something inside the sandbox killed the process — e.g. a competing "
+            + "agent, or the OOM killer acting on a brief spike that has since cleared." + suffix
+    }
+
+    /// "1.2/8.0 GB, 15%" — a compact memory note, or "" when there's no usable sample.
+    private static func memNote(
+        _ sample: ContainerResourceSample?, prefix: String, suffix: String
+    ) -> String {
+        guard let s = sample, s.memoryTotalBytes > 0 else { return "" }
+        func gb(_ b: UInt64) -> String { String(format: "%.1f", Double(b) / 1_073_741_824) }
+        return prefix + "\(gb(s.memoryUsedBytes))/\(gb(s.memoryTotalBytes)) GB, "
+            + "\(Int(s.memoryPercent.rounded()))%" + suffix
+    }
+
+    /// Trimmed stderr tail joined onto a message, or "" when there's nothing to add.
+    private static func stderrSuffix(_ tail: String, joiner: String, emptyEnd: String) -> String {
+        let trimmed = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? emptyEnd : joiner + trimmed
     }
 }

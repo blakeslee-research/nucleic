@@ -146,15 +146,16 @@ public enum ContainerServiceSettings {
     /// Host-aware recommended memory (GiB) for the shared Nucleic Control container. It serves
     /// *every* Control session's `claude` process at once, so a fixed 8 GiB is the most OOM-prone
     /// limit in the app — when the combined RSS hits it, the in-VM Linux OOM-killer SIGKILLs a
-    /// process and the agent surfaces "exited with status 137". Scaling to half the host's physical
-    /// RAM (clamped to [4, 24] GiB) gives capable Macs real headroom while keeping small ones from
-    /// handing the VM more than the host can spare. The default argument reads the live host, so
-    /// call sites use `()`; tests pass an explicit `physicalBytes` to stay deterministic.
+    /// process and the agent surfaces "exited with status 137". Scales to a *quarter* of the host's
+    /// physical RAM, clamped to [8, 16] GiB: more headroom than the flat 8 on capable Macs, but
+    /// deliberately conservative — handing the VM too large a slice causes *host* memory pressure,
+    /// and a VM the OS then kills takes every session down at once (the worse failure). The default
+    /// argument reads the live host, so call sites use `()`; tests pass `physicalBytes` explicitly.
     public static func recommendedControlContainerMemoryGiB(
         physicalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> Int {
         let physGiB = Int(physicalBytes / 1_073_741_824)
-        return min(24, max(4, physGiB / 2))
+        return min(16, max(8, physGiB / 4))
     }
 
     /// Whether the container service is enabled app-wide.

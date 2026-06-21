@@ -314,18 +314,47 @@ struct ContainerSandboxTests {
         #expect(under.memoryPercent == 0)  // zero total → 0, not a crash
     }
 
+    // MARK: - kill post-mortem parsing
+
+    @Test func parseKillProbeReadsOOMCounterAndMemory() {
+        // "OOM 3" + 8 GiB total / 2 GiB available → 6 GiB used. Reaching the parser means the exec
+        // succeeded, so the container is recorded as running.
+        let d = ContainerRuntime.parseKillProbe("OOM 3\nMEM 8388608 2097152")
+        #expect(d.containerRunning)
+        #expect(d.oomKills == 3)
+        #expect(d.sample?.memoryUsedBytes == 6 * 1024 * 1024 * 1024)
+        #expect(d.sample?.memoryTotalBytes == 8 * 1024 * 1024 * 1024)
+    }
+
+    @Test func parseKillProbeWithoutOOMCounterLeavesItUnknown() {
+        // cgroup v1 / counter absent → oomKills nil (unknown), but memory still parses.
+        let d = ContainerRuntime.parseKillProbe("MEM 8388608 2097152")
+        #expect(d.containerRunning)
+        #expect(d.oomKills == nil)
+        #expect(d.sample != nil)
+    }
+
+    @Test func parseKillProbeWithoutMeminfoYieldsNilSample() {
+        // Counter present but no MEM line → still "running", oomKills set, sample nil.
+        let d = ContainerRuntime.parseKillProbe("OOM 0")
+        #expect(d.containerRunning)
+        #expect(d.oomKills == 0)
+        #expect(d.sample == nil)
+    }
+
     // MARK: - host-aware control container memory
 
     @Test func recommendedControlMemoryScalesWithHostRAMClamped() {
         func gib(_ n: UInt64) -> UInt64 { n * 1_073_741_824 }
-        // Half the host RAM, clamped to [4, 24] GiB.
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 4)
+        // A quarter of host RAM, clamped to [8, 16] GiB — conservative so a too-large VM doesn't
+        // cause host memory pressure (which would kill the whole container).
         #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 8)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(32)) == 16)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 24)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(256)) == 24)
-        // Floor holds even on a tiny host so we never emit `--memory 0g`.
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(2)) == 4)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(32)) == 8)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(48)) == 12)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 16)
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(256)) == 16)
+        // Floor holds on small hosts; never below the documented 8 GiB pool default.
+        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 8)
     }
 
     // MARK: - container resource limits (CPUs / memory)

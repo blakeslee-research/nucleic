@@ -47,6 +47,30 @@ public struct ContainerResourceSample: Sendable, Equatable {
     }
 }
 
+/// Post-mortem of an abnormal (137 / SIGKILL) agent exit, gathered by probing the container the
+/// instant it happens. Distinguishes the three things that all surface as "status 137" but want
+/// opposite responses: the whole container went down (→ every session in it dies at once, not an
+/// OOM), a genuine kernel OOM kill (the persistent `oom_kill` counter proves it even after memory
+/// reads low again), or a SIGKILL while the container is healthy and memory is low (something else
+/// killed the process — not memory).
+public struct ContainerKillDiagnosis: Sendable, Equatable {
+    /// False when the probe couldn't reach the container — it was stopped, restarted, or crashed.
+    public let containerRunning: Bool
+    /// cgroup v2 `memory.events` `oom_kill` counter (cumulative over the container's life). `> 0`
+    /// is hard proof the kernel OOM-killed something here. `nil` when the counter is unreadable
+    /// (cgroup v1, or the container is gone).
+    public let oomKills: Int?
+    /// Memory (and a zeroed CPU) at probe time, if the container answered. Memory can read low even
+    /// for a real OOM, because the kill already freed it — hence `oomKills` is the OOM authority.
+    public let sample: ContainerResourceSample?
+
+    public init(containerRunning: Bool, oomKills: Int?, sample: ContainerResourceSample?) {
+        self.containerRunning = containerRunning
+        self.oomKills = oomKills
+        self.sample = sample
+    }
+}
+
 /// Thin async wrapper over Apple's `container` CLI. Stateless except for a cached
 /// gateway-IP lookup per container name. Each method shells out via `ProcessHost`
 /// (so executable resolution and stdio handling match the rest of the app) and
@@ -522,6 +546,55 @@ public actor ContainerRuntime {
             cpuPercent: cpuPercent,
             memoryUsedBytes: UInt64(usedKB * 1024),
             memoryTotalBytes: UInt64(totalKB * 1024))
+    }
+
+    /// Post-mortem probe run the moment an agent exits 137/SIGKILL, to tell apart the causes that
+    /// all look like "status 137". One `container exec` reads the cgroup v2 `oom_kill` counter and
+    /// `/proc/meminfo`. If the exec itself fails the container is no longer running — that *is* the
+    /// finding (it was stopped/restarted/crashed, taking every session with it), so we return a
+    /// `containerRunning: false` diagnosis rather than throwing.
+    public func diagnoseKill(name: String) async -> ContainerKillDiagnosis {
+        guard let out = try? await run(["exec", name, "sh", "-c", Self.killProbeScript]) else {
+            return ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
+        }
+        return Self.parseKillProbe(out.stdout)
+    }
+
+    /// The post-mortem probe. `memory.events`' `oom_kill` line is the persistent, authoritative
+    /// count of kernel OOM kills in this cgroup — it survives the kill, so it's true even after the
+    /// freed memory makes `/proc/meminfo` read low again. The `|| true` keeps the script exit 0 on
+    /// a cgroup-v1 host where `memory.events` is absent (then `oomKills` is simply unknown).
+    nonisolated static let killProbeScript = """
+        awk '/^oom_kill /{print "OOM",$2}' /sys/fs/cgroup/memory.events 2>/dev/null || true
+        awk '/^MemTotal:/{mt=$2}/^MemAvailable:/{ma=$2}END{print "MEM",mt,ma}' /proc/meminfo
+        """
+
+    /// Parse `killProbeScript` output. Reaching here means the exec succeeded, so the container is
+    /// running; `oomKills` is set only if the counter line was present. Memory is folded into a
+    /// `ContainerResourceSample` (CPU zeroed — irrelevant to a post-mortem).
+    nonisolated static func parseKillProbe(_ output: String) -> ContainerKillDiagnosis {
+        var oomKills: Int?
+        var totalKB: Double?
+        var availKB: Double?
+        for line in output.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let f = line.split(separator: " ")
+            guard f.count >= 2 else { continue }
+            switch f[0] {
+            case "OOM": oomKills = Int(String(f[1]))
+            case "MEM" where f.count >= 3:
+                totalKB = Double(String(f[1]))
+                availKB = Double(String(f[2]))
+            default: break
+            }
+        }
+        var sample: ContainerResourceSample?
+        if let total = totalKB, let avail = availKB, total > 0 {
+            sample = ContainerResourceSample(
+                cpuPercent: 0,
+                memoryUsedBytes: UInt64(max(0, total - avail) * 1024),
+                memoryTotalBytes: UInt64(total * 1024))
+        }
+        return ContainerKillDiagnosis(containerRunning: true, oomKills: oomKills, sample: sample)
     }
 
     // MARK: - Helpers

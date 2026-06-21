@@ -156,6 +156,13 @@ public actor ContainerManager {
         return nil
     }
 
+    /// Post-mortem for an agent that exited 137/SIGKILL in container `name`: was the container
+    /// itself taken down, did the kernel OOM-kill, or was it killed while healthy? Forwards to the
+    /// runtime; pure lookup, no lifecycle effect. Best-effort.
+    public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
+        await runtime.diagnoseKill(name: name)
+    }
+
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
     /// turn can't block cleanup forever). Awaiting releases the actor, letting `finished`
     /// run and decrement the count.

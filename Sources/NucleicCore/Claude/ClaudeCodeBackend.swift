@@ -417,15 +417,22 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // A nonzero exit is only an error if we didn't ask the process to stop
                 // (interrupt or session shutdown both end it deliberately).
                 if exitCode != 0 && !interruptRequested && !terminating {
-                    emit(
-                        .error(
-                            AgentError(
-                                recoverable: false,
-                                message: BackendDiagnostics.abnormalExitMessage(
-                                    tool: "claude", exitCode: exitCode,
-                                    stderrTail: stderrTail.joined(),
-                                    containerized: run.container != nil))),
-                        nativeType: nil)
+                    let message: String
+                    // A SIGKILL inside the sandbox is ambiguous (real OOM vs. the whole container
+                    // going down vs. another process) — so probe the container now and report what
+                    // actually happened, rather than assuming "out of memory".
+                    if BackendDiagnostics.isSIGKILL(exitCode),
+                        let name = activeContainerName, let containerManager
+                    {
+                        let diagnosis = await containerManager.diagnoseContainerKill(name: name)
+                        message = BackendDiagnostics.containerKillMessage(
+                            tool: "claude", diagnosis: diagnosis, stderrTail: stderrTail.joined())
+                    } else {
+                        message = BackendDiagnostics.abnormalExitMessage(
+                            tool: "claude", exitCode: exitCode, stderrTail: stderrTail.joined(),
+                            containerized: run.container != nil)
+                    }
+                    emit(.error(AgentError(recoverable: false, message: message)), nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =
                     interruptRequested ? .interrupted

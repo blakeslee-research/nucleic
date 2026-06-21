@@ -579,10 +579,10 @@ private struct ControlSettingsTab: View {
                     .disabled(!containerServiceEnabled)
                 Text("Resources for the one shared container that serves every Nucleic Control "
                      + "session at once — more generous by default (memory scales with this Mac's "
-                     + "RAM). If an agent is killed with \"status 137\", the container ran out of "
-                     + "memory: raise this, or run fewer sessions at once. Takes effect for "
-                     + "containers created after the change (the shared container is rebuilt on the "
-                     + "next app launch). Requires the container service.")
+                     + "RAM). If an agent is killed with \"status 137\" and the error confirms the "
+                     + "container hit its memory limit, raise this or run fewer sessions at once. "
+                     + "Takes effect for containers created after the change (the shared container "
+                     + "is rebuilt on the next app launch). Requires the container service.")
                     .settingsCaption()
 
                 Toggle("Separate Claude and GPT sandboxes", isOn: $splitContainersByBackend)
