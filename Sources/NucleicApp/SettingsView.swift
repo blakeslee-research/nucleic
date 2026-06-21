@@ -174,7 +174,7 @@ private struct SandboxSettingsTab: View {
                     .settingsCaption()
             }
 
-            Section("Per-session container") {
+            Section("Per-Session sandbox") {
                 Stepper("CPUs: \(sessionCPUs)", value: $sessionCPUs, in: 1...32)
                     .disabled(!containerServiceEnabled)
                 Stepper("Memory: \(sessionMemoryGiB) GB", value: $sessionMemoryGiB, in: 1...128)
@@ -193,11 +193,12 @@ private struct SandboxSettingsTab: View {
     }
 }
 
-/// App-level GitHub credentials injected into every sandboxed session so the agent's `git`
+/// App-level Git credentials injected into every sandboxed session so the agent's `git`
 /// and `gh` can reach GitHub (clone/fetch/push private repos, open PRs). One choice for all
 /// sandboxes — per-session containers and the shared Nucleic Control container alike. The
 /// secret lives in the login Keychain (via `GitHubCredentialStore`), never in UserDefaults;
-/// only the mode and the sign-commits flag are plain preferences.
+/// only the mode and the sign-commits flag are plain preferences. The Nucleic-managed key never
+/// surfaces its private half — only its public key can be copied or exported.
 private struct GitHubAccessSection: View {
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
@@ -208,19 +209,30 @@ private struct GitHubAccessSection: View {
     /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
     @State private var tokenDraft = ""
     @State private var keyDraft = ""
+    /// A filesystem path to load a key from (the file-picker fills this; it can also be typed).
+    @State private var pathDraft = ""
+    /// Passphrase for an encrypted key being saved. Taken verbatim (never trimmed).
+    @State private var passphraseDraft = ""
     @State private var tokenStored = false
     @State private var keyStored = false
-    /// A validation complaint about the pasted SSH key (not a real private key, or encrypted).
+    @State private var passphraseStored = false
+    /// A validation complaint about the pasted/loaded SSH key (not a real private key, or
+    /// encrypted-without-a-passphrase).
     @State private var keyWarning: String?
+    /// The Nucleic-managed public key, when one has been generated; drives the `.managed` UI.
+    @State private var managedPublicKey: String?
+    /// A failure from generating the managed key.
+    @State private var managedError: String?
 
     private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
 
     var body: some View {
-        Section("GitHub access in sandboxes") {
+        Section("Git in Sandbox") {
             Picker("Authentication", selection: $modeRaw) {
                 Text("None").tag(GitHubAuthMode.none.rawValue)
                 Text("Token (HTTPS)").tag(GitHubAuthMode.token.rawValue)
                 Text("SSH key").tag(GitHubAuthMode.ssh.rawValue)
+                Text("Nucleic-managed key").tag(GitHubAuthMode.managed.rawValue)
             }
             Text("Gives a sandboxed agent's git and gh access to GitHub — cloning, fetching, "
                  + "pushing private repos, and opening PRs. Applies to every sandboxed session, "
@@ -233,10 +245,17 @@ private struct GitHubAccessSection: View {
             case .token:
                 tokenControls
             case .ssh:
-                sshControls
+                sshKeyEntry
+                sshOptions
+            case .managed:
+                managedKeyEntry
+                sshOptions
             }
         }
-        .onAppear { refreshStoredFlags() }
+        .onAppear {
+            refreshStoredFlags()
+            managedPublicKey = ManagedSSHKey.publicKey
+        }
     }
 
     // MARK: Token
@@ -266,12 +285,13 @@ private struct GitHubAccessSection: View {
         Text(caption).settingsCaption()
     }
 
-    // MARK: SSH
+    // MARK: SSH (user-supplied key)
 
-    @ViewBuilder private var sshControls: some View {
+    @ViewBuilder private var sshKeyEntry: some View {
         if keyStored {
-            storedRow(label: "SSH key saved") {
+            storedRow(label: passphraseStored ? "SSH key saved (with passphrase)" : "SSH key saved") {
                 GitHubCredentialStore.deleteSSHPrivateKey()
+                GitHubCredentialStore.deleteSSHPassphrase()
                 refreshStoredFlags()
             }
         } else {
@@ -279,6 +299,14 @@ private struct GitHubAccessSection: View {
                 .font(.system(.caption, design: .monospaced))
                 .frame(minHeight: 90)
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
+            HStack {
+                Button("Choose File…") { chooseKeyFile() }
+                TextField("or type a key path", text: $pathDraft)
+                    .textFieldStyle(.roundedBorder)
+                Button("Load") { loadKey(from: pathDraft) }
+                    .disabled(pathDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            SecureField("Passphrase (only if the key is encrypted)", text: $passphraseDraft)
             if let keyWarning {
                 Label(keyWarning, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
@@ -287,10 +315,130 @@ private struct GitHubAccessSection: View {
             Button("Save SSH key") { saveSSHKey() }
                 .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        Text("An OpenSSH private key (e.g. ed25519) registered with GitHub. Must be "
-             + "passphrase-free so the sandbox can use it non-interactively.")
+        Text("An OpenSSH private key (e.g. ed25519) registered with GitHub. Choose its file, type "
+             + "its path, or paste the key above. Passphrase-protected keys are supported — give "
+             + "the passphrase so the sandbox can unlock the key non-interactively; it's kept in "
+             + "your login Keychain.")
             .settingsCaption()
+    }
 
+    private func saveSSHKey() {
+        let key = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.contains("PRIVATE KEY") else {
+            keyWarning = "That doesn't look like an OpenSSH private key (expected a "
+                + "“-----BEGIN … PRIVATE KEY-----” block)."
+            return
+        }
+        // Passphrases can contain meaningful whitespace, so take the field verbatim.
+        let passphrase = passphraseDraft
+        if key.contains("ENCRYPTED") && passphrase.isEmpty {
+            keyWarning = "This key is passphrase-protected. Enter its passphrase below so the "
+                + "sandbox can unlock it non-interactively."
+            return
+        }
+        keyWarning = nil
+        GitHubCredentialStore.saveSSHPrivateKey(key)
+        if passphrase.isEmpty {
+            GitHubCredentialStore.deleteSSHPassphrase()
+        } else {
+            GitHubCredentialStore.saveSSHPassphrase(passphrase)
+        }
+        keyDraft = ""
+        passphraseDraft = ""
+        pathDraft = ""
+        refreshStoredFlags()
+    }
+
+    /// Open a file picker for a private key and load its contents into the editor. `~/.ssh` is
+    /// hidden, so show hidden files.
+    private func chooseKeyFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.message = "Choose an OpenSSH private key"
+        if panel.runModal() == .OK, let url = panel.url { loadKey(from: url.path) }
+    }
+
+    /// Read a private key from `path` (tilde-expanded) into the editor, where the usual Save flow
+    /// validates it. We don't save straight from disk so the user can confirm/add a passphrase first.
+    private func loadKey(from path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        do {
+            keyDraft = try String(contentsOfFile: expanded, encoding: .utf8)
+            pathDraft = ""
+            keyWarning = nil
+        } catch {
+            keyWarning = "Couldn't read a key from \(expanded): \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Nucleic-managed key
+
+    @ViewBuilder private var managedKeyEntry: some View {
+        if let pub = managedPublicKey {
+            Label("Key generated", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Text(pub)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 4).fill(.quaternary.opacity(0.4)))
+            HStack {
+                Button("Copy public key") { copyToPasteboard(pub) }
+                Button("Export…") { exportPublicKey(pub) }
+                Spacer()
+                Button("Regenerate", role: .destructive) { generateManagedKey() }
+                Button("Remove", role: .destructive) {
+                    ManagedSSHKey.delete()
+                    managedPublicKey = nil
+                }
+            }
+        } else {
+            Button("Generate Nucleic-managed key") { generateManagedKey() }
+            if let managedError {
+                Label(managedError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        Text("Nucleic generates an ed25519 SSH key and keeps the private half in your login "
+             + "Keychain — it's never shown and never leaves the sandbox. Add the public key above "
+             + "to GitHub (Settings → SSH and GPG keys) as an authentication key, and as a signing "
+             + "key too if you enable signing below.")
+            .settingsCaption()
+    }
+
+    private func generateManagedKey() {
+        do {
+            managedPublicKey = try ManagedSSHKey.generate()
+            managedError = nil
+        } catch {
+            managedError = "Couldn't generate a key: \(error.localizedDescription)"
+        }
+    }
+
+    private func exportPublicKey(_ pub: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "nucleic-managed.pub"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            try? (pub + "\n").write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    // MARK: Shared SSH options (apply to both .ssh and .managed)
+
+    @ViewBuilder private var sshOptions: some View {
         Toggle("Sign commits with this SSH key", isOn: $signCommits)
         Text("Configures git in the sandbox to SSH-sign commits and tags with this key "
              + "(gpg.format=ssh, commit.gpgsign=true). Add the key as a signing key on GitHub "
@@ -314,24 +462,6 @@ private struct GitHubAccessSection: View {
                    + "on SSH. Set as GITHUB_TOKEN; git never reads it.")
     }
 
-    private func saveSSHKey() {
-        let key = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard key.contains("PRIVATE KEY") else {
-            keyWarning = "That doesn't look like an OpenSSH private key (expected a "
-                + "“-----BEGIN … PRIVATE KEY-----” block)."
-            return
-        }
-        if key.contains("ENCRYPTED") {
-            keyWarning = "This key is passphrase-protected; the sandbox can't unlock it "
-                + "non-interactively. Provide an unencrypted key."
-            return
-        }
-        keyWarning = nil
-        GitHubCredentialStore.saveSSHPrivateKey(key)
-        keyDraft = ""
-        refreshStoredFlags()
-    }
-
     // MARK: Helpers
 
     @ViewBuilder private func storedRow(label: String, clear: @escaping () -> Void) -> some View {
@@ -346,6 +476,7 @@ private struct GitHubAccessSection: View {
     private func refreshStoredFlags() {
         tokenStored = !(GitHubCredentialStore.loadToken() ?? "").isEmpty
         keyStored = !(GitHubCredentialStore.loadSSHPrivateKey() ?? "").isEmpty
+        passphraseStored = !(GitHubCredentialStore.loadSSHPassphrase() ?? "").isEmpty
     }
 }
 

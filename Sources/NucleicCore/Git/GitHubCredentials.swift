@@ -4,11 +4,12 @@ import Security
 // MARK: - GitHub credentials for sandboxed sessions
 //
 // An app-level choice of how a sandboxed agent's `git` / `gh` reach GitHub: nothing, an
-// HTTPS personal access token, or an SSH key (optionally used to sign commits too). One
-// setting for every sandbox — per-session containers and the shared Nucleic Control
+// HTTPS personal access token, a user-supplied SSH key (optionally passphrase-protected, and
+// optionally used to sign commits too), or a Nucleic-owned SSH key Nucleic generates and never
+// reveals. One setting for every sandbox — per-session containers and the shared Nucleic Control
 // container alike. The *mode* and the sign-commits flag live in `UserDefaults`; the actual
-// secret (token or private key) lives in the login Keychain, never in defaults and never on
-// a command line.
+// secrets (token, private key, passphrase) live in the login Keychain, never in defaults and
+// never on a command line.
 //
 // Provisioning is host-side and mirrors `SessionController.exportLoginCredentials`: the
 // secret files are written into the session's bind-mounted claude-home (0600), and the
@@ -23,8 +24,13 @@ public enum GitHubAuthMode: String, Sendable, Codable, CaseIterable, Identifiabl
     /// An HTTPS personal access token, injected as a git credential for github.com and as
     /// `GITHUB_TOKEN`/`GH_TOKEN` for the `gh` CLI.
     case token
-    /// An SSH private key, injected at a known path with `GIT_SSH_COMMAND` pointed at it.
+    /// A user-supplied SSH private key, injected at a known path with `GIT_SSH_COMMAND` pointed at
+    /// it. May be passphrase-protected (the passphrase is unlocked non-interactively via askpass).
     case ssh
+    /// An SSH key Nucleic generates and owns: the private half lives only in the login Keychain and
+    /// is never shown to the user (only the public key can be exported). Provisioned exactly like
+    /// `.ssh` — same `GIT_SSH_COMMAND` / signing — but with no passphrase, since Nucleic mints it.
+    case managed
 
     public var id: String { rawValue }
 }
@@ -41,9 +47,13 @@ public enum GitHubCredentialSettings {
     /// meaningful in `.ssh` mode (it needs the injected key). Off by default.
     public static let ghForceSSHKey = "nucleic.github.ghForceSSH"
     /// Restrict `git` to SSH for github.com — rewrite `https://github.com/` remotes to SSH so even
-    /// an HTTPS remote pushes/fetches over the injected key. Only meaningful in `.ssh` mode. Off by
-    /// default.
+    /// an HTTPS remote pushes/fetches over the injected key. Only meaningful in `.ssh`/`.managed`
+    /// mode. Off by default.
     public static let gitForceSSHKey = "nucleic.github.gitForceSSH"
+    /// The OpenSSH public key for the Nucleic-managed SSH key (`.managed` mode). Public, so it lives
+    /// in `UserDefaults` for the UI to display/export; the matching private key is in the Keychain
+    /// (`GitHubCredentialStore.managedPrivateKey`). Empty/absent → no managed key has been generated.
+    public static let managedPublicKeyKey = "nucleic.github.managedPublicKey"
 
     public static var authMode: GitHubAuthMode {
         GitHubAuthMode(rawValue: UserDefaults.standard.string(forKey: authModeKey) ?? "") ?? .none
@@ -55,6 +65,12 @@ public enum GitHubCredentialSettings {
 
     public static var ghForceSSH: Bool { UserDefaults.standard.bool(forKey: ghForceSSHKey) }
     public static var gitForceSSH: Bool { UserDefaults.standard.bool(forKey: gitForceSSHKey) }
+
+    /// The stored Nucleic-managed public key, or `nil` when none has been generated.
+    public static var managedPublicKey: String? {
+        let v = UserDefaults.standard.string(forKey: managedPublicKeyKey) ?? ""
+        return v.isEmpty ? nil : v
+    }
 }
 
 /// Stores the GitHub secrets (HTTPS token, SSH private key) in the login Keychain, following
@@ -63,6 +79,8 @@ public enum GitHubCredentialSettings {
 public enum GitHubCredentialStore {
     private static let tokenAccount = "com.nucleic.github.token"
     private static let sshKeyAccount = "com.nucleic.github.sshPrivateKey"
+    private static let sshPassphraseAccount = "com.nucleic.github.sshPassphrase"
+    private static let managedKeyAccount = "com.nucleic.github.managedSSHPrivateKey"
 
     public static func loadToken() -> String? { readString(tokenAccount) }
     public static func saveToken(_ value: String) { write(tokenAccount, value) }
@@ -71,6 +89,18 @@ public enum GitHubCredentialStore {
     public static func loadSSHPrivateKey() -> String? { readString(sshKeyAccount) }
     public static func saveSSHPrivateKey(_ value: String) { write(sshKeyAccount, value) }
     public static func deleteSSHPrivateKey() { delete(sshKeyAccount) }
+
+    /// Passphrase that unlocks the user-supplied `.ssh` private key, when it's encrypted. Kept in
+    /// the Keychain alongside the key; the sandbox unlocks the key non-interactively from it.
+    public static func loadSSHPassphrase() -> String? { readString(sshPassphraseAccount) }
+    public static func saveSSHPassphrase(_ value: String) { write(sshPassphraseAccount, value) }
+    public static func deleteSSHPassphrase() { delete(sshPassphraseAccount) }
+
+    /// The private half of the Nucleic-managed SSH key (`.managed` mode). Written only by
+    /// `ManagedSSHKey.generate()`; never returned to the UI, only used to provision the sandbox.
+    public static func loadManagedPrivateKey() -> String? { readString(managedKeyAccount) }
+    public static func saveManagedPrivateKey(_ value: String) { write(managedKeyAccount, value) }
+    public static func deleteManagedPrivateKey() { delete(managedKeyAccount) }
 
     // MARK: Keychain primitives
 
@@ -109,6 +139,80 @@ public enum GitHubCredentialStore {
     }
 }
 
+/// A Nucleic-owned SSH key (`.managed` mode): Nucleic mints an ed25519 keypair with `ssh-keygen`,
+/// keeps the *private* half in the login Keychain (never shown, only ever provisioned into the
+/// sandbox), and keeps the *public* half in `UserDefaults` for the UI to display/export. The user
+/// adds the public key to GitHub as an authentication (and, when signing is on, signing) key.
+public enum ManagedSSHKey {
+    /// Comment baked into the generated key so it's recognizable in GitHub's key list.
+    public static let comment = "nucleic-managed"
+
+    /// The exported public key, or `nil` when no managed key has been generated.
+    public static var publicKey: String? { GitHubCredentialSettings.managedPublicKey }
+
+    /// True when both halves are present (a complete, usable managed key).
+    public static var exists: Bool {
+        publicKey != nil && !(GitHubCredentialStore.loadManagedPrivateKey() ?? "").isEmpty
+    }
+
+    /// The private key, for provisioning only. Intentionally not surfaced to the UI layer.
+    static var privateKey: String? { GitHubCredentialStore.loadManagedPrivateKey() }
+
+    /// Generate a fresh ed25519 keypair, replacing any existing managed key. Stores the private
+    /// half in the Keychain and the public half in `UserDefaults`, and returns the public key.
+    /// Runs host-side `ssh-keygen` against a 0700 temp dir that's removed before returning, so the
+    /// private key never lingers on disk outside the Keychain.
+    @discardableResult
+    public static func generate() throws -> String {
+        let fm = FileManager.default
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-keygen-\(UUID().uuidString)")
+        try fm.createDirectory(
+            atPath: dir, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(atPath: dir) }
+        let keyPath = (dir as NSString).appendingPathComponent("id_ed25519")
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+        // -N "" → no passphrase (Nucleic owns the key; the sandbox uses it non-interactively).
+        proc.arguments = ["-t", "ed25519", "-N", "", "-C", comment, "-f", keyPath]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            let out = String(
+                data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw ManagedSSHKeyError.keygenFailed(out.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        let priv = try String(contentsOfFile: keyPath, encoding: .utf8)
+        let pub = try String(contentsOfFile: keyPath + ".pub", encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        GitHubCredentialStore.saveManagedPrivateKey(priv)
+        UserDefaults.standard.set(pub, forKey: GitHubCredentialSettings.managedPublicKeyKey)
+        return pub
+    }
+
+    /// Forget the managed key entirely (both halves).
+    public static func delete() {
+        GitHubCredentialStore.deleteManagedPrivateKey()
+        UserDefaults.standard.removeObject(forKey: GitHubCredentialSettings.managedPublicKeyKey)
+    }
+}
+
+public enum ManagedSSHKeyError: Error, LocalizedError {
+    case keygenFailed(String)
+    public var errorDescription: String? {
+        switch self {
+        case .keygenFailed(let detail):
+            return detail.isEmpty ? "ssh-keygen failed." : "ssh-keygen failed: \(detail)"
+        }
+    }
+}
+
 /// A resolved snapshot of the app-level GitHub credential config — the mode, the secret, and
 /// the sign-commits flag — ready to provision into a sandbox. Kept separate from the global
 /// stores so the provisioning logic is pure and unit-testable.
@@ -116,6 +220,9 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     public var mode: GitHubAuthMode
     public var token: String?
     public var sshPrivateKey: String?
+    /// Passphrase for `sshPrivateKey` when it's encrypted (`.ssh` mode only). `nil`/empty → the key
+    /// is unencrypted. Managed keys are always passphrase-free.
+    public var sshPassphrase: String?
     public var signCommits: Bool
     /// Force `gh` to use SSH for git operations (`git_protocol ssh`). Applied only in `.ssh` mode.
     public var ghForceSSH: Bool
@@ -126,6 +233,7 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         mode: GitHubAuthMode,
         token: String? = nil,
         sshPrivateKey: String? = nil,
+        sshPassphrase: String? = nil,
         signCommits: Bool = false,
         ghForceSSH: Bool = false,
         gitForceSSH: Bool = false
@@ -133,17 +241,35 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         self.mode = mode
         self.token = token
         self.sshPrivateKey = sshPrivateKey
+        self.sshPassphrase = sshPassphrase
         self.signCommits = signCommits
         self.ghForceSSH = ghForceSSH
         self.gitForceSSH = gitForceSSH
     }
 
-    /// Read the live app-level config from `UserDefaults` + the Keychain.
+    /// Read the live app-level config from `UserDefaults` + the Keychain. The SSH secret is sourced
+    /// from whichever slot the active mode uses: the user's key (+ passphrase) for `.ssh`, the
+    /// Nucleic-owned key for `.managed`.
     public static func current() -> GitHubCredentialConfig {
-        GitHubCredentialConfig(
-            mode: GitHubCredentialSettings.authMode,
+        let mode = GitHubCredentialSettings.authMode
+        let sshKey: String?
+        let passphrase: String?
+        switch mode {
+        case .ssh:
+            sshKey = GitHubCredentialStore.loadSSHPrivateKey()
+            passphrase = GitHubCredentialStore.loadSSHPassphrase()
+        case .managed:
+            sshKey = ManagedSSHKey.privateKey
+            passphrase = nil  // Nucleic-minted keys are passphrase-free.
+        case .none, .token:
+            sshKey = nil
+            passphrase = nil
+        }
+        return GitHubCredentialConfig(
+            mode: mode,
             token: GitHubCredentialStore.loadToken(),
-            sshPrivateKey: GitHubCredentialStore.loadSSHPrivateKey(),
+            sshPrivateKey: sshKey,
+            sshPassphrase: passphrase,
             signCommits: GitHubCredentialSettings.signCommitsWithSSHKey,
             ghForceSSH: GitHubCredentialSettings.ghForceSSH,
             gitForceSSH: GitHubCredentialSettings.gitForceSSH)
@@ -154,7 +280,7 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         switch mode {
         case .none: return false
         case .token: return !(token ?? "").isEmpty
-        case .ssh: return !(sshPrivateKey ?? "").isEmpty
+        case .ssh, .managed: return !(sshPrivateKey ?? "").isEmpty
         }
     }
 }
@@ -172,6 +298,10 @@ public enum GitHubCredentialProvisioner {
     /// Subdirectory holding a minimal `gh` config (`config.yml` with `git_protocol: ssh`), pointed
     /// at via `GH_CONFIG_DIR` when `ghForceSSH` is on.
     public static let ghConfigDir = ".nucleic-gh"
+    /// Holds the SSH key passphrase (0600) and the tiny askpass script (0700) that prints it, used
+    /// to unlock a passphrase-protected `.ssh` key non-interactively via OpenSSH's `SSH_ASKPASS`.
+    public static let sshPassphraseFile = ".nucleic-ssh-passphrase"
+    public static let sshAskpassFile = ".nucleic-ssh-askpass"
 
     /// Provision `config` for a sandbox whose home is `hostHomeDir` on the host (where files
     /// are written) and `containerHomeDir` as seen from inside the container (where the env
@@ -208,7 +338,9 @@ public enum GitHubCredentialProvisioner {
             env["GITHUB_TOKEN"] = token
             env["GH_TOKEN"] = token
 
-        case .ssh:
+        case .ssh, .managed:
+            // `.ssh` (user-supplied key, maybe passphrase-protected) and `.managed` (Nucleic-owned
+            // key, never) provision identically — both arrive here as `config.sshPrivateKey`.
             guard let key = config.sshPrivateKey, !key.isEmpty else { return [:] }
             let hostKey = (hostHomeDir as NSString).appendingPathComponent(sshKeyFile)
             let containerKey = (containerHomeDir as NSString).appendingPathComponent(sshKeyFile)
@@ -221,6 +353,25 @@ public enum GitHubCredentialProvisioner {
             env["GIT_SSH_COMMAND"] =
                 "ssh -i \(containerKey) -o IdentitiesOnly=yes"
                 + " -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=\(containerKnown)"
+            if let passphrase = config.sshPassphrase, !passphrase.isEmpty {
+                // Encrypted key: OpenSSH can read the passphrase from an askpass helper instead of a
+                // terminal. Write the passphrase to a 0600 file and a 0700 script that prints it,
+                // then point ssh (and `ssh-keygen` when signing) at the script. `SSH_ASKPASS_REQUIRE
+                // =force` makes OpenSSH ≥ 8.4 use askpass even with a tty, so the non-interactive
+                // git/signing paths in the sandbox never block on a passphrase prompt.
+                let hostPass = (hostHomeDir as NSString).appendingPathComponent(sshPassphraseFile)
+                let containerPass = (containerHomeDir as NSString).appendingPathComponent(sshPassphraseFile)
+                let hostAskpass = (hostHomeDir as NSString).appendingPathComponent(sshAskpassFile)
+                let containerAskpass = (containerHomeDir as NSString).appendingPathComponent(sshAskpassFile)
+                // One trailing newline: `cat` re-emits it and OpenSSH strips the single trailing
+                // newline from askpass output, recovering the passphrase exactly.
+                writeSecret(passphrase.hasSuffix("\n") ? passphrase : passphrase + "\n", to: hostPass)
+                writeScript("#!/bin/sh\nexec cat \(singleQuoted(containerPass))\n", to: hostAskpass)
+                env["SSH_ASKPASS"] = containerAskpass
+                env["SSH_ASKPASS_REQUIRE"] = "force"
+                // Some OpenSSH builds still gate askpass on a non-empty DISPLAY; harmless to set.
+                env["DISPLAY"] = ":0"
+            }
             if config.signCommits {
                 // SSH commit signing: ssh-keygen signs with the private key at `user.signingkey`.
                 gitConfig.append(("gpg.format", "ssh"))
@@ -274,5 +425,20 @@ public enum GitHubCredentialProvisioner {
             atPath: path, contents: Data(contents.utf8),
             attributes: [.posixPermissions: 0o600])
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+    }
+
+    /// Like `writeSecret` but 0700 — the file is meant to be executed (the askpass helper).
+    private static func writeScript(_ contents: String, to path: String) {
+        let fm = FileManager.default
+        fm.createFile(
+            atPath: path, contents: Data(contents.utf8),
+            attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    }
+
+    /// Single-quote a string for safe interpolation into a `/bin/sh` script. The only interpolated
+    /// value is a Nucleic-controlled path, but quoting keeps it correct regardless of its contents.
+    private static func singleQuoted(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
