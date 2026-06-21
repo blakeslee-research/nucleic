@@ -102,14 +102,17 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
 - **Virtualization entitlement.** Booting a VM requires `com.apple.security.virtualization`
   (`signing/nucleic.entitlements`), applied at codesign time by `package-app.sh`. Ad-hoc signing
   honors it for local dev; distribution needs it provisioned for the signing identity.
-- **One bundled asset: the kernel.** The framework ships no kernel/initfs. Run
-  **`scripts/fetch-kernel.sh`** once (just `curl` + `tar`, no build toolchain) to stage
-  `Resources/vmlinux-arm64`; `package-app.sh` bundles it into the `.app`. For a `swift run` dev build
-  point `NUCLEIC_KERNEL_PATH` at it (or reuse Apple `container`'s kernel if you have the CLI). Absent
-  → the app still runs but sandboxing is unavailable (`ContainerEngine.isSupported` is false). The
-  kernel is gitignored (large binary).
-- **vminitd + the sandbox image are pulled at runtime — nothing else is bundled, no build tools on
-  the user's device.**
+- **Nothing is bundled — the kernel, vminitd, and sandbox image all download + cache automatically
+  on first use, so the user runs no setup.**
+  - **Kernel**: hosted as a GitHub *release asset* (`ProjectSandbox.kernelReleaseTag` on
+    `kernelReleaseRepo`); the app downloads it on first use (≈16 MB), authenticated with the user's
+    GitHub token when the repo is private (`repo` scope). It first reuses a local kernel if present
+    (`NUCLEIC_KERNEL_PATH`, a bundled `Resources/vmlinux-arm64`, or Apple `container`'s installed
+    kernel) — so machines with the CLI download nothing. To publish a new kernel: extract the
+    `vmlinux` (e.g. `scripts/fetch-kernel.sh`, just `curl`+`tar`) and
+    `gh release create <kernel-tag> Resources/vmlinux-arm64 --repo <repo>`, then bump
+    `ProjectSandbox.kernelReleaseTag`. `scripts/fetch-kernel.sh` + bundling are now *optional*
+    (offline/dev fast-path only).
   - **vminitd initfs**: pulled from `ghcr.io/apple/containerization/vminit` (the tag in
     `ContainerEngine.vminitReference` MUST match the pinned framework version), materialized to a
     cached ext4. No cross-compile.

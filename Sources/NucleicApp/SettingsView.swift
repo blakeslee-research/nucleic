@@ -148,19 +148,16 @@ private struct SandboxSettingsTab: View {
                 Text("Lets sessions run inside an isolated Linux VM (built directly on Apple's "
                      + "containerization framework) instead of on the host. This doesn't sandbox "
                      + "anything by itself — it makes the option available, and is required for "
-                     + "Nucleic Control (Control tab). The sandbox image is downloaded the first "
-                     + "time it's used. Note: each VM adds 2+ GB of memory overhead, and sandboxes "
-                     + "are torn down when Nucleic quits.")
+                     + "Nucleic Control (Control tab). The kernel and sandbox image download "
+                     + "automatically the first time it's used (no setup). Note: each VM adds 2+ GB "
+                     + "of memory overhead, and sandboxes are torn down when Nucleic quits.")
                     .settingsCaption()
 
                 if let unsupportedReason {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        Text("Container sandboxing isn't available: \(unsupportedReason) "
-                             + "(A containerized session also needs a build code-signed with the "
-                             + "virtualization entitlement — `make app-…` does this; a bare "
-                             + "`swift run` does not.)")
+                        Text("Container sandboxing isn't available. \(unsupportedReason)")
                             .font(.caption)
                     }
                 }

@@ -54,6 +54,17 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// reconcile prunes the superseded cache. (`v2` added the cross-language build tools:
     /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`.)
     public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v3"
+
+    /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Hosted as a GitHub
+    /// release asset (not bundled), so the app downloads it automatically on first use — no setup
+    /// step for the user. On a private repo it's fetched with the app's GitHub token (the same one
+    /// used for the sandbox image, `repo` scope). `ContainerEngine` first reuses a local/CLI kernel
+    /// if present, so machines with Apple's `container` installed download nothing. Bump the tag when
+    /// the kernel version changes (and publish the matching asset).
+    public static let kernelReleaseRepo = "abkslm/nucleic"
+    public static let kernelReleaseTag = "kernel-6.18.15-186"
+    public static let kernelAssetName = "vmlinux-arm64"
+
     public static let defaultIdleTimeoutSeconds = 900
 
     public init(

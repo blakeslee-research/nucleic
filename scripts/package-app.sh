@@ -87,15 +87,15 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
-# Container runtime: the one bundled asset is the Linux kernel ContainerEngine boots VMs from
-# (staged by scripts/fetch-kernel.sh). The vminitd initfs and the sandbox image are pulled at
-# runtime, so they aren't bundled. Copied into Contents/Resources so `Bundle.main.url(forResource:)`
-# finds the kernel; absent → the app still runs, but container sandboxing is unavailable
-# (ContainerEngine.isSupported returns false) until the kernel is staged.
+# Container runtime: NOTHING is required to be bundled. The kernel, the vminitd initfs, and the
+# sandbox image all download + cache automatically on first use. Optionally, a kernel staged at
+# Resources/vmlinux-arm64 (scripts/fetch-kernel.sh) is bundled here as an offline/dev fast-path so
+# the app skips that one download.
 if [ -f "$ROOT/Resources/vmlinux-arm64" ]; then
   cp "$ROOT/Resources/vmlinux-arm64" "$CONTENTS/Resources/vmlinux-arm64"
+  echo "  • bundled Resources/vmlinux-arm64 (kernel fast-path)"
 else
-  echo "  ⚠︎ Resources/vmlinux-arm64 missing — run scripts/fetch-kernel.sh to enable container sandboxing"
+  echo "  • kernel not bundled — it downloads automatically at runtime (optional: scripts/fetch-kernel.sh)"
 fi
 
 # Optional icon.
