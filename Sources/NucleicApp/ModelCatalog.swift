@@ -53,6 +53,27 @@ enum ModelCatalog {
         BackendID.forModel(sku) == .codex ? "Reasoning" : "Effort"
     }
 
+    /// The picker's SKUs split into per-provider runs, preserving `models` order, so the
+    /// composer's model menu can set each provider apart with a divider (Claude, then GPT,
+    /// then Grok). Providers are contiguous in `models`, so a new group starts whenever the
+    /// inferred backend changes (`BackendID.forModel`).
+    static var modelGroups: [[String]] {
+        var groups: [[String]] = []
+        var current: [String] = []
+        var currentBackend: BackendID?
+        for sku in models {
+            let backend = BackendID.forModel(sku) ?? .claudeCode
+            if backend != currentBackend, !current.isEmpty {
+                groups.append(current)
+                current = []
+            }
+            currentBackend = backend
+            current.append(sku)
+        }
+        if !current.isEmpty { groups.append(current) }
+        return groups
+    }
+
     /// The SKUs that run on `backend` — for the in-session model menu, where the backend is
     /// fixed at creation and can't change. (The home composer offers all SKUs, since the model
     /// chooses the backend.)
