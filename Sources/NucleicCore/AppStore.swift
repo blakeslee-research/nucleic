@@ -535,6 +535,16 @@ public final class AppStore: ConflictArbiter {
     public private(set) var commandInterceptorEvents: [CommandInterceptorEvent] = []
     private let maxCommandEvents = 250
 
+    /// Last-known live resource sample for the Control panel's container meter, refreshed *off* the
+    /// snapshot's critical path. The probe (`controlContainerUsage` → `statistics()`) is a vsock
+    /// round-trip to the in-guest agent that can stall when the guest is under memory pressure or
+    /// busy — awaiting it inline once froze the whole Control panel on its spinner. We keep the most
+    /// recent reading and refresh it in the background, so `controlSnapshot` returns immediately and
+    /// the meter just shows the last value (or nothing yet). `usageProbe` is a single-flight guard so
+    /// a slow probe doesn't pile up a new one on every 2 s poll.
+    private var controlUsageSample: ContainerResourceSample?
+    private var controlUsageProbe: Task<Void, Never>?
+
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
     /// syncing the parent back in, or a second observed op for the same already-landed work —
@@ -2369,9 +2379,16 @@ public final class AppStore: ConflictArbiter {
             exists = status.exists
             running = status.running
             containerEntries = await containerManager.controlContainers()
-            // Only probe usage when something's actually up — the sample is an in-process
-            // `statistics()` read, pointless (and failing) against a stopped/absent container.
-            if running { usage = await containerManager.controlContainerUsage() }
+            // The live CPU/RAM meter is best-effort and must NOT block the panel: its probe is a
+            // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
+            // it inline here froze the whole Control panel on its spinner. Refresh it in the
+            // background and serve the last-known reading; clear it when nothing's running.
+            if running {
+                refreshControlUsageInBackground()
+                usage = controlUsageSample
+            } else {
+                controlUsageSample = nil
+            }
         }
 
         // Walk the live controllers once: count Control sessions and build their autoship entries.
@@ -2406,6 +2423,20 @@ public final class AppStore: ConflictArbiter {
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
             commands: Array(commandInterceptorEvents.prefix(80)))
+    }
+
+    /// Refresh the cached container resource sample off the snapshot's critical path. Single-flight:
+    /// a probe already in flight is left to finish (so a slow/stuck `statistics()` can't pile up a new
+    /// probe on every 2 s poll). The result lands in `controlUsageSample` for the next snapshot; the
+    /// snapshot itself never awaits this, so a stalled guest agent degrades the meter, not the panel.
+    private func refreshControlUsageInBackground() {
+        guard controlUsageProbe == nil, let containerManager else { return }
+        controlUsageProbe = Task { [weak self] in
+            let sample = await containerManager.controlContainerUsage()
+            guard let self else { return }
+            self.controlUsageSample = sample
+            self.controlUsageProbe = nil
+        }
     }
 
     /// A point-in-time snapshot of which sessions hold file locks and which are queued
