@@ -2363,10 +2363,12 @@ public final class AppStore: ConflictArbiter {
         let serviceEnabled = ContainerServiceSettings.serviceEnabled
         var exists = false, running = false
         var usage: ContainerResourceSample?
+        var containerEntries: [ControlContainerEntry] = []
         if serviceEnabled, let containerManager {
             let status = await containerManager.controlContainerStatus()
             exists = status.exists
             running = status.running
+            containerEntries = await containerManager.controlContainers()
             // Only probe usage when something's actually up — the sample is an in-process
             // `statistics()` read, pointless (and failing) against a stopped/absent container.
             if running { usage = await containerManager.controlContainerUsage() }
@@ -2392,7 +2394,7 @@ public final class AppStore: ConflictArbiter {
 
         let container = ControlContainerInfo(
             serviceEnabled: serviceEnabled, exists: exists, running: running,
-            name: ContainerManager.sharedControlContainerName,
+            entries: containerEntries,
             cpus: ContainerServiceSettings.controlContainerCPUs,
             memoryGiB: ContainerServiceSettings.controlContainerMemoryGiB,
             activeSessions: activeSessions, controlProjects: controlProjectIDs.count,

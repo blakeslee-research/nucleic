@@ -125,6 +125,59 @@ struct ContainerSandboxTests {
         }
     }
 
+    // MARK: - randomized physical sandbox names
+
+    /// Only the per-agent-family control containers get a randomized physical name; the primary
+    /// shared container (the lone sandbox when splitting is off) does not.
+    @Test func onlyPerFamilyControlNamesAreRandomized() {
+        let r = ContainerManager.randomizedControlNames
+        #expect(r.contains(ContainerManager.claudeControlContainerName))
+        #expect(r.contains(ContainerManager.codexControlContainerName))
+        #expect(r.contains(ContainerManager.xaiControlContainerName))
+        #expect(!r.contains(ContainerManager.sharedControlContainerName))
+        #expect(r.count == 3)
+    }
+
+    /// The physical name hides the agent family (so a glimpsed sibling can't be identified) and keeps
+    /// the channel tag last (so the disk-GC's channel scoping still recognizes the clone).
+    @Test func physicalControlNameHidesFamilyAndKeepsChannelLast() {
+        let s = ContainerManager.channelSuffix
+        let phys = ContainerManager.physicalControlName(word: "wombat")
+        #expect(phys == "nucleic-control-wombat\(s)")
+        // No family marker in the name — all split families share the `nucleic-control-…` shape.
+        #expect(!phys.contains("codex") && !phys.contains("claude") && !phys.contains("xai"))
+        #expect(phys.hasSuffix(s))
+        #expect(ContainerManager.ownsContainer(named: phys))
+        // Distinct from every logical family name (unguessable).
+        #expect(phys != ContainerManager.codexControlContainerName)
+    }
+
+    /// The fun-word dictionary is non-trivial, lowercase, single-token, and never collides with a
+    /// channel tag (which would make a physical name look like it belongs to another channel).
+    @Test func funWordsAreCleanAndAvoidChannelTags() {
+        let words = ContainerManager.funWords
+        #expect(words.count >= 30)
+        for w in words {
+            #expect(w == w.lowercased())
+            #expect(!w.contains("-") && !w.contains(" ") && !w.isEmpty)
+        }
+        let tags = Set(ContainerManager.nonReleaseSuffixes.map { String($0.dropFirst()) })  // local/beta/rc
+        #expect(Set(words).isDisjoint(with: tags))
+        #expect(words.contains(ContainerManager.randomFunWord()))
+    }
+
+    /// The Control panel maps each control container's logical name to a friendly type heading.
+    @Test func controlTypeLabelsMapLogicalNames() {
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.sharedControlContainerName) == "Shared")
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.claudeControlContainerName) == "Claude")
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.codexControlContainerName) == "Codex")
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.xaiControlContainerName) == "xAI")
+    }
+
     // MARK: - memory management (balloon)
 
     /// `.off` disables ballooning; the active levels get progressively tighter (less headroom, lower

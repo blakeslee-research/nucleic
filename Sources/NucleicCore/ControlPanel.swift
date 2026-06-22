@@ -137,6 +137,22 @@ public struct AutoshipEntry: Identifiable, Sendable, Equatable {
 /// Health of the shared Nucleic Control container, for the Control panel's container section and
 /// the header rollup. Resources come from settings; `running`/`exists` are a best-effort probe of
 /// the `container` runtime; the session/project counts come from `AppStore`'s own state.
+/// One shared control container as shown in the Control panel: its friendly **type** (the heading —
+/// "Shared" / "Claude" / "Codex" / "xAI") and its **actual** container name (opaque, randomized per
+/// creation so an agent can't recognize or target a sibling sandbox), shown as subtext.
+public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
+    public let typeLabel: String
+    public let name: String
+    public let running: Bool
+    public var id: String { name }
+
+    public init(typeLabel: String, name: String, running: Bool) {
+        self.typeLabel = typeLabel
+        self.name = name
+        self.running = running
+    }
+}
+
 public struct ControlContainerInfo: Sendable, Equatable {
     /// The app-wide container-service master switch. When off, Control features are inert.
     public let serviceEnabled: Bool
@@ -144,7 +160,9 @@ public struct ControlContainerInfo: Sendable, Equatable {
     public let exists: Bool
     /// It is currently running.
     public let running: Bool
-    public let name: String
+    /// The materialized control container(s) this run, each with its type label + actual name. Empty
+    /// when none has been created yet (the panel then shows the aggregate "Not created" state).
+    public let entries: [ControlContainerEntry]
     public let cpus: Int
     public let memoryGiB: Int
     /// Live (non-archived) sessions across Nucleic Control projects.
@@ -156,14 +174,14 @@ public struct ControlContainerInfo: Sendable, Equatable {
     public let usage: ContainerResourceSample?
 
     public init(
-        serviceEnabled: Bool, exists: Bool, running: Bool, name: String, cpus: Int,
+        serviceEnabled: Bool, exists: Bool, running: Bool, entries: [ControlContainerEntry], cpus: Int,
         memoryGiB: Int, activeSessions: Int, controlProjects: Int,
         usage: ContainerResourceSample? = nil
     ) {
         self.serviceEnabled = serviceEnabled
         self.exists = exists
         self.running = running
-        self.name = name
+        self.entries = entries
         self.cpus = cpus
         self.memoryGiB = memoryGiB
         self.activeSessions = activeSessions
