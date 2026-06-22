@@ -505,6 +505,8 @@ private struct ControlSettingsTab: View {
     private var authMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
+    @AppStorage(ContainerServiceSettings.memoryManagementKey)
+    private var memoryManagement = MemoryManagementLevel.balanced.rawValue
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
@@ -514,6 +516,8 @@ private struct ControlSettingsTab: View {
     @State private var recreating = false
     /// True while a memory-reclaiming restart is in flight.
     @State private var restarting = false
+    /// True while an on-demand "Reclaim memory now" pass is in flight.
+    @State private var reclaiming = false
 
     /// Upper bound for the memory stepper: this Mac's total physical RAM. `--memory` is a ceiling
     /// the VM grows into, so allocating more than the host has would be meaningless.
@@ -598,9 +602,23 @@ private struct ControlSettingsTab: View {
                      + "session at once. Memory defaults to this Mac's full RAM (\(maxControlMemoryGiB) "
                      + "GB) — it's a ceiling the VM grows into, not a reservation, so a high value "
                      + "just keeps the in-VM out-of-memory killer from cutting agents off (\"status "
-                     + "137\") prematurely. Note: the VM doesn't return freed memory to the host "
-                     + "while running, so use \"Restart container\" below to reclaim it. Takes effect "
-                     + "for containers created after the change. Requires the container service.")
+                     + "137\") prematurely. Unused memory is returned to your Mac automatically (see "
+                     + "Memory management below). Takes effect for containers created after the "
+                     + "change. Requires the container service.")
+                    .settingsCaption()
+
+                Picker("Memory management", selection: $memoryManagement) {
+                    ForEach(MemoryManagementLevel.allCases, id: \.rawValue) { level in
+                        Text(level.label).tag(level.rawValue)
+                    }
+                }
+                .disabled(!containerServiceEnabled)
+                Text("How aggressively running sandbox VMs hand unused memory back to your Mac (via a "
+                     + "memory balloon). Conservative leaves the most headroom and reclaims the least; "
+                     + "Aggressive frees the most but is likeliest to squeeze a spiky workload; Off "
+                     + "keeps every page until the container restarts. Switching between active levels "
+                     + "takes effect within seconds; turning it Off or back On applies to containers "
+                     + "started after the change. Requires the container service.")
                     .settingsCaption()
 
                 Toggle("Agent Separation", isOn: $splitContainersByBackend)
@@ -615,6 +633,25 @@ private struct ControlSettingsTab: View {
 
             Section("Maintenance") {
                 Button {
+                    reclaiming = true
+                    Task {
+                        await store.reclaimControlMemory()
+                        reclaiming = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if reclaiming { ProgressView().controlSize(.small) }
+                        Text(reclaiming ? "Reclaiming…" : "Reclaim memory now")
+                    }
+                }
+                .disabled(!containerServiceEnabled || reclaiming
+                          || memoryManagement == MemoryManagementLevel.off.rawValue)
+                Text("Runs an immediate memory-reclaim pass instead of waiting for the next automatic "
+                     + "one — returns idle guest memory to your Mac without restarting anything. "
+                     + "Disabled when Memory management is Off.")
+                    .settingsCaption()
+
+                Button {
                     restarting = true
                     Task {
                         await store.restartControlSandbox()
@@ -627,10 +664,10 @@ private struct ControlSettingsTab: View {
                     }
                 }
                 .disabled(!containerServiceEnabled || restarting || recreating)
-                Text("Reboots the shared Nucleic Control container in place to reclaim memory the VM "
-                     + "is holding (a running VM doesn't return freed memory to the host until it's "
-                     + "torn down). Reuses the cached rootfs and instrumentation, so it's quick. "
-                     + "Skips the container while a session is mid-turn — retry once it's idle.")
+                Text("Reboots the shared Nucleic Control container in place for a full reset — clears "
+                     + "in-VM state and returns the VM's own runtime overhead (routine memory "
+                     + "reclamation is automatic). Reuses the cached rootfs and instrumentation, so "
+                     + "it's quick. Skips the container while a session is mid-turn — retry once idle.")
                     .settingsCaption()
 
                 Button(role: .destructive) {

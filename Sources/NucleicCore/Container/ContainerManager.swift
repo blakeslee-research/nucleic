@@ -265,6 +265,12 @@ public actor ContainerManager {
         }
     }
 
+    /// Force an immediate memory-reclaim (balloon) pass across all live containers instead of
+    /// waiting for the autoballoon loop's next tick. No-op when memory management is `.off`.
+    public func reclaimMemoryNow() async {
+        await engine.reclaimMemoryNow()
+    }
+
     // MARK: - Idle timer
 
     private func armIdleTimer(_ name: String) {

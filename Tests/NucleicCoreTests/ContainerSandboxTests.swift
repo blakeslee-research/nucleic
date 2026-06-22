@@ -125,6 +125,70 @@ struct ContainerSandboxTests {
         }
     }
 
+    // MARK: - memory management (balloon)
+
+    /// `.off` disables ballooning; the active levels get progressively tighter (less headroom, lower
+    /// floor, faster cadence) from conservative → balanced → aggressive.
+    @Test func memoryLevelsMapToProgressivelyTighterPolicies() {
+        #expect(MemoryManagementLevel.off.policy.enabled == false)
+        let conservative = MemoryManagementLevel.conservative.policy
+        let balanced = MemoryManagementLevel.balanced.policy
+        let aggressive = MemoryManagementLevel.aggressive.policy
+        for p in [conservative, balanced, aggressive] { #expect(p.enabled) }
+        // Headroom is always ≥ 1 (never inflate below the working set) and tightens with aggression.
+        #expect(conservative.headroom >= 1 && balanced.headroom >= 1 && aggressive.headroom >= 1)
+        #expect(conservative.headroom > balanced.headroom)
+        #expect(balanced.headroom > aggressive.headroom)
+        #expect(conservative.floorBytes > balanced.floorBytes)
+        #expect(balanced.floorBytes > aggressive.floorBytes)
+        #expect(conservative.cadenceSeconds > balanced.cadenceSeconds)
+        #expect(balanced.cadenceSeconds > aggressive.cadenceSeconds)
+        // Single-word labels.
+        #expect(MemoryManagementLevel.allCases.map(\.label) ==
+            ["Off", "Conservative", "Balanced", "Aggressive"])
+    }
+
+    /// The balloon target leaves headroom over the working set, never drops below the working set
+    /// (inflating below resident memory would force guest reclaim/OOM), respects the floor, and never
+    /// exceeds the configured ceiling.
+    @Test func balloonTargetStaysWithinBounds() {
+        let gib: UInt64 = 1_073_741_824
+        let p = MemoryManagementLevel.balanced.policy  // headroom 1.5, floor 1 GiB
+
+        // Typical: used well below ceiling → target = used × headroom, above used, below ceiling.
+        let t1 = p.target(workingSetBytes: 4 * gib, ceilingBytes: 64 * gib)
+        #expect(t1 == UInt64(Double(4 * gib) * 1.5))
+        #expect(t1 >= 4 * gib && t1 <= 64 * gib)
+
+        // Tiny working set → clamped up to the floor, never below it.
+        let t2 = p.target(workingSetBytes: 100 * 1_048_576, ceilingBytes: 64 * gib)
+        #expect(t2 == p.floorBytes)
+
+        // Used near the ceiling → target clamps to the ceiling (can't exceed configured memory).
+        let t3 = p.target(workingSetBytes: 60 * gib, ceilingBytes: 64 * gib)
+        #expect(t3 == 64 * gib)
+    }
+
+    /// The setting defaults to Balanced (automatic reclamation out of the box) and round-trips
+    /// through UserDefaults; an unknown stored value falls back to the default.
+    @Test func memoryManagementSettingDefaultsToBalancedAndRoundTrips() {
+        let key = ContainerServiceSettings.memoryManagementKey
+        let saved = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let saved { UserDefaults.standard.set(saved, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(ContainerServiceSettings.memoryManagement == .balanced)
+
+        UserDefaults.standard.set(MemoryManagementLevel.aggressive.rawValue, forKey: key)
+        #expect(ContainerServiceSettings.memoryManagement == .aggressive)
+
+        UserDefaults.standard.set("nonsense", forKey: key)
+        #expect(ContainerServiceSettings.memoryManagement == .balanced)
+    }
+
     // MARK: - sandbox config persistence
 
     @Test func projectSandboxRoundTripsThroughStore() async throws {

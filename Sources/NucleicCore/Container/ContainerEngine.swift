@@ -112,6 +112,9 @@ public actor ContainerEngine {
         /// True when the rootfs clone was freshly created (so seeding must run); false when an
         /// existing clone was reused (idle-restart / relaunch — instrumentation already installed).
         let freshlyCloned: Bool
+        /// The VM's memory balloon, when memory management is enabled at create time (else `nil`).
+        /// Driven by the engine's autoballoon loop to return idle guest memory to the host.
+        let balloon: MemoryBalloon?
     }
 
     /// On-disk root for engine artifacts (rootfs cache, per-container clones, image content store).
@@ -132,6 +135,11 @@ public actor ContainerEngine {
 
     /// Lazily-built shared VM manager (kernel + vminitd initfs) — one per app run.
     private var vmm: VirtualMachineManager?
+
+    /// The autoballoon driver — one repeating task that retargets every live container's memory
+    /// balloon from its working set. Started lazily when the first balloon-enabled container comes
+    /// up; cancelled when none remain. `nil` when not running.
+    private var balloonLoop: Task<Void, Never>?
     /// Lazily-built image store for pulling the sandbox base image.
     private var imageStore: ImageStore?
     /// Lazily-built NAT network; `var` because `createInterface` mutates it.
@@ -448,6 +456,10 @@ public actor ContainerEngine {
         let (iface, gateway) = try makeInterface(for: spec.name)
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
+        // Attach a memory balloon unless ballooning is off, so the autoballoon loop can return idle
+        // guest memory to the host (see MemoryBalloon / ContainerServiceSettings.memoryManagement).
+        let balloon: MemoryBalloon? =
+            ContainerServiceSettings.memoryManagement.policy.enabled ? MemoryBalloon() : nil
         let container: LinuxContainer
         do {
             container = try LinuxContainer(spec.name, rootfs: rootfs, vmm: vmm) { config in
@@ -467,6 +479,7 @@ public actor ContainerEngine {
                             source: mount.host, destination: mount.container,
                             options: mount.readOnly ? ["ro"] : []))
                 }
+                if let balloon { config.vmExtensions = [balloon] }  // [vendored patch] attach balloon
             }
             try await container.create()
             try await container.start()
@@ -475,8 +488,9 @@ public actor ContainerEngine {
         }
 
         live[spec.name] = LiveContainer(
-            container: container, gateway: gateway, freshlyCloned: freshlyCloned)
+            container: container, gateway: gateway, freshlyCloned: freshlyCloned, balloon: balloon)
         syncBackgroundActivity()
+        if balloon != nil { startBalloonLoopIfNeeded() }
 
         if freshlyCloned {
             await seed(spec, in: container)
@@ -604,6 +618,53 @@ public actor ContainerEngine {
             cpuPercent: cpuPercent,
             memoryUsedBytes: s2.memory?.usageBytes ?? 0,
             memoryTotalBytes: s2.memory?.limitBytes ?? 0)
+    }
+
+    // MARK: - Automatic memory reclamation (balloon)
+
+    /// Start the autoballoon driver if it isn't already running. Idempotent.
+    private func startBalloonLoopIfNeeded() {
+        guard balloonLoop == nil else { return }
+        balloonLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let nextDelaySeconds = await self.adjustBalloons()
+                if nextDelaySeconds == 0 { return }  // nothing left to drive — stop
+                try? await Task.sleep(nanoseconds: nextDelaySeconds * 1_000_000_000)
+            }
+        }
+    }
+
+    /// One autoballoon pass: under the current memory-management policy, retarget every live
+    /// container's balloon from its live working set. Returns the seconds to wait before the next
+    /// pass, or `0` to stop the loop (no live containers — it restarts on the next `ensureRunning`).
+    /// The target always leaves headroom over the working set (never inflates below resident memory,
+    /// which would force guest reclaim/OOM) and never drops below the policy floor.
+    private func adjustBalloons() async -> UInt64 {
+        if live.isEmpty {
+            balloonLoop = nil
+            return 0
+        }
+        let policy = ContainerServiceSettings.memoryManagement.policy
+        // Policy can change live (the setting is read each pass). When off, idle-poll so a later
+        // switch back on resumes without needing a container restart.
+        guard policy.enabled else { return 30 }
+        for entry in live.values {
+            guard let balloon = entry.balloon,
+                let stats = try? await entry.container.statistics(),
+                let used = stats.memory?.usageBytes, used > 0,
+                let ceiling = stats.memory?.limitBytes, ceiling > 0
+            else { continue }
+            let target = policy.target(workingSetBytes: used, ceilingBytes: ceiling)
+            balloon.setTarget(target, hysteresis: policy.hysteresisBytes)
+        }
+        return max(1, policy.cadenceSeconds)
+    }
+
+    /// Force an immediate balloon pass (the "Reclaim memory now" action), so reclamation doesn't
+    /// wait for the next scheduled tick. No-op when ballooning is off.
+    public func reclaimMemoryNow() async {
+        _ = await adjustBalloons()
     }
 
     /// Post-mortem probe the moment an agent exits 137/SIGKILL, to tell apart the causes that all

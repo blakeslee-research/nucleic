@@ -798,13 +798,22 @@ public final class AppStore: ConflictArbiter {
         await containerManager.recreateShared()
     }
 
-    /// Restart the shared Nucleic Control container in place to reclaim VM memory that Apple's
-    /// `container` doesn't return to the host while running (Settings → Control → "Restart
-    /// container"). Lighter than `recreateControlSandbox` — keeps the image and instrumentation,
-    /// just reboots the VM. Skips a container mid-turn. No-op when the service is off / unwired.
+    /// Restart the shared Nucleic Control container in place. Routine memory reclamation is now
+    /// automatic (the autoballoon loop), so this is for a full VM reset — clearing in-VM state and
+    /// returning the VM's own runtime overhead. Lighter than `recreateControlSandbox` — keeps the
+    /// image and instrumentation, just reboots the VM. Skips a container mid-turn. No-op when the
+    /// service is off / unwired.
     public func restartControlSandbox() async {
         guard let containerManager else { return }
         await containerManager.restartShared()
+    }
+
+    /// Force an immediate balloon-reclaim pass (Settings → Control → "Reclaim memory now") so idle
+    /// guest memory is returned to the host now rather than at the autoballoon loop's next tick.
+    /// No-op when the service is off / unwired or memory management is set to Off.
+    public func reclaimControlMemory() async {
+        guard let containerManager else { return }
+        await containerManager.reclaimMemoryNow()
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {
