@@ -47,12 +47,13 @@ let package = Package(
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
         // Apple's containerization framework — the in-process runtime the `container` CLI is built
-        // on. Pinned to an exact commit: the package is pre-1.0, so source stability holds only
-        // within a minor version. Re-verify the API and bump deliberately. (All framework calls are
-        // centralized in `ContainerEngine`, so a breaking bump touches one file.)
-        .package(
-            url: "https://github.com/apple/containerization.git",
-            revision: "6b7b42ca3efeee8c706070e4355e6a807c5336ae"),
+        // on. **Vendored** (third_party/containerization) at upstream commit 6b7b42ca rather than
+        // pulled from github, because we carry a small patch: `LinuxContainer.Configuration` forwards
+        // `vmExtensions` into `VMConfiguration.extensions` so we can attach a memory-balloon device
+        // (see third_party/containerization/PATCHES.md). The package is pre-1.0 (source stability
+        // holds only within a minor version); to bump, re-vendor the new commit and re-apply the
+        // patch. All framework calls are centralized in `ContainerEngine`/`MemoryBalloon`.
+        .package(path: "third_party/containerization"),
     ],
     targets: [
         // Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
@@ -69,6 +70,9 @@ let package = Package(
                 // the `User`/`Platform` types used directly by `ContainerEngine`.
                 .product(name: "Containerization", package: "containerization"),
                 .product(name: "ContainerizationOCI", package: "containerization"),
+                // For `AddressAllocator` — named in the `VZInstanceExtension.configureVZ` signature
+                // our `MemoryBalloon` conforms to (it lives here, not in `Containerization`).
+                .product(name: "ContainerizationExtras", package: "containerization"),
             ],
             // The build channel reaches the container-naming code here: `ContainerManager` appends a
             // per-channel suffix (e.g. `-beta`, `-local`) to non-release container names so a beta /
