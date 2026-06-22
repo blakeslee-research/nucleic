@@ -121,6 +121,15 @@ public actor ContainerEngine {
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
     var lastSpec: [String: ContainerSpec] = [:]
 
+    /// Held while at least one VM is live, to keep the host app from being App-Napped, automatically
+    /// terminated, or suddenly killed while a container is running. The packaged app opts into
+    /// `NSSupportsSuddenTermination`/`NSSupportsAutomaticTermination` (see `scripts/package-app.sh`),
+    /// so a backgrounded, window-hidden app is a candidate for the OS to quietly quit — and because
+    /// the runtime is daemonless (every VM's lifetime is bounded by this process), that takes every
+    /// container down with it. This assertion suspends those two opt-ins plus App Nap for as long as a
+    /// VM is up, so a container survives the app sitting in the background. `nil` when nothing is live.
+    private var backgroundActivity: (any NSObjectProtocol)?
+
     /// Lazily-built shared VM manager (kernel + vminitd initfs) — one per app run.
     private var vmm: VirtualMachineManager?
     /// Lazily-built image store for pulling the sandbox base image.
@@ -467,6 +476,7 @@ public actor ContainerEngine {
 
         live[spec.name] = LiveContainer(
             container: container, gateway: gateway, freshlyCloned: freshlyCloned)
+        syncBackgroundActivity()
 
         if freshlyCloned {
             await seed(spec, in: container)
@@ -512,6 +522,26 @@ public actor ContainerEngine {
         guard let entry = live[name] else { return }
         try? await entry.container.stop()
         live[name] = nil
+        syncBackgroundActivity()
+    }
+
+    /// Begin/end the process-activity assertion so it tracks `live`: hold it while any VM is running,
+    /// release it once the last one stops. Idempotent — safe to call after every `live` mutation.
+    /// Deliberately *allows* idle system sleep: a sleeping Mac suspends and later resumes the VM,
+    /// which is fine, and blocking sleep would needlessly drain the battery. It only blocks App Nap
+    /// and the app being terminated out from under a live container.
+    private func syncBackgroundActivity() {
+        if !live.isEmpty, backgroundActivity == nil {
+            backgroundActivity = ProcessInfo.processInfo.beginActivity(
+                options: [
+                    .userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled,
+                    .automaticTerminationDisabled,
+                ],
+                reason: "Nucleic sandbox container running")
+        } else if live.isEmpty, let activity = backgroundActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundActivity = nil
+        }
     }
 
     /// Reclaim VM memory by stopping then recreating the container in place. The rootfs clone and

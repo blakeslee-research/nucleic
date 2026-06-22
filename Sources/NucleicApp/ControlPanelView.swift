@@ -484,7 +484,7 @@ private struct FileLockCard: View {
 
 /// A single lock entry styled to match `SessionRow`: a small leading status symbol centered
 /// vertically against the whole row, a title line, and a dimmer subtitle line. Tapping opens
-/// the chat; holders also get a "Release Lock" context action. The symbol + color carry the
+/// the chat; holders also get a trailing "Release" button. The symbol + color carry the
 /// holding/waiting distinction, so there's no role text.
 private struct LockEntryRow: View {
     let title: String
@@ -497,7 +497,7 @@ private struct LockEntryRow: View {
     /// Leading indent, used to nest waiting rows under the file their holder locked.
     var indent: CGFloat = 0
     let onOpen: () -> Void
-    /// Holders only — drives the trailing "Release" button and context action.
+    /// Holders only — drives the trailing "Release" button.
     var onRelease: (() -> Void)?
 
     var body: some View {
@@ -533,9 +533,6 @@ private struct LockEntryRow: View {
         .help(fullPath ?? "")
         .contextMenu {
             Button("Open Chat") { onOpen() }
-            if let onRelease {
-                Button("Release Lock", role: .destructive) { onRelease() }
-            }
         }
     }
 }

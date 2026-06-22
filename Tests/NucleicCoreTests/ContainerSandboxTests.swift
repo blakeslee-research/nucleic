@@ -58,10 +58,15 @@ struct ContainerSandboxTests {
     @Test func sharedControlContainerNamesAreDistinct() {
         let s = ContainerManager.channelSuffix
         #expect(ContainerManager.sharedControlContainerName == "nucleic-control\(s)")
+        #expect(ContainerManager.claudeControlContainerName == "nucleic-control-claude\(s)")
         #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex\(s)")
-        #expect(ContainerManager.codexControlContainerName != ContainerManager.sharedControlContainerName)
+        #expect(ContainerManager.xaiControlContainerName == "nucleic-control-xai\(s)")
+        // Every shared name is distinct (a duplicate would let one family's sweep clobber another's).
+        #expect(Set(ContainerManager.allSharedControlContainerNames).count
+            == ContainerManager.allSharedControlContainerNames.count)
         #expect(ContainerManager.allSharedControlContainerNames ==
-            ["nucleic-control\(s)", "nucleic-control-codex\(s)"])
+            ["nucleic-control\(s)", "nucleic-control-claude\(s)",
+             "nucleic-control-codex\(s)", "nucleic-control-xai\(s)"])
 
         // A per-session name never equals a shared name.
         let perSession = ContainerManager.containerName(
@@ -69,18 +74,20 @@ struct ContainerSandboxTests {
         #expect(!ContainerManager.allSharedControlContainerNames.contains(perSession))
     }
 
-    /// With splitting off, every backend shares `nucleic-control`; with it on, only the GPT/Codex
-    /// family moves to `nucleic-control-codex` while Claude stays on `nucleic-control`.
-    @Test func sharedContainerNameSplitsCodexFromClaude() {
+    /// With splitting off, every backend shares `nucleic-control`; with it on, each agent family
+    /// gets its own suffixed sandbox (Claude → `-claude`, GPT/Codex → `-codex`, xAI/Grok → `-xai`).
+    /// Every name also carries the per-channel `channelSuffix`.
+    @Test func sharedContainerNameSplitsByAgentFamily() {
         let s = ContainerManager.channelSuffix
         // Splitting off → one shared container regardless of backend.
-        for backend in [BackendID.claudeCode, .codex, .codexExec] {
+        for backend in [BackendID.claudeCode, .codex, .codexExec, .grok] {
             #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control\(s)")
         }
-        // Splitting on → Codex family diverges; Claude stays put.
-        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control\(s)")
+        // Splitting on → each family diverges to its own container.
+        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control-claude\(s)")
         #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex\(s)")
         #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex\(s)")
+        #expect(ContainerManager.sharedContainerName(for: .grok, split: true) == "nucleic-control-xai\(s)")
     }
 
     /// The per-channel suffix is one of the known channel tags — empty for the stable release, a
@@ -104,7 +111,9 @@ struct ContainerSandboxTests {
     @Test func ownsOnlyThisChannelsContainers() {
         // Names this build mints are always ours.
         #expect(ContainerManager.ownsContainer(named: ContainerManager.sharedControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.claudeControlContainerName))
         #expect(ContainerManager.ownsContainer(named: ContainerManager.codexControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.xaiControlContainerName))
         #expect(ContainerManager.ownsContainer(named: ContainerManager.containerName(
             for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))))
 

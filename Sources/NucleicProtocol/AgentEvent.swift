@@ -118,11 +118,17 @@ public struct TextChunk: Sendable, Codable, Equatable {
     /// Delta if isPartial, else full text.
     public let text: String
     public let isPartial: Bool
+    /// When this message was produced *inside* a spawned subagent, the id of the parent `Task`
+    /// tool call (Claude's `parent_tool_use_id`); nil for the main agent's own turns. Lets the
+    /// transcript nest a subagent's prose/thinking under its card instead of leaking it into
+    /// the top-level conversation. Optional, so older transcripts (which lack it) decode as nil.
+    public let parentToolCallID: String?
 
-    public init(messageID: String, text: String, isPartial: Bool) {
+    public init(messageID: String, text: String, isPartial: Bool, parentToolCallID: String? = nil) {
         self.messageID = messageID
         self.text = text
         self.isPartial = isPartial
+        self.parentToolCallID = parentToolCallID
     }
 }
 

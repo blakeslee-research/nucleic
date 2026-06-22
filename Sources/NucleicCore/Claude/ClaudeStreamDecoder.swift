@@ -26,6 +26,10 @@ public final class ClaudeStreamDecoder {
 
     /// message id of the in-flight streamed assistant message.
     private var currentMessageID: String?
+    /// `parent_tool_use_id` of the in-flight streamed message, set when it belongs to a
+    /// subagent — so partial text/thinking deltas can be tagged with their owning `Task`,
+    /// matching the whole-message path. nil for the main agent's own turns.
+    private var currentParentToolCallID: String?
     /// content blocks of the in-flight streamed message, by index.
     private var streamingBlocks: [Int: StreamingBlock] = [:]
     /// tool_use ids already announced via toolCallStarted (stream or full message).
@@ -112,13 +116,15 @@ public final class ClaudeStreamDecoder {
                     Decoded(
                         nativeType: "assistant",
                         kind: .assistantText(
-                            TextChunk(messageID: messageID, text: text, isPartial: false))))
+                            TextChunk(messageID: messageID, text: text, isPartial: false,
+                                      parentToolCallID: parentToolCallID))))
             case "thinking":
                 let text = block["thinking"]?.stringValue ?? block["text"]?.stringValue ?? ""
                 out.append(
                     Decoded(
                         nativeType: "assistant",
-                        kind: .thinking(TextChunk(messageID: messageID, text: text, isPartial: false))))
+                        kind: .thinking(TextChunk(messageID: messageID, text: text, isPartial: false,
+                                                  parentToolCallID: parentToolCallID))))
             case "tool_use":
                 let call = ToolCall(
                     toolCallID: block["id"]?.stringValue ?? "toolu-unknown",
@@ -199,6 +205,10 @@ public final class ClaudeStreamDecoder {
         switch eventType {
         case "message_start":
             currentMessageID = event?["message"]?["id"]?.stringValue
+            // A subagent's streamed message carries `parent_tool_use_id` on the wrapper, the
+            // same place the whole-message and tool_use paths read it; remember it for this
+            // message's text/thinking deltas.
+            currentParentToolCallID = root["parent_tool_use_id"]?.stringValue
             streamingBlocks.removeAll()
             return []
 
@@ -240,14 +250,16 @@ public final class ClaudeStreamDecoder {
                 return [
                     Decoded(
                         nativeType: nativeType,
-                        kind: .assistantText(TextChunk(messageID: messageID, text: text, isPartial: true)))
+                        kind: .assistantText(TextChunk(messageID: messageID, text: text, isPartial: true,
+                                                       parentToolCallID: currentParentToolCallID)))
                 ]
             case "thinking_delta":
                 let text = delta["thinking"]?.stringValue ?? ""
                 return [
                     Decoded(
                         nativeType: nativeType,
-                        kind: .thinking(TextChunk(messageID: messageID, text: text, isPartial: true)))
+                        kind: .thinking(TextChunk(messageID: messageID, text: text, isPartial: true,
+                                                  parentToolCallID: currentParentToolCallID)))
                 ]
             case "input_json_delta":
                 guard let index = event?["index"]?.intValue,

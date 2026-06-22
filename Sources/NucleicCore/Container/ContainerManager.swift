@@ -67,29 +67,41 @@ public actor ContainerManager {
     /// the reconcile/list parser never mistakes it for a per-session container (and so a
     /// per-session `teardown` — which computes a `nucleic-<short>` name — never removes it).
     /// Its busy/idle lifecycle is ref-counted by name across every control session that uses it.
-    /// Also the home of Claude sessions when backend-splitting is on. Carries `channelSuffix`.
+    /// Used by every backend when backend-splitting is off; with splitting on, each agent family
+    /// gets its own suffixed sibling (`-claude`/`-codex`/`-xai`) instead. Carries the per-channel
+    /// `channelSuffix`.
     public static let sharedControlContainerName = "nucleic-control" + channelSuffix
 
-    /// The separate shared control container for GPT/Codex sessions, used only when
-    /// `ContainerServiceSettings.splitControlContainersByBackend` is on — keeping competitive
-    /// Claude and GPT agents out of one sandbox where they kill each other's processes. Same
-    /// non-`nucleic-<8 hex>` shape, so it's likewise invisible to the per-session list parser.
-    /// The `channelSuffix` lands at the very end (e.g. `nucleic-control-codex-beta`).
+    /// The per-family shared control containers, used only when
+    /// `ContainerServiceSettings.splitControlContainersByBackend` is on — one sandbox per agent
+    /// family so competitive Claude / GPT / xAI agents can't kill each other's processes
+    /// ("agenticide") in a shared box. Same non-`nucleic-<8 hex>` shape as the primary, so they're
+    /// likewise invisible to the per-session list parser. Each carries the `channelSuffix` at the
+    /// very end (e.g. `nucleic-control-codex-beta`).
+    public static let claudeControlContainerName = "nucleic-control-claude" + channelSuffix
     public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix
+    public static let xaiControlContainerName = "nucleic-control-xai" + channelSuffix
 
     /// Every shared control container name that can exist. Lifecycle sweeps (reconcile, teardown,
     /// status, recreate) iterate this so they stay correct no matter how the split setting is
-    /// currently configured — e.g. turning splitting back off still reaps the Codex container.
+    /// currently configured — e.g. turning splitting back off still reaps the per-family containers.
     public static let allSharedControlContainerNames =
-        [sharedControlContainerName, codexControlContainerName]
+        [sharedControlContainerName, claudeControlContainerName,
+         codexControlContainerName, xaiControlContainerName]
 
     /// The shared control container a session should use, given its backend and whether
-    /// backend-splitting is on. With splitting off, everything shares `nucleic-control`; with it
-    /// on, GPT/Codex sessions get `nucleic-control-codex` while Claude keeps `nucleic-control`.
+    /// backend-splitting is on. With splitting off, every backend shares `nucleic-control`; with it
+    /// on, each agent family gets its own sandbox: Claude → `nucleic-control-claude`, GPT/Codex →
+    /// `nucleic-control-codex`, xAI/Grok → `nucleic-control-xai`.
     public nonisolated static func sharedContainerName(
         for backend: BackendID, split: Bool
     ) -> String {
-        (split && backend.isCodexFamily) ? codexControlContainerName : sharedControlContainerName
+        guard split else { return sharedControlContainerName }
+        switch backend {
+        case .claudeCode: return claudeControlContainerName
+        case .codex, .codexExec: return codexControlContainerName
+        case .grok: return xaiControlContainerName
+        }
     }
 
     /// Ensure the session's container is up and return its name plus the host-gateway IP
