@@ -130,11 +130,30 @@ struct SidebarControlPanel: View {
     private func containerSection(_ c: ControlContainerInfo) -> some View {
         section("Container") {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Circle().fill(containerColor(c)).frame(width: 8, height: 8)
-                    Text(c.name).font(.callout).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    Text(containerStatusText(c)).font(.caption2).foregroundStyle(.secondary)
+                // Identity: friendly type as the heading, the opaque (randomized) container name as
+                // subtext. One row per live control container; a generic row when none exists yet.
+                if c.entries.isEmpty {
+                    HStack(spacing: 6) {
+                        Circle().fill(containerColor(c)).frame(width: 8, height: 8)
+                        Text("Control container").font(.callout).lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text(containerStatusText(c)).font(.caption2).foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(c.entries) { entry in
+                        HStack(spacing: 6) {
+                            Circle().fill(entry.running ? palette.success : palette.attention)
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(entry.typeLabel).font(.callout).lineLimit(1)
+                                Text(entry.name).font(.caption2).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer(minLength: 8)
+                            Text(entry.running ? "Running" : "Stopped")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if c.serviceEnabled {
                     HStack(spacing: 10) {

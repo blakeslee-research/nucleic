@@ -12,20 +12,65 @@ import Foundation
 public actor ContainerManager {
     private let engine: ContainerEngine
 
-    /// Live per-container bookkeeping, keyed by container name.
+    /// Live per-container bookkeeping, keyed by **logical** container name (the stable name in this
+    /// type's public API — `containerName(for:)` / `sharedContainerName(for:split:)`).
     private var active: [String: Int] = [:]              // in-flight turn count
     private var idleTimeouts: [String: TimeInterval] = [:]
     private var idleTimers: [String: Task<Void, Never>] = [:]
+
+    /// Logical → **physical** container name for this run. The shared per-family control containers
+    /// run under a randomized physical name (a stable base + a random fun word, re-rolled each time
+    /// the sandbox is created) so an agent that glimpses another sandbox — via `ps`, a stray pid, a
+    /// host-exec — can neither recognize it as a sibling nor guess/target it by name. Bookkeeping and
+    /// every public method speak logical names; this map is applied only at the engine boundary.
+    /// Non-randomized names (the primary shared container, per-session containers) map to themselves.
+    /// Populated lazily on `ensureRunning`; an entry is dropped on teardown/recreate so the next
+    /// creation re-randomizes, and the whole map resets each app launch.
+    private var physicalNames: [String: String] = [:]
 
     public init(engine: ContainerEngine = ContainerEngine()) {
         self.engine = engine
     }
 
+    /// Per-channel suffix appended to every container name on non-release builds, so several
+    /// installed Nucleic builds (release + beta + local dev, etc.) running against the **shared**
+    /// on-disk container store (`ContainerEngine.defaultStorageRoot`) don't collide on their
+    /// per-container rootfs clones. Empty for the stable release; `-beta` / `-rc` / `-local` for the
+    /// non-release channels. Baked in at build time from the `NUCLEIC_CHANNEL` define (mirrors
+    /// NucleicApp's `BuildChannel`); NucleicCore is compiled with that define — see Package.swift.
+    public nonisolated static let channelSuffix: String = {
+        #if NUCLEIC_STABLE
+        return ""
+        #elseif NUCLEIC_RC
+        return "-rc"
+        #elseif NUCLEIC_BETA
+        return "-beta"
+        #else
+        return "-local"
+        #endif
+    }()
+
+    /// Every non-empty `channelSuffix` a build can carry. Used to tell a stable build's untagged
+    /// containers apart from other channels' tagged ones during disk GC. Keep in lockstep with the
+    /// `channelSuffix` cases above.
+    public nonisolated static let nonReleaseSuffixes = ["-local", "-beta", "-rc"]
+
+    /// Whether a container/clone name belongs to THIS build channel's namespace. The on-disk
+    /// container store is shared across installed builds (`ContainerEngine.defaultStorageRoot`), so
+    /// the launch-time disk GC uses this to reap only its own channel's clones and never another
+    /// build's. A non-release build owns names ending in its `channelSuffix`; the stable release owns
+    /// names carrying none of the non-release tags.
+    public nonisolated static func ownsContainer(named name: String) -> Bool {
+        channelSuffix.isEmpty
+            ? !nonReleaseSuffixes.contains(where: name.hasSuffix)
+            : name.hasSuffix(channelSuffix)
+    }
+
     /// Stable container name for a session. Lowercased because `UUID().uuidString` (hence
     /// `SessionID.short`) is uppercase, while container names are conventionally lowercase
-    /// and our reconcile parser matches lowercase hex.
+    /// and our reconcile parser matches lowercase hex. Carries the per-channel `channelSuffix`.
     public nonisolated static func containerName(for session: SessionID) -> String {
-        "nucleic-\(session.short.lowercased())"
+        "nucleic-\(session.short.lowercased())\(channelSuffix)"
     }
 
     /// The single **primary** container shared by all Nucleic Control projects that haven't
@@ -34,17 +79,19 @@ public actor ContainerManager {
     /// per-session `teardown` — which computes a `nucleic-<short>` name — never removes it).
     /// Its busy/idle lifecycle is ref-counted by name across every control session that uses it.
     /// Used by every backend when backend-splitting is off; with splitting on, each agent family
-    /// gets its own suffixed sibling (`-claude`/`-codex`/`-xai`) instead.
-    public static let sharedControlContainerName = "nucleic-control"
+    /// gets its own suffixed sibling (`-claude`/`-codex`/`-xai`) instead. Carries the per-channel
+    /// `channelSuffix`.
+    public static let sharedControlContainerName = "nucleic-control" + channelSuffix
 
     /// The per-family shared control containers, used only when
     /// `ContainerServiceSettings.splitControlContainersByBackend` is on — one sandbox per agent
     /// family so competitive Claude / GPT / xAI agents can't kill each other's processes
     /// ("agenticide") in a shared box. Same non-`nucleic-<8 hex>` shape as the primary, so they're
-    /// likewise invisible to the per-session list parser.
-    public static let claudeControlContainerName = "nucleic-control-claude"
-    public static let codexControlContainerName = "nucleic-control-codex"
-    public static let xaiControlContainerName = "nucleic-control-xai"
+    /// likewise invisible to the per-session list parser. Each carries the `channelSuffix` at the
+    /// very end (e.g. `nucleic-control-codex-beta`).
+    public static let claudeControlContainerName = "nucleic-control-claude" + channelSuffix
+    public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix
+    public static let xaiControlContainerName = "nucleic-control-xai" + channelSuffix
 
     /// Every shared control container name that can exist. Lifecycle sweeps (reconcile, teardown,
     /// status, recreate) iterate this so they stay correct no matter how the split setting is
@@ -68,6 +115,82 @@ public actor ContainerManager {
         }
     }
 
+    // MARK: - Randomized physical names
+
+    /// The logical control-container names that run under a **randomized** physical name: the
+    /// per-agent-family containers. The primary `sharedControlContainerName` is excluded — when
+    /// splitting is off it's the lone control sandbox, so there's no sibling for an agent to target.
+    public nonisolated static let randomizedControlNames: Set<String> =
+        [claudeControlContainerName, codexControlContainerName, xaiControlContainerName]
+
+    /// Friendly type label for a shared control container's *logical* name (Control panel heading).
+    public nonisolated static func controlTypeLabel(forLogical logical: String) -> String {
+        switch logical {
+        case claudeControlContainerName: return "Claude"
+        case codexControlContainerName: return "Codex"
+        case xaiControlContainerName: return "xAI"
+        default: return "Shared"
+        }
+    }
+
+    /// Dictionary of fun / curious / odd words the random sandbox suffix is drawn from. Lowercase,
+    /// single tokens (container names are lowercase, hyphen-delimited), and deliberately free of the
+    /// channel tags (`local`/`beta`/`rc`) so a suffix can never look like a `channelSuffix` and
+    /// confuse the disk-GC's channel scoping.
+    public nonisolated static let funWords: [String] = [
+        "wobble", "kerfuffle", "noodle", "quokka", "zephyr", "pickle", "bumble", "gizmo",
+        "waffle", "snazzy", "doodad", "kumquat", "flapjack", "wombat", "gadget", "muffin",
+        "pretzel", "narwhal", "tangelo", "bramble", "fiddle", "galoot", "hodgepodge", "jamboree",
+        "kazoo", "lollop", "moxie", "nincompoop", "oodles", "persnickety", "quibble", "razzle",
+        "skedaddle", "tumbleweed", "umpteen", "vortex", "whirligig", "yonder", "zigzag", "bonbon",
+        "cattywampus", "discombobulate", "doozy", "flummox", "gobbledygook", "hullabaloo", "lollygag",
+        "malarkey", "nifty", "obelisk", "pumpernickel", "quagmire", "rumpus", "snickerdoodle",
+        "thingamajig", "widget", "zonk", "blunderbuss", "cahoots", "dingus", "epiphany", "frippery",
+        "gubbins", "haberdash", "iguana", "junket", "kerplunk", "limerick", "mollusk", "nimbus",
+        "ottoman", "platypus", "quasar", "rutabaga", "squiggle", "trundle", "ukulele", "vagabond",
+        "walrus", "xylophone", "yodel", "ziggurat", "abacus", "bazooka", "conundrum", "dapper",
+        "embiggen", "flabbergast", "gizzard", "hobnob", "inkling", "jubilee", "kerchief", "loofah",
+        "marmalade", "nugget", "octopus", "paprika", "quokkas", "ricochet", "sasquatch", "tadpole",
+        "umbrella", "verbena", "whatsit", "yowza", "zucchini", "bumblebee", "cucumber", "doohickey",
+        "fandango", "gargoyle", "hiccup", "jellybean", "kookaburra", "lemur", "meerkat", "noggin",
+    ]
+
+    /// Pick a random fun word for a new sandbox.
+    public nonisolated static func randomFunWord() -> String { funWords.randomElement() ?? "sandbox" }
+
+    /// Compose the physical name for a randomized control container from a fun `word`:
+    /// `nucleic-control-<word><channelSuffix>`. Crucially the agent *family is not encoded* — all
+    /// split families share the `nucleic-control-…` shape — so an agent that glimpses a sibling's
+    /// name can't tell which family (Claude / Codex / xAI) it serves, only the trusted host UI maps
+    /// name → type. The channel tag stays last so the disk-GC's `ownsContainer` scoping still works.
+    /// Pure, for testability.
+    public nonisolated static func physicalControlName(word: String) -> String {
+        "nucleic-control-\(word)\(channelSuffix)"
+    }
+
+    /// The physical name a logical name currently maps to (identity until materialized).
+    private func physical(_ logical: String) -> String { physicalNames[logical] ?? logical }
+
+    /// Resolve (allocating on first use) the physical name for `logical`. Randomized control names
+    /// get a fresh fun-word physical name — distinct from every other live sandbox's, so the three
+    /// split families never collide on a word; everything else maps to itself.
+    private func materializePhysical(_ logical: String) -> String {
+        if let existing = physicalNames[logical] { return existing }
+        guard Self.randomizedControlNames.contains(logical) else {
+            physicalNames[logical] = logical
+            return logical
+        }
+        let used = Set(physicalNames.values)
+        var phys = Self.physicalControlName(word: Self.randomFunWord())
+        var tries = 0
+        while used.contains(phys) && tries < 50 {
+            phys = Self.physicalControlName(word: Self.randomFunWord())
+            tries += 1
+        }
+        physicalNames[logical] = phys
+        return phys
+    }
+
     /// Ensure the session's container is up and return its name plus the host-gateway IP
     /// (the container's view of the Mac, for routing the approval MCP server). Marks a turn
     /// as in-flight; pair with `finished(name:)`.
@@ -80,8 +203,11 @@ public actor ContainerManager {
         do {
             // The engine creates/starts the VM (or returns the already-live one) and hands back
             // the host-gateway address the guest reaches us on — known at interface-allocation
-            // time, no in-container `ip route` probe needed.
-            return try await engine.ensureRunning(spec)
+            // time, no in-container `ip route` probe needed. The engine runs it under the randomized
+            // physical name; callers keep using the stable logical name (returned here).
+            let phys = materializePhysical(spec.name)
+            let (_, gateway) = try await engine.ensureRunning(spec.renamed(phys))
+            return (spec.name, gateway)
         } catch {
             // Roll back the activity bump so a failed start doesn't pin the container busy.
             finishBookkeeping(spec.name)
@@ -96,7 +222,8 @@ public actor ContainerManager {
         name: String, workdir: String, env: [String: String], argv: [String],
         uid: Int? = nil, gid: Int? = nil
     ) async throws -> any ProcessHandle {
-        try await engine.exec(name: name, workdir: workdir, env: env, argv: argv, uid: uid, gid: gid)
+        try await engine.exec(
+            name: physical(name), workdir: workdir, env: env, argv: argv, uid: uid, gid: gid)
     }
 
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
@@ -122,7 +249,8 @@ public actor ContainerManager {
         cancelIdleTimer(name)
         active[name] = nil
         idleTimeouts[name] = nil
-        let removed = await engine.remove(name: name)
+        let removed = await engine.remove(name: physical(name))
+        physicalNames[name] = nil
         return removed ? nil : name
     }
 
@@ -138,7 +266,8 @@ public actor ContainerManager {
             cancelIdleTimer(name)
             active[name] = nil
             idleTimeouts[name] = nil
-            await engine.remove(name: name)
+            await engine.remove(name: physical(name))
+            physicalNames[name] = nil  // next creation re-randomizes
         }
     }
 
@@ -149,10 +278,28 @@ public actor ContainerManager {
     public func controlContainerStatus() async -> (exists: Bool, running: Bool) {
         var exists = false
         for name in Self.allSharedControlContainerNames {
-            if await engine.isRunning(name) { return (true, true) }
-            if await engine.containerExists(name) { exists = true }
+            let phys = physical(name)
+            if await engine.isRunning(phys) { return (true, true) }
+            if await engine.containerExists(phys) { exists = true }
         }
         return (exists, false)
+    }
+
+    /// The shared control containers that currently exist this run, each with its friendly type
+    /// label and its **actual (randomized) name**, for the Control panel — which shows the type as
+    /// the heading and the opaque name as subtext. Only materialized containers appear.
+    public func controlContainers() async -> [ControlContainerEntry] {
+        var out: [ControlContainerEntry] = []
+        for logical in Self.allSharedControlContainerNames {
+            let phys = physical(logical)
+            let running = await engine.isRunning(phys)
+            var exists = running
+            if !exists { exists = await engine.containerExists(phys) }
+            guard exists else { continue }
+            out.append(ControlContainerEntry(
+                typeLabel: Self.controlTypeLabel(forLogical: logical), name: phys, running: running))
+        }
+        return out
     }
 
     /// Live CPU/memory usage of the running shared control container, for the Control panel's
@@ -164,7 +311,7 @@ public actor ContainerManager {
         // returns nil against a stopped/absent container, so no separate running check is needed.
         // The first that yields a reading wins, so the common single-container case costs one read.
         for name in Self.allSharedControlContainerNames {
-            if let sample = await engine.sampleResourceUsage(name: name) { return sample }
+            if let sample = await engine.sampleResourceUsage(name: physical(name)) { return sample }
         }
         return nil
     }
@@ -173,7 +320,7 @@ public actor ContainerManager {
     /// itself taken down, did the kernel OOM-kill, or was it killed while healthy? Forwards to the
     /// runtime; pure lookup, no lifecycle effect. Best-effort.
     public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
-        await engine.diagnoseKill(name: name)
+        await engine.diagnoseKill(name: physical(name))
     }
 
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
@@ -209,7 +356,8 @@ public actor ContainerManager {
             cancelIdleTimer(name)
             active[name] = nil
             idleTimeouts[name] = nil
-            await engine.remove(name: name)
+            await engine.remove(name: physical(name))
+            physicalNames[name] = nil  // force a fresh random name on the next creation
         }
         await engine.removeDefaultRootfs()
     }
@@ -225,8 +373,14 @@ public actor ContainerManager {
         for name in Self.allSharedControlContainerNames {
             guard (active[name] ?? 0) == 0 else { continue }
             cancelIdleTimer(name)
-            await engine.restart(name: name)
+            await engine.restart(name: physical(name))  // same name — reuses the clone
         }
+    }
+
+    /// Force an immediate memory-reclaim (balloon) pass across all live containers instead of
+    /// waiting for the autoballoon loop's next tick. No-op when memory management is `.off`.
+    public func reclaimMemoryNow() async {
+        await engine.reclaimMemoryNow()
     }
 
     // MARK: - Idle timer
@@ -249,6 +403,6 @@ public actor ContainerManager {
     private func stopIfIdle(_ name: String) async {
         idleTimers[name] = nil
         guard (active[name] ?? 0) == 0 else { return }  // a turn snuck in; leave it running
-        await engine.stop(name: name)
+        await engine.stop(name: physical(name))  // keep the mapping — idle-restart reuses the clone
     }
 }

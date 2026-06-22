@@ -120,6 +120,88 @@ public enum ControlAuthMode: String, CaseIterable, Sendable {
     case apiKey
 }
 
+/// How aggressively a running container's VM hands unused memory back to the host. The engine
+/// attaches a virtio memory balloon to each VM and periodically retargets it from the guest's live
+/// working set; this level chooses how much headroom to leave, how low it may shrink, and how often
+/// it adjusts — single descriptive words rather than raw numeric knobs (those live in
+/// ``BalloonPolicy``). Replaces the old "the VM never returns freed memory; restart to reclaim"
+/// limitation with automatic reclamation.
+public enum MemoryManagementLevel: String, CaseIterable, Sendable {
+    /// No ballooning: the VM keeps every page it has ever touched until torn down (the legacy
+    /// behavior). Reclaim manually with a container restart.
+    case off
+    /// Reclaim gently — generous headroom, a high floor, slow cadence. Safest against in-guest
+    /// memory pressure; frees the least.
+    case conservative
+    /// The default — reclaim steadily with a comfortable safety margin.
+    case balanced
+    /// Reclaim tightly and react quickly — frees the most host memory, likeliest to squeeze a
+    /// spiky workload.
+    case aggressive
+
+    /// User-facing label (single word, capitalized).
+    public var label: String { rawValue.capitalized }
+
+    /// The concrete autoballoon parameters this level maps to.
+    public var policy: BalloonPolicy {
+        switch self {
+        case .off:
+            return BalloonPolicy(
+                enabled: false, headroom: 1, floorBytes: 0, cadenceSeconds: 0, hysteresisBytes: 0)
+        case .conservative:
+            return BalloonPolicy(
+                enabled: true, headroom: 2.0, floorBytes: 2 * 1_073_741_824,
+                cadenceSeconds: 30, hysteresisBytes: 256 * 1_048_576)
+        case .balanced:
+            return BalloonPolicy(
+                enabled: true, headroom: 1.5, floorBytes: 1_073_741_824,
+                cadenceSeconds: 10, hysteresisBytes: 128 * 1_048_576)
+        case .aggressive:
+            return BalloonPolicy(
+                enabled: true, headroom: 1.25, floorBytes: 512 * 1_048_576,
+                cadenceSeconds: 5, hysteresisBytes: 64 * 1_048_576)
+        }
+    }
+}
+
+/// The concrete memory-balloon parameters a ``MemoryManagementLevel`` maps to. A pure value type so
+/// the target math is unit-testable without booting a VM.
+public struct BalloonPolicy: Sendable, Equatable {
+    /// `false` for `.off` — no balloon is attached and memory is never reclaimed.
+    public let enabled: Bool
+    /// Multiplier applied to the working set when picking the target (>1 leaves slack so the guest
+    /// isn't squeezed the instant it allocates again). Always ≥ 1, so the target never drops below
+    /// the working set — inflating a balloon below resident memory would force guest reclaim/OOM.
+    public let headroom: Double
+    /// Never shrink the guest below this many bytes, however idle it looks — a floor against
+    /// thrashing the page cache or starving the kernel.
+    public let floorBytes: UInt64
+    /// Seconds between adjustment passes.
+    public let cadenceSeconds: UInt64
+    /// Only move the target when it changes by at least this much, to avoid churning the balloon.
+    public let hysteresisBytes: UInt64
+
+    public init(
+        enabled: Bool, headroom: Double, floorBytes: UInt64,
+        cadenceSeconds: UInt64, hysteresisBytes: UInt64
+    ) {
+        self.enabled = enabled
+        self.headroom = headroom
+        self.floorBytes = floorBytes
+        self.cadenceSeconds = cadenceSeconds
+        self.hysteresisBytes = hysteresisBytes
+    }
+
+    /// Desired balloon target (guest memory in bytes) for a live container: leave `headroom` over
+    /// the working set, but never below `floorBytes` nor above the VM's configured `ceilingBytes`.
+    public func target(workingSetBytes: UInt64, ceilingBytes: UInt64) -> UInt64 {
+        let desired = Double(workingSetBytes) * headroom
+        // Saturating cast: a huge product clamps to ceiling below anyway.
+        let scaled = desired >= Double(UInt64.max) ? UInt64.max : UInt64(desired)
+        return min(max(scaled, floorBytes), ceilingBytes)
+    }
+}
+
 public enum ContainerServiceSettings {
     /// Master switch. Off → the per-project "run sessions in a sandbox container" option is
     /// unavailable and no session runs in a container, regardless of its stored setting.
@@ -252,6 +334,16 @@ public enum ContainerServiceSettings {
 
     public static var splitControlContainersByBackend: Bool {
         UserDefaults.standard.bool(forKey: splitControlContainersByBackendKey)
+    }
+
+    /// How aggressively running container VMs reclaim unused memory to the host (via each VM's
+    /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to
+    /// `.balanced` — automatic reclamation out of the box. Unset/invalid → the default.
+    public static let memoryManagementKey = "nucleic.container.memoryManagement"
+
+    public static var memoryManagement: MemoryManagementLevel {
+        MemoryManagementLevel(rawValue: UserDefaults.standard.string(forKey: memoryManagementKey) ?? "")
+            ?? .balanced
     }
 }
 

@@ -42,29 +42,31 @@ struct ContainerSandboxTests {
 
     @Test func containerNameDerivesFromSessionShortID() {
         let id = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
-        #expect(ContainerManager.containerName(for: id) == "nucleic-abcdef12")
+        #expect(ContainerManager.containerName(for: id) == "nucleic-abcdef12\(ContainerManager.channelSuffix)")
     }
 
     /// `UUID().uuidString` is uppercase; the container name must be lowercased so it stays a stable,
     /// collision-free key for the engine's registry and on-disk rootfs clones.
     @Test func containerNameLowercasesUppercaseUUID() {
         let id = SessionID(rawValue: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F")
-        #expect(ContainerManager.containerName(for: id) == "nucleic-e621e1f8")
+        #expect(ContainerManager.containerName(for: id) == "nucleic-e621e1f8\(ContainerManager.channelSuffix)")
     }
 
     /// The shared control container names must be distinct from each other and from any per-session
     /// container name — otherwise a per-session `teardown` (which derives a `nucleic-<short>` name)
     /// or the disk-GC reconcile could clobber the shared container out from under live sessions.
     @Test func sharedControlContainerNamesAreDistinct() {
-        #expect(ContainerManager.sharedControlContainerName == "nucleic-control")
-        #expect(ContainerManager.claudeControlContainerName == "nucleic-control-claude")
-        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex")
-        #expect(ContainerManager.xaiControlContainerName == "nucleic-control-xai")
+        let s = ContainerManager.channelSuffix
+        #expect(ContainerManager.sharedControlContainerName == "nucleic-control\(s)")
+        #expect(ContainerManager.claudeControlContainerName == "nucleic-control-claude\(s)")
+        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex\(s)")
+        #expect(ContainerManager.xaiControlContainerName == "nucleic-control-xai\(s)")
         // Every shared name is distinct (a duplicate would let one family's sweep clobber another's).
         #expect(Set(ContainerManager.allSharedControlContainerNames).count
             == ContainerManager.allSharedControlContainerNames.count)
         #expect(ContainerManager.allSharedControlContainerNames ==
-            ["nucleic-control", "nucleic-control-claude", "nucleic-control-codex", "nucleic-control-xai"])
+            ["nucleic-control\(s)", "nucleic-control-claude\(s)",
+             "nucleic-control-codex\(s)", "nucleic-control-xai\(s)"])
 
         // A per-session name never equals a shared name.
         let perSession = ContainerManager.containerName(
@@ -74,16 +76,170 @@ struct ContainerSandboxTests {
 
     /// With splitting off, every backend shares `nucleic-control`; with it on, each agent family
     /// gets its own suffixed sandbox (Claude → `-claude`, GPT/Codex → `-codex`, xAI/Grok → `-xai`).
+    /// Every name also carries the per-channel `channelSuffix`.
     @Test func sharedContainerNameSplitsByAgentFamily() {
+        let s = ContainerManager.channelSuffix
         // Splitting off → one shared container regardless of backend.
         for backend in [BackendID.claudeCode, .codex, .codexExec, .grok] {
-            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control")
+            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control\(s)")
         }
         // Splitting on → each family diverges to its own container.
-        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control-claude")
-        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex")
-        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex")
-        #expect(ContainerManager.sharedContainerName(for: .grok, split: true) == "nucleic-control-xai")
+        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control-claude\(s)")
+        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex\(s)")
+        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex\(s)")
+        #expect(ContainerManager.sharedContainerName(for: .grok, split: true) == "nucleic-control-xai\(s)")
+    }
+
+    /// The per-channel suffix is one of the known channel tags — empty for the stable release, a
+    /// `-`-prefixed tag otherwise — and it lands at the very end of every container name so several
+    /// builds installed side-by-side don't collide on the shared on-disk container store. Channel is
+    /// fixed at build time, so this is channel-agnostic (the default `dev` test build resolves
+    /// `-local`; a `NUCLEIC_CHANNEL=stable` build resolves `""`).
+    @Test func channelSuffixTagsNonReleaseNames() {
+        let s = ContainerManager.channelSuffix
+        #expect(["", "-beta", "-rc", "-local"].contains(s))
+        // Only the stable release goes untagged; every other channel carries a tag.
+        #expect(s.isEmpty || s.hasPrefix("-"))
+        let perSession = ContainerManager.containerName(
+            for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))
+        #expect(perSession.hasSuffix(s))
+        #expect(ContainerManager.sharedControlContainerName.hasSuffix(s))
+    }
+
+    /// Launch-time disk GC must reap only this channel's clones from the shared on-disk store, so
+    /// `ownsContainer` claims names carrying this build's suffix and disowns every other channel's.
+    @Test func ownsOnlyThisChannelsContainers() {
+        // Names this build mints are always ours.
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.sharedControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.claudeControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.codexControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.xaiControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.containerName(
+            for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))))
+
+        // A clone tagged for any *other* channel is never ours.
+        let foreign = (["", "-local", "-beta", "-rc"]).filter { $0 != ContainerManager.channelSuffix }
+        for fs in foreign {
+            #expect(!ContainerManager.ownsContainer(named: "nucleic-control\(fs)"))
+            #expect(!ContainerManager.ownsContainer(named: "nucleic-abcdef12\(fs)"))
+        }
+    }
+
+    // MARK: - randomized physical sandbox names
+
+    /// Only the per-agent-family control containers get a randomized physical name; the primary
+    /// shared container (the lone sandbox when splitting is off) does not.
+    @Test func onlyPerFamilyControlNamesAreRandomized() {
+        let r = ContainerManager.randomizedControlNames
+        #expect(r.contains(ContainerManager.claudeControlContainerName))
+        #expect(r.contains(ContainerManager.codexControlContainerName))
+        #expect(r.contains(ContainerManager.xaiControlContainerName))
+        #expect(!r.contains(ContainerManager.sharedControlContainerName))
+        #expect(r.count == 3)
+    }
+
+    /// The physical name hides the agent family (so a glimpsed sibling can't be identified) and keeps
+    /// the channel tag last (so the disk-GC's channel scoping still recognizes the clone).
+    @Test func physicalControlNameHidesFamilyAndKeepsChannelLast() {
+        let s = ContainerManager.channelSuffix
+        let phys = ContainerManager.physicalControlName(word: "wombat")
+        #expect(phys == "nucleic-control-wombat\(s)")
+        // No family marker in the name — all split families share the `nucleic-control-…` shape.
+        #expect(!phys.contains("codex") && !phys.contains("claude") && !phys.contains("xai"))
+        #expect(phys.hasSuffix(s))
+        #expect(ContainerManager.ownsContainer(named: phys))
+        // Distinct from every logical family name (unguessable).
+        #expect(phys != ContainerManager.codexControlContainerName)
+    }
+
+    /// The fun-word dictionary is non-trivial, lowercase, single-token, and never collides with a
+    /// channel tag (which would make a physical name look like it belongs to another channel).
+    @Test func funWordsAreCleanAndAvoidChannelTags() {
+        let words = ContainerManager.funWords
+        #expect(words.count >= 30)
+        for w in words {
+            #expect(w == w.lowercased())
+            #expect(!w.contains("-") && !w.contains(" ") && !w.isEmpty)
+        }
+        let tags = Set(ContainerManager.nonReleaseSuffixes.map { String($0.dropFirst()) })  // local/beta/rc
+        #expect(Set(words).isDisjoint(with: tags))
+        #expect(words.contains(ContainerManager.randomFunWord()))
+    }
+
+    /// The Control panel maps each control container's logical name to a friendly type heading.
+    @Test func controlTypeLabelsMapLogicalNames() {
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.sharedControlContainerName) == "Shared")
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.claudeControlContainerName) == "Claude")
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.codexControlContainerName) == "Codex")
+        #expect(ContainerManager.controlTypeLabel(
+            forLogical: ContainerManager.xaiControlContainerName) == "xAI")
+    }
+
+    // MARK: - memory management (balloon)
+
+    /// `.off` disables ballooning; the active levels get progressively tighter (less headroom, lower
+    /// floor, faster cadence) from conservative → balanced → aggressive.
+    @Test func memoryLevelsMapToProgressivelyTighterPolicies() {
+        #expect(MemoryManagementLevel.off.policy.enabled == false)
+        let conservative = MemoryManagementLevel.conservative.policy
+        let balanced = MemoryManagementLevel.balanced.policy
+        let aggressive = MemoryManagementLevel.aggressive.policy
+        for p in [conservative, balanced, aggressive] { #expect(p.enabled) }
+        // Headroom is always ≥ 1 (never inflate below the working set) and tightens with aggression.
+        #expect(conservative.headroom >= 1 && balanced.headroom >= 1 && aggressive.headroom >= 1)
+        #expect(conservative.headroom > balanced.headroom)
+        #expect(balanced.headroom > aggressive.headroom)
+        #expect(conservative.floorBytes > balanced.floorBytes)
+        #expect(balanced.floorBytes > aggressive.floorBytes)
+        #expect(conservative.cadenceSeconds > balanced.cadenceSeconds)
+        #expect(balanced.cadenceSeconds > aggressive.cadenceSeconds)
+        // Single-word labels.
+        #expect(MemoryManagementLevel.allCases.map(\.label) ==
+            ["Off", "Conservative", "Balanced", "Aggressive"])
+    }
+
+    /// The balloon target leaves headroom over the working set, never drops below the working set
+    /// (inflating below resident memory would force guest reclaim/OOM), respects the floor, and never
+    /// exceeds the configured ceiling.
+    @Test func balloonTargetStaysWithinBounds() {
+        let gib: UInt64 = 1_073_741_824
+        let p = MemoryManagementLevel.balanced.policy  // headroom 1.5, floor 1 GiB
+
+        // Typical: used well below ceiling → target = used × headroom, above used, below ceiling.
+        let t1 = p.target(workingSetBytes: 4 * gib, ceilingBytes: 64 * gib)
+        #expect(t1 == UInt64(Double(4 * gib) * 1.5))
+        #expect(t1 >= 4 * gib && t1 <= 64 * gib)
+
+        // Tiny working set → clamped up to the floor, never below it.
+        let t2 = p.target(workingSetBytes: 100 * 1_048_576, ceilingBytes: 64 * gib)
+        #expect(t2 == p.floorBytes)
+
+        // Used near the ceiling → target clamps to the ceiling (can't exceed configured memory).
+        let t3 = p.target(workingSetBytes: 60 * gib, ceilingBytes: 64 * gib)
+        #expect(t3 == 64 * gib)
+    }
+
+    /// The setting defaults to Balanced (automatic reclamation out of the box) and round-trips
+    /// through UserDefaults; an unknown stored value falls back to the default.
+    @Test func memoryManagementSettingDefaultsToBalancedAndRoundTrips() {
+        let key = ContainerServiceSettings.memoryManagementKey
+        let saved = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let saved { UserDefaults.standard.set(saved, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(ContainerServiceSettings.memoryManagement == .balanced)
+
+        UserDefaults.standard.set(MemoryManagementLevel.aggressive.rawValue, forKey: key)
+        #expect(ContainerServiceSettings.memoryManagement == .aggressive)
+
+        UserDefaults.standard.set("nonsense", forKey: key)
+        #expect(ContainerServiceSettings.memoryManagement == .balanced)
     }
 
     // MARK: - sandbox config persistence
