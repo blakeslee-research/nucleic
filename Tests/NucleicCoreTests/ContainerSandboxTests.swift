@@ -57,10 +57,14 @@ struct ContainerSandboxTests {
     /// or the disk-GC reconcile could clobber the shared container out from under live sessions.
     @Test func sharedControlContainerNamesAreDistinct() {
         #expect(ContainerManager.sharedControlContainerName == "nucleic-control")
+        #expect(ContainerManager.claudeControlContainerName == "nucleic-control-claude")
         #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex")
-        #expect(ContainerManager.codexControlContainerName != ContainerManager.sharedControlContainerName)
+        #expect(ContainerManager.xaiControlContainerName == "nucleic-control-xai")
+        // Every shared name is distinct (a duplicate would let one family's sweep clobber another's).
+        #expect(Set(ContainerManager.allSharedControlContainerNames).count
+            == ContainerManager.allSharedControlContainerNames.count)
         #expect(ContainerManager.allSharedControlContainerNames ==
-            ["nucleic-control", "nucleic-control-codex"])
+            ["nucleic-control", "nucleic-control-claude", "nucleic-control-codex", "nucleic-control-xai"])
 
         // A per-session name never equals a shared name.
         let perSession = ContainerManager.containerName(
@@ -68,17 +72,18 @@ struct ContainerSandboxTests {
         #expect(!ContainerManager.allSharedControlContainerNames.contains(perSession))
     }
 
-    /// With splitting off, every backend shares `nucleic-control`; with it on, only the GPT/Codex
-    /// family moves to `nucleic-control-codex` while Claude stays on `nucleic-control`.
-    @Test func sharedContainerNameSplitsCodexFromClaude() {
+    /// With splitting off, every backend shares `nucleic-control`; with it on, each agent family
+    /// gets its own suffixed sandbox (Claude → `-claude`, GPT/Codex → `-codex`, xAI/Grok → `-xai`).
+    @Test func sharedContainerNameSplitsByAgentFamily() {
         // Splitting off → one shared container regardless of backend.
-        for backend in [BackendID.claudeCode, .codex, .codexExec] {
+        for backend in [BackendID.claudeCode, .codex, .codexExec, .grok] {
             #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control")
         }
-        // Splitting on → Codex family diverges; Claude stays put.
-        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control")
+        // Splitting on → each family diverges to its own container.
+        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control-claude")
         #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex")
         #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex")
+        #expect(ContainerManager.sharedContainerName(for: .grok, split: true) == "nucleic-control-xai")
     }
 
     // MARK: - sandbox config persistence

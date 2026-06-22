@@ -241,12 +241,13 @@ public enum ContainerServiceSettings {
             ?? .oauth
     }
 
-    /// When on, Claude and GPT (Codex) sessions get *separate* shared Nucleic Control containers
-    /// instead of all piling into the one `nucleic-control`. The two model families can otherwise
-    /// turn competitive in a shared sandbox — killing each other's processes — so this isolates
-    /// them into `nucleic-control` (Claude) and `nucleic-control-codex` (Codex). Off by default;
-    /// only consulted for shared-container control sessions (per-session containers are already
-    /// isolated). See `ContainerManager.sharedContainerName(for:split:)`.
+    /// When on, each agent family gets its *own* shared Nucleic Control container instead of all
+    /// piling into the one `nucleic-control`. The model families can otherwise turn competitive in
+    /// a shared sandbox — killing each other's processes ("agenticide") — so this isolates them into
+    /// `nucleic-control-claude` (Claude), `nucleic-control-codex` (GPT/Codex), and
+    /// `nucleic-control-xai` (xAI/Grok). Off by default; only consulted for shared-container control
+    /// sessions (per-session containers are already isolated).
+    /// See `ContainerManager.sharedContainerName(for:split:)`.
     public static let splitControlContainersByBackendKey = "nucleic.container.control.splitByBackend"
 
     public static var splitControlContainersByBackend: Bool {

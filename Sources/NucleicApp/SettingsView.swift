@@ -603,13 +603,13 @@ private struct ControlSettingsTab: View {
                      + "for containers created after the change. Requires the container service.")
                     .settingsCaption()
 
-                Toggle("Separate Claude and GPT sandboxes", isOn: $splitContainersByBackend)
+                Toggle("Agent Separation", isOn: $splitContainersByBackend)
                     .disabled(!containerServiceEnabled)
-                Text("Run Claude and GPT (Codex) Control sessions in two separate shared containers "
-                     + "(nucleic-control and nucleic-control-codex) instead of one. The two model "
-                     + "families can turn competitive in a shared sandbox and kill each other's "
-                     + "processes; this isolates them. Takes effect for sessions started after the "
-                     + "change. Requires the container service.")
+                Text("Give each kind of agent its own sandbox so they can't kill each other's "
+                     + "processes (agenticide). Claude, GPT (Codex), and xAI (Grok) Control sessions "
+                     + "get separate shared containers (nucleic-control-claude, nucleic-control-codex, "
+                     + "nucleic-control-xai) instead of sharing one. Takes effect for sessions started "
+                     + "after the change. Requires the container service.")
                     .settingsCaption()
             }
 
