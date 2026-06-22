@@ -621,13 +621,13 @@ private struct ControlSettingsTab: View {
                      + "started after the change. Requires the container service.")
                     .settingsCaption()
 
-                Toggle("Agent Separation", isOn: $splitContainersByBackend)
+                Toggle("Agenticide Guard", isOn: $splitContainersByBackend)
                     .disabled(!containerServiceEnabled)
-                Text("Give each kind of agent its own sandbox so they can't kill each other's "
-                     + "processes (agenticide). Claude, GPT (Codex), and xAI (Grok) Control sessions "
-                     + "get separate shared containers (nucleic-control-claude, nucleic-control-codex, "
-                     + "nucleic-control-xai) instead of sharing one. Takes effect for sessions started "
-                     + "after the change. Requires the container service.")
+                Text("Its actual effect is agent separation: each kind of agent gets its own sandbox "
+                     + "so competing agents can't kill each other's processes (\"agenticide\"). Claude, "
+                     + "GPT (Codex), and xAI (Grok) Control sessions each get a separate shared "
+                     + "container instead of sharing one. Takes effect for sessions started after the "
+                     + "change. Requires the container service.")
                     .settingsCaption()
             }
 
