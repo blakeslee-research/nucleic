@@ -31,13 +31,36 @@ mkdir -p "$RES"
 echo "▸ Downloading Kata static ${KATA_VERSION} (arm64) …"
 curl -SsL -o "$TMP/kata.tar.xz" "$KATA_URL"
 
-echo "▸ Extracting vmlinux.container …"
-# bsdtar on macOS handles .xz. The kernel lives at opt/kata/share/kata-containers/vmlinux.container.
-tar -xJf "$TMP/kata.tar.xz" -C "$TMP" "./opt/kata/share/kata-containers/vmlinux.container" \
-    || tar -xJf "$TMP/kata.tar.xz" -C "$TMP" "opt/kata/share/kata-containers/vmlinux.container"
+echo "▸ Extracting kernel from opt/kata/share/kata-containers …"
+# bsdtar on macOS handles .xz. Extract the WHOLE kernel directory, not just `vmlinux.container`:
+# in kata-static that name is a SYMLINK to a versioned `vmlinux-<ver>.container`, so pulling only the
+# symlink member leaves a dangling link and the real kernel never lands on disk. Try the archive's
+# `./`-prefixed and bare member paths; last resort, extract everything.
+tar -xJf "$TMP/kata.tar.xz" -C "$TMP" "./opt/kata/share/kata-containers" 2>/dev/null \
+    || tar -xJf "$TMP/kata.tar.xz" -C "$TMP" "opt/kata/share/kata-containers" 2>/dev/null \
+    || tar -xJf "$TMP/kata.tar.xz" -C "$TMP"
 
-SRC="$(find "$TMP" -name 'vmlinux.container' -type f | head -1)"
-[ -n "$SRC" ] || { echo "vmlinux.container not found in archive" >&2; exit 1; }
+KDIR="$TMP/opt/kata/share/kata-containers"
+
+# Resolve the plain (non-confidential / non-GPU) uncompressed kernel. Prefer following the
+# `vmlinux.container` symlink to its versioned target (readlink without -f → portable on macOS, the
+# target is relative within the same dir); else take the newest matching versioned file.
+SRC=""
+if [ -L "$KDIR/vmlinux.container" ]; then
+    tgt="$(readlink "$KDIR/vmlinux.container")"
+    case "$tgt" in /*) SRC="$tgt" ;; *) SRC="$KDIR/$tgt" ;; esac
+elif [ -f "$KDIR/vmlinux.container" ]; then
+    SRC="$KDIR/vmlinux.container"            # older layout: already a regular file
+fi
+if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
+    SRC="$(find "$KDIR" -maxdepth 1 -type f -name 'vmlinux-*.container' \
+        ! -name '*confidential*' ! -name '*nvidia*' ! -name '*gpu*' 2>/dev/null | sort | tail -1)"
+fi
+if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
+    echo "vmlinux kernel not found in archive. vmlinux* entries present:" >&2
+    tar -tJf "$TMP/kata.tar.xz" 2>/dev/null | grep -i vmlinu >&2 || echo "  (none — bad/partial download?)" >&2
+    exit 1
+fi
 cp "$SRC" "$RES/vmlinux-arm64"
 
 echo "✓ Staged $RES/vmlinux-arm64 ($(du -h "$RES/vmlinux-arm64" | cut -f1))"

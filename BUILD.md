@@ -104,15 +104,17 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
   honors it for local dev; distribution needs it provisioned for the signing identity.
 - **Nothing is bundled — the kernel, vminitd, and sandbox image all download + cache automatically
   on first use, so the user runs no setup.**
-  - **Kernel**: hosted as a GitHub *release asset* (`ProjectSandbox.kernelReleaseTag` on
-    `kernelReleaseRepo`); the app downloads it on first use (≈16 MB), authenticated with the user's
-    GitHub token when the repo is private (`repo` scope). It first reuses a local kernel if present
-    (`NUCLEIC_KERNEL_PATH`, a bundled `Resources/vmlinux-arm64`, or Apple `container`'s installed
-    kernel) — so machines with the CLI download nothing. To publish a new kernel: extract the
-    `vmlinux` (e.g. `scripts/fetch-kernel.sh`, just `curl`+`tar`) and
-    `gh release create <kernel-tag> Resources/vmlinux-arm64 --repo <repo>`, then bump
-    `ProjectSandbox.kernelReleaseTag`. `scripts/fetch-kernel.sh` + bundling are now *optional*
-    (offline/dev fast-path only).
+  - **Kernel**: published as a GHCR *package* — an OCI artifact carrying the single `vmlinux-arm64`
+    blob (`ProjectSandbox.kernelImage`) — by `.github/workflows/kernel-image.yml`. Like the sandbox
+    image, the package **may be public** (anonymous pull) or stay private — independent of the repo's
+    visibility, which is the point: it can be public while the repo stays private. The app downloads
+    it on first use (≈16 MB) via the registry's distribution API, authenticating with the user's
+    GitHub token (`read:packages`) only when the package is private. It first reuses a local kernel if
+    present (`NUCLEIC_KERNEL_PATH`, a bundled `Resources/vmlinux-arm64`, or Apple `container`'s
+    installed kernel) — so machines with the CLI download nothing. To publish a new kernel: bump
+    `ProjectSandbox.kernelImage`, then run the **Publish sandbox kernel** workflow (Actions tab) with
+    the matching tag; on the first publish set the package's visibility (Public for anonymous pulls).
+    `scripts/fetch-kernel.sh` + bundling remain *optional* (offline/dev fast-path only).
   - **vminitd initfs**: pulled from `ghcr.io/apple/containerization/vminit` (the tag in
     `ContainerEngine.vminitReference` MUST match the pinned framework version), materialized to a
     cached ext4. No cross-compile.

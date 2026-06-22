@@ -296,4 +296,49 @@ struct GitHubCredentialsTests {
         #expect(GitHubCredentialProvisioner.provision(
             cfg, hostHomeDir: home, containerHomeDir: home).isEmpty)
     }
+
+    // MARK: - Host-side provisioning (clone / push, not a sandbox)
+
+    @Test func provisionHostPinsKeyAndShredsItOnCleanup() throws {
+        // A host-side GitHub op must use the configured key only — never the user's ~/.ssh keys —
+        // and never contact the keychain-backed ssh-agent.
+        let (env, cleanup) = GitHubCredentialProvisioner.provisionHost(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey))
+        let cmd = try #require(env["GIT_SSH_COMMAND"])
+        #expect(cmd.contains("IdentitiesOnly=yes"))
+        #expect(cmd.contains("IdentityAgent=none"))
+
+        // The `-i <path>` key is written into a private temp dir, 0600…
+        let parts = cmd.split(separator: " ").map(String.init)
+        let i = try #require(parts.firstIndex(of: "-i"))
+        let keyPath = parts[i + 1]
+        #expect(FileManager.default.fileExists(atPath: keyPath))
+        let perms = try FileManager.default.attributesOfItem(atPath: keyPath)[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+
+        // …and cleanup shreds it, so the private key never lingers on disk.
+        cleanup()
+        #expect(!FileManager.default.fileExists(atPath: keyPath))
+    }
+
+    @Test func provisionHostInactiveProvisionsNothing() {
+        let (env, cleanup) = GitHubCredentialProvisioner.provisionHost(
+            GitHubCredentialConfig(mode: .none))
+        #expect(env.isEmpty)
+        cleanup()  // no-op; must not crash
+    }
+
+    @Test func isGitHubRemoteRecognizesGitHubTransportsOnly() {
+        // Every transport for github.com is recognized.
+        #expect(GitHubCredentialProvisioner.isGitHubRemote("git@github.com:org/repo.git"))
+        #expect(GitHubCredentialProvisioner.isGitHubRemote("ssh://git@github.com/org/repo.git"))
+        #expect(GitHubCredentialProvisioner.isGitHubRemote("https://github.com/org/repo.git"))
+        #expect(GitHubCredentialProvisioner.isGitHubRemote("https://user@github.com:443/org/repo"))
+        #expect(GitHubCredentialProvisioner.isGitHubRemote("  HTTPS://GitHub.com/Org/Repo  "))
+        // Non-GitHub remotes are left to the user's own environment.
+        #expect(!GitHubCredentialProvisioner.isGitHubRemote("git@gitlab.com:org/repo.git"))
+        #expect(!GitHubCredentialProvisioner.isGitHubRemote("https://github.example.com/org/repo"))
+        #expect(!GitHubCredentialProvisioner.isGitHubRemote("/Users/me/local/repo"))
+        #expect(!GitHubCredentialProvisioner.isGitHubRemote(""))
+    }
 }

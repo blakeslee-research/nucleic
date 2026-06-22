@@ -58,6 +58,44 @@ import Testing
         #expect(kinds[3] == .assistantText(TextChunk(messageID: "msg_04", text: "Hello", isPartial: false)))
     }
 
+    /// A subagent's message carries `parent_tool_use_id`; the decoder threads it onto the
+    /// text/thinking chunks (whole-message and streamed alike) so the projection can nest the
+    /// subagent's prose under its spawn instead of leaking it into the main conversation.
+    @Test func subagentProseCarriesParentToolID() {
+        let decoder = ClaudeStreamDecoder()
+        func decode(_ json: String) -> [AgentEvent.Kind] {
+            decoder.decode(line: Data(json.utf8)).map(\.kind)
+        }
+        // Whole-message assistant text from inside a subagent.
+        let whole = decode(
+            #"{"type":"assistant","parent_tool_use_id":"toolu_task","message":{"id":"sm_1","content":[{"type":"text","text":"done"}]}}"#)
+        #expect(whole == [
+            .assistantText(TextChunk(messageID: "sm_1", text: "done", isPartial: false,
+                                     parentToolCallID: "toolu_task"))
+        ])
+        // Streamed partial: message_start carries the parent, the following delta inherits it.
+        _ = decode(
+            #"{"type":"stream_event","parent_tool_use_id":"toolu_task","event":{"type":"message_start","message":{"id":"sm_2"}}}"#)
+        let delta = decode(
+            #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}"#)
+        #expect(delta == [
+            .assistantText(TextChunk(messageID: "sm_2", text: "hi", isPartial: true,
+                                     parentToolCallID: "toolu_task"))
+        ])
+    }
+
+    /// The main agent's own messages carry no `parent_tool_use_id`, so their chunks stay
+    /// top-level (parentToolCallID nil) — no regression for ordinary turns.
+    @Test func mainAgentProseHasNoParentToolID() {
+        let decoder = ClaudeStreamDecoder()
+        let kinds = decoder.decode(
+            line: Data(#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hi"}]}}"#.utf8))
+            .map(\.kind)
+        #expect(kinds == [
+            .assistantText(TextChunk(messageID: "m1", text: "hi", isPartial: false))
+        ])
+    }
+
     @Test func fileChangeSynthesizedFromEditAfterSuccessfulResult() throws {
         let kinds = try Fixtures.decode("04-edit-filechange")
         let fileChanges = kinds.compactMap { kind -> FileChange? in

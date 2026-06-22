@@ -137,31 +137,110 @@ enum MobileEfforts {
     static func displayName(_ effort: String) -> String { isOrchestra(effort) ? "Orchestra" : effort }
 }
 
-/// A compact effort selector for the remote composers. Orchestra sits below the API levels,
-/// set apart with a sparkles glyph and the purple accent. Orchestra is a Nucleic Control
-/// capability, so it's only selectable when the target project is under Control — disabled and
-/// labeled otherwise.
+extension WireModelCatalog {
+    /// Effort levels to offer for `sku`. When no model is selected yet, fall back to the default
+    /// model's range (not the lone fallback level), and to the built-in list before a `Welcome`
+    /// catalog has arrived (an empty catalog, e.g. demo / older host).
+    func offeredEfforts(forModel sku: String?) -> [String] {
+        guard !groups.isEmpty else { return MobileEfforts.levels }
+        let levels = efforts(forModel: sku ?? fallbackModel)
+        return levels.isEmpty ? MobileEfforts.levels : levels
+    }
+    /// The orchestra sentinel, or the built-in default when no catalog is present.
+    var orchestraSentinelOrFallback: String {
+        orchestraSentinel.isEmpty ? MobileEfforts.orchestraSentinel : orchestraSentinel
+    }
+    /// Pretty label for an effort level, tolerating the empty (pre-`Welcome`) catalog.
+    func offeredEffortDisplayName(_ effort: String) -> String {
+        groups.isEmpty ? MobileEfforts.displayName(effort) : effortDisplayName(effort)
+    }
+}
+
+/// A compact model selector driven by the wire catalog (SYNC §5.2). `backend == nil` — the
+/// home composer, where the model also selects the backend — shows every provider group with
+/// dividers; a fixed `backend` (in-session, where the backend is immutable) shows only that
+/// provider's models. Selecting sets the SKU; the binding's `nil` means "host default".
+struct ModelMenu: View {
+    @Binding var model: String?
+    let catalog: WireModelCatalog
+    var backend: BackendID? = nil
+
+    private var groups: [[WireModelCatalog.Model]] {
+        if let backend {
+            let models = catalog.models(for: backend)
+            return models.isEmpty ? [] : [models]
+        }
+        return catalog.groups
+    }
+    private var label: String { model.map { catalog.displayName($0) } ?? "Default model" }
+
+    var body: some View {
+        Menu {
+            ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                if index > 0 { Divider() }
+                ForEach(group) { item in
+                    Button { model = item.sku } label: { menuLabel(item) }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "cpu")
+                Text(label)
+                if let badge = model.flatMap({ catalog.contextBadge($0) }) {
+                    Text(badge).foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Palette.accent)
+        }
+        .disabled(groups.isEmpty)
+    }
+
+    @ViewBuilder private func menuLabel(_ item: WireModelCatalog.Model) -> some View {
+        let name = item.contextBadge.map { "\(item.displayName) · \($0)" } ?? item.displayName
+        if item.sku == model { Label(name, systemImage: "checkmark") } else { Text(name) }
+    }
+}
+
+/// A compact effort selector for the remote composers, driven by the wire catalog so it offers
+/// exactly the levels the chosen model supports (Codex caps at xhigh, Grok exposes only Auto).
+/// Orchestra sits below the API levels with a sparkles glyph and gold accent; it's a Nucleic
+/// Control capability, so it's only selectable when the target project is under Control.
 struct EffortMenu: View {
     @Binding var effort: String
+    let catalog: WireModelCatalog
+    /// The model whose effort caps apply (nil → fall back to the built-in level list).
+    var modelSKU: String? = nil
     /// Whether the target project is under Nucleic Control (gates Orchestra).
     var controlled: Bool = false
 
+    private var levels: [String] { catalog.offeredEfforts(forModel: modelSKU) }
+    private var sentinel: String { catalog.orchestraSentinelOrFallback }
+    private func isOrchestra(_ e: String) -> Bool { e.caseInsensitiveCompare(sentinel) == .orderedSame }
+    private func display(_ e: String) -> String {
+        isOrchestra(e) ? "Orchestra" : catalog.offeredEffortDisplayName(e)
+    }
+
     /// Orchestra only counts as active where it's permitted; a stray selection on a non-Control
-    /// project reads as its underlying level so the trigger never shows Orchestra where it can't run.
-    private var orchestraActive: Bool { controlled && MobileEfforts.isOrchestra(effort) }
+    /// project (or a level the current model doesn't support) reads as the nearest supported level
+    /// so the trigger never shows something that can't run.
+    private var orchestraActive: Bool { controlled && isOrchestra(effort) }
     private var triggerEffort: String {
-        orchestraActive ? effort : (MobileEfforts.isOrchestra(effort) ? MobileEfforts.fallback : effort)
+        if orchestraActive { return effort }
+        if isOrchestra(effort) { return levels.last ?? MobileEfforts.fallback }
+        return levels.contains(effort) ? effort : (levels.last ?? MobileEfforts.fallback)
     }
 
     var body: some View {
         Menu {
-            ForEach(MobileEfforts.levels, id: \.self) { level in
+            ForEach(levels, id: \.self) { level in
                 Button { effort = level } label: {
-                    if effort == level { Label(level, systemImage: "checkmark") } else { Text(level) }
+                    if effort == level { Label(display(level), systemImage: "checkmark") }
+                    else { Text(display(level)) }
                 }
             }
             Divider()
-            Button { effort = MobileEfforts.orchestraSentinel } label: {
+            Button { effort = sentinel } label: {
                 Label(
                     controlled ? "Orchestra" : "Orchestra — Requires Nucleic Control",
                     systemImage: orchestraActive ? "checkmark" : "sparkles")
@@ -170,7 +249,7 @@ struct EffortMenu: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: orchestraActive ? "sparkles" : "slider.horizontal.3")
-                Text(MobileEfforts.displayName(triggerEffort))
+                Text(display(triggerEffort))
             }
             .font(.caption)
             .foregroundStyle(orchestraActive ? Palette.orchestra : Palette.accent)

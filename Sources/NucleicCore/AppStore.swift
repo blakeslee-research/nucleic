@@ -798,13 +798,22 @@ public final class AppStore: ConflictArbiter {
         await containerManager.recreateShared()
     }
 
-    /// Restart the shared Nucleic Control container in place to reclaim VM memory that Apple's
-    /// `container` doesn't return to the host while running (Settings → Control → "Restart
-    /// container"). Lighter than `recreateControlSandbox` — keeps the image and instrumentation,
-    /// just reboots the VM. Skips a container mid-turn. No-op when the service is off / unwired.
+    /// Restart the shared Nucleic Control container in place. Routine memory reclamation is now
+    /// automatic (the autoballoon loop), so this is for a full VM reset — clearing in-VM state and
+    /// returning the VM's own runtime overhead. Lighter than `recreateControlSandbox` — keeps the
+    /// image and instrumentation, just reboots the VM. Skips a container mid-turn. No-op when the
+    /// service is off / unwired.
     public func restartControlSandbox() async {
         guard let containerManager else { return }
         await containerManager.restartShared()
+    }
+
+    /// Force an immediate balloon-reclaim pass (Settings → Control → "Reclaim memory now") so idle
+    /// guest memory is returned to the host now rather than at the autoballoon loop's next tick.
+    /// No-op when the service is off / unwired or memory management is set to Off.
+    public func reclaimControlMemory() async {
+        guard let containerManager else { return }
+        await containerManager.reclaimMemoryNow()
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {
@@ -2354,10 +2363,12 @@ public final class AppStore: ConflictArbiter {
         let serviceEnabled = ContainerServiceSettings.serviceEnabled
         var exists = false, running = false
         var usage: ContainerResourceSample?
+        var containerEntries: [ControlContainerEntry] = []
         if serviceEnabled, let containerManager {
             let status = await containerManager.controlContainerStatus()
             exists = status.exists
             running = status.running
+            containerEntries = await containerManager.controlContainers()
             // Only probe usage when something's actually up — the sample is an in-process
             // `statistics()` read, pointless (and failing) against a stopped/absent container.
             if running { usage = await containerManager.controlContainerUsage() }
@@ -2383,7 +2394,7 @@ public final class AppStore: ConflictArbiter {
 
         let container = ControlContainerInfo(
             serviceEnabled: serviceEnabled, exists: exists, running: running,
-            name: ContainerManager.sharedControlContainerName,
+            entries: containerEntries,
             cpus: ContainerServiceSettings.controlContainerCPUs,
             memoryGiB: ContainerServiceSettings.controlContainerMemoryGiB,
             activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
@@ -2894,14 +2905,16 @@ public final class AppStore: ConflictArbiter {
     // MARK: - Service status feeds
 
     /// Begin polling the watched providers' status feeds into `statusFeeds` (idempotent —
-    /// the app calls it once at launch). Fetches immediately, then every 5 minutes. Status
-    /// pages move slowly and we poll two of them, so a gentle cadence is plenty.
+    /// the app calls it once at launch). Fetches immediately, then every 30 seconds so a new
+    /// incident — or its resolution — surfaces in the indicator with minimal latency. The
+    /// feeds are small CDN-served Atom/RSS files built for polling, so a tight cadence over a
+    /// handful of providers is cheap; a provider that fails keeps its last good value.
     public func startStatusPolling() {
         guard statusPollTask == nil else { return }
         statusPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshStatusFeeds()
-                try? await Task.sleep(for: .seconds(300))
+                try? await Task.sleep(for: .seconds(30))
             }
         }
     }
@@ -3709,6 +3722,16 @@ public final class AppStore: ConflictArbiter {
         syncBroadcastContinuation?.yield(event)
     }
 
+    /// The model/effort catalog projected to paired phones. Injected by the app layer at
+    /// startup because `ModelCatalog` lives in NucleicApp; `.empty` until then (a phone that
+    /// receives an empty catalog falls back to its built-in effort list).
+    private var injectedModelCatalog: WireModelCatalog = .empty
+
+    /// Hand the sync host the wire model catalog the app built from its `ModelCatalog`.
+    public func setSyncModelCatalog(_ catalog: WireModelCatalog) {
+        injectedModelCatalog = catalog
+    }
+
     /// Map a host `Session` to the wire `SessionSummary` the phone renders.
     fileprivate func wireSummary(for session: Session, pendingApprovals: Int = 0) -> WireSessionSummary {
         WireSessionSummary(
@@ -3726,6 +3749,11 @@ public final class AppStore: ConflictArbiter {
             favorite: session.favorite,
             archived: session.archived,
             queuedMessage: session.queuedMessage,
+            model: session.model,
+            effort: session.effort,
+            auto: session.auto,
+            autoShip: session.autoShip,
+            shipBranch: session.shipBranch,
             updatedAt: session.updatedAt)
     }
 }
@@ -3745,6 +3773,8 @@ extension AppStore: SyncHostBridge {
             canModifyToolInput: true,
             allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern])
     }
+
+    public var modelCatalog: WireModelCatalog { injectedModelCatalog }
 
     public func sessionSummaries() async -> [WireSessionSummary] {
         var result: [WireSessionSummary] = []
@@ -3903,6 +3933,41 @@ extension AppStore: SyncHostBridge {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         await controller.interrupt()
+    }
+
+    // MARK: Mid-session model / reasoning / automation (control scope)
+
+    public func setSessionModel(_ id: SessionID, _ model: String?) async throws {
+        try await mutateSessionForRemote(id) { await $0.setModel(model) }
+    }
+    public func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {
+        try await mutateSessionForRemote(id) { await $0.setEffort(effort) }
+    }
+    public func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
+        try await mutateSessionForRemote(id) { await $0.setAuto(auto) }
+    }
+    public func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {
+        try await mutateSessionForRemote(id) { await $0.setAutoShip(autoShip) }
+    }
+    public func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {
+        try await mutateSessionForRemote(id) { await $0.setShipBranch(branch) }
+    }
+
+    /// Apply a setter to a session addressed by id, then push the refreshed summary so the
+    /// phone's header reflects the change immediately (these mutations emit no transcript
+    /// event). Mirrors `sendInput`'s explicit `sessionUpdated` broadcast. Throws
+    /// `.unknownSession` if the session is gone (so the phone surfaces it).
+    private func mutateSessionForRemote(
+        _ id: SessionID, _ body: (SessionController) async -> Void
+    ) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        await body(controller)
+        let snapshot = await controller.snapshot
+        if id == openSessionID { openSession = snapshot.session }
+        broadcast(.sessionUpdated(
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
     }
 
     public func broadcasts() async -> AsyncStream<HostBroadcast> {

@@ -1,4 +1,0 @@
-{"type":"session.start","session_id":"grok-sess-001","model":"grok-code-fast","cwd":"/tmp/nucleic-grok-demo","tools":["read_file","write_file","run_command"]}
-{"type":"model.thinking","message_id":"m1","text":"The user said ping, so I should reply pong."}
-{"type":"model.message","message_id":"m1","text":"pong"}
-{"type":"session.end","outcome":"completed","usage":{"input_tokens":1200,"cached_input_tokens":1000,"output_tokens":3,"reasoning_tokens":8},"cost_usd":0.0012,"duration_ms":640}

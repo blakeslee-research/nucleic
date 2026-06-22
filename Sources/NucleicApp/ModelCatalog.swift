@@ -7,7 +7,7 @@ import NucleicCore
 enum ModelCatalog {
     /// Full model SKUs the picker offers (not friendly aliases). The chosen SKU also selects
     /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
-    /// on Codex (`codex app-server`), and the `grok-*` SKUs on Grok Build (`grok -p`).
+    /// on Codex (`codex app-server`), and the `grok-*` SKUs on Grok over ACP (`grok agent stdio`).
     static let models: [String] = [
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
@@ -223,6 +223,40 @@ enum ModelCatalog {
     }
     static var storedDefaultAutoShip: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoShipKey)
+    }
+
+    /// The wire projection sent to paired phones (SYNC §5.2) so their composer/header pickers
+    /// mirror this catalog — same per-backend effort caps, context windows, and grouping —
+    /// without re-deriving any backend rules on-device. Built from this single source of truth.
+    static var wireCatalog: WireModelCatalog {
+        let groups: [[WireModelCatalog.Model]] = modelGroups.map { group in
+            group.map { sku in
+                WireModelCatalog.Model(
+                    sku: sku,
+                    displayName: displayName(sku),
+                    backend: BackendID.forModel(sku) ?? .claudeCode,
+                    contextBadge: contextBadge(for: sku),
+                    contextWindow: contextWindow(for: sku),
+                    efforts: efforts(for: sku),
+                    effortNoun: effortNoun(for: sku))
+            }
+        }
+        // Pretty labels only for the non-identity effort levels (e.g. "auto" → "Auto") plus the
+        // orchestra sentinel; the phone shows the raw level for everything else.
+        var effortNames: [String: String] = [:]
+        for sku in models {
+            for level in efforts(for: sku) where effortDisplayName(level) != level {
+                effortNames[level] = effortDisplayName(level)
+            }
+        }
+        effortNames[orchestraEffort] = effortDisplayName(orchestraEffort)  // "Orchestra"
+        return WireModelCatalog(
+            groups: groups,
+            effortDisplayNames: effortNames,
+            orchestraSentinel: orchestraEffort,
+            orchestraRequiresControlNote: orchestraRequiresControlNote,
+            fallbackModel: fallbackModel,
+            fallbackEffort: fallbackEffort)
     }
 }
 

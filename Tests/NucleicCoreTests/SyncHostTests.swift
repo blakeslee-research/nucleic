@@ -147,6 +147,45 @@ import NucleicProtocol
         await host.stop()
     }
 
+    @Test func welcomeCarriesModelCatalog() async throws {
+        let catalog = WireModelCatalog(
+            groups: [[WireModelCatalog.Model(
+                sku: "claude-opus-4-8", displayName: "Opus 4.8", backend: .claudeCode,
+                contextBadge: "256K", contextWindow: 256_000, efforts: ["low", "high"],
+                effortNoun: "Effort")]],
+            effortDisplayNames: ["orchestra": "Orchestra"], orchestraSentinel: "orchestra",
+            orchestraRequiresControlNote: "Requires Nucleic Control",
+            fallbackModel: "claude-opus-4-8", fallbackEffort: "high")
+        let bridge = FakeSyncBridge(modelCatalog: catalog, sessions: [summary("s1")])
+        let (host, _, _, recorder, _) = try await makePaired(bridge: bridge)
+
+        let ready = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        guard case .ready(let welcome) = ready else { Issue.record("no welcome"); return }
+        #expect(welcome.modelCatalog == catalog)
+        #expect(welcome.modelCatalog.efforts(forModel: "claude-opus-4-8") == ["low", "high"])
+        await host.stop()
+    }
+
+    @Test func midSessionSettersReachHost() async throws {
+        let sid = SessionID(rawValue: "s1")
+        let bridge = FakeSyncBridge(sessions: [summary("s1")])
+        let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        await client.send(.setSessionModel(sid, "claude-sonnet-4-6"))
+        await client.send(.setSessionEffort(sid, "xhigh"))
+        await client.send(.setSessionAuto(sid, true))
+        await client.send(.setSessionAutoShip(sid, true))
+        await client.send(.setSessionShipBranch(sid, "main"))
+
+        #expect(await poll { await bridge.sessionModels }.first?.1 == "claude-sonnet-4-6")
+        #expect(await poll { await bridge.sessionEfforts }.first?.1 == "xhigh")
+        #expect(await poll { await bridge.sessionAutos }.first?.1 == true)
+        #expect(await poll { await bridge.sessionAutoShips }.first?.1 == true)
+        #expect(await poll { await bridge.sessionShipBranches }.first?.1 == "main")
+        await host.stop()
+    }
+
     @Test func dashboardRequestReturnsSnapshot() async throws {
         let bridge = FakeSyncBridge(sessions: [summary("s1")])
         let snapshot = DashboardSnapshot(

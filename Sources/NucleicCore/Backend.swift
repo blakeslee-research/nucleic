@@ -132,6 +132,18 @@ public struct ContainerSpec: Sendable, Equatable {
         self.runAsUID = runAsUID
         self.runAsGID = runAsGID
     }
+
+    /// A copy of this spec under a different container `name`. `ContainerManager` runs shared control
+    /// containers under a randomized **physical** name (so an agent can't recognize or target a
+    /// sibling sandbox) while keeping the stable logical name as its public key — this renames the
+    /// spec at the engine boundary.
+    public func renamed(_ newName: String) -> ContainerSpec {
+        ContainerSpec(
+            name: newName, image: image, mounts: mounts, workdir: workdir, env: env,
+            idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
+            claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID)
+    }
 }
 
 // MARK: - Run / resume / input specs (BACKEND_PROTOCOL §2.2)

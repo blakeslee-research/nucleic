@@ -198,7 +198,7 @@ import Testing
         ])
         // The edit row already shows the path; the separate "Update <path>" line is folded away.
         #expect(items.count == 1)
-        guard case .tool(_, let call, _, _) = items[0] else {
+        guard case .tool(_, let call, _, _, _) = items[0] else {
             Issue.record("expected the edit tool row to remain"); return
         }
         #expect(call.name == "Edit")
@@ -218,10 +218,11 @@ import Testing
     // MARK: - Subagent (orchestration) nesting
 
     /// A spawned subagent's inner tool calls arrive in this same stream tagged with a
-    /// `parentToolCallID`. They must be hidden from the top level so the parent `Task`
-    /// spawns stay adjacent (and so the orchestration card forms from them alone), rather
-    /// than interleaving and breaking the all-subagent run into a generic tool block.
-    @Test func subagentInnerCallsAreHiddenFromTopLevel() {
+    /// `parentToolCallID`. They must be scoped out of the top level — so the parent `Task`
+    /// spawns stay adjacent and the orchestration card forms from them alone, rather than
+    /// interleaving and breaking the all-subagent run — and nested under their spawn as the
+    /// agent's own activity stream.
+    @Test func subagentInnerCallsNestUnderTheirSpawn() {
         let items = TranscriptProjection.items([
             makeEvent(seq: 0, kind: .toolCallCompleted(
                 ToolCall(toolCallID: "task1", name: "Task", input: ["description": "A"]))),
@@ -240,17 +241,27 @@ import Testing
             makeEvent(seq: 5, kind: .toolResult(
                 ToolResult(toolCallID: "in2", content: "x", isError: false))),
         ])
-        // Only the two Task spawns survive, coalesced — exactly the all-subagent group the
-        // orchestration card needs.
+        // Only the two Task spawns survive at the top level, coalesced — exactly the
+        // all-subagent group the orchestration card needs.
         #expect(items.count == 1)
         guard case .toolGroup(_, _, let calls) = items[0] else {
             Issue.record("expected the two Task spawns to coalesce into one group"); return
         }
         #expect(calls.count == 2)
         #expect(calls.allSatisfy { $0.call.name == "Task" })
+        // Each spawn carries its own inner call as a nested child.
+        guard case .tool(_, let inner1, _, _, _)? = calls.first?.children.first else {
+            Issue.record("subagent A's Read should nest under its spawn"); return
+        }
+        #expect(inner1.name == "Read")
+        guard case .tool(_, let inner2, let inner2Result, _, _)? = calls.last?.children.first else {
+            Issue.record("subagent B's Bash should nest under its spawn"); return
+        }
+        #expect(inner2.name == "Bash")
+        #expect(inner2Result != nil)  // the inner call's result folds into its nested row
     }
 
-    @Test func loneSubagentStaysOneCardDespiteInnerCalls() {
+    @Test func loneSubagentNestsInnerCallsAndKeepsItsReport() {
         let items = TranscriptProjection.items([
             makeEvent(seq: 0, kind: .toolCallCompleted(
                 ToolCall(toolCallID: "task1", name: "Task", input: ["description": "A"]))),
@@ -264,11 +275,12 @@ import Testing
                 ToolResult(toolCallID: "task1", content: "done", isError: false))),
         ])
         #expect(items.count == 1)
-        guard case .tool(_, let call, let result, _) = items[0] else {
+        guard case .tool(_, let call, let result, _, let children) = items[0] else {
             Issue.record("expected a lone subagent tool row"); return
         }
         #expect(call.name == "Task")
         #expect(result != nil)  // the Task's own report is preserved
+        #expect(children.count == 1)  // its inner Bash nests beneath it
     }
 
     @Test func subagentInnerFileChangeDoesNotLeak() {
@@ -278,15 +290,51 @@ import Testing
             makeEvent(seq: 1, kind: .toolCallCompleted(
                 ToolCall(toolCallID: "in1", name: "Edit", input: ["file_path": "X.swift"],
                          parentToolCallID: "task1"))),
-            // The decoder infers a file change for the subagent's edit; it must be hidden too,
-            // not fall through to a standalone "Update <path>" row.
+            // The decoder infers a file change for the subagent's edit; it folds into the
+            // nested edit row, never a top-level standalone "Update <path>" row.
             makeEvent(seq: 2, kind: .fileChange(
                 FileChange(path: "X.swift", kind: .update, toolCallID: "in1"))),
         ])
         #expect(items.count == 1)
-        guard case .tool(_, let call, _, _) = items[0], call.name == "Task" else {
-            Issue.record("expected only the Task spawn to remain"); return
+        guard case .tool(_, let call, _, _, let children) = items[0], call.name == "Task" else {
+            Issue.record("expected only the Task spawn at the top level"); return
         }
+        // The inner edit nests; the inferred file change folded into it (not a separate row).
+        #expect(children.count == 1)
+        guard case .tool(_, let inner, _, _, _) = children[0] else {
+            Issue.record("expected the inner edit to nest"); return
+        }
+        #expect(inner.name == "Edit")
+    }
+
+    /// A subagent's prose and thinking carry the same parent link, so they nest under the
+    /// spawn rather than leaking into the main conversation as top-level rows.
+    @Test func subagentProseAndThinkingNestUnderTheirSpawn() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task1", name: "Task", input: ["description": "A"]))),
+            makeEvent(seq: 1, kind: .thinking(
+                TextChunk(messageID: "sm1", text: "weighing options", isPartial: false,
+                          parentToolCallID: "task1"))),
+            makeEvent(seq: 2, kind: .assistantText(
+                TextChunk(messageID: "sm2", text: "Found it.", isPartial: false,
+                          parentToolCallID: "task1"))),
+        ])
+        // Nothing leaks: the only top-level item is the spawn.
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _, let children) = items[0], call.name == "Task" else {
+            Issue.record("expected only the Task spawn at the top level"); return
+        }
+        // Its thinking and prose nest beneath it, in order.
+        #expect(children.count == 2)
+        guard case .thinking(_, let thought, _) = children[0] else {
+            Issue.record("expected the subagent's thinking to nest first"); return
+        }
+        #expect(thought == "weighing options")
+        guard case .assistant(_, let prose, _) = children[1] else {
+            Issue.record("expected the subagent's prose to nest second"); return
+        }
+        #expect(prose == "Found it.")
     }
 
     @Test func editFileChangesDoNotBreakAToolGroup() {

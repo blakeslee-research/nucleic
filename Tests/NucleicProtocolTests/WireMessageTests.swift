@@ -44,8 +44,95 @@ import Testing
             .deleteSession(sid),
             .integrate(sid, .squash),
             .discard(sid),
+            // Mid-session controls — exercise both the value and the nil (reset) variants.
+            .setSessionModel(sid, "claude-sonnet-4-6"),
+            .setSessionModel(sid, nil),
+            .setSessionEffort(sid, "xhigh"),
+            .setSessionEffort(sid, nil),
+            .setSessionAuto(sid, true),
+            .setSessionAutoShip(sid, false),
+            .setSessionShipBranch(sid, "main"),
+            .setSessionShipBranch(sid, nil),
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    private let catalog = WireModelCatalog(
+        groups: [
+            [WireModelCatalog.Model(
+                sku: "claude-opus-4-8", displayName: "Opus 4.8", backend: .claudeCode,
+                contextBadge: "256K", contextWindow: 256_000,
+                efforts: ["low", "medium", "high", "xhigh", "max"], effortNoun: "Effort")],
+            [WireModelCatalog.Model(
+                sku: "grok-build", displayName: "Grok Build", backend: .grok,
+                contextBadge: nil, contextWindow: 256_000, efforts: ["auto"], effortNoun: "Reasoning")],
+        ],
+        effortDisplayNames: ["auto": "Auto", "orchestra": "Orchestra"],
+        orchestraSentinel: "orchestra", orchestraRequiresControlNote: "Requires Nucleic Control",
+        fallbackModel: "claude-opus-4-8[1m]", fallbackEffort: "high")
+
+    @Test func modelCatalogRoundTripsAndLooksUp() throws {
+        #expect(try roundTrip(catalog) == catalog)
+        // The phone reads everything it needs straight off the projection — no backend logic.
+        #expect(catalog.models(for: .grok).map(\.sku) == ["grok-build"])
+        #expect(catalog.efforts(forModel: "grok-build") == ["auto"])
+        #expect(catalog.efforts(forModel: "claude-opus-4-8").last == "max")
+        #expect(catalog.contextWindow("claude-opus-4-8") == 256_000)
+        #expect(catalog.effortNoun(forModel: "grok-build") == "Reasoning")
+        #expect(catalog.effortDisplayName("auto") == "Auto")
+        #expect(catalog.isOrchestra("orchestra"))
+        #expect(!catalog.isOrchestra("high"))
+    }
+
+    @Test func welcomeCarriesCatalog() throws {
+        let welcome = Welcome(
+            grantedScope: .control, host: HostInfo(hostID: "h", hostName: "Andrew's Mac"),
+            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session]),
+            modelCatalog: catalog)
+        #expect(try roundTrip(HostMsg.welcome(welcome)) == .welcome(welcome))
+    }
+
+    @Test func sessionSummaryNewFieldsRoundTrip() throws {
+        let rich = SessionSummary(
+            sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: .running, title: "t", branch: "b", lastSeq: 5,
+            diffStat: nil, model: "claude-sonnet-4-6", effort: "xhigh", auto: true,
+            autoShip: true, shipBranch: "main", contextInputTokens: 84_000,
+            updatedAt: Date(timeIntervalSince1970: 1))
+        let back = try roundTrip(rich)
+        #expect(back.model == "claude-sonnet-4-6")
+        #expect(back.effort == "xhigh")
+        #expect(back.auto == true)
+        #expect(back.autoShip == true)
+        #expect(back.shipBranch == "main")
+        #expect(back.contextInputTokens == 84_000)
+    }
+
+    @Test func sessionSummaryToleratesMissingNewFields() throws {
+        // A summary encoded by a host that predates the model/effort/auto/autoShip fields:
+        // it must decode with safe defaults rather than throwing (SYNC §9 forward-compat).
+        struct LegacySummary: Encodable {
+            let sessionID = SessionID(rawValue: "s1")
+            let projectID = "p1"
+            let projectName = "ProjA"
+            let backend = BackendID.claudeCode
+            let status = SessionStatus.running
+            let title = "t"
+            let branch = "b"
+            let lastSeq: UInt64 = 5
+            let updatedAt = Date(timeIntervalSince1970: 1)
+        }
+        let data = try CBOREncoder().encode(LegacySummary())
+        let decoded = try CBORDecoder().decode(SessionSummary.self, from: data)
+        #expect(decoded.model == nil)
+        #expect(decoded.effort == nil)
+        #expect(decoded.auto == false)
+        #expect(decoded.autoShip == false)
+        #expect(decoded.shipBranch == nil)
+        #expect(decoded.contextInputTokens == nil)
+        // Pre-existing non-optional fields also fall back rather than throwing.
+        #expect(decoded.favorite == false)
+        #expect(decoded.pendingApprovalCount == 0)
     }
 
     @Test func dashboardRoundTrips() throws {

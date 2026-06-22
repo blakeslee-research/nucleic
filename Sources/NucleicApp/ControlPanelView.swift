@@ -130,11 +130,30 @@ struct SidebarControlPanel: View {
     private func containerSection(_ c: ControlContainerInfo) -> some View {
         section("Container") {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Circle().fill(containerColor(c)).frame(width: 8, height: 8)
-                    Text(c.name).font(.callout).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    Text(containerStatusText(c)).font(.caption2).foregroundStyle(.secondary)
+                // Identity: friendly type as the heading, the opaque (randomized) container name as
+                // subtext. One row per live control container; a generic row when none exists yet.
+                if c.entries.isEmpty {
+                    HStack(spacing: 6) {
+                        Circle().fill(containerColor(c)).frame(width: 8, height: 8)
+                        Text("Control container").font(.callout).lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text(containerStatusText(c)).font(.caption2).foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(c.entries) { entry in
+                        HStack(spacing: 6) {
+                            Circle().fill(entry.running ? palette.success : palette.attention)
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(entry.typeLabel).font(.callout).lineLimit(1)
+                                Text(entry.name).font(.caption2).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer(minLength: 8)
+                            Text(entry.running ? "Running" : "Stopped")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if c.serviceEnabled {
                     HStack(spacing: 10) {
@@ -484,7 +503,7 @@ private struct FileLockCard: View {
 
 /// A single lock entry styled to match `SessionRow`: a small leading status symbol centered
 /// vertically against the whole row, a title line, and a dimmer subtitle line. Tapping opens
-/// the chat; holders also get a "Release Lock" context action. The symbol + color carry the
+/// the chat; holders also get a trailing "Release" button. The symbol + color carry the
 /// holding/waiting distinction, so there's no role text.
 private struct LockEntryRow: View {
     let title: String
@@ -497,7 +516,7 @@ private struct LockEntryRow: View {
     /// Leading indent, used to nest waiting rows under the file their holder locked.
     var indent: CGFloat = 0
     let onOpen: () -> Void
-    /// Holders only — drives the trailing "Release" button and context action.
+    /// Holders only — drives the trailing "Release" button.
     var onRelease: (() -> Void)?
 
     var body: some View {
@@ -533,9 +552,6 @@ private struct LockEntryRow: View {
         .help(fullPath ?? "")
         .contextMenu {
             Button("Open Chat") { onOpen() }
-            if let onRelease {
-                Button("Release Lock", role: .destructive) { onRelease() }
-            }
         }
     }
 }

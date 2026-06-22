@@ -34,6 +34,21 @@ enum TranscriptDisplay {
     }
 }
 
+private struct TranscriptInSubagentKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// True while rendering rows *inside* a subagent's activity stream. Inner tool rows then
+    /// show their literal "Read <path>" / "Bash <command>" lines rather than the AFM-rephrased
+    /// summaries, which are only computed for the top-level conversation — so a nested Bash
+    /// call reads straight away instead of stalling on a loading placeholder that never lands.
+    var transcriptInSubagent: Bool {
+        get { self[TranscriptInSubagentKey.self] }
+        set { self[TranscriptInSubagentKey.self] = newValue }
+    }
+}
+
 /// One transcript item rendered. Collapses tool calls/results to a compact line;
 /// assistant text reads as prose; thinking shows muted/italic (UX_MACOS "Session detail").
 struct TranscriptRow: View {
@@ -43,6 +58,9 @@ struct TranscriptRow: View {
     /// Invoked with a user message's canonical `seq` when its "revert to here" arrow is
     /// tapped. `nil` hides the arrow (e.g. while a turn is running). Only user bubbles use it.
     var onRevert: ((UInt64) -> Void)? = nil
+    /// Invoked when the "Log in" button on an authentication error is tapped. `nil` hides
+    /// the button (falling back to a plain error line). Only the auth-error row uses it.
+    var onLogin: (() -> Void)? = nil
 
     var body: some View {
         switch item {
@@ -52,8 +70,9 @@ struct TranscriptRow: View {
             MarkdownText(markdown: text).textSelection(.enabled)
         case .thinking(_, let text, _):
             thinkingRow(text).modifier(NonResponsePadding())
-        case .tool(_, let call, let result, let finished):
-            toolRow(call: call, result: result, finished: finished).modifier(NonResponsePadding())
+        case .tool(_, let call, let result, let finished, let children):
+            toolRow(call: call, result: result, finished: finished, children: children)
+                .modifier(NonResponsePadding())
         case .toolGroup(_, let signature, let calls):
             // A run made entirely of subagent spawns is a multi-agent fan-out — render it
             // as the gold orchestration card (parallel subagents with live status) rather
@@ -62,8 +81,12 @@ struct TranscriptRow: View {
                 OrchestrationCard(calls: calls).modifier(NonResponsePadding())
             } else {
                 // The block supplies the single rounded container + padding; its inner
-                // rows render chrome-less so they read as one contiguous card.
-                ToolGroupRow(signature: signature, calls: calls).modifier(NonResponsePadding())
+                // rows render chrome-less so they read as one contiguous card. A
+                // non-subagent group never carries children, so they're dropped here.
+                ToolGroupRow(
+                    signature: signature,
+                    calls: calls.map { (call: $0.call, result: $0.result, finished: $0.finished) })
+                    .modifier(NonResponsePadding())
             }
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
@@ -77,7 +100,8 @@ struct TranscriptRow: View {
     /// every other tool — and an as-yet-unanswered question — stays the normal collapsible
     /// `ToolCallRow`.
     @ViewBuilder
-    private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool) -> some View {
+    private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool,
+                         children: [TranscriptItem]) -> some View {
         if let card = answeredQuestionCard(call: call, result: result) {
             card
         } else if let card = gitCommitCard(call: call, result: result) {
@@ -85,8 +109,8 @@ struct TranscriptRow: View {
         } else if Self.isSubagentCall(call) {
             // A lone subagent spawn renders as its own gold subagent card (type, task, and
             // running/done/failed status), making delegated work read distinctly from the
-            // agent's own tool calls.
-            SubagentCard(call: call, result: result, finished: finished)
+            // agent's own tool calls. Its inner Read/Bash/Edit stream nests inside, on expand.
+            SubagentCard(call: call, result: result, finished: finished, children: children)
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
                         worktreeRoot: store.openSession?.worktreePath)
@@ -268,7 +292,14 @@ struct TranscriptRow: View {
                 label("flag.checkered", "Run maxTurns", palette.success)
             }
         case .error(let error):
-            label("exclamationmark.triangle", error.message, palette.danger)
+            // An authentication failure (an expired/missing Claude Code login, or a bad
+            // API key) reads as a friendly "log in" prompt with a one-click button rather
+            // than the raw "claude exited… 401…" line.
+            if Self.isAuthError(error.message) {
+                AuthErrorRow(rawMessage: error.message, onLogin: onLogin)
+            } else {
+                label("exclamationmark.triangle", error.message, palette.danger)
+            }
         case .note(let note):
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
@@ -289,6 +320,23 @@ struct TranscriptRow: View {
         return String(string.prefix(160))
     }
 
+    /// Whether an error message looks like an authentication failure — the family of 401s
+    /// the user fixes by logging in again (an expired/missing Claude Code OAuth login, or a
+    /// bad API key). Matched on the message text since it arrives synthesized from CLI
+    /// stderr or an `api_retry` event, not as a structured status code.
+    static func isAuthError(_ message: String) -> Bool {
+        let m = message.lowercased()
+        return m.contains("401")
+            || m.contains("authentication_error")
+            || m.contains("invalid authentication")
+            || m.contains("invalid x-api-key")
+            || m.contains("invalid bearer token")
+            || m.contains("oauth token has expired")
+            || m.contains("unauthorized")
+            || m.contains("not logged in")
+            || m.contains("please run /login")
+    }
+
     private func usageText(_ usage: Usage) -> String {
         var parts: [String] = []
         if let i = usage.inputTokens { parts.append("in \(i)") }
@@ -297,6 +345,57 @@ struct TranscriptRow: View {
         if let o = usage.outputTokens { parts.append("out \(o)") }
         if let cost = usage.costUSD { parts.append(String(format: "$%.4f", cost)) }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// The in-chat rendering for an authentication failure (a 401 from an expired/missing
+/// Claude Code login or a bad API key). Replaces the raw "claude exited… 401…" line with
+/// a friendly prompt and a one-click "Log in" button that opens the built-in terminal and
+/// runs `claude /login`, so the user never has to leave Nucleic for a separate terminal.
+/// The underlying error text stays reachable under "Details" for anyone debugging.
+private struct AuthErrorRow: View {
+    @Environment(\.appPalette) private var palette
+    let rawMessage: String
+    let onLogin: (() -> Void)?
+    @State private var showingDetails = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "lock.fill")
+                    .font(.caption).foregroundStyle(palette.attention).frame(width: 16)
+                Text("Unauthenticated — log in to continue.")
+                    .font(.callout).foregroundStyle(palette.attention)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 12) {
+                if let onLogin {
+                    Button(action: onLogin) {
+                        Label("Log in", systemImage: "key.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showingDetails.toggle() }
+                } label: {
+                    Text(showingDetails ? "Hide details" : "Details")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, 22)
+            if showingDetails {
+                Text(rawMessage)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .padding(.leading, 22)
+            }
+        }
     }
 }
 
@@ -417,6 +516,7 @@ private struct FullHeightKey: PreferenceKey {
 private struct ToolCallRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
+    @Environment(\.transcriptInSubagent) private var inSubagent
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
     private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
@@ -440,7 +540,9 @@ private struct ToolCallRow: View {
     /// detail), and when summarization is off or the family isn't eligible — those keep the
     /// existing "ToolName detail" / `searchSummary` look.
     private var aiSummaryLine: SummaryLine? {
-        guard !inGroup, summarizeToolCalls,
+        // Nested subagent rows keep their literal detail — their AFM lines are never computed
+        // (only the top-level conversation is summarized), so a placeholder would never resolve.
+        guard !inGroup, !inSubagent, summarizeToolCalls,
               let family = HeuristicSummary.families([call]).first,
               family.aiEligible(scope: scope) else { return nil }
         if family.isBash {
@@ -686,6 +788,7 @@ private enum SummaryLine: Equatable {
 private struct ToolGroupRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
+    @Environment(\.transcriptInSubagent) private var inSubagent
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
     private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
@@ -712,7 +815,9 @@ private struct ToolGroupRow: View {
     /// then, so the heuristic never flashes in for a call that's about to be rewritten.
     private var displayLines: [SummaryLine] {
         let rawCalls = calls.map(\.call)
-        guard summarizeToolCalls else {
+        // Off, or nested inside a subagent (whose inner calls are never AFM-summarized): show
+        // the deterministic heuristic merge straight away, with no pending placeholders.
+        guard summarizeToolCalls, !inSubagent else {
             return HeuristicSummary.toolGroupLines(rawCalls, relativeTo: worktreeRoot).map { .ready($0) }
         }
         var out: [SummaryLine] = []
@@ -1128,28 +1233,29 @@ private struct SubagentCard: View {
     let call: ToolCall
     let result: ToolResult?
     let finished: Bool
+    /// The subagent's own activity — its inner Read/Bash/Edit/thinking/prose — nested here so
+    /// the card can show what it actually did, on expand.
+    let children: [TranscriptItem]
     @State private var expanded = false
 
     private let accent = AppTheme.orchestra
     private var state: SubagentRunState { SubagentRunState(result: result) }
     private var report: String? { Subagent.report(result) }
+    /// Expandable once there's something to reveal: a captured activity stream, or (for a
+    /// replayed/legacy transcript with none) the subagent's returned report.
+    private var hasDetail: Bool { !children.isEmpty || report != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    guard report != nil else { return }
+                    guard hasDetail else { return }
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }
-            if expanded, let report {
+            if expanded, hasDetail {
                 Divider().overlay(accent.opacity(0.2))
-                Text(report)
-                    .font(.callout)
-                    .foregroundStyle(AppTheme.primaryText)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12).padding(.vertical, 10)
+                SubagentActivityStream(children: children, fallbackReport: report)
             }
         }
         .background(accent.opacity(0.08))
@@ -1170,7 +1276,7 @@ private struct SubagentCard: View {
                     .foregroundStyle(AppTheme.primaryText)
                 Spacer(minLength: 6)
                 SubagentStatusChip(state: state)
-                if report != nil {
+                if hasDetail {
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
@@ -1186,14 +1292,46 @@ private struct SubagentCard: View {
     }
 }
 
+/// A subagent's nested activity — the calls, thinking, and prose it produced — rendered with
+/// the same row views the main transcript uses, but flagged `transcriptInSubagent` so inner
+/// tool lines stay literal (the AFM summaries are only computed for the top-level conversation,
+/// so a nested Bash line shows its command straight away rather than a spinner that never
+/// resolves). Nested subagents recurse into their own cards.
+private struct SubagentActivityStream: View {
+    let children: [TranscriptItem]
+    /// Shown when there's no captured inner activity (a replayed/legacy transcript, or an agent
+    /// that hasn't streamed anything yet) but the subagent returned a final report.
+    var fallbackReport: String? = nil
+
+    var body: some View {
+        if !children.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(children) { child in
+                    TranscriptRow(item: child)
+                }
+            }
+            .environment(\.transcriptInSubagent, true)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let fallbackReport {
+            Text(fallbackReport)
+                .font(.callout)
+                .foregroundStyle(AppTheme.primaryText)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12).padding(.vertical, 10)
+        }
+    }
+}
+
 /// A multi-agent fan-out: a wave of two or more subagents (`Task` calls) spawned together,
 /// the visual centerpiece of orchestra's orchestration. The header sums up the wave (count +
-/// overall status); collapsed, each subagent is a one-line status row; expanded, each shows
-/// its task and returned report. Purple throughout to mark it as orchestration work.
+/// overall status); each subagent is its own row — a one-line status that expands
+/// independently to reveal that agent's live activity stream and report. Gold throughout to
+/// mark it as orchestration work.
 private struct OrchestrationCard: View {
     @Environment(\.appPalette) private var palette
-    let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
-    @State private var expanded = false
+    let calls: [ToolEntry]
 
     private let accent = AppTheme.orchestra
 
@@ -1211,17 +1349,9 @@ private struct OrchestrationCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-                }
             ForEach(Array(calls.enumerated()), id: \.element.call.toolCallID) { _, entry in
                 Divider().overlay(accent.opacity(0.18))
-                if expanded {
-                    expandedRow(entry)
-                } else {
-                    collapsedRow(entry)
-                }
+                OrchestrationAgentRow(entry: entry)
             }
         }
         .background(accent.opacity(0.08))
@@ -1245,38 +1375,52 @@ private struct OrchestrationCard: View {
             }
             Spacer(minLength: 6)
             SubagentStatusChip(state: overall)
-            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                .font(.caption2).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
+}
 
-    /// Collapsed: one line per subagent — status glyph + "Type — task", truncated.
-    private func collapsedRow(_ entry: (call: ToolCall, result: ToolResult?, finished: Bool)) -> some View {
+/// One subagent within a fan-out: a one-line status header (glyph + "Type — task") that
+/// expands on tap to reveal that agent's own activity stream — the Read/Bash/Edit/thinking it
+/// produced — and, failing that, its returned report. Each row tracks its own expansion so
+/// agents open independently.
+private struct OrchestrationAgentRow: View {
+    let entry: ToolEntry
+    @State private var expanded = false
+
+    private let accent = AppTheme.orchestra
+    private var state: SubagentRunState { SubagentRunState(result: entry.result) }
+    private var report: String? { Subagent.report(entry.result) }
+    private var hasDetail: Bool { !entry.children.isEmpty || report != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard hasDetail else { return }
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                }
+            if expanded, hasDetail {
+                SubagentActivityStream(children: entry.children, fallbackReport: report)
+            }
+        }
+    }
+
+    private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 9) {
-            SubagentStatusGlyph(state: SubagentRunState(result: entry.result))
+            SubagentStatusGlyph(state: state)
             Text(Subagent.headline(entry.call))
                 .font(.callout)
                 .foregroundStyle(AppTheme.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 6)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-    }
-
-    /// Expanded: the same status line plus the subagent's returned report beneath it.
-    private func expandedRow(_ entry: (call: ToolCall, result: ToolResult?, finished: Bool)) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            collapsedRow(entry)
-            if let report = Subagent.report(entry.result) {
-                Text(report)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12).padding(.bottom, 8)
+            if hasDetail {
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
+        .padding(.horizontal, 12).padding(.vertical, 8)
     }
 }

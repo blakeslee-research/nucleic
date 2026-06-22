@@ -8,12 +8,14 @@ struct StartChatComposer: View {
     @State private var projectID: ProjectID?
     @State private var draft = ""
     @State private var auto = false
+    @State private var model: String?
     @State private var effort = MobileEfforts.fallback
 
     private var projects: [WireProject] { store.dashboard.projects }
     private var selected: WireProject? {
         projects.first { $0.id == projectID } ?? projects.first
     }
+    private var controlled: Bool { selected?.isNucleicControlled ?? false }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -28,7 +30,6 @@ struct StartChatComposer: View {
                         .font(.subheadline)
                 }
                 Spacer()
-                EffortMenu(effort: $effort, controlled: selected?.isNucleicControlled ?? false)
                 Toggle(isOn: $auto) {
                     Label("Auto", systemImage: auto ? "bolt.fill" : "bolt.slash")
                 }
@@ -36,14 +37,20 @@ struct StartChatComposer: View {
                 .tint(Palette.accent)
                 .font(.caption)
             }
+            HStack {
+                // The model also selects the backend, so the home composer offers every provider.
+                ModelMenu(model: $model, catalog: store.modelCatalog, backend: nil)
+                Spacer()
+                EffortMenu(effort: $effort, catalog: store.modelCatalog, modelSKU: model, controlled: controlled)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Describe a task…", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...5)
-                    .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && (selected?.isNucleicControlled ?? false))
+                    .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
                 Button {
                     if let project = selected {
-                        store.startChat(in: project.id, message: draft, effort: effort, auto: auto)
+                        store.startChat(in: project.id, message: draft, model: model, effort: effort, auto: auto)
                         draft = ""
                     }
                 } label: {
@@ -56,6 +63,14 @@ struct StartChatComposer: View {
             }
         }
         .card()
+        // Switching to a model with a lower effort cap can't leave an unsupported level selected.
+        .onChange(of: model) { _, newModel in
+            let levels = store.modelCatalog.offeredEfforts(forModel: newModel)
+            let sentinel = store.modelCatalog.orchestraSentinelOrFallback
+            if effort.caseInsensitiveCompare(sentinel) != .orderedSame, !levels.contains(effort) {
+                effort = levels.last ?? MobileEfforts.fallback
+            }
+        }
     }
 }
 

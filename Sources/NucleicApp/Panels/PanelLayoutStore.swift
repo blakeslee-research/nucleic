@@ -94,6 +94,18 @@ final class PanelLayoutStore {
         add(.editor, to: target)
     }
 
+    /// Surface a Terminal panel — used by the in-chat "Log in" action so the user can
+    /// complete `claude /login` without leaving the app. A terminal already placed
+    /// anywhere is left where it is (it's already visible and is where the command
+    /// lands); otherwise a fresh one is docked in the bottom row.
+    func revealTerminal() {
+        let hasTerminal = PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.kind == .terminal }
+        }
+        guard !hasTerminal else { return }
+        add(.terminal, to: .bottom)
+    }
+
     func remove(_ instanceID: UUID) {
         for slot in PanelSlot.allCases {
             modify(slot) { $0.removeAll { $0.id == instanceID } }
