@@ -2894,14 +2894,16 @@ public final class AppStore: ConflictArbiter {
     // MARK: - Service status feeds
 
     /// Begin polling the watched providers' status feeds into `statusFeeds` (idempotent —
-    /// the app calls it once at launch). Fetches immediately, then every 5 minutes. Status
-    /// pages move slowly and we poll two of them, so a gentle cadence is plenty.
+    /// the app calls it once at launch). Fetches immediately, then every 30 seconds so a new
+    /// incident — or its resolution — surfaces in the indicator with minimal latency. The
+    /// feeds are small CDN-served Atom/RSS files built for polling, so a tight cadence over a
+    /// handful of providers is cheap; a provider that fails keeps its last good value.
     public func startStatusPolling() {
         guard statusPollTask == nil else { return }
         statusPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshStatusFeeds()
-                try? await Task.sleep(for: .seconds(300))
+                try? await Task.sleep(for: .seconds(30))
             }
         }
     }

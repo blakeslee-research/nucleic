@@ -182,6 +182,12 @@ enum StatusIndicatorVisibility: String, CaseIterable, Identifiable {
     static var stored: StatusIndicatorVisibility {
         UserDefaults.standard.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .everywhere
     }
+
+    /// Storage key for the override that, under `homeOnly`, still surfaces the pill beside a
+    /// chat's composer when that chat's model's provider has an active incident — so an outage
+    /// on the model you're actually using is never hidden. Defaults to on; moot under
+    /// `everywhere` (the pill already shows in chat). See `SessionDetailView`.
+    static let chatIncidentOverrideKey = "nucleic.status.chatIncidentOverride"
 }
 
 /// Persistence for which providers the status indicator monitors. Each provider defaults to

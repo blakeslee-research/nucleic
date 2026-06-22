@@ -38,6 +38,9 @@ struct SessionDetailView: View {
     /// Whether the service-status pill shows here (it always shows on home); "Only on home
     /// view" hides it from the chat composer.
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
+    /// Override: under "Only on home view", still surface the pill here when this chat's model's
+    /// provider has an active incident (see `showsStatusIndicator`).
+    @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
@@ -924,6 +927,17 @@ struct SessionDetailView: View {
         .help(session?.worktreePath.map { "Worktree: \($0)" } ?? "Branch for this chat")
     }
 
+    /// Whether the service-status pill shows beside this chat's composer. Always when the
+    /// visibility setting is "Everywhere"; under "Only on home view" it still surfaces here when
+    /// the chat-incident override is on and this chat's model's provider has an active incident —
+    /// so an outage on the model you're actually using never stays hidden in chat.
+    private var showsStatusIndicator: Bool {
+        if StatusIndicatorVisibility(rawValue: statusVisibilityRaw) == .everywhere { return true }
+        guard showStatusInChatOnIncident,
+              let provider = StatusProvider.forModel(effectiveModel) else { return false }
+        return store.statusFeed(for: provider)?.hasActiveIncident == true
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -932,7 +946,7 @@ struct SessionDetailView: View {
                 // Provider status + context window + subscription quota, sitting just above
                 // the chat box's upper-right corner. Trailing-inset to line the text up with
                 // the text field's trailing edge (matching the controls row below the field).
-                if StatusIndicatorVisibility(rawValue: statusVisibilityRaw) == .everywhere {
+                if showsStatusIndicator {
                     StatusFeedIndicator(palette: palette, monochrome: true)
                 }
                 QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)

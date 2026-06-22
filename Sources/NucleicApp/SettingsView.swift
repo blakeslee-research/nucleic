@@ -766,6 +766,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
+    @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -814,6 +815,10 @@ private struct AgentsSettingsTab: View {
                 Picker("Show status indicator", selection: $statusVisibilityRaw) {
                     ForEach(StatusIndicatorVisibility.allCases) { Text($0.label).tag($0.rawValue) }
                 }
+                Toggle("Show in chat during an incident on the current model's provider", isOn: $showStatusInChatOnIncident)
+                    .disabled(StatusIndicatorVisibility(rawValue: statusVisibilityRaw) == .everywhere)
+                Text("Surfaces the indicator beside a chat's composer when that chat's model's provider has an active incident, even when the indicator is set to “Only on home view.”")
+                    .settingsCaption()
                 ForEach(StatusProvider.allCases) { provider in
                     Toggle("Monitor \(provider.displayName)", isOn: providerBinding(provider))
                 }
