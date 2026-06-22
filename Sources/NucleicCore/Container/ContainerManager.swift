@@ -21,11 +21,45 @@ public actor ContainerManager {
         self.engine = engine
     }
 
+    /// Per-channel suffix appended to every container name on non-release builds, so several
+    /// installed Nucleic builds (release + beta + local dev, etc.) running against the **shared**
+    /// on-disk container store (`ContainerEngine.defaultStorageRoot`) don't collide on their
+    /// per-container rootfs clones. Empty for the stable release; `-beta` / `-rc` / `-local` for the
+    /// non-release channels. Baked in at build time from the `NUCLEIC_CHANNEL` define (mirrors
+    /// NucleicApp's `BuildChannel`); NucleicCore is compiled with that define — see Package.swift.
+    public nonisolated static let channelSuffix: String = {
+        #if NUCLEIC_STABLE
+        return ""
+        #elseif NUCLEIC_RC
+        return "-rc"
+        #elseif NUCLEIC_BETA
+        return "-beta"
+        #else
+        return "-local"
+        #endif
+    }()
+
+    /// Every non-empty `channelSuffix` a build can carry. Used to tell a stable build's untagged
+    /// containers apart from other channels' tagged ones during disk GC. Keep in lockstep with the
+    /// `channelSuffix` cases above.
+    public nonisolated static let nonReleaseSuffixes = ["-local", "-beta", "-rc"]
+
+    /// Whether a container/clone name belongs to THIS build channel's namespace. The on-disk
+    /// container store is shared across installed builds (`ContainerEngine.defaultStorageRoot`), so
+    /// the launch-time disk GC uses this to reap only its own channel's clones and never another
+    /// build's. A non-release build owns names ending in its `channelSuffix`; the stable release owns
+    /// names carrying none of the non-release tags.
+    public nonisolated static func ownsContainer(named name: String) -> Bool {
+        channelSuffix.isEmpty
+            ? !nonReleaseSuffixes.contains(where: name.hasSuffix)
+            : name.hasSuffix(channelSuffix)
+    }
+
     /// Stable container name for a session. Lowercased because `UUID().uuidString` (hence
     /// `SessionID.short`) is uppercase, while container names are conventionally lowercase
-    /// and our reconcile parser matches lowercase hex.
+    /// and our reconcile parser matches lowercase hex. Carries the per-channel `channelSuffix`.
     public nonisolated static func containerName(for session: SessionID) -> String {
-        "nucleic-\(session.short.lowercased())"
+        "nucleic-\(session.short.lowercased())\(channelSuffix)"
     }
 
     /// The single **primary** container shared by all Nucleic Control projects that haven't
@@ -33,14 +67,15 @@ public actor ContainerManager {
     /// the reconcile/list parser never mistakes it for a per-session container (and so a
     /// per-session `teardown` — which computes a `nucleic-<short>` name — never removes it).
     /// Its busy/idle lifecycle is ref-counted by name across every control session that uses it.
-    /// Also the home of Claude sessions when backend-splitting is on.
-    public static let sharedControlContainerName = "nucleic-control"
+    /// Also the home of Claude sessions when backend-splitting is on. Carries `channelSuffix`.
+    public static let sharedControlContainerName = "nucleic-control" + channelSuffix
 
     /// The separate shared control container for GPT/Codex sessions, used only when
     /// `ContainerServiceSettings.splitControlContainersByBackend` is on — keeping competitive
     /// Claude and GPT agents out of one sandbox where they kill each other's processes. Same
     /// non-`nucleic-<8 hex>` shape, so it's likewise invisible to the per-session list parser.
-    public static let codexControlContainerName = "nucleic-control-codex"
+    /// The `channelSuffix` lands at the very end (e.g. `nucleic-control-codex-beta`).
+    public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix
 
     /// Every shared control container name that can exist. Lifecycle sweeps (reconcile, teardown,
     /// status, recreate) iterate this so they stay correct no matter how the split setting is

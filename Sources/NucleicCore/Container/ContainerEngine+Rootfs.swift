@@ -119,12 +119,17 @@ extension ContainerEngine {
     /// `keepNames` (dead per-session containers, plus the shared control containers — which are
     /// always rebuilt fresh), then prune superseded image caches. There are no live VMs to reap;
     /// the registry is empty in a fresh process.
+    ///
+    /// GC is scoped to THIS build channel: several installed builds (release + beta + local dev)
+    /// share this store, each owning only its `ContainerManager.channelSuffix`-tagged clones, so a
+    /// beta launch must not reap a release's per-session clones (and vice-versa).
     public func reconcileDisk(keepNames: Set<String>) async {
         if let clones = try? FileManager.default.contentsOfDirectory(
             at: instancesDir, includingPropertiesForKeys: nil)
         {
             for clone in clones where clone.pathExtension == "ext4" {
                 let name = clone.deletingPathExtension().lastPathComponent
+                guard ContainerManager.ownsContainer(named: name) else { continue }  // not our channel
                 if !keepNames.contains(name) {
                     try? FileManager.default.removeItem(at: clone)
                 }

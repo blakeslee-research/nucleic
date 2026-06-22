@@ -42,25 +42,26 @@ struct ContainerSandboxTests {
 
     @Test func containerNameDerivesFromSessionShortID() {
         let id = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
-        #expect(ContainerManager.containerName(for: id) == "nucleic-abcdef12")
+        #expect(ContainerManager.containerName(for: id) == "nucleic-abcdef12\(ContainerManager.channelSuffix)")
     }
 
     /// `UUID().uuidString` is uppercase; the container name must be lowercased so it stays a stable,
     /// collision-free key for the engine's registry and on-disk rootfs clones.
     @Test func containerNameLowercasesUppercaseUUID() {
         let id = SessionID(rawValue: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F")
-        #expect(ContainerManager.containerName(for: id) == "nucleic-e621e1f8")
+        #expect(ContainerManager.containerName(for: id) == "nucleic-e621e1f8\(ContainerManager.channelSuffix)")
     }
 
     /// The shared control container names must be distinct from each other and from any per-session
     /// container name — otherwise a per-session `teardown` (which derives a `nucleic-<short>` name)
     /// or the disk-GC reconcile could clobber the shared container out from under live sessions.
     @Test func sharedControlContainerNamesAreDistinct() {
-        #expect(ContainerManager.sharedControlContainerName == "nucleic-control")
-        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex")
+        let s = ContainerManager.channelSuffix
+        #expect(ContainerManager.sharedControlContainerName == "nucleic-control\(s)")
+        #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex\(s)")
         #expect(ContainerManager.codexControlContainerName != ContainerManager.sharedControlContainerName)
         #expect(ContainerManager.allSharedControlContainerNames ==
-            ["nucleic-control", "nucleic-control-codex"])
+            ["nucleic-control\(s)", "nucleic-control-codex\(s)"])
 
         // A per-session name never equals a shared name.
         let perSession = ContainerManager.containerName(
@@ -71,14 +72,48 @@ struct ContainerSandboxTests {
     /// With splitting off, every backend shares `nucleic-control`; with it on, only the GPT/Codex
     /// family moves to `nucleic-control-codex` while Claude stays on `nucleic-control`.
     @Test func sharedContainerNameSplitsCodexFromClaude() {
+        let s = ContainerManager.channelSuffix
         // Splitting off → one shared container regardless of backend.
         for backend in [BackendID.claudeCode, .codex, .codexExec] {
-            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control")
+            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control\(s)")
         }
         // Splitting on → Codex family diverges; Claude stays put.
-        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control")
-        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex")
-        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex")
+        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control\(s)")
+        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex\(s)")
+        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex\(s)")
+    }
+
+    /// The per-channel suffix is one of the known channel tags — empty for the stable release, a
+    /// `-`-prefixed tag otherwise — and it lands at the very end of every container name so several
+    /// builds installed side-by-side don't collide on the shared on-disk container store. Channel is
+    /// fixed at build time, so this is channel-agnostic (the default `dev` test build resolves
+    /// `-local`; a `NUCLEIC_CHANNEL=stable` build resolves `""`).
+    @Test func channelSuffixTagsNonReleaseNames() {
+        let s = ContainerManager.channelSuffix
+        #expect(["", "-beta", "-rc", "-local"].contains(s))
+        // Only the stable release goes untagged; every other channel carries a tag.
+        #expect(s.isEmpty || s.hasPrefix("-"))
+        let perSession = ContainerManager.containerName(
+            for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))
+        #expect(perSession.hasSuffix(s))
+        #expect(ContainerManager.sharedControlContainerName.hasSuffix(s))
+    }
+
+    /// Launch-time disk GC must reap only this channel's clones from the shared on-disk store, so
+    /// `ownsContainer` claims names carrying this build's suffix and disowns every other channel's.
+    @Test func ownsOnlyThisChannelsContainers() {
+        // Names this build mints are always ours.
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.sharedControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.codexControlContainerName))
+        #expect(ContainerManager.ownsContainer(named: ContainerManager.containerName(
+            for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))))
+
+        // A clone tagged for any *other* channel is never ours.
+        let foreign = (["", "-local", "-beta", "-rc"]).filter { $0 != ContainerManager.channelSuffix }
+        for fs in foreign {
+            #expect(!ContainerManager.ownsContainer(named: "nucleic-control\(fs)"))
+            #expect(!ContainerManager.ownsContainer(named: "nucleic-abcdef12\(fs)"))
+        }
     }
 
     // MARK: - sandbox config persistence
