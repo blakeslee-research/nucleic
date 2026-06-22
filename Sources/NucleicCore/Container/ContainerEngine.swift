@@ -196,8 +196,8 @@ public actor ContainerEngine {
     ///   2. The engine's on-disk cache.
     ///   3. A kernel bundled in the app's Resources (optional dev/offline fast-path).
     ///   4. Apple `container` CLI's installed kernel, if present — reused with no download.
-    ///   5. Download the kernel release asset from `ProjectSandbox.kernelReleaseRepo` (private repo
-    ///      → authenticated with the app's GitHub token, the same one used for the sandbox image).
+    ///   5. Pull the kernel from the `ProjectSandbox.kernelImage` GHCR package — anonymously when the
+    ///      package is public, else authenticated with the app's GitHub token (as the sandbox image).
     private func ensureKernel() async throws -> URL {
         if let p = ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_PATH"],
             FileManager.default.fileExists(atPath: p)
@@ -233,49 +233,108 @@ public actor ContainerEngine {
         return cacheURL
     }
 
-    /// Download the kernel release asset to `dest`, authenticated with the app's GitHub token (the
-    /// asset lives on a private repo). Resolves the asset by tag + name, then fetches its bytes.
+    /// Download the kernel from the `ProjectSandbox.kernelImage` GHCR package to `dest`. The kernel
+    /// ships as an OCI artifact (one raw `vmlinux-arm64` blob), so this speaks the registry's
+    /// distribution API directly: exchange credentials for a pull token, fetch the manifest, then
+    /// fetch the single layer blob. A token is **optional** — when the package is public the pull is
+    /// anonymous (the point of shipping the kernel as a package: it can be public while the repo stays
+    /// private). When the package is private it authenticates with the same GitHub token used for the
+    /// sandbox image. Resolution mirrors `registryAuth`.
     private func downloadKernel(to dest: URL) async throws {
-        guard let token = ProcessInfo.processInfo.environment["NUCLEIC_REGISTRY_TOKEN"].flatMap({ $0.isEmpty ? nil : $0 })
-            ?? GitHubCredentialStore.loadToken(), !token.isEmpty
+        let (host, repo, tag) = try Self.parseImageRef(ProjectSandbox.kernelImage)
+
+        let env = ProcessInfo.processInfo.environment
+        let token: String? = env["NUCLEIC_REGISTRY_TOKEN"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? GitHubCredentialStore.loadToken().flatMap { $0.isEmpty ? nil : $0 }
+        let owner = repo.split(separator: "/").first.map(String.init)
+        let username = env["NUCLEIC_REGISTRY_USER"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? ContainerServiceSettings.registryUsername
+            ?? owner
+            ?? "x-access-token"
+
+        // 1. Exchange credentials for a pull-scoped bearer token (anonymous when none are supplied —
+        //    GHCR hands back an anonymous read token for a public package).
+        var tokenReq = URLRequest(url: URL(string:
+            "https://\(host)/token?service=\(host)&scope=repository:\(repo):pull")!)
+        if let token {
+            let basic = Data("\(username):\(token)".utf8).base64EncodedString()
+            tokenReq.setValue("Basic \(basic)", forHTTPHeaderField: "Authorization")
+        }
+        let (tokData, tokResp) = try await URLSession.shared.data(for: tokenReq)
+        guard (tokResp as? HTTPURLResponse)?.statusCode == 200,
+            let tokJSON = try? JSONSerialization.jsonObject(with: tokData) as? [String: Any],
+            let bearer = (tokJSON["token"] ?? tokJSON["access_token"]) as? String
         else {
-            throw ContainerError.unavailable(
-                "the sandbox kernel downloads on first use, but no GitHub token is configured to "
-                + "fetch it from \(ProjectSandbox.kernelReleaseRepo). Add a token (Settings → Git "
-                + "access, `repo` scope), or set NUCLEIC_KERNEL_PATH to a local kernel.")
+            throw ContainerError.unavailable(token != nil
+                ? "could not authenticate to \(host)/\(repo) for the sandbox kernel — check the token's "
+                    + "`read:packages` scope, or set NUCLEIC_KERNEL_PATH to a local kernel."
+                : "the sandbox kernel package \(host)/\(repo) appears private and no GitHub token is "
+                    + "configured. Make the package public, add a token (Settings → Git access, "
+                    + "`read:packages`), or set NUCLEIC_KERNEL_PATH to a local kernel.")
         }
 
         func authed(_ url: URL, accept: String) -> URLRequest {
             var r = URLRequest(url: url)
-            r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            r.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             r.setValue(accept, forHTTPHeaderField: "Accept")
-            r.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
             return r
         }
 
-        // 1. Resolve the asset's API URL by release tag + asset name.
-        let relURL = URL(string:
-            "https://api.github.com/repos/\(ProjectSandbox.kernelReleaseRepo)/releases/tags/\(ProjectSandbox.kernelReleaseTag)")!
-        let (relData, relResp) = try await URLSession.shared.data(for: authed(relURL, accept: "application/vnd.github+json"))
-        guard (relResp as? HTTPURLResponse)?.statusCode == 200,
-            let json = try? JSONSerialization.jsonObject(with: relData) as? [String: Any],
-            let assets = json["assets"] as? [[String: Any]],
-            let asset = assets.first(where: { ($0["name"] as? String) == ProjectSandbox.kernelAssetName }),
-            let assetURLString = asset["url"] as? String, let assetURL = URL(string: assetURLString)
+        // 2. Fetch the manifest and resolve the single layer's digest. ORAS pushes a plain image
+        //    manifest for a one-file artifact; tolerate a multi-platform index by following its first
+        //    entry.
+        let manifestAccept = "application/vnd.oci.image.manifest.v1+json,"
+            + "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+        func fetchManifest(_ ref: String) async throws -> [String: Any] {
+            let url = URL(string: "https://\(host)/v2/\(repo)/manifests/\(ref)")!
+            let (data, resp) = try await URLSession.shared.data(for: authed(url, accept: manifestAccept))
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                throw ContainerError.imagePullFailed(
+                    "kernel manifest \(repo):\(ref) not found "
+                    + "(HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1))")
+            }
+            return json
+        }
+        var manifest = try await fetchManifest(tag)
+        if let entries = manifest["manifests"] as? [[String: Any]],
+            let first = entries.first?["digest"] as? String
+        {
+            manifest = try await fetchManifest(first)
+        }
+        guard let layers = manifest["layers"] as? [[String: Any]],
+            let digest = layers.first?["digest"] as? String
         else {
-            throw ContainerError.imagePullFailed(
-                "kernel release \(ProjectSandbox.kernelReleaseTag) / asset "
-                + "\(ProjectSandbox.kernelAssetName) not found in \(ProjectSandbox.kernelReleaseRepo)")
+            throw ContainerError.imagePullFailed("kernel package \(repo):\(tag) has no layer to download")
         }
 
-        // 2. Download the asset bytes (octet-stream; URLSession follows the redirect to storage).
-        let (tmpFile, dlResp) = try await URLSession.shared.download(for: authed(assetURL, accept: "application/octet-stream"))
+        // 3. Download the layer blob — the raw kernel bytes (URLSession follows the redirect to storage).
+        let blobURL = URL(string: "https://\(host)/v2/\(repo)/blobs/\(digest)")!
+        let (tmpFile, dlResp) = try await URLSession.shared.download(
+            for: authed(blobURL, accept: "application/octet-stream"))
         guard (dlResp as? HTTPURLResponse)?.statusCode == 200 else {
             throw ContainerError.imagePullFailed(
-                "kernel download failed (HTTP \((dlResp as? HTTPURLResponse)?.statusCode ?? -1))")
+                "kernel blob download failed (HTTP \((dlResp as? HTTPURLResponse)?.statusCode ?? -1))")
         }
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: tmpFile, to: dest)
+    }
+
+    /// Split a registry reference `host/path…/name[:tag]` into its host, repository (`path…/name`),
+    /// and tag (defaulting to `latest`). The host is everything before the first `/`; once it's
+    /// stripped, any remaining `:` is the tag separator (a `host:port` colon precedes the first `/`).
+    static func parseImageRef(_ ref: String) throws -> (host: String, repo: String, tag: String) {
+        guard let firstSlash = ref.firstIndex(of: "/") else {
+            throw ContainerError.imagePullFailed("malformed image reference: \(ref)")
+        }
+        let host = String(ref[..<firstSlash])
+        let remainder = String(ref[ref.index(after: firstSlash)...])
+        if let colon = remainder.lastIndex(of: ":") {
+            let tag = String(remainder[remainder.index(after: colon)...])
+            return (host, String(remainder[..<colon]), tag.isEmpty ? "latest" : tag)
+        }
+        return (host, remainder, "latest")
     }
 
     /// The vminitd initial filesystem, pulled (once, from `vminitReference`) and materialized to a
