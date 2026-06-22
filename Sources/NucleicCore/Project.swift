@@ -55,15 +55,17 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`.)
     public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v3"
 
-    /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Hosted as a GitHub
-    /// release asset (not bundled), so the app downloads it automatically on first use — no setup
-    /// step for the user. On a private repo it's fetched with the app's GitHub token (the same one
-    /// used for the sandbox image, `repo` scope). `ContainerEngine` first reuses a local/CLI kernel
-    /// if present, so machines with Apple's `container` installed download nothing. Bump the tag when
-    /// the kernel version changes (and publish the matching asset).
-    public static let kernelReleaseRepo = "abkslm/nucleic"
-    public static let kernelReleaseTag = "kernel-6.18.15-186"
-    public static let kernelAssetName = "vmlinux-arm64"
+    /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
+    /// **package** — an OCI artifact carrying the single `vmlinux-arm64` blob, pushed by
+    /// `.github/workflows/kernel-image.yml` (NOT a GitHub release asset, which would inherit the repo's
+    /// visibility). A GHCR package's visibility is independent of the repo's, so this can be made
+    /// **public for anonymous pulls** while the repo stays private — exactly like the sandbox image
+    /// (`defaultImage`). When the package is private the app authenticates the pull with the user's
+    /// GitHub token (`read:packages`), host-scoped by the same `ContainerEngine.registryAuth` rule.
+    /// `ContainerEngine` first reuses a local/CLI kernel if present, so machines with Apple's
+    /// `container` installed download nothing. Bump the tag when the kernel version changes (and
+    /// publish the matching package).
+    public static let kernelImage = "ghcr.io/abkslm/nucleic-kernel:6.18.15-186"
 
     public static let defaultIdleTimeoutSeconds = 900
 
