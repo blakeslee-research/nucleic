@@ -7,6 +7,10 @@ import NucleicCore
 struct SessionDetailView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    /// Panel layout + terminal command channel, used by the in-chat "Log in" button on an
+    /// authentication error to open the built-in terminal and run `claude /login` there.
+    @Environment(PanelLayoutStore.self) private var panels
+    @Environment(TerminalCommandBus.self) private var terminalCommands
     @State private var integrating = false
     @State private var draft = ""
     @State private var composerHeight = ChatInputField.restingHeight
@@ -755,7 +759,10 @@ struct SessionDetailView: View {
                         // Revert is a transcript rewrite, so it's only offered while idle —
                         // never mid-turn (the controller also refuses then) and never in an
                         // archived chat, where messages are read-only until unarchived.
-                        TranscriptRow(item: item, onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 })
+                        TranscriptRow(
+                            item: item,
+                            onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
+                            onLogin: startClaudeLogin)
                             .id(item.id)
                     }
                     if isBusy {
@@ -1103,6 +1110,15 @@ struct SessionDetailView: View {
         guard let path = session?.worktreePath else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
         Task { await store.noteToOpenSession("Revealed worktree in Finder", icon: "folder") }
+    }
+
+    /// Open the built-in terminal and run `claude /login` in it, so the in-chat "Log in"
+    /// button on an authentication error re-authenticates the host Claude Code login
+    /// (which the next turn re-exports into the sandbox) without a separate terminal.
+    private func startClaudeLogin() {
+        panels.revealTerminal()
+        terminalCommands.run("claude /login")
+        Task { await store.noteToOpenSession("Started claude /login in the terminal", icon: "key.fill") }
     }
 
     private func copyToClipboard(_ string: String?, note: String) {

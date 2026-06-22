@@ -43,6 +43,9 @@ struct TranscriptRow: View {
     /// Invoked with a user message's canonical `seq` when its "revert to here" arrow is
     /// tapped. `nil` hides the arrow (e.g. while a turn is running). Only user bubbles use it.
     var onRevert: ((UInt64) -> Void)? = nil
+    /// Invoked when the "Log in" button on an authentication error is tapped. `nil` hides
+    /// the button (falling back to a plain error line). Only the auth-error row uses it.
+    var onLogin: (() -> Void)? = nil
 
     var body: some View {
         switch item {
@@ -268,7 +271,14 @@ struct TranscriptRow: View {
                 label("flag.checkered", "Run maxTurns", palette.success)
             }
         case .error(let error):
-            label("exclamationmark.triangle", error.message, palette.danger)
+            // An authentication failure (an expired/missing Claude Code login, or a bad
+            // API key) reads as a friendly "log in" prompt with a one-click button rather
+            // than the raw "claude exited… 401…" line.
+            if Self.isAuthError(error.message) {
+                AuthErrorRow(rawMessage: error.message, onLogin: onLogin)
+            } else {
+                label("exclamationmark.triangle", error.message, palette.danger)
+            }
         case .note(let note):
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
@@ -289,6 +299,23 @@ struct TranscriptRow: View {
         return String(string.prefix(160))
     }
 
+    /// Whether an error message looks like an authentication failure — the family of 401s
+    /// the user fixes by logging in again (an expired/missing Claude Code OAuth login, or a
+    /// bad API key). Matched on the message text since it arrives synthesized from CLI
+    /// stderr or an `api_retry` event, not as a structured status code.
+    static func isAuthError(_ message: String) -> Bool {
+        let m = message.lowercased()
+        return m.contains("401")
+            || m.contains("authentication_error")
+            || m.contains("invalid authentication")
+            || m.contains("invalid x-api-key")
+            || m.contains("invalid bearer token")
+            || m.contains("oauth token has expired")
+            || m.contains("unauthorized")
+            || m.contains("not logged in")
+            || m.contains("please run /login")
+    }
+
     private func usageText(_ usage: Usage) -> String {
         var parts: [String] = []
         if let i = usage.inputTokens { parts.append("in \(i)") }
@@ -297,6 +324,57 @@ struct TranscriptRow: View {
         if let o = usage.outputTokens { parts.append("out \(o)") }
         if let cost = usage.costUSD { parts.append(String(format: "$%.4f", cost)) }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// The in-chat rendering for an authentication failure (a 401 from an expired/missing
+/// Claude Code login or a bad API key). Replaces the raw "claude exited… 401…" line with
+/// a friendly prompt and a one-click "Log in" button that opens the built-in terminal and
+/// runs `claude /login`, so the user never has to leave Nucleic for a separate terminal.
+/// The underlying error text stays reachable under "Details" for anyone debugging.
+private struct AuthErrorRow: View {
+    @Environment(\.appPalette) private var palette
+    let rawMessage: String
+    let onLogin: (() -> Void)?
+    @State private var showingDetails = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "lock.fill")
+                    .font(.caption).foregroundStyle(palette.attention).frame(width: 16)
+                Text("Unauthenticated — log in to continue.")
+                    .font(.callout).foregroundStyle(palette.attention)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 12) {
+                if let onLogin {
+                    Button(action: onLogin) {
+                        Label("Log in", systemImage: "key.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showingDetails.toggle() }
+                } label: {
+                    Text(showingDetails ? "Hide details" : "Details")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, 22)
+            if showingDetails {
+                Text(rawMessage)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .padding(.leading, 22)
+            }
+        }
     }
 }
 
