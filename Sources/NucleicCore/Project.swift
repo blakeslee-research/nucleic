@@ -336,6 +336,19 @@ public enum ContainerServiceSettings {
         UserDefaults.standard.bool(forKey: splitControlContainersByBackendKey)
     }
 
+    /// When on, a shared Nucleic Control container's control plane (the approval MCP server + the
+    /// git/gh/command interceptor endpoint) runs over a **vsock-relayed unix socket** instead of
+    /// TCP/HTTP on the VM gateway — so macOS raises no incoming-connection / local-network prompts.
+    /// The agent and the interceptor shims reach the host through an in-container loopback bridge
+    /// that forwards to the relayed socket (see `docs/VSOCK_CONTROL_PLANE.md`). Off by default; it
+    /// requires the sandbox image to carry the bridge, so flip it only with a matching image. When
+    /// off, the legacy gateway-TCP path is used unchanged.
+    public static let vsockControlPlaneEnabledKey = "nucleic.container.vsockControlPlane"
+
+    public static var vsockControlPlaneEnabled: Bool {
+        UserDefaults.standard.bool(forKey: vsockControlPlaneEnabledKey)
+    }
+
     /// How aggressively running container VMs reclaim unused memory to the host (via each VM's
     /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to
     /// `.balanced` — automatic reclamation out of the box. Unset/invalid → the default.

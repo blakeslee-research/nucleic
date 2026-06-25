@@ -66,6 +66,27 @@ public enum CommandInterceptor {
         "fold", "diff", "cmp", "xargs", "tee",
     ]
 
+    /// Env that points the in-container git/gh/command interceptor shims + bash tracer at the host
+    /// control endpoint, under the per-session bearer `token`. `host:port` is the VM gateway+TCP
+    /// (legacy) or the in-guest control bridge's loopback (vsock control plane); the shims POST plain
+    /// HTTP either way. The single source of the interceptor hook contract, so every containerized
+    /// backend that installs the interceptor wires it identically.
+    public static func hookEnv(
+        host: String, port: UInt16, token: String, sessionID: SessionID
+    ) -> [String: String] {
+        [
+            "NUCLEIC_GIT_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.gitEventPath)",
+            "NUCLEIC_GIT_HOOK_TOKEN": token,
+            "NUCLEIC_GH_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.ghEventPath)",
+            "NUCLEIC_GH_HOOK_TOKEN": token,
+            "NUCLEIC_SESSION_ID": sessionID.rawValue,
+            "NUCLEIC_CMD_HOOK_URL": "http://\(host):\(port)\(eventPath)",
+            "NUCLEIC_HOOK_TOKEN": token,
+            "NUCLEIC_SHIMMED": shimmedCommands.joined(separator: ","),
+            "BASH_ENV": traceScriptPath,
+        ]
+    }
+
     /// The Node multi-call shim. Determines which command it was invoked as (the basename of the
     /// symlink path in `argv[1]`), resolves the real binary (first PATH match outside the shim
     /// dirs), runs it with streaming stdio, captures a capped output head + wall-clock duration,

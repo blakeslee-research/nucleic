@@ -43,6 +43,10 @@ struct NucleicApp: App {
             // Shared conflict coordinator: every backend consults it from the `check_conflict`
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
+            // Shared approval-server registry: sessions that share a Nucleic Control container share
+            // one token-multiplexed approval server (so they share that container's single relayed
+            // control socket). Handed to every Claude backend; host/per-session runs ignore it.
+            let approvalServerRegistry = ApprovalServerRegistry()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager, conflictCoordinator: conflictCoordinator
@@ -50,9 +54,10 @@ struct NucleicApp: App {
                 switch session.backend {
                 case .codex:
                     // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
-                    // §2). Nucleic Control features (conflict locks, git interceptor, host_exec,
-                    // containers) are Claude-only in v0 and layer on later.
-                    return CodexAppServerBackend()
+                    // §2). Container isolation joins via the shared manager (the vsock control
+                    // container path); conflict locks / git interceptor / host_exec remain a
+                    // pending Codex gap.
+                    return CodexAppServerBackend(containerManager: containerManager)
                 case .codexExec:
                     // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3).
                     return CodexExecBackend()
@@ -65,13 +70,16 @@ struct NucleicApp: App {
                     return ClaudeCodeBackend(
                         configuration: .init(closeStdinAfterPrompt: true),
                         containerManager: containerManager,
-                        conflictCoordinator: conflictCoordinator)
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry)
                 case .grok:
                     // Grok over ACP (`grok agent stdio`): standards JSON-RPC over stdio with a
                     // native `session/request_permission` approval request, suspending on the same
                     // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4). Host-only in v1; the
                     // conflict coordinator joins grok sessions to the lock system + autoship.
-                    return GrokACPBackend(conflictCoordinator: conflictCoordinator)
+                    return GrokACPBackend(
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()

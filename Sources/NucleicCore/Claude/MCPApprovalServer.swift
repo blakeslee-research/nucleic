@@ -233,6 +233,12 @@ public actor MCPApprovalServer {
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
     public private(set) var port: UInt16 = 0
+    /// The bound unix-socket path when started via ``start(unixSocketPath:)`` (nil for a TCP
+    /// bind). Recorded so ``stop()`` can unlink the socket file it created.
+    public private(set) var boundUnixSocketPath: String?
+    /// The listening AF_UNIX socket fd + its accept source, for the unix-socket transport.
+    private var unixListenFD: Int32?
+    private var unixAcceptSource: DispatchSourceRead?
 
     public init() {}
 
@@ -241,10 +247,101 @@ public actor MCPApprovalServer {
     /// `claude` can reach the approval server over the VM gateway (bearer-token gated).
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
-        if let _ = listener { return port }
+        if listener != nil { return port }
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host), port: .any)
+        let listener = try await bind(parameters)
+        port = listener.port?.rawValue ?? 0
+        return port
+    }
+
+    /// Bind the server to a **unix domain socket** instead of a TCP port — the transport for a
+    /// sandboxed agent, whose connection is relayed in over vsock (the framework's
+    /// `UnixSocketConfiguration`). No IP listener means macOS raises no incoming-connection /
+    /// local-network prompts. The HTTP/JSON-RPC dispatch is byte-for-byte identical to the TCP
+    /// path; only the listening socket differs.
+    ///
+    /// A real `AF_UNIX` listener (not `NWListener` with a `.unix` endpoint, which Network.framework
+    /// matches in-process and never materializes on disk) so the framework's host-side relay — an
+    /// ordinary socket client — can connect to it. Any stale socket file at `path` (e.g. left by a
+    /// crash) is removed first, since `bind` fails if the path already exists. Returns the bound path.
+    @discardableResult
+    public func start(unixSocketPath path: String) async throws -> String {
+        if unixListenFD != nil { return boundUnixSocketPath ?? path }
+        let fm = FileManager.default
+        try? fm.createDirectory(
+            atPath: (path as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+        try? fm.removeItem(atPath: path)  // a bind fails if the path already exists
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw UnixSocketError("socket() failed: \(String(cString: strerror(errno)))")
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(path.utf8)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < capacity else {
+            close(fd)
+            throw UnixSocketError("socket path too long (\(pathBytes.count) ≥ \(capacity)): \(path)")
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { raw in
+            raw.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
+                for (i, byte) in pathBytes.enumerated() { dst[i] = CChar(bitPattern: byte) }
+                dst[pathBytes.count] = 0
+            }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            let err = String(cString: strerror(errno))
+            close(fd)
+            throw UnixSocketError("bind(\(path)) failed: \(err)")
+        }
+        // Only the host-side relay connects here; lock the socket to the owner.
+        chmod(path, 0o600)
+        guard listen(fd, 16) == 0 else {
+            let err = String(cString: strerror(errno))
+            close(fd)
+            try? fm.removeItem(atPath: path)
+            throw UnixSocketError("listen(\(path)) failed: \(err)")
+        }
+
+        // Accept off a background source so the actor never blocks; each accepted fd drives the same
+        // HTTP/JSON-RPC serve loop as a TCP connection.
+        let source = DispatchSource.makeReadSource(
+            fileDescriptor: fd, queue: .global(qos: .userInitiated))
+        source.setEventHandler { [weak self] in
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { return }
+            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+            guard let self else {
+                close(client)
+                return
+            }
+            Task { await self.adopt(UnixSocketByteConn(fd: client)) }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+
+        unixListenFD = fd
+        unixAcceptSource = source
+        boundUnixSocketPath = path
+        return path
+    }
+
+    /// Shared listener wiring for both transports: install the connection + state handlers, start
+    /// on a background queue, and resume once the listener is `.ready` (or throw on failure). The
+    /// connection-serving pipeline (``adopt(_:)`` → ``serve(_:)``) is transport-agnostic, so TCP
+    /// and unix-socket binds drive the exact same HTTP/JSON-RPC dispatch.
+    private func bind(_ parameters: NWParameters) async throws -> NWListener {
         let listener = try NWListener(using: parameters)
         self.listener = listener
 
@@ -253,7 +350,7 @@ public actor MCPApprovalServer {
                 connection.cancel()
                 return
             }
-            Task { await self.adopt(connection) }
+            Task { await self.adopt(NWByteConn(connection)) }
         }
 
         let resumeOnce = OnceBox()
@@ -270,13 +367,19 @@ public actor MCPApprovalServer {
             }
             listener.start(queue: .global(qos: .userInitiated))
         }
-        port = listener.port?.rawValue ?? 0
-        return port
+        return listener
     }
 
     public func stop() {
         listener?.cancel()
         listener = nil
+        unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
+        unixAcceptSource = nil
+        unixListenFD = nil
+        if let path = boundUnixSocketPath {
+            try? FileManager.default.removeItem(atPath: path)
+            boundUnixSocketPath = nil
+        }
         for task in connectionTasks.values { task.cancel() }
         connectionTasks.removeAll()
         handlers.removeAll()
@@ -347,11 +450,11 @@ public actor MCPApprovalServer {
 
     // MARK: - Connection handling
 
-    private func adopt(_ connection: NWConnection) {
+    private func adopt(_ conn: any ByteConn) {
         let id = nextConnectionID
         nextConnectionID += 1
         let task = Task {
-            await self.serve(connection)
+            await self.serve(conn)
             self.forget(id)
         }
         connectionTasks[id] = task
@@ -361,15 +464,14 @@ public actor MCPApprovalServer {
         connectionTasks.removeValue(forKey: id)
     }
 
-    private func serve(_ connection: NWConnection) async {
-        connection.start(queue: .global(qos: .userInitiated))
-        defer { connection.cancel() }
+    private func serve(_ conn: any ByteConn) async {
+        defer { conn.close() }
         var buffer = Data()
         while !Task.isCancelled {
-            guard let request = await nextRequest(on: connection, buffer: &buffer) else { return }
+            guard let request = await nextRequest(on: conn, buffer: &buffer) else { return }
             let response = await handle(request)
             do {
-                try await send(response, on: connection)
+                try await sendResponse(response, on: conn)
             } catch {
                 return
             }
@@ -398,13 +500,13 @@ public actor MCPApprovalServer {
     /// for a full command-event batch (capped at the source too) plus the largest MCP payload.
     static let maxRequestBytes = 4 * 1024 * 1024
 
-    private func nextRequest(on connection: NWConnection, buffer: inout Data) async -> HTTPRequest? {
+    private func nextRequest(on conn: any ByteConn, buffer: inout Data) async -> HTTPRequest? {
         while true {
             if let request = Self.parseRequest(from: &buffer) { return request }
             // Bound memory: an over-long request (or a lying Content-Length) drops the connection.
             if buffer.count > Self.maxRequestBytes { return nil }
             do {
-                guard let chunk = try await receiveChunk(connection) else { return nil }
+                guard let chunk = try await conn.receive(maxLength: 1 << 16) else { return nil }
                 buffer.append(chunk)
             } catch {
                 return nil
@@ -441,24 +543,7 @@ public actor MCPApprovalServer {
             method: String(parts[0]), path: String(parts[1]), headers: headers, body: body)
     }
 
-    private func receiveChunk(_ connection: NWConnection) async throws -> Data? {
-        try await withCheckedThrowingContinuation { continuation in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) {
-                data, _, isComplete, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let data, !data.isEmpty {
-                    continuation.resume(returning: data)
-                } else if isComplete {
-                    continuation.resume(returning: nil)
-                } else {
-                    continuation.resume(returning: Data())
-                }
-            }
-        }
-    }
-
-    private func send(_ response: HTTPResponse, on connection: NWConnection) async throws {
+    private func sendResponse(_ response: HTTPResponse, on conn: any ByteConn) async throws {
         var head = "HTTP/1.1 \(response.status) \(response.statusText)\r\n"
         if let contentType = response.contentType {
             head += "Content-Type: \(contentType)\r\n"
@@ -466,13 +551,7 @@ public actor MCPApprovalServer {
         head += "Content-Length: \(response.body.count)\r\nConnection: keep-alive\r\n\r\n"
         var payload = Data(head.utf8)
         payload.append(response.body)
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            connection.send(
-                content: payload,
-                completion: .contentProcessed { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                })
-        }
+        try await conn.send(payload)
     }
 
     // MARK: - MCP / JSON-RPC dispatch
@@ -772,6 +851,126 @@ public actor MCPApprovalServer {
             status: 200, statusText: "OK", contentType: "application/json",
             body: (try? body.encodedData()) ?? Data())
     }
+}
+
+// MARK: - Transport abstraction
+
+/// A bidirectional byte stream the HTTP/JSON-RPC serve loop drives, so the same dispatch runs over
+/// either a Network.framework TCP connection (host loopback) or a raw unix-domain socket (the
+/// vsock-relayed control plane). `receive` returns nil at EOF; `close` is idempotent.
+private protocol ByteConn: Sendable {
+    func receive(maxLength: Int) async throws -> Data?
+    func send(_ data: Data) async throws
+    func close()
+}
+
+/// ``ByteConn`` over a Network.framework connection (the TCP transport). Started on creation so the
+/// serve loop can receive immediately.
+private final class NWByteConn: ByteConn, @unchecked Sendable {
+    private let connection: NWConnection
+    init(_ connection: NWConnection) {
+        self.connection = connection
+        connection.start(queue: .global(qos: .userInitiated))
+    }
+    func receive(maxLength: Int) async throws -> Data? {
+        try await withCheckedThrowingContinuation { cont in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) {
+                data, _, isComplete, error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else if let data, !data.isEmpty {
+                    cont.resume(returning: data)
+                } else if isComplete {
+                    cont.resume(returning: nil)
+                } else {
+                    cont.resume(returning: Data())
+                }
+            }
+        }
+    }
+    func send(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            connection.send(
+                content: data,
+                completion: .contentProcessed { error in
+                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                })
+        }
+    }
+    func close() { connection.cancel() }
+}
+
+/// ``ByteConn`` over an accepted `AF_UNIX` stream socket (the vsock-relayed transport). Reads/writes
+/// are blocking POSIX calls offloaded to a background queue, so the actor never blocks and a turn
+/// suspended on an approval holds no thread (no read is in flight between request and response). The
+/// control plane's live connection count is small (one MCP connection plus short-lived interceptor
+/// posts per container), so a thread parked on `read` per live connection is acceptable.
+private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+    init(fd: Int32) { self.fd = fd }
+
+    func receive(maxLength: Int) async throws -> Data? {
+        let fd = self.fd
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var buffer = [UInt8](repeating: 0, count: maxLength)
+                while true {
+                    let n = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, maxLength) }
+                    if n > 0 {
+                        cont.resume(returning: Data(buffer[0..<n]))
+                    } else if n == 0 {
+                        cont.resume(returning: nil)
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        cont.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    func send(_ data: Data) async throws {
+        let fd = self.fd
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result: Result<Void, Error> = data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return .success(()) }
+                    var offset = 0
+                    while offset < raw.count {
+                        let n = write(fd, base + offset, raw.count - offset)
+                        if n > 0 {
+                            offset += n
+                        } else if n < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            return .failure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                        }
+                    }
+                    return .success(())
+                }
+                cont.resume(with: result)
+            }
+        }
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        closed = true
+        shutdown(fd, SHUT_RDWR)
+        _ = Darwin.close(fd)
+    }
+}
+
+/// Failure binding/listening the control-plane unix socket.
+private struct UnixSocketError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
 }
 
 /// Resume-once guard for NWListener state callbacks (ready may be followed by

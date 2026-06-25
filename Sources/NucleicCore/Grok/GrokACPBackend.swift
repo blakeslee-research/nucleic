@@ -62,6 +62,12 @@ public actor GrokACPBackend: AgentBackend {
     /// Optional conflict coordinator. When set, edit-class permission requests are arbitrated so
     /// Grok sessions join the lock system + Nucleic Control autoship, exactly like Claude.
     private let conflictCoordinator: ConflictCoordinator?
+    /// Optional sandbox orchestrator. When set and a run carries a vsock control container, the
+    /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
+    /// container isolation Claude gets. `nil` → always host.
+    private let containerManager: ContainerManager?
+    /// Name of the container the current run execs in (for the teardown `finished` callback).
+    private var activeContainerName: String?
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -88,12 +94,14 @@ public actor GrokACPBackend: AgentBackend {
         configuration: Configuration = Configuration(),
         processHost: ProcessHost = ProcessHost(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
-        conflictCoordinator: ConflictCoordinator? = nil
+        conflictCoordinator: ConflictCoordinator? = nil,
+        containerManager: ContainerManager? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvals = approvals
         self.conflictCoordinator = conflictCoordinator
+        self.containerManager = containerManager
     }
 
     // MARK: - AgentBackend
@@ -174,14 +182,28 @@ public actor GrokACPBackend: AgentBackend {
 
         let stderrTail = GrokStderrTail()
         do {
-            // 1. Spawn `grok agent stdio` (host-only in v1).
-            let spec = ProcessSpec(
-                executable: configuration.executable,
-                args: ["agent", "stdio"],
-                cwd: run.worktree,
-                env: run.extraEnv,
-                stdinMode: .pipe)
-            let handle = try await processHost.launch(spec)
+            // 1. Spawn `grok agent stdio` — inside the shared control container (stdio over vsock)
+            // when this run carries a vsock control socket, else on the host. The container path is
+            // gated on that signal (vsock control plane on + a shared control container), so default
+            // behavior is unchanged. (Requires `grok` + its auth in the sandbox image.)
+            let handle: any ProcessHandle
+            if let containerManager, let cspec = run.container, cspec.controlSocketHostPath != nil {
+                let (name, _) = try await containerManager.ensureRunning(cspec)
+                activeContainerName = name
+                let env = cspec.env.merging(run.extraEnv) { _, new in new }
+                handle = try await containerManager.exec(
+                    name: name, workdir: cspec.workdir, env: env,
+                    argv: [configuration.executable, "agent", "stdio"],
+                    uid: cspec.runAsUID, gid: cspec.runAsGID)
+            } else {
+                let spec = ProcessSpec(
+                    executable: configuration.executable,
+                    args: ["agent", "stdio"],
+                    cwd: run.worktree,
+                    env: run.extraEnv,
+                    stdinMode: .pipe)
+                handle = try await processHost.launch(spec)
+            }
             self.handle = handle
 
             let stderrTask = Task {
@@ -371,6 +393,10 @@ public actor GrokACPBackend: AgentBackend {
             _ = await handle.wait()
         }
         self.handle = nil
+        if let name = activeContainerName {
+            await containerManager?.finished(name: name)
+            activeContainerName = nil
+        }
     }
 
     /// Cooperatively cancel the in-flight turn: ACP `session/cancel` (a notification); the agent

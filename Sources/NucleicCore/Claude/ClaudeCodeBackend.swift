@@ -79,7 +79,20 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     private let configuration: Configuration
     private let processHost: ProcessHost
+    /// The per-backend approval server — used for host runs and per-session sandbox containers.
+    /// Shared-control-container runs use the registry's container-scoped server instead (resolved
+    /// per run into ``runServer``).
     private let approvalServer: MCPApprovalServer
+    /// Vends the shared, token-multiplexed server for a Nucleic Control container, so every session
+    /// in that shared box reaches us at the container's single relayed control socket. `nil` (tests,
+    /// host-only setups) → always use ``approvalServer``.
+    private let approvalServerRegistry: ApprovalServerRegistry?
+    /// The approval server the current run uses (the shared one for a control container, else
+    /// ``approvalServer``). Set at run start; teardown/shutdown unregister this run's token from it.
+    private var runServer: MCPApprovalServer?
+    /// The server to act on for this run's token lifecycle (the resolved run server, or the
+    /// per-backend default before/after a run).
+    private var activeServer: MCPApprovalServer { runServer ?? approvalServer }
     public let approvals: ApprovalCoordinator
     /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
     /// `RunSpec.container` is present and this is set, the run executes inside the container.
@@ -113,7 +126,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         containerManager: ContainerManager? = nil,
-        conflictCoordinator: ConflictCoordinator? = nil
+        conflictCoordinator: ConflictCoordinator? = nil,
+        approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
@@ -121,6 +135,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.approvals = approvals
         self.containerManager = containerManager
         self.conflictCoordinator = conflictCoordinator
+        self.approvalServerRegistry = approvalServerRegistry
     }
 
     // MARK: - AgentBackend
@@ -171,7 +186,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         _ = await handle.wait()
         self.handle = nil
         if let serverToken {
-            await approvalServer.unregister(token: serverToken)
+            await activeServer.unregister(token: serverToken)
         }
     }
 
@@ -200,8 +215,23 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.autoApprove = run.autoApprove
 
         do {
-            // 0. Sandbox: if this run is containerized, bring the per-session container up
-            // first so we know the host-gateway address the child must use to reach us.
+            // 0. Resolve the approval server for this run. Sessions that share a Nucleic Control
+            // container share ONE token-multiplexed server (so they can share that container's
+            // single relayed control socket); host runs and per-session sandboxes keep the
+            // per-backend server. The bearer token disambiguates sessions on the shared server.
+            let server: MCPApprovalServer
+            if let cspec = run.container,
+                ContainerManager.allSharedControlContainerNames.contains(cspec.name),
+                let registry = approvalServerRegistry
+            {
+                server = await registry.server(for: cspec.name)
+            } else {
+                server = approvalServer
+            }
+            runServer = server
+
+            // 0b. Sandbox: if this run is containerized, bring the container up first so we know the
+            // host-gateway address the child must use to reach us.
             let sandbox = (run.container != nil) ? containerManager : nil
             var mcpHost = "127.0.0.1"
             if let sandbox, let cspec = run.container {
@@ -215,8 +245,22 @@ public actor ClaudeCodeBackend: AgentBackend {
             // us over the VM gateway; otherwise loopback as before.
             let token = UUID().uuidString
             serverToken = token
-            let port = try await approvalServer.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
-            await approvalServer.register(token: token) { [weak self] call in
+            // Transport: with a relayed control socket, serve ONLY on the unix socket — no IP
+            // listener at all, so macOS raises no incoming-connection / local-network prompts. The
+            // agent + interceptor shims reach us via the in-guest loopback bridge (which forwards to
+            // the relayed socket), so the control endpoint is `127.0.0.1:<bridge port>` inside the
+            // VM. Otherwise the legacy path: bind the gateway (containerized) or loopback (host).
+            let port: UInt16
+            let controlHost: String
+            if let controlSock = run.container?.controlSocketHostPath {
+                try await server.start(unixSocketPath: controlSock)
+                controlHost = "127.0.0.1"
+                port = ContainerSpec.controlBridgePort
+            } else {
+                port = try await server.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
+                controlHost = mcpHost
+            }
+            await server.register(token: token) { [weak self] call in
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
@@ -224,7 +268,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // detection (and, if needed, the user) resolves it (internal project management).
             if let conflictCoordinator {
                 let sid = run.sessionID
-                await approvalServer.registerConflict(token: token) { call in
+                await server.registerConflict(token: token) { call in
                     // `check_conflict` is the agent's pre-edit probe — the lock for these files isn't
                     // held yet, so update-on-grant hasn't run and `refreshNotice` is moot here; pass
                     // the resolution through (the re-ground notice rides the actual-edit gate below).
@@ -238,7 +282,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // auto-approved) and, once granted, runs on the host outside the container.
             if run.allowHostExec {
                 let workdir = run.container?.workdir ?? run.worktree
-                await approvalServer.registerHostExec(token: token) { [weak self] call in
+                await server.registerHostExec(token: token) { [weak self] call in
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleHostExecCall(call, workdir: workdir)
                 }
@@ -247,22 +291,22 @@ public actor ClaudeCodeBackend: AgentBackend {
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
             if run.container?.installGitInterceptor == true {
-                await approvalServer.registerGitReport(token: token) { [weak self] call in
+                await server.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
                 }
                 // The sibling `gh` shim reports agentic GitHub actions (PR/release/API) to
                 // `POST /gh-event`. Same fire-and-forget contract as the git report.
-                await approvalServer.registerGhReport(token: token) { [weak self] call in
+                await server.registerGhReport(token: token) { [weak self] call in
                     Task { await self?.handleGhReport(call) }
                 }
                 // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
                 // under the same gate/token — every command the agent's shell ran, for the GUI feed
                 // and logs. Also fire-and-forget so a report never blocks the agent.
-                await approvalServer.registerCommandReport(token: token) { [weak self] call in
+                await server.registerCommandReport(token: token) { [weak self] call in
                     Task { await self?.handleCommandReport(call) }
                 }
             }
-            let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
+            let mcpConfig = server.mcpConfigJSON(host: controlHost, port: port, token: token)
 
             // 2. Spawn.
             var args = [
@@ -328,19 +372,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // reached over the VM gateway) and under which per-session bearer token. The
                 // env is inherited by every git subprocess the agent spawns.
                 if cspec.installGitInterceptor {
-                    env["NUCLEIC_GIT_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.gitEventPath)"
-                    env["NUCLEIC_GIT_HOOK_TOKEN"] = token
-                    // Sibling `gh` shim reports to the same server, different route + token reuse.
-                    env["NUCLEIC_GH_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.ghEventPath)"
-                    env["NUCLEIC_GH_HOOK_TOKEN"] = token
-                    env["NUCLEIC_SESSION_ID"] = run.sessionID.rawValue
-                    // The non-git command interceptor: where the shims + tracer report, the shared
-                    // hook token, the list of shimmed commands (so the tracer skips them), and
-                    // BASH_ENV pointing at the tracer so every bash subprocess sources it.
-                    env["NUCLEIC_CMD_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.commandEventPath)"
-                    env["NUCLEIC_HOOK_TOKEN"] = token
-                    env["NUCLEIC_SHIMMED"] = CommandInterceptor.shimmedCommands.joined(separator: ",")
-                    env["BASH_ENV"] = CommandInterceptor.traceScriptPath
+                    // Point the in-container git/gh/command interceptor at the host control endpoint
+                    // (gateway+TCP, or the loopback control bridge on the vsock path). Shared helper
+                    // so every containerized backend wires the interceptor identically.
+                    env.merge(
+                        CommandInterceptor.hookEnv(
+                            host: controlHost, port: port, token: token, sessionID: run.sessionID)
+                    ) { _, new in new }
                 }
                 // Exec inside the running container VM; the returned handle streams the guest
                 // process's stdio over vsock and satisfies the same `ProcessHandle` contract as a
@@ -476,9 +514,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// the sandbox container (so its idle timer can arm), and the process handle.
     private func teardownRun() async {
         if let serverToken {
-            await approvalServer.unregister(token: serverToken)
+            // Unregister only this run's token; a shared control-container server keeps serving the
+            // other sessions in the box. The server itself is never stopped here.
+            await activeServer.unregister(token: serverToken)
             self.serverToken = nil
         }
+        runServer = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil

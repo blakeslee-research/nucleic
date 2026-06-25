@@ -338,6 +338,14 @@ public actor SessionController {
                 .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
         ) { _, new in new }
 
+        // The shared control container can run its control plane over a vsock-relayed unix socket
+        // (no IP listener → no macOS prompts) when enabled — it's the long-lived, token-multiplexed
+        // box the per-container socket + in-guest bridge are designed for. Per-session containers
+        // stay on the gateway-TCP path. `nil` → legacy TCP (the default).
+        let controlSocketHostPath: String? =
+            (shared && ContainerServiceSettings.vsockControlPlaneEnabled)
+            ? ApprovalServerRegistry.controlSocketPath(for: name) : nil
+
         return ContainerSpec(
             name: name,
             image: image,
@@ -351,7 +359,8 @@ public actor SessionController {
             cpus: cpus,
             memoryGiB: memoryGiB,
             runAsUID: hostUID,
-            runAsGID: hostGID)
+            runAsGID: hostGID,
+            controlSocketHostPath: controlSocketHostPath)
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a

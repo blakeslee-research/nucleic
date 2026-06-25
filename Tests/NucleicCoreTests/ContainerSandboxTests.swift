@@ -38,6 +38,27 @@ struct ContainerSandboxTests {
         #expect(chunks == ["line1\n", "line2\n"])
     }
 
+    // MARK: - ContainerSpec control-socket relay plumbing (no VM required)
+
+    /// The optional control-socket relay defaults off, survives the `renamed` copy the engine
+    /// boundary makes for shared control containers, and exposes the agreed fixed guest mount point
+    /// the in-guest bridge/shims connect to.
+    @Test func controlSocketRelayPlumbing() {
+        let base = ContainerSpec(
+            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
+            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
+        #expect(base.controlSocketHostPath == nil)  // default: no relay (legacy TCP path)
+
+        let wired = ContainerSpec(
+            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
+            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h",
+            controlSocketHostPath: "/tmp/nuc-control.sock")
+        #expect(wired.controlSocketHostPath == "/tmp/nuc-control.sock")
+        // The randomized physical-name rename must carry the host socket path through unchanged.
+        #expect(wired.renamed("nucleic-7f3a9c21").controlSocketHostPath == "/tmp/nuc-control.sock")
+        #expect(ContainerSpec.controlSocketGuestPath == "/run/nucleic/control.sock")
+    }
+
     // MARK: - stable naming
 
     @Test func containerNameDerivesFromSessionShortID() {
