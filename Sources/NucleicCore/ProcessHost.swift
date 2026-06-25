@@ -38,6 +38,74 @@ public protocol ProcessHandle: Sendable {
     func wait() async -> Int32
 }
 
+/// One-shot claim guard: the first caller to `claim()` wins, the rest get `false`. Lets two racing
+/// tasks (exit vs. timeout) resume a single `CheckedContinuation` exactly once.
+private final class ResumeOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
+extension ProcessHandle {
+    /// Await the process's exit, but give up after `nanos`. Returns `true` iff it exited in time.
+    /// On timeout the background wait is left running (harmless — it resolves once the process
+    /// finally dies, e.g. after a follow-up SIGKILL), so this never blocks longer than `nanos`.
+    /// Used to bound every Stop/shutdown so a wedged agent can't hang the actor on `wait()`.
+    func waitForExit(within nanos: UInt64) async -> Bool {
+        let once = ResumeOnceFlag()
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            Task { _ = await self.wait(); if once.claim() { cont.resume(returning: true) } }
+            Task {
+                try? await Task.sleep(nanoseconds: nanos)
+                if once.claim() { cont.resume(returning: false) }
+            }
+        }
+    }
+
+    /// Stop the process for good and return once it has actually exited: SIGTERM, then — if it
+    /// hasn't gone within `graceNanos` — SIGKILL. For a containerized handle the signals reach the
+    /// agent's whole process group. Bounding the wait is what lets a stopped/ended session settle
+    /// instead of spinning forever on an agent that ignores the polite signal.
+    func terminate(graceNanos: UInt64 = 3 * 1_000_000_000) async {
+        sendSignal(SIGTERM)
+        if await waitForExit(within: graceNanos) { return }
+        sendSignal(SIGKILL)
+        // SIGKILL is uncatchable, so the process exits and `wait()` resolves; still bound it so a
+        // broken wait can never hang teardown.
+        _ = await waitForExit(within: graceNanos)
+    }
+
+    /// Best-effort escalation for an interactive Stop: SIGINT now (let the agent end its turn
+    /// cleanly / emit an interrupted result), then SIGKILL the process group if it's still alive
+    /// after `graceNanos`. Detached so the caller's `interrupt()` stays non-blocking; the run loop
+    /// settles when the process finally exits. A responsive agent exits on SIGINT and the escalation
+    /// no-ops; a wedged one is force-killed so Stop always takes effect.
+    func interruptThenKill(graceNanos: UInt64 = 5 * 1_000_000_000) {
+        sendSignal(SIGINT)
+        Task { [self] in
+            if await waitForExit(within: graceNanos) { return }
+            sendSignal(SIGKILL)
+        }
+    }
+
+    /// Safety net behind a *cooperative* cancel (e.g. an `turn/interrupt` / `session/cancel` RPC the
+    /// agent might ignore): force-SIGKILL the process group if it's still alive after `graceNanos`,
+    /// without sending an upfront signal that could disrupt a clean cancel in flight. Detached and a
+    /// no-op if the process exits on its own — so a well-behaved agent stops gracefully and a wedged
+    /// one is still guaranteed to stop.
+    func killGroupAfter(graceNanos: UInt64) {
+        Task { [self] in
+            if await waitForExit(within: graceNanos) { return }
+            sendSignal(SIGKILL)
+        }
+    }
+}
+
 /// Spawns and monitors child processes with line-buffered stdio.
 public actor ProcessHost {
     public init() {}

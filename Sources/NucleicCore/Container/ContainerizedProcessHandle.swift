@@ -66,11 +66,19 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
         stdin.finish()
     }
 
-    /// Deliver a POSIX signal to the guest process (SIGINT for Stop, SIGTERM on shutdown). The
-    /// framework's `kill` is async/throws; fire-and-forget from this synchronous contract method.
+    /// Deliver a POSIX signal to the guest process (SIGINT for Stop, SIGTERM/SIGKILL on shutdown).
+    /// The framework's `kill` is async/throws; fire-and-forget from this synchronous contract method.
+    ///
+    /// Signals the agent's whole process GROUP first (it's a `setsid` session leader, so the group
+    /// is the agent plus every child it forked — model/turn subprocesses, tool shells), then the
+    /// leader directly as a fallback. Leader-only delivery let forked children survive a Stop and
+    /// keep running in the long-lived shared container; the group signal reaps them too.
     public func sendSignal(_ sig: Int32) {
         let process = self.process
-        Task { try? await process.kill(Signal(rawValue: sig)) }
+        Task {
+            try? await process.killProcessGroup(Signal(rawValue: sig))
+            try? await process.kill(Signal(rawValue: sig))
+        }
     }
 
     /// The guest process's exit code (or -1 if the wait failed). Drives the backend's

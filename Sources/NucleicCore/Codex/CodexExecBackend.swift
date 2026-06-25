@@ -98,15 +98,16 @@ public actor CodexExecBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        handle?.sendSignal(SIGINT)
+        // `codex exec` is single-shot; SIGINT ends it, escalating to a group SIGKILL if it ignores
+        // the interrupt so Stop always takes effect.
+        handle?.interruptThenKill()
     }
 
     public func shutdown() async {
         terminating = true
         guard let handle else { return }
         handle.closeStdin()
-        handle.sendSignal(SIGTERM)
-        _ = await handle.wait()
+        await handle.terminate()
         self.handle = nil
     }
 
@@ -177,7 +178,8 @@ public actor CodexExecBackend: AgentBackend {
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
-                            token: token, sessionID: run.sessionID)
+                            token: token, sessionID: run.sessionID,
+                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
                 }
                 handle = try await containerManager.exec(

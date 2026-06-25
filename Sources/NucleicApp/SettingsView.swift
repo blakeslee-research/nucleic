@@ -508,7 +508,9 @@ private struct ControlSettingsTab: View {
     @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
     private var vsockControlPlane = false
     @AppStorage(ContainerServiceSettings.memoryManagementKey)
-    private var memoryManagement = MemoryManagementLevel.balanced.rawValue
+    private var memoryManagement = MemoryManagementLevel.off.rawValue
+    @AppStorage(ContainerServiceSettings.commandTracingEnabledKey)
+    private var commandTracing = false
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
@@ -639,6 +641,15 @@ private struct ControlSettingsTab: View {
                      + "to allow incoming network connections / local-network access. Requires a "
                      + "sandbox image that includes the control bridge. Takes effect for containers "
                      + "started after the change.")
+                    .settingsCaption()
+
+                Toggle("Trace shell commands", isOn: $commandTracing)
+                    .disabled(!containerServiceEnabled)
+                Text("Records every command the agent runs in a Bash tool call (command line, cwd, "
+                     + "exit code, duration) for the activity feed, via a bash trap that fires before "
+                     + "each command. Adds per-command shell overhead on build/test-heavy turns, so "
+                     + "it's off by default. The git/gh interception the conflict and merge system "
+                     + "relies on is unaffected. Takes effect for agent turns started after the change.")
                     .settingsCaption()
             }
 

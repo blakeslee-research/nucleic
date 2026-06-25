@@ -228,7 +228,8 @@ public actor GrokACPBackend: AgentBackend {
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
-                            token: token, sessionID: run.sessionID)
+                            token: token, sessionID: run.sessionID,
+                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
                 }
                 handle = try await containerManager.exec(
@@ -429,8 +430,7 @@ public actor GrokACPBackend: AgentBackend {
         self.rpc = nil
         if let handle {
             handle.closeStdin()
-            handle.sendSignal(SIGTERM)
-            _ = await handle.wait()
+            await handle.terminate()
         }
         self.handle = nil
         if let token = interceptorToken {
@@ -473,10 +473,13 @@ public actor GrokACPBackend: AgentBackend {
     /// halts and answers the outstanding `session/prompt` with `stopReason:"cancelled"`.
     private func cancelCurrentSession() async {
         guard let rpc, let acpSessionID else {
-            handle?.sendSignal(SIGINT)  // no live session → fall back to a signal
+            handle?.interruptThenKill()  // no live session → signal + escalate so Stop always lands
             return
         }
         try? await rpc.notify("session/cancel", params: .object(["sessionId": .string(acpSessionID)]))
+        // Safety net: if the agent ignores the cooperative cancel, force-stop the process group after
+        // a grace so Stop still takes effect (the next resume reattaches the same ACP session).
+        handle?.killGroupAfter(graceNanos: 8 * 1_000_000_000)
     }
 
     // MARK: - Approval bridge (server→client requests)
