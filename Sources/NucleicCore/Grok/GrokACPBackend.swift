@@ -17,7 +17,10 @@ import Foundation
 /// **Turn model (v1).** Per-turn process, like the Codex backends: `start` spawns the agent and
 /// opens a session; each follow-up `resume` spawns a fresh process and `session/load`s the same
 /// session by id (falling back to a fresh session if the agent doesn't advertise `loadSession`).
-/// `followUpWhileRunning = false`. **Host-only in v1**: `sandboxModes = []`, `run.container` ignored.
+/// `followUpWhileRunning = false`. Runs on the host by default; when a run carries a vsock control
+/// container (Nucleic Control, control plane enabled) it execs inside it — stdio over vsock, with the
+/// git/gh/command interceptor wired to the shared per-container server. (`sandboxModes = []` refers to
+/// Codex-style in-process sandbox levels, which ACP doesn't expose — distinct from the container.)
 public actor GrokACPBackend: AgentBackend {
     public static let id = BackendID.grok
 
@@ -68,6 +71,13 @@ public actor GrokACPBackend: AgentBackend {
     private let containerManager: ContainerManager?
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
+    /// Vends the shared, token-multiplexed approval server for a control container — Grok uses it
+    /// only for the git/gh/command interceptor report routes (its approvals are native ACP, not
+    /// MCP). `nil` → no interceptor reporting (host runs, or tests).
+    private let approvalServerRegistry: ApprovalServerRegistry?
+    /// The interceptor server + token for the current containerized run (for teardown unregister).
+    private var interceptorServer: MCPApprovalServer?
+    private var interceptorToken: String?
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -95,12 +105,14 @@ public actor GrokACPBackend: AgentBackend {
         processHost: ProcessHost = ProcessHost(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         conflictCoordinator: ConflictCoordinator? = nil,
-        containerManager: ContainerManager? = nil
+        containerManager: ContainerManager? = nil,
+        approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvals = approvals
         self.conflictCoordinator = conflictCoordinator
+        self.approvalServerRegistry = approvalServerRegistry
         self.containerManager = containerManager
     }
 
@@ -187,10 +199,38 @@ public actor GrokACPBackend: AgentBackend {
             // gated on that signal (vsock control plane on + a shared control container), so default
             // behavior is unchanged. (Requires `grok` + its auth in the sandbox image.)
             let handle: any ProcessHandle
-            if let containerManager, let cspec = run.container, cspec.controlSocketHostPath != nil {
+            if let containerManager, let cspec = run.container, let controlSock = cspec.controlSocketHostPath {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
                 activeContainerName = name
-                let env = cspec.env.merging(run.extraEnv) { _, new in new }
+                var env = cspec.env.merging(run.extraEnv) { _, new in new }
+                // Git/gh/command interceptor: Grok's in-container shims POST observed ops to the
+                // shared per-container approval server (over the relayed socket, via the in-guest
+                // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
+                // same observation Claude gets. Grok's approvals stay native ACP, so only the report
+                // routes are registered, not the MCP approve tool.
+                if cspec.installGitInterceptor, conflictCoordinator != nil,
+                    let registry = approvalServerRegistry
+                {
+                    let server = await registry.server(for: cspec.name)
+                    try await server.start(unixSocketPath: controlSock)
+                    let token = UUID().uuidString
+                    interceptorServer = server
+                    interceptorToken = token
+                    await server.registerGitReport(token: token) { [weak self] call in
+                        Task { await self?.handleGitReport(call) }
+                    }
+                    await server.registerGhReport(token: token) { [weak self] call in
+                        Task { await self?.handleGhReport(call) }
+                    }
+                    await server.registerCommandReport(token: token) { [weak self] call in
+                        Task { await self?.handleCommandReport(call) }
+                    }
+                    env.merge(
+                        CommandInterceptor.hookEnv(
+                            host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
+                            token: token, sessionID: run.sessionID)
+                    ) { _, new in new }
+                }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
                     argv: [configuration.executable, "agent", "stdio"],
@@ -393,10 +433,40 @@ public actor GrokACPBackend: AgentBackend {
             _ = await handle.wait()
         }
         self.handle = nil
+        if let token = interceptorToken {
+            // Unregister only this run's token; the shared per-container server keeps serving the
+            // other sessions in the box.
+            await interceptorServer?.unregister(token: token)
+            interceptorToken = nil
+            interceptorServer = nil
+        }
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil
         }
+    }
+
+    // MARK: - Interceptor reporting (Nucleic Control containers)
+
+    /// Forward a ground-truth git op reported by the in-container `git` shim to the conflict
+    /// coordinator (locks + autoship), the same seam Claude's interceptor uses. Best-effort.
+    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGitOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Forward a ground-truth `gh` action (PR/release/API) reported by the in-container `gh` shim.
+    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGhOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Forward a non-git command the interceptor reported (shim or bash tracer) for the command feed.
+    private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
     /// Cooperatively cancel the in-flight turn: ACP `session/cancel` (a notification); the agent

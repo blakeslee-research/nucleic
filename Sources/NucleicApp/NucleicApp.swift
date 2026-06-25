@@ -75,11 +75,13 @@ struct NucleicApp: App {
                 case .grok:
                     // Grok over ACP (`grok agent stdio`): standards JSON-RPC over stdio with a
                     // native `session/request_permission` approval request, suspending on the same
-                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4). Host-only in v1; the
-                    // conflict coordinator joins grok sessions to the lock system + autoship.
+                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4). The conflict
+                    // coordinator joins grok sessions to the lock system + autoship; on the vsock
+                    // control-plane path it execs in its control container with the interceptor wired.
                     return GrokACPBackend(
                         conflictCoordinator: conflictCoordinator,
-                        containerManager: containerManager)
+                        containerManager: containerManager,
+                        approvalServerRegistry: approvalServerRegistry)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
