@@ -53,11 +53,14 @@ struct NucleicApp: App {
             ) { session in
                 switch session.backend {
                 case .codex:
-                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
-                    // §2). Container isolation joins via the shared manager (the vsock control
-                    // container path); conflict locks / git interceptor / host_exec remain a
-                    // pending Codex gap.
-                    return CodexAppServerBackend(containerManager: containerManager)
+                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS §2).
+                    // Joins the lock/arbitration system via the conflict coordinator (file-change
+                    // approvals acquire locks; the interceptor releases on merge); execs in its
+                    // control container on the vsock control-plane path. (host_exec stays Claude-only.)
+                    return CodexAppServerBackend(
+                        containerManager: containerManager,
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry)
                 case .codexExec:
                     // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3).
                     return CodexExecBackend()

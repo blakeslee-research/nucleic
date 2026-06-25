@@ -191,14 +191,21 @@ gap. Done this pass:
   `conflictCoordinator`), and injects `CommandInterceptor.hookEnv` — so a Grok control session gets the
   same git/gh/command observation (locks + autoship) as Claude. Its approvals stay native ACP (no MCP),
   so only the report routes are registered.
+- **Codex conflict/lock integration:** `CodexAppServerBackend` now joins the lock/arbitration system.
+  *Acquire:* a `item/fileChange/requestApproval` arbitrates on the edited paths before the patch
+  applies (deny on deferred/cancelled/re-ground, ahead of the always-rule cache) — the approval carries
+  only the item id, so paths are captured from the fileChange item lifecycle
+  (`CodexAppServerDecoder.fileChangeItemPaths`). *Release/observe:* the same shared-server + interceptor
+  wiring as Grok. Codex's approvals stay native (no MCP), so only the report routes register.
 
 **Still pending for Grok/Codex:**
 
-- **Codex conflict/lock integration:** Codex has no `conflictCoordinator` — conflict locks +
-  interceptor are a deeper, separate Codex gap. Its control container gives isolation only.
-- **`CodexExecBackend`** (unattended Codex) is unchanged — same pattern to apply when needed.
-- **Verify on hardware:** the Grok installer's arm64 install path and `codex app-server` auth from a
-  seeded `auth.json` need a real container-build + run check (part of the §6b rollout).
+- **`CodexExecBackend`** (unattended Codex) is unchanged — it has no interactive approval seam for the
+  acquire side; same interceptor pattern applies for observe/release when needed.
+- **Verify on hardware:** the Grok installer's arm64 install path, `codex app-server` auth from a
+  seeded `auth.json`, and the Codex fileChange-path/arbitration timing need a real container-build + run
+  check (part of the §6b rollout; Codex wire shapes are still synthetic-fixture-confirmed pending a
+  live capture).
 
 ### 7. Egress (verify before doing more) — TODO
 
