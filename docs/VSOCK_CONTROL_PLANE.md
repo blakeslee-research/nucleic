@@ -175,19 +175,28 @@ gap. Done this pass:
   containerized backend wires it identically; `ClaudeCodeBackend` now uses it.
 - Wired through `NucleicApp` (the shared `ContainerManager` is handed to the Grok + Codex backends).
 
-**Still pending for Grok/Codex (the honest gaps):**
+**Done for Grok/Codex:**
 
-- **Image binaries:** the sandbox image installs only `@anthropic-ai/claude-code`. `grok` and `codex`
-  must be added to `containers/nucleic-sandbox/Dockerfile` (install method TBD per CLI).
-- **Auth seeding:** `SessionController.containerSpec()` seeds *Claude* auth only (keychain →
-  `.credentials.json`, `CLAUDE_CONFIG_DIR`). Grok (xAI key) and Codex (ChatGPT/OpenAI auth) need their
-  own seeding — until then a containerized Grok/Codex run won't authenticate.
+- **Image binaries:** `containers/nucleic-sandbox/Dockerfile` now installs Codex (`npm i -g
+  @openai/codex`) and Grok (`curl -fsSL https://x.ai/cli/install.sh | bash`, symlinked onto the global
+  PATH so the non-root agent can run it, with a `grok --version` build-time check that fails loudly if
+  the arm64 binary didn't land).
+- **Auth seeding:** `SessionController.containerSpec()` seeds per backend. Both store auth as plain
+  files (no Keychain), so `seedAgentHome` copies the host's `~/.codex` / `~/.grok` into the per-session
+  writable home — and since the container's `$HOME` is that dir, the agents find `$HOME/.codex` /
+  `$HOME/.grok` automatically (no config-dir env needed). API-key users are covered by forwarding
+  `OPENAI_API_KEY` / `XAI_API_KEY` / `GROK_CODE_XAI_API_KEY` (non-blank) into the exec env.
+
+**Still pending for Grok/Codex:**
+
 - **Grok interceptor observation:** Grok has a `conflictCoordinator`, so it *can* join the git/gh/
   command interceptor — but the report-handler registration + hook env aren't wired yet (its control
   container currently gives isolation, not git observation).
 - **Codex conflict/lock integration:** Codex has no `conflictCoordinator` — conflict locks +
   interceptor are a deeper, separate Codex gap. Its control container gives isolation only.
 - **`CodexExecBackend`** (unattended Codex) is unchanged — same pattern to apply when needed.
+- **Verify on hardware:** the Grok installer's arm64 install path and `codex app-server` auth from a
+  seeded `auth.json` need a real container-build + run check (part of the §6b rollout).
 
 ### 7. Egress (verify before doing more) — TODO
 

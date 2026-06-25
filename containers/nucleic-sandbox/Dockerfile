@@ -30,6 +30,18 @@ RUN apt-get update \
 
 RUN npm install -g @anthropic-ai/claude-code
 
+# OpenAI Codex (npm resolves the arch binary; arm64 = codex-aarch64-unknown-linux-musl). It stores
+# its login as a plain ~/.codex/auth.json (no Keychain), seeded per session host-side.
+RUN npm install -g @openai/codex
+
+# xAI Grok Build via its official installer; symlink onto the global PATH so the non-root agent uid
+# can run it (the installer drops `grok` in a per-user dir). `grok --version` fails the build loudly
+# if the arm64 binary didn't land, rather than shipping a broken image.
+RUN curl -fsSL https://x.ai/cli/install.sh | bash \
+    && grok_bin="$(command -v grok || find /root "$HOME" /usr/local /opt -name grok -type f -perm -u+x 2>/dev/null | head -1)" \
+    && ln -sf "$grok_bin" /usr/local/bin/grok \
+    && /usr/local/bin/grok --version
+
 # The in-container control bridge (loopback TCP -> the vsock-relayed host control socket). The
 # container's root init launches it only when Nucleic relays a control socket in; it lets the agent
 # + interceptor shims reach the host approval server with no IP listener (no macOS network prompts).
