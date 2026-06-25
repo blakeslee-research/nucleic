@@ -174,7 +174,10 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        handle?.sendSignal(SIGINT)
+        // SIGINT lets `claude` end the turn cleanly (it emits an interrupted result); the escalation
+        // SIGKILLs the process group if it ignores the interrupt, so Stop always takes effect even
+        // on a wedged agent. The session stays resumable — a follow-up turn re-spawns the process.
+        handle?.interruptThenKill()
     }
 
     public func shutdown() async {
@@ -182,8 +185,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         await approvals.cancelOutstanding(reason: "Session terminated")
         guard let handle else { return }
         handle.closeStdin()
-        handle.sendSignal(SIGTERM)
-        _ = await handle.wait()
+        await handle.terminate()
         self.handle = nil
         if let serverToken {
             await activeServer.unregister(token: serverToken)
@@ -259,6 +261,13 @@ public actor ClaudeCodeBackend: AgentBackend {
             } else {
                 port = try await server.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
                 controlHost = mcpHost
+                // A bound listener always reports a non-zero ephemeral port; a 0 here means the
+                // approval server didn't actually bind, so the agent could never reach us and would
+                // silently stall on its first gated tool. Fail the run loudly instead.
+                guard port != 0 else {
+                    throw BackendError.spawnFailed(
+                        "approval server did not bind a port (control endpoint unreachable)")
+                }
             }
             await server.register(token: token) { [weak self] call in
                 guard let self else { return .deny(message: "Session terminated") }
@@ -377,7 +386,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // so every containerized backend wires the interceptor identically.
                     env.merge(
                         CommandInterceptor.hookEnv(
-                            host: controlHost, port: port, token: token, sessionID: run.sessionID)
+                            host: controlHost, port: port, token: token, sessionID: run.sessionID,
+                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
                 }
                 // Exec inside the running container VM; the returned handle streams the guest

@@ -224,6 +224,13 @@ public actor MCPApprovalServer {
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
 
     private var listener: NWListener?
+    /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
+    /// control-container server via ``ApprovalServerRegistry``) join the SAME bind and all receive
+    /// the real bound port. Without this, a second caller entering while the first is mid-bind saw a
+    /// half-initialized listener and returned `port == 0`, which the agent's MCP config baked into an
+    /// unreachable `:0` endpoint — stalling that session's first gated tool. Cleared when the bind
+    /// settles (success or failure), so a failed bind can be retried.
+    private var tcpStartTask: Task<UInt16, Error>?
     private var handlers: [String: Handler] = [:]
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
@@ -247,13 +254,12 @@ public actor MCPApprovalServer {
     /// `claude` can reach the approval server over the VM gateway (bearer-token gated).
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
-        if listener != nil { return port }
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(host), port: .any)
-        let listener = try await bind(parameters)
-        port = listener.port?.rawValue ?? 0
-        return port
+        if listener != nil { return port }  // already bound → real port is published
+        if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
+        let task = Task { [self] in try await bind(host: host) }
+        tcpStartTask = task
+        defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
+        return try await task.value
     }
 
     /// Bind the server to a **unix domain socket** instead of a TCP port — the transport for a
@@ -337,13 +343,20 @@ public actor MCPApprovalServer {
         return path
     }
 
-    /// Shared listener wiring for both transports: install the connection + state handlers, start
-    /// on a background queue, and resume once the listener is `.ready` (or throw on failure). The
-    /// connection-serving pipeline (``adopt(_:)`` → ``serve(_:)``) is transport-agnostic, so TCP
-    /// and unix-socket binds drive the exact same HTTP/JSON-RPC dispatch.
-    private func bind(_ parameters: NWParameters) async throws -> NWListener {
+    /// Bind a TCP listener and resume once it is `.ready` (or throw on failure). The connection-
+    /// serving pipeline (``adopt(_:)`` → ``serve(_:)``) is transport-agnostic, so this drives the
+    /// exact same HTTP/JSON-RPC dispatch as the unix-socket path. Returns the bound ephemeral port.
+    ///
+    /// `self.listener` and `self.port` are published only AFTER `.ready` — never before the await —
+    /// so a concurrent caller can't observe a half-bound listener with a 0 port, and a `.failed`
+    /// bind leaves both unset (no stale listener pinning a permanent port 0). The connection handler
+    /// is wired before `start`; it captures `self` directly, so it works whether or not
+    /// `self.listener` is assigned yet.
+    private func bind(host: String) async throws -> UInt16 {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host(host), port: .any)
         let listener = try NWListener(using: parameters)
-        self.listener = listener
 
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else {
@@ -367,10 +380,15 @@ public actor MCPApprovalServer {
             }
             listener.start(queue: .global(qos: .userInitiated))
         }
-        return listener
+        // Ready and bound: publish atomically (no suspension between these and the return).
+        self.listener = listener
+        self.port = listener.port?.rawValue ?? 0
+        return self.port
     }
 
     public func stop() {
+        tcpStartTask?.cancel()
+        tcpStartTask = nil
         listener?.cancel()
         listener = nil
         unixAcceptSource?.cancel()  // its cancel handler closes the listening fd

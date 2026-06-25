@@ -320,6 +320,27 @@ extension LinuxProcess {
         }
     }
 
+    /// [Nucleic vendored patch] Deliver a signal to the whole process GROUP led by this exec'd
+    /// process, not just the leader. `vmexec` `setsid()`s every exec, so the process is its own
+    /// session/group leader and its pgid equals its pid; a negative pid makes the guest's `kill(2)`
+    /// target the entire group, reaching any children the agent forked (model/turn subprocesses,
+    /// tool shells). `kill(_:)` above signals only the leader, so a wedged child can survive a Stop
+    /// in a long-lived shared container — this is the group-wide counterpart. Best-effort and
+    /// guarded against pid ≤ 1 (a non-positive pid would target the caller's group / every process).
+    public func killProcessGroup(_ signal: Signal) async throws {
+        let leader = self.pid
+        guard leader > 1 else { return }
+        do {
+            _ = try await agent.kill(pid: -leader, signal: signal.rawValue)
+        } catch {
+            throw ContainerizationError(
+                .internalError,
+                message: "failed to kill process group",
+                cause: error
+            )
+        }
+    }
+
     /// Resize the processes pty (if requested).
     public func resize(to: Terminal.Size) async throws {
         do {

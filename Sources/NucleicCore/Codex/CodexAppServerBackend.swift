@@ -212,7 +212,8 @@ public actor CodexAppServerBackend: AgentBackend {
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
-                            token: token, sessionID: run.sessionID)
+                            token: token, sessionID: run.sessionID,
+                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
                 }
                 handle = try await containerManager.exec(
@@ -407,8 +408,7 @@ public actor CodexAppServerBackend: AgentBackend {
         self.rpc = nil
         if let handle {
             handle.closeStdin()
-            handle.sendSignal(SIGTERM)
-            _ = await handle.wait()
+            await handle.terminate()
         }
         self.handle = nil
         if let token = interceptorToken {
@@ -451,7 +451,7 @@ public actor CodexAppServerBackend: AgentBackend {
 
     private func interruptCurrentTurn() async {
         guard let rpc, let threadID = currentThreadID, let turnID = currentTurnID else {
-            handle?.sendSignal(SIGINT)  // no live turn id → fall back to a signal
+            handle?.interruptThenKill()  // no live turn id → signal + escalate so Stop always lands
             return
         }
         // Cooperative: the server replies `{}` then emits turn/completed(interrupted) (§2.6).
@@ -459,6 +459,10 @@ public actor CodexAppServerBackend: AgentBackend {
             "threadId": .string(threadID),
             "turnId": .string(turnID),
         ]))
+        // Safety net: if the agent ignores the cooperative interrupt and the turn never completes,
+        // force-stop the process group after a grace so Stop still takes effect (the next resume
+        // reattaches the same thread, so the session survives).
+        handle?.killGroupAfter(graceNanos: 8 * 1_000_000_000)
     }
 
     // MARK: - Approval bridge (server→client requests, ADAPTERS §2.4)

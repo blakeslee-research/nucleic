@@ -147,19 +147,20 @@ public enum MemoryManagementLevel: String, CaseIterable, Sendable {
         switch self {
         case .off:
             return BalloonPolicy(
-                enabled: false, headroom: 1, floorBytes: 0, cadenceSeconds: 0, hysteresisBytes: 0)
+                enabled: false, headroom: 1, reserveBytes: 0, floorBytes: 0,
+                cadenceSeconds: 0, hysteresisBytes: 0)
         case .conservative:
             return BalloonPolicy(
-                enabled: true, headroom: 2.0, floorBytes: 2 * 1_073_741_824,
-                cadenceSeconds: 30, hysteresisBytes: 256 * 1_048_576)
+                enabled: true, headroom: 2.0, reserveBytes: 3 * 1_073_741_824 / 2,
+                floorBytes: 2 * 1_073_741_824, cadenceSeconds: 30, hysteresisBytes: 256 * 1_048_576)
         case .balanced:
             return BalloonPolicy(
-                enabled: true, headroom: 1.5, floorBytes: 1_073_741_824,
-                cadenceSeconds: 10, hysteresisBytes: 128 * 1_048_576)
+                enabled: true, headroom: 1.5, reserveBytes: 1_073_741_824,
+                floorBytes: 1_073_741_824, cadenceSeconds: 10, hysteresisBytes: 128 * 1_048_576)
         case .aggressive:
             return BalloonPolicy(
-                enabled: true, headroom: 1.25, floorBytes: 512 * 1_048_576,
-                cadenceSeconds: 5, hysteresisBytes: 64 * 1_048_576)
+                enabled: true, headroom: 1.25, reserveBytes: 3 * 1_073_741_824 / 4,
+                floorBytes: 512 * 1_048_576, cadenceSeconds: 5, hysteresisBytes: 64 * 1_048_576)
         }
     }
 }
@@ -173,6 +174,13 @@ public struct BalloonPolicy: Sendable, Equatable {
     /// isn't squeezed the instant it allocates again). Always ≥ 1, so the target never drops below
     /// the working set — inflating a balloon below resident memory would force guest reclaim/OOM.
     public let headroom: Double
+    /// Absolute bytes always kept available **on top of** the working set. The working set we measure
+    /// is the per-*container* cgroup figure, but the target is applied to the *whole VM*, which also
+    /// holds the guest kernel, vminitd, the init, the virtio overhead and the virtiofs page cache —
+    /// none of which are in that cgroup. Reserving a fixed whole-VM margin keeps the balloon from
+    /// inflating below the guest's true footprint (the bug that drove a swapless guest into a
+    /// direct-reclaim CPU spin). Sized to comfortably cover the kernel + vminitd + overhead + cache.
+    public let reserveBytes: UInt64
     /// Never shrink the guest below this many bytes, however idle it looks — a floor against
     /// thrashing the page cache or starving the kernel.
     public let floorBytes: UInt64
@@ -182,23 +190,30 @@ public struct BalloonPolicy: Sendable, Equatable {
     public let hysteresisBytes: UInt64
 
     public init(
-        enabled: Bool, headroom: Double, floorBytes: UInt64,
+        enabled: Bool, headroom: Double, reserveBytes: UInt64, floorBytes: UInt64,
         cadenceSeconds: UInt64, hysteresisBytes: UInt64
     ) {
         self.enabled = enabled
         self.headroom = headroom
+        self.reserveBytes = reserveBytes
         self.floorBytes = floorBytes
         self.cadenceSeconds = cadenceSeconds
         self.hysteresisBytes = hysteresisBytes
     }
 
-    /// Desired balloon target (guest memory in bytes) for a live container: leave `headroom` over
-    /// the working set, but never below `floorBytes` nor above the VM's configured `ceilingBytes`.
+    /// Desired balloon target (guest memory in bytes) for a live container: leave the larger of a
+    /// `headroom` multiple of the working set and the working set plus a fixed whole-VM `reserveBytes`
+    /// margin — but never below `floorBytes` nor above the VM's configured `ceilingBytes`. The
+    /// additive reserve is what keeps the whole-VM target above the guest's real footprint when the
+    /// cgroup working set is small (where a pure multiplier would leave too little for the kernel/
+    /// page-cache and force reclaim).
     public func target(workingSetBytes: UInt64, ceilingBytes: UInt64) -> UInt64 {
-        let desired = Double(workingSetBytes) * headroom
+        let scaledDouble = Double(workingSetBytes) * headroom
         // Saturating cast: a huge product clamps to ceiling below anyway.
-        let scaled = desired >= Double(UInt64.max) ? UInt64.max : UInt64(desired)
-        return min(max(scaled, floorBytes), ceilingBytes)
+        let scaled = scaledDouble >= Double(UInt64.max) ? UInt64.max : UInt64(scaledDouble)
+        let reserved = workingSetBytes.addingReportingOverflow(reserveBytes)
+        let withReserve = reserved.overflow ? UInt64.max : reserved.partialValue
+        return min(max(max(scaled, withReserve), floorBytes), ceilingBytes)
     }
 }
 
@@ -349,14 +364,37 @@ public enum ContainerServiceSettings {
         UserDefaults.standard.bool(forKey: vsockControlPlaneEnabledKey)
     }
 
+    /// Whether the in-container **bash command tracer** is active. The tracer installs a `DEBUG`/
+    /// `EXIT` trap (sourced via `BASH_ENV`) that records EVERY command the agent runs inside a Bash
+    /// tool call and batch-posts the metadata to the GUI command feed. Because the `DEBUG` trap fires
+    /// before every simple command, it adds per-command shell overhead during build/test-heavy turns
+    /// — so it is **opt-in (default off)**. This gates only the command tracer: the git/gh
+    /// interception the conflict-detection / merge-queue / autoship system relies on is always on.
+    /// Gated at the env level (the `BASH_ENV`/command-hook vars are injected only when this is on),
+    /// so toggling takes effect for agent turns started after the change — no container rebuild.
+    public static let commandTracingEnabledKey = "nucleic.container.commandTracing"
+
+    public static var commandTracingEnabled: Bool {
+        UserDefaults.standard.bool(forKey: commandTracingEnabledKey)
+    }
+
     /// How aggressively running container VMs reclaim unused memory to the host (via each VM's
-    /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to
-    /// `.balanced` — automatic reclamation out of the box. Unset/invalid → the default.
+    /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to `.off`.
+    ///
+    /// Off by default deliberately: the balloon's target is derived from the per-**container** cgroup
+    /// working set but applied to the **whole VM** (`targetVirtualMachineMemorySize`), which also
+    /// hosts the guest kernel, vminitd, init and the virtiofs page cache. With no guest swap, a turn
+    /// that allocates past the (cadence-stale) target sent the guest into a perpetual direct-reclaim
+    /// spin — a guest vCPU pegged at ~100% and the agent wedged mid-allocation (output froze and
+    /// never recovered, ending in OOM-137). ``BalloonPolicy/target(workingSetBytes:ceilingBytes:)``
+    /// now reserves a whole-VM margin so the enabled levels are safe to opt into, but ballooning
+    /// stays off out of the box until the corrected policy is validated against live VMs. Unset/
+    /// invalid → the default.
     public static let memoryManagementKey = "nucleic.container.memoryManagement"
 
     public static var memoryManagement: MemoryManagementLevel {
         MemoryManagementLevel(rawValue: UserDefaults.standard.string(forKey: memoryManagementKey) ?? "")
-            ?? .balanced
+            ?? .off
     }
 }
 

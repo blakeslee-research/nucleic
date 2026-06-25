@@ -493,4 +493,24 @@ import Testing
         #expect(path == "/tmp/nucleic/nucleic-control-claude.sock")
         #expect(path.utf8.count < 104)  // AF_UNIX sun_path cap
     }
+
+    /// Concurrent `start(host:)` calls on the SAME shared server (the default once sessions share a
+    /// control-container server) must all observe the real bound port — never the half-initialized
+    /// `0` that the pre-fix reentrancy race could return, which baked an unreachable `:0` endpoint
+    /// into a racing session's MCP config and stalled it. All callers must agree on one non-zero port.
+    @Test func concurrentStartsAllReturnTheBoundPort() async throws {
+        let server = MCPApprovalServer()
+        let ports = await withTaskGroup(of: UInt16?.self) { group in
+            for _ in 0..<8 {
+                group.addTask { try? await server.start(host: "127.0.0.1") }
+            }
+            var seen: [UInt16] = []
+            for await p in group { if let p { seen.append(p) } }
+            return seen
+        }
+        await server.stop()
+        #expect(ports.count == 8)  // every start resolved (none threw)
+        #expect(!ports.contains(0))  // none got the racy port 0
+        #expect(Set(ports).count == 1)  // and they all agree on the single bound port
+    }
 }

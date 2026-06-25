@@ -215,6 +215,11 @@ struct ContainerSandboxTests {
         #expect(balanced.headroom > aggressive.headroom)
         #expect(conservative.floorBytes > balanced.floorBytes)
         #expect(balanced.floorBytes > aggressive.floorBytes)
+        // The whole-VM reserve also tightens with aggression but stays positive on every enabled
+        // level (so the target always clears the guest's non-cgroup footprint).
+        #expect(conservative.reserveBytes > balanced.reserveBytes)
+        #expect(balanced.reserveBytes > aggressive.reserveBytes)
+        #expect(aggressive.reserveBytes > 0)
         #expect(conservative.cadenceSeconds > balanced.cadenceSeconds)
         #expect(balanced.cadenceSeconds > aggressive.cadenceSeconds)
         // Single-word labels.
@@ -223,29 +228,36 @@ struct ContainerSandboxTests {
     }
 
     /// The balloon target leaves headroom over the working set, never drops below the working set
-    /// (inflating below resident memory would force guest reclaim/OOM), respects the floor, and never
+    /// (inflating below resident memory would force guest reclaim/OOM), keeps a fixed whole-VM
+    /// reserve on top so the guest kernel/page-cache aren't squeezed, respects the floor, and never
     /// exceeds the configured ceiling.
     @Test func balloonTargetStaysWithinBounds() {
         let gib: UInt64 = 1_073_741_824
-        let p = MemoryManagementLevel.balanced.policy  // headroom 1.5, floor 1 GiB
+        let p = MemoryManagementLevel.balanced.policy  // headroom 1.5, reserve 1 GiB, floor 1 GiB
 
-        // Typical: used well below ceiling → target = used × headroom, above used, below ceiling.
+        // Typical: used well below ceiling, and used × headroom dominates used + reserve →
+        // target = used × headroom, above used, below ceiling.
         let t1 = p.target(workingSetBytes: 4 * gib, ceilingBytes: 64 * gib)
         #expect(t1 == UInt64(Double(4 * gib) * 1.5))
         #expect(t1 >= 4 * gib && t1 <= 64 * gib)
 
-        // Tiny working set → clamped up to the floor, never below it.
-        let t2 = p.target(workingSetBytes: 100 * 1_048_576, ceilingBytes: 64 * gib)
-        #expect(t2 == p.floorBytes)
+        // Tiny working set: the additive whole-VM reserve dominates the multiplier (and clears the
+        // floor), so the target is used + reserve — never squeezed down toward the floor where the
+        // guest's non-cgroup footprint (kernel, vminitd, page cache) would be starved.
+        let small: UInt64 = 100 * 1_048_576
+        let t2 = p.target(workingSetBytes: small, ceilingBytes: 64 * gib)
+        #expect(t2 == small + p.reserveBytes)
+        #expect(t2 >= p.floorBytes && t2 > small)
 
         // Used near the ceiling → target clamps to the ceiling (can't exceed configured memory).
         let t3 = p.target(workingSetBytes: 60 * gib, ceilingBytes: 64 * gib)
         #expect(t3 == 64 * gib)
     }
 
-    /// The setting defaults to Balanced (automatic reclamation out of the box) and round-trips
-    /// through UserDefaults; an unknown stored value falls back to the default.
-    @Test func memoryManagementSettingDefaultsToBalancedAndRoundTrips() {
+    /// The setting defaults to Off (no ballooning out of the box — see the regression note on
+    /// `memoryManagement`) and round-trips through UserDefaults; an unknown stored value falls back
+    /// to the default.
+    @Test func memoryManagementSettingDefaultsToOffAndRoundTrips() {
         let key = ContainerServiceSettings.memoryManagementKey
         let saved = UserDefaults.standard.string(forKey: key)
         defer {
@@ -254,13 +266,13 @@ struct ContainerSandboxTests {
         }
 
         UserDefaults.standard.removeObject(forKey: key)
-        #expect(ContainerServiceSettings.memoryManagement == .balanced)
+        #expect(ContainerServiceSettings.memoryManagement == .off)
 
         UserDefaults.standard.set(MemoryManagementLevel.aggressive.rawValue, forKey: key)
         #expect(ContainerServiceSettings.memoryManagement == .aggressive)
 
         UserDefaults.standard.set("nonsense", forKey: key)
-        #expect(ContainerServiceSettings.memoryManagement == .balanced)
+        #expect(ContainerServiceSettings.memoryManagement == .off)
     }
 
     // MARK: - sandbox config persistence
@@ -464,6 +476,31 @@ struct ContainerSandboxTests {
 
         // Not a git subcommand we model → nil.
         #expect(GitCommandSummary.classify(argv: ["frobnicate"]) == nil)
+    }
+
+    /// The git/gh interceptor env is always wired (the conflict/merge system depends on it), but the
+    /// bash command tracer is opt-in: `BASH_ENV` (which activates the per-command DEBUG trap) and the
+    /// command-hook vars appear only when `commandTracing` is on.
+    @Test func hookEnvGatesCommandTracerButAlwaysWiresGitGh() {
+        let id = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+
+        let off = CommandInterceptor.hookEnv(
+            host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: false)
+        // git/gh + session are always present.
+        #expect(off["NUCLEIC_GIT_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
+        #expect(off["NUCLEIC_GH_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
+        #expect(off["NUCLEIC_SESSION_ID"] == id.rawValue)
+        // Command tracer is NOT activated — no BASH_ENV, no command hook.
+        #expect(off["BASH_ENV"] == nil)
+        #expect(off["NUCLEIC_CMD_HOOK_URL"] == nil)
+        #expect(off["NUCLEIC_HOOK_TOKEN"] == nil)
+
+        let on = CommandInterceptor.hookEnv(
+            host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: true)
+        #expect(on["NUCLEIC_GIT_HOOK_URL"]?.contains("10.0.0.1:9099") == true)  // still wired
+        #expect(on["BASH_ENV"] == CommandInterceptor.traceScriptPath)  // tracer activated
+        #expect(on["NUCLEIC_CMD_HOOK_URL"]?.contains(CommandInterceptor.eventPath) == true)
+        #expect(on["NUCLEIC_HOOK_TOKEN"] == "tok")
     }
 
     // MARK: - sandbox build-environment guidance
