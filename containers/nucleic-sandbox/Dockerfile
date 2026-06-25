@@ -30,4 +30,10 @@ RUN apt-get update \
 
 RUN npm install -g @anthropic-ai/claude-code
 
+# The in-container control bridge (loopback TCP -> the vsock-relayed host control socket). The
+# container's root init launches it only when Nucleic relays a control socket in; it lets the agent
+# + interceptor shims reach the host approval server with no IP listener (no macOS network prompts).
+# See docs/VSOCK_CONTROL_PLANE.md. Runs on the base image's node.
+COPY control-bridge.js /opt/nucleic/control-bridge.js
+
 WORKDIR /workspace

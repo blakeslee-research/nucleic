@@ -58,6 +58,14 @@ public actor CodexAppServerBackend: AgentBackend {
     private let configuration: Configuration
     private let processHost: ProcessHost
     public let approvals: ApprovalCoordinator
+    /// Optional sandbox orchestrator. When set and a run carries a vsock control container, the
+    /// agent execs inside it (stdio over vsock) instead of on the host — the per-family control
+    /// container isolation ("agenticide" separation). `nil` → always host. (Codex's native approvals
+    /// ride its own stdio, so it needs no host control server; conflict-lock/interceptor integration
+    /// is a separate, still-pending Codex gap.)
+    private let containerManager: ContainerManager?
+    /// Name of the container the current run execs in (for the teardown `finished` callback).
+    private var activeContainerName: String?
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -76,11 +84,13 @@ public actor CodexAppServerBackend: AgentBackend {
     public init(
         configuration: Configuration = Configuration(),
         processHost: ProcessHost = ProcessHost(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator()
+        approvals: ApprovalCoordinator = ApprovalCoordinator(),
+        containerManager: ContainerManager? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvals = approvals
+        self.containerManager = containerManager
     }
 
     // MARK: - AgentBackend
@@ -152,14 +162,27 @@ public actor CodexAppServerBackend: AgentBackend {
 
         let stderrTail = CodexStderrTail()
         do {
-            // 1. Spawn `codex app-server` on the host (containerized runs: a later milestone).
-            let spec = ProcessSpec(
-                executable: configuration.executable,
-                args: ["app-server"],
-                cwd: run.worktree,
-                env: run.extraEnv,
-                stdinMode: .pipe)
-            let handle = try await processHost.launch(spec)
+            // 1. Spawn `codex app-server` — inside the shared control container (stdio over vsock)
+            // when this run carries a vsock control socket, else on the host. Gated on that signal,
+            // so default behavior is unchanged. (Requires `codex` + its auth in the sandbox image.)
+            let handle: any ProcessHandle
+            if let containerManager, let cspec = run.container, cspec.controlSocketHostPath != nil {
+                let (name, _) = try await containerManager.ensureRunning(cspec)
+                activeContainerName = name
+                let env = cspec.env.merging(run.extraEnv) { _, new in new }
+                handle = try await containerManager.exec(
+                    name: name, workdir: cspec.workdir, env: env,
+                    argv: [configuration.executable, "app-server"],
+                    uid: cspec.runAsUID, gid: cspec.runAsGID)
+            } else {
+                let spec = ProcessSpec(
+                    executable: configuration.executable,
+                    args: ["app-server"],
+                    cwd: run.worktree,
+                    env: run.extraEnv,
+                    stdinMode: .pipe)
+                handle = try await processHost.launch(spec)
+            }
             self.handle = handle
 
             let stderrTask = Task {
@@ -336,6 +359,10 @@ public actor CodexAppServerBackend: AgentBackend {
             _ = await handle.wait()
         }
         self.handle = nil
+        if let name = activeContainerName {
+            await containerManager?.finished(name: name)
+            activeContainerName = nil
+        }
         currentTurnID = nil
     }
 

@@ -505,6 +505,8 @@ private struct ControlSettingsTab: View {
     private var authMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
+    @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
+    private var vsockControlPlane = false
     @AppStorage(ContainerServiceSettings.memoryManagementKey)
     private var memoryManagement = MemoryManagementLevel.balanced.rawValue
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
@@ -628,6 +630,15 @@ private struct ControlSettingsTab: View {
                      + "GPT (Codex), and xAI (Grok) Control sessions each get a separate shared "
                      + "container instead of sharing one. Takes effect for sessions started after the "
                      + "change. Requires the container service.")
+                    .settingsCaption()
+
+                Toggle("Control plane over vsock (experimental)", isOn: $vsockControlPlane)
+                    .disabled(!containerServiceEnabled)
+                Text("Runs a Nucleic Control container's approval + interceptor channel over a "
+                     + "vsock-relayed socket instead of TCP on the VM gateway, so macOS stops asking "
+                     + "to allow incoming network connections / local-network access. Requires a "
+                     + "sandbox image that includes the control bridge. Takes effect for containers "
+                     + "started after the change.")
                     .settingsCaption()
             }
 

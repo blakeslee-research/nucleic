@@ -155,6 +155,11 @@ public actor ContainerEngine {
     /// vminitd speak the same vsock protocol.
     public static let vminitReference = "ghcr.io/apple/containerization/vminit:0.34.0"
 
+    /// In-guest path of the control bridge the init launches when a control socket is relayed in
+    /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
+    /// port + socket defaults match `ContainerSpec.controlBridgePort` / `controlSocketGuestPath`.
+    static let controlBridgeGuestPath = "/opt/nucleic/control-bridge.js"
+
     // MARK: - Capability
 
     /// Whether the in-process container runtime can run on this machine. `true` iff
@@ -464,8 +469,19 @@ public actor ContainerEngine {
         do {
             container = try LinuxContainer(spec.name, rootfs: rootfs, vmm: vmm) { config in
                 // Keep the VM alive for `exec`: a long-lived no-op init process (the agent and all
-                // tooling run as subsequent `exec`s, exactly like `container exec` did).
-                config.process.arguments = ["/bin/sleep", "infinity"]
+                // tooling run as subsequent `exec`s, exactly like `container exec` did). When a
+                // control socket is relayed in, the init ALSO launches the in-container control
+                // bridge (loopback TCP → the relayed socket), backgrounded under init (PID 1) so it
+                // lives exactly as long as the container; the root init can reach the root-owned
+                // relayed socket while the non-root agent only ever touches loopback TCP.
+                if spec.controlSocketHostPath != nil {
+                    config.process.arguments = [
+                        "/bin/sh", "-c",
+                        "node \(Self.controlBridgeGuestPath) & exec /bin/sleep infinity",
+                    ]
+                } else {
+                    config.process.arguments = ["/bin/sleep", "infinity"]
+                }
                 config.cpus = spec.cpus
                 config.memoryInBytes = memoryBytes
                 config.interfaces = [iface]
@@ -478,6 +494,20 @@ public actor ContainerEngine {
                         .share(
                             source: mount.host, destination: mount.container,
                             options: mount.readOnly ? ["ro"] : []))
+                }
+                // Relay the per-container control socket in over vsock when set: the host approval
+                // server + interceptor endpoint appears in the guest at `controlSocketGuestPath`,
+                // so the agent reaches the host with no IP listener (no macOS network prompts). The
+                // host side is dialed lazily per guest connection, so the server need only be
+                // listening before the agent execs. `permissions` is left default here; the guest
+                // socket's access for the non-root agent uid is set when the bridge lands.
+                if let controlSocket = spec.controlSocketHostPath {
+                    config.sockets = [
+                        UnixSocketConfiguration(
+                            source: URL(fileURLWithPath: controlSocket),
+                            destination: URL(fileURLWithPath: ContainerSpec.controlSocketGuestPath),
+                            direction: .into)
+                    ]
                 }
                 if let balloon { config.vmExtensions = [balloon] }  // [vendored patch] attach balloon
             }
