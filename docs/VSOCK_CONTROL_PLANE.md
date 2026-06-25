@@ -186,12 +186,14 @@ gap. Done this pass:
   writable home — and since the container's `$HOME` is that dir, the agents find `$HOME/.codex` /
   `$HOME/.grok` automatically (no config-dir env needed). API-key users are covered by forwarding
   `OPENAI_API_KEY` / `XAI_API_KEY` / `GROK_CODE_XAI_API_KEY` (non-blank) into the exec env.
+- **Grok interceptor observation:** `GrokACPBackend` now resolves the shared per-container server,
+  starts it on the relayed socket, registers the git/gh/command report handlers (→ its
+  `conflictCoordinator`), and injects `CommandInterceptor.hookEnv` — so a Grok control session gets the
+  same git/gh/command observation (locks + autoship) as Claude. Its approvals stay native ACP (no MCP),
+  so only the report routes are registered.
 
 **Still pending for Grok/Codex:**
 
-- **Grok interceptor observation:** Grok has a `conflictCoordinator`, so it *can* join the git/gh/
-  command interceptor — but the report-handler registration + hook env aren't wired yet (its control
-  container currently gives isolation, not git observation).
 - **Codex conflict/lock integration:** Codex has no `conflictCoordinator` — conflict locks +
   interceptor are a deeper, separate Codex gap. Its control container gives isolation only.
 - **`CodexExecBackend`** (unattended Codex) is unchanged — same pattern to apply when needed.
