@@ -193,6 +193,21 @@ public final class CodexAppServerDecoder {
         }
     }
 
+    /// The edited paths a `fileChange` item announces, keyed by item id — for conflict arbitration,
+    /// which must acquire locks BEFORE the patch applies. The `requestApproval` carries no paths
+    /// (only the item id), and `decodeFileChange` surfaces paths only at `completed` (after apply),
+    /// so the backend captures them here from the item lifecycle (`item/started`·`updated`·
+    /// `completed`, each carrying `changes[].path`). Returns nil for non-fileChange notifications.
+    static func fileChangeItemPaths(method: String, params: JSONValue) -> (id: String, paths: [String])? {
+        guard method == "item/started" || method == "item/updated" || method == "item/completed"
+        else { return nil }
+        let item = params["item"] ?? .null
+        guard item["type"]?.stringValue == "fileChange", let id = item["id"]?.stringValue
+        else { return nil }
+        let paths = (item["changes"]?.arrayValue ?? []).compactMap { $0["path"]?.stringValue }
+        return paths.isEmpty ? nil : (id, paths)
+    }
+
     /// `mcpToolCall` → a `mcp__server__tool` call mirroring Claude's MCP naming.
     private func decodeMCPToolCall(_ item: JSONValue, phase: Phase) -> [Decoded] {
         let id = item["id"]?.stringValue ?? "mcp-unknown"
