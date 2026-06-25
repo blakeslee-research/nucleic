@@ -197,11 +197,13 @@ gap. Done this pass:
   only the item id, so paths are captured from the fileChange item lifecycle
   (`CodexAppServerDecoder.fileChangeItemPaths`). *Release/observe:* the same shared-server + interceptor
   wiring as Grok. Codex's approvals stay native (no MCP), so only the report routes register.
+- **`CodexExecBackend`** (unattended Codex) execs in its control container with the git/gh/command
+  interceptor wired (observe/release → `conflictCoordinator`). It runs `--ask-for-approval never`, so
+  there is **no acquire seam** — it joins on observe/release only (merges → release + autoship + the
+  activity feed), not preventive lock acquisition. So all four backends (Claude, Grok, Codex
+  app-server, Codex exec) are on the control-container + interceptor path.
 
 **Still pending for Grok/Codex:**
-
-- **`CodexExecBackend`** (unattended Codex) is unchanged — it has no interactive approval seam for the
-  acquire side; same interceptor pattern applies for observe/release when needed.
 - **Verify on hardware:** the Grok installer's arm64 install path, `codex app-server` auth from a
   seeded `auth.json`, and the Codex fileChange-path/arbitration timing need a real container-build + run
   check (part of the §6b rollout; Codex wire shapes are still synthetic-fixture-confirmed pending a
