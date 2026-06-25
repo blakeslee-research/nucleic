@@ -62,8 +62,13 @@ struct NucleicApp: App {
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry)
                 case .codexExec:
-                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3).
-                    return CodexExecBackend()
+                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs in its
+                    // control container on the vsock control-plane path; `--ask-for-approval never`
+                    // means no acquire seam, so it joins the lock system on observe/release only.
+                    return CodexExecBackend(
+                        containerManager: containerManager,
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry)
                 case .claudeCode:
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the
