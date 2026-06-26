@@ -1976,13 +1976,20 @@ public final class AppStore: ConflictArbiter {
     /// not just in the `LOCKTRACE` os_log. Fed by the `LockManager` hook with the exact paths.
     private func recordLockEvent(_ sessionID: SessionID, _ event: LockEvent) async {
         guard let controller = controllers[sessionID] else { return }
+        // Each note also carries structured `lock` detail (state + paths) so the transcript can
+        // fold it onto the edit's tool card it brackets (LOCKING §4) instead of leaving it as a
+        // standalone row — which, anchored after the tool-use start, otherwise always renders
+        // after the call. The plain text/icon remain the fallback for an unfoldable note.
         switch event {
         case .waiting(let paths):
-            await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass", lockEvent: true)
+            await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass",
+                                  lockEvent: true, lock: NoteLock(state: .waiting, paths: paths))
         case .acquired(let paths):
-            await controller.note("Lock acquired on \(Self.lockPathList(paths)).", icon: "lock.fill", lockEvent: true)
+            await controller.note("Lock acquired on \(Self.lockPathList(paths)).", icon: "lock.fill",
+                                  lockEvent: true, lock: NoteLock(state: .acquired, paths: paths))
         case .released(let paths):
-            await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open", lockEvent: true)
+            await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open",
+                                  lockEvent: true, lock: NoteLock(state: .released, paths: paths))
         }
     }
 

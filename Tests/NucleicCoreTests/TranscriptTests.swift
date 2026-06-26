@@ -353,4 +353,85 @@ import Testing
         }
         #expect(calls.count == 2)
     }
+
+    // MARK: - Lock-lifecycle folding (LOCKING §4)
+
+    private func lockNote(_ seq: UInt64, _ state: NoteLock.State, _ paths: [String]) -> AgentEvent {
+        makeEvent(seq: seq, kind: .note(
+            NoteEvent(text: "lock", lockEvent: true, lock: NoteLock(state: state, paths: paths))))
+    }
+
+    /// A lock note for a file lands *after* its edit's tool-use start (the lock is acquired at the
+    /// permission gate, after the card is anchored), so as a standalone row it always sorts after
+    /// the call. The display projection folds it onto that call instead, keyed by tool-call id, so
+    /// the lock reads as bracketing the edit. The whole acquired→released trail rides the card.
+    @Test func lockNoteFoldsOntoItsEditCard() {
+        let (items, lockLines) = TranscriptProjection.items([
+            toolEvent(0, "t1", "Edit", "A.swift"),
+            lockNote(1, .acquired, ["A.swift"]),
+            lockNote(2, .released, ["A.swift"]),
+        ], worktreeRoot: nil)
+        // The notes fold away; only the edit card remains as a row.
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _, _) = items[0], call.name == "Edit" else {
+            Issue.record("expected the edit card to be the only row"); return
+        }
+        #expect(lockLines["t1"]?.map(\.state) == [.acquired, .released])
+    }
+
+    /// A lock whose file was never edited in view (a launch-reconstructed lock, a release for
+    /// another session's path) has no card to fold onto, so it stays a standalone row — never lost.
+    @Test func unmatchedLockNoteStaysStandalone() {
+        let (items, lockLines) = TranscriptProjection.items([
+            toolEvent(0, "t1", "Edit", "A.swift"),
+            lockNote(1, .released, ["Z.swift"]),
+        ], worktreeRoot: nil)
+        #expect(lockLines.isEmpty)
+        #expect(items.count == 2)
+        guard case .event(let event) = items[1], case .note(let note) = event.kind,
+              note.lock?.state == .released else {
+            Issue.record("expected the unmatched lock note to remain a standalone row"); return
+        }
+    }
+
+    /// A tool call's `file_path` is often absolute; the note's paths are repo-relative. Stripping
+    /// the worktree root makes them comparable, so the fold still finds the card.
+    @Test func lockNoteMatchesAbsoluteEditPathViaWorktreeRoot() {
+        let (items, lockLines) = TranscriptProjection.items([
+            toolEvent(0, "t1", "Edit", "/tmp/wt/Sources/A.swift"),
+            lockNote(1, .acquired, ["Sources/A.swift"]),
+        ], worktreeRoot: "/tmp/wt")
+        #expect(items.count == 1)
+        #expect(lockLines["t1"]?.map(\.state) == [.acquired])
+    }
+
+    /// One turn-end release covering several files folds per file onto each file's own card, so
+    /// every edit brackets cleanly instead of the whole release piling onto one card.
+    @Test func multiFileLockNoteSplitsAcrossEachCard() {
+        let (items, lockLines) = TranscriptProjection.items([
+            toolEvent(0, "t1", "Edit", "A.swift"),
+            toolEvent(1, "t2", "Edit", "B.swift"),
+            lockNote(2, .released, ["A.swift", "B.swift"]),
+        ], worktreeRoot: nil)
+        #expect(lockLines["t1"]?.first?.state == .released)
+        #expect(lockLines["t1"]?.first?.paths == ["A.swift"])
+        #expect(lockLines["t2"]?.first?.paths == ["B.swift"])
+        // The two edits still coalesce (the release folded away, not splitting the run).
+        #expect(items.count == 1)
+        if case .toolGroup = items[0] {} else { Issue.record("expected the two edits to coalesce") }
+    }
+
+    /// A partial match (some paths land on a card, some don't) stays a single standalone row rather
+    /// than splitting — so no path is silently dropped and nothing double-renders.
+    @Test func partiallyMatchedLockNoteStaysStandalone() {
+        let (items, lockLines) = TranscriptProjection.items([
+            toolEvent(0, "t1", "Edit", "A.swift"),
+            lockNote(1, .released, ["A.swift", "Z.swift"]),
+        ], worktreeRoot: nil)
+        #expect(lockLines.isEmpty)
+        #expect(items.count == 2)
+        guard case .event = items[1] else {
+            Issue.record("a partially-matched lock note should stay standalone"); return
+        }
+    }
 }
