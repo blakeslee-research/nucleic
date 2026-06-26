@@ -193,20 +193,28 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
 
 ## 4. DAU heartbeat  *(independent — buildable now; opt-out + anonymous)*
 
-**Client (Swift, host first; iOS optional later)**
-- **Install ID:** generate a random `UUID` once, store in Keychain — mirror
-  `Sources/NucleicCore/Sync/HostIdentityStore.swift` (use a distinct account, e.g.
-  `com.nucleic.host.installid`, `kSecAttrAccessibleAfterFirstUnlock`). Keep it **separate from
-  the Noise identity keypair** so telemetry is never correlatable with the crypto identity.
-- **Opt-out setting:** `UserDefaults` `shareAnonymousUsage` (default `true`), surfaced as a
-  toggle in `Sources/NucleicApp/SettingsView.swift` with a one-line privacy note. When off,
-  never send. Skip the `dev` channel entirely to avoid dev noise.
-- **Cadence:** at most once per active calendar day — gate on a `UserDefaults` `lastHeartbeatDay`
-  before firing from app launch (`Sources/NucleicApp/NucleicApp.swift`, alongside the existing
-  `startQuotaPolling()` / `startStatusPolling()`).
-- **Payload (anonymous, no PII):** `installId`, `channel`, `appVersion`
-  (`CFBundleShortVersionString`), `build` (`CFBundleVersion`), `os` (`"macOS"`, major version),
-  `arch` (`arm64`), `locale` (language only, coarse). No IP, no content, no account.
+**Client (Swift — both macOS host and iOS).** Both platforms hit the same endpoint and share the
+same payload shape; a `platform` dimension distinguishes them everywhere downstream.
+- **Install ID:** generate a random `UUID` once, store in Keychain, **separate from the Noise
+  identity keypair** so telemetry is never correlatable with the crypto identity.
+  - macOS: mirror `Sources/NucleicCore/Sync/HostIdentityStore.swift`, account
+    `com.nucleic.host.installid`, `kSecAttrAccessibleAfterFirstUnlock`.
+  - iOS: mirror `ios/NucleicRemote/NucleicRemote/Models/IdentityStore.swift`, account
+    `com.nucleic.remote.installid`.
+- **Opt-out setting:** `UserDefaults` `shareAnonymousUsage` (default `true`) with a one-line
+  privacy note; toggle in `Sources/NucleicApp/SettingsView.swift` (macOS) and
+  `ios/NucleicRemote/NucleicRemote/Views/SettingsView.swift` (iOS). When off, never send.
+- **Cadence:** at most once per active calendar day — gate on a `UserDefaults` `lastHeartbeatDay`.
+  macOS fires from app launch (`Sources/NucleicApp/NucleicApp.swift`, alongside the existing
+  `startQuotaPolling()` / `startStatusPolling()`); iOS fires on foreground (`scenePhase` →
+  `.active`) from the app entry.
+- **Payload (anonymous, no PII):** `installId`, **`platform`** (`"macos"` \| `"ios"` — the primary
+  split between the two clients), `osVersion` (e.g. `"26.0"` / `"17.4"`), `channel`, `appVersion`
+  (`CFBundleShortVersionString`), `build` (`CFBundleVersion`), `arch` (`arm64`), `locale`
+  (language only, coarse). No IP, no content, no account.
+  - `channel`: macOS reports `dev`/`beta`/`rc`/`stable`; iOS reports `testflight`/`appstore`
+    (TestFlight is detectable via the `sandboxReceipt` receipt name). macOS `dev` and iOS debug
+    builds are skipped to avoid dev noise.
 
 **Endpoint + storage**
 - Worker route `POST /v1/heartbeat` on `nucleic-edge`. Validate shape, ignore malformed, **do
