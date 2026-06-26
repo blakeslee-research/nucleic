@@ -21,6 +21,13 @@ public enum TranscriptItem: Identifiable {
     /// `signature` content-addresses the calls (the AppStore's AFM-summary cache key);
     /// `id` is stable across streaming since runs only ever append.
     case toolGroup(id: String, signature: Int, calls: [ToolEntry])
+    /// A live "thinking tokens" meter: Claude's `system/thinking_tokens` progress pings —
+    /// each a cumulative token estimate (`totalTokens`) plus the per-ping change
+    /// (`deltaTokens`) — coalesced into one row that updates as the model reasons, with the
+    /// `elapsed` time since the run's first ping. Debug-level: shown only with "advanced
+    /// detail" on (the pings arrive only then). `id` is stable across the run so it updates
+    /// in place rather than re-appearing.
+    case thinkingTokens(id: String, totalTokens: Int, deltaTokens: Int, elapsed: TimeInterval)
 
     public var id: String {
         switch self {
@@ -29,6 +36,7 @@ public enum TranscriptItem: Identifiable {
         case .thinking(let id, _, _): return "think-\(id)"
         case .tool(let id, _, _, _, _): return "tool-\(id)"
         case .toolGroup(let id, _, _): return id
+        case .thinkingTokens(let id, _, _, _): return id
         }
     }
 
@@ -38,9 +46,14 @@ public enum TranscriptItem: Identifiable {
     /// thinking, tool calls, results, file changes, approvals, and errors are never
     /// treated as debug.
     public var isDebug: Bool {
-        guard case .event(let event) = self else { return false }
-        switch event.kind {
-        case .usage, .rateLimit, .turnCompleted, .raw: return true
+        switch self {
+        // The thinking-tokens meter is a diagnostic tally, surfaced only with advanced detail.
+        case .thinkingTokens: return true
+        case .event(let event):
+            switch event.kind {
+            case .usage, .rateLimit, .turnCompleted, .raw: return true
+            default: return false
+            }
         default: return false
         }
     }
@@ -366,6 +379,10 @@ public enum TranscriptProjection {
     private static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
         var items: [TranscriptItem] = []
         var indexByKey: [String: Int] = [:]
+        // The in-flight thinking-tokens meter (if a run is still open) and the time of its
+        // first ping, so each later ping updates that one row and reports elapsed time.
+        var openTokensIndex: Int?
+        var tokensRunStart = Date.distantPast
 
         func upsert(_ key: String, make: () -> TranscriptItem, update: (inout TranscriptItem) -> Void) {
             if let i = indexByKey[key] {
@@ -376,7 +393,36 @@ public enum TranscriptProjection {
             }
         }
 
+        // Fold a `system/thinking_tokens` ping into one live meter. The cumulative estimate
+        // climbs within a thinking session, so a ping at or above the open row's total just
+        // updates it (refreshing the delta and elapsed); a ping that drops below — a fresh
+        // thinking session — starts a new meter.
+        func updateThinkingTokens(total: Int, delta: Int, at when: Date, seq: UInt64) {
+            if let i = openTokensIndex, case .thinkingTokens(let id, let prior, _, _) = items[i],
+               total >= prior {
+                items[i] = .thinkingTokens(
+                    id: id, totalTokens: total, deltaTokens: delta,
+                    elapsed: when.timeIntervalSince(tokensRunStart))
+            } else {
+                tokensRunStart = when
+                openTokensIndex = items.count
+                items.append(.thinkingTokens(
+                    id: "thinktok-\(seq)", totalTokens: total, deltaTokens: delta, elapsed: 0))
+            }
+        }
+
         for event in events {
+            // Thinking-tokens pings coalesce into the open meter; an interleaved thinking
+            // delta keeps the run alive (it updates an existing row, appending nothing).
+            // Any other event is a boundary that ends the run, so a later ping opens a new
+            // meter in place rather than extending a stale one across a tool call or reply.
+            if let tokens = parseThinkingTokens(event) {
+                updateThinkingTokens(
+                    total: tokens.total, delta: tokens.delta, at: event.at, seq: event.seq)
+                continue
+            }
+            if case .thinking = event.kind {} else { openTokensIndex = nil }
+
             switch event.kind {
             case .assistantText(let chunk):
                 upsert("assist-\(chunk.messageID)") {
@@ -438,5 +484,18 @@ public enum TranscriptProjection {
             }
         }
         return items
+    }
+
+    /// The cumulative + per-ping token estimate of a Claude `system/thinking_tokens`
+    /// progress ping (`estimated_tokens` / `estimated_tokens_delta`), or nil for any other
+    /// event. These passthrough pings arrive — frequently — only with "advanced detail" on;
+    /// `flatItems` coalesces a run of them into one live `.thinkingTokens` meter.
+    static func parseThinkingTokens(_ event: AgentEvent) -> (total: Int, delta: Int)? {
+        guard case .raw(let raw) = event.kind,
+              event.nativeType == "system/thinking_tokens"
+                || raw.native["subtype"]?.stringValue == "thinking_tokens",
+              let total = raw.native["estimated_tokens"]?.intValue
+        else { return nil }
+        return (total, raw.native["estimated_tokens_delta"]?.intValue ?? 0)
     }
 }

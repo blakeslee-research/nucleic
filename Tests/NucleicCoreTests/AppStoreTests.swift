@@ -2321,6 +2321,34 @@ struct AppStoreTests {
         #expect(!summary(.provisioning).isCompleted)
     }
 
+    @Test func needsAttentionFlagsChatsBlockedOnTheUser() {
+        func summary(_ status: SessionStatus, disposition: TurnDisposition? = nil,
+                     approvals: Int = 0, autoShipFailed: Bool = false,
+                     autoShipConflict: Bool = false) -> SessionSummary {
+            let session = Session(
+                id: .generate(), projectID: .generate(), backend: .claudeCode,
+                title: "t", status: status, transcriptPath: "/tmp/t",
+                autoShipFailed: autoShipFailed, autoShipConflict: autoShipConflict,
+                lastTurnDisposition: disposition,
+                createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0))
+            return SessionSummary(session, pendingApprovalCount: approvals)
+        }
+        // Blocked on a decision, or asking the user something (incl. not-yet-classified).
+        #expect(summary(.awaitingApproval).needsAttention)
+        #expect(summary(.awaitingInput, disposition: .awaitingInput).needsAttention)
+        #expect(summary(.awaitingInput, disposition: nil).needsAttention)
+        #expect(summary(.idle, approvals: 1).needsAttention)
+        // Autoship stalled (hard failure, or armed-but-conflicted) needs a hand.
+        #expect(summary(.running, autoShipFailed: true).needsAttention)
+        #expect(summary(.running, autoShipConflict: true).needsAttention)
+        // A chat that simply finished its work is NOT "needs attention" (unread, not blocked).
+        #expect(!summary(.awaitingInput, disposition: .completed).needsAttention)
+        #expect(!summary(.finished).needsAttention)
+        #expect(!summary(.running).needsAttention)
+        #expect(!summary(.idle).needsAttention)
+        #expect(!summary(.provisioning).needsAttention)
+    }
+
     @Test func autoArchiveSweepArchivesCompletedIdleChats() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

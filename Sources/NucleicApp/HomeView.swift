@@ -41,21 +41,12 @@ struct HomeView: View {
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
-    /// Consecutive days (ending today, or yesterday if today is still idle) that
-    /// have at least one message. Derived from the same activity data as the grid.
-    private var streak: Int {
-        let calendar = Calendar.current
-        var day = calendar.startOfDay(for: Date())
-        // Today not yet active doesn't break a streak that ran through yesterday.
-        if (store.activityByDay[day] ?? 0) == 0 {
-            day = calendar.date(byAdding: .day, value: -1, to: day)!
-        }
-        var count = 0
-        while (store.activityByDay[day] ?? 0) > 0 {
-            count += 1
-            day = calendar.date(byAdding: .day, value: -1, to: day)!
-        }
-        return count
+    /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
+    /// consecutive days with at least one message, where a banked freeze (one earned per five
+    /// days) bridges a missed day. Drives the badge and tells the grid which missed days a
+    /// freeze kept alive (rendered blue). Derived from the same activity data as the grid.
+    private var streakState: StreakState {
+        StreakState.compute(activityByDay: store.activityByDay)
     }
 
     private var firstName: String {
@@ -67,7 +58,10 @@ struct HomeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        // Computed once per render and threaded down, so the badge and the grid agree on the
+        // streak and which days a freeze bridged without recomputing it several times.
+        let streak = streakState
+        return VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     HStack(alignment: .center, spacing: 16) {
@@ -78,7 +72,7 @@ struct HomeView: View {
                         }
                         if showStreak {
                             Spacer(minLength: 16)
-                            StreakBadge(days: streak)
+                            StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
                         }
                     }
 
@@ -87,7 +81,7 @@ struct HomeView: View {
                     // model's provider is reporting an incident or a failover is in effect.
                     ModelFailoverBanner()
 
-                    dashboardRow
+                    dashboardRow(frozenDays: streak.frozenDays)
 
                     HStack(spacing: 16) {
                         StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
@@ -114,13 +108,13 @@ struct HomeView: View {
     /// Activity and usage cards: side by side when there's room, but once the row
     /// narrows past `dashboardStackThreshold` the usage card drops below the activity
     /// card rather than being squeezed up over it.
-    private var dashboardRow: some View {
+    private func dashboardRow(frozenDays: Set<Date>) -> some View {
         let stacked = dashboardWidth > 0 && dashboardWidth < dashboardStackThreshold
         let layout = stacked
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 28))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 28))
         return layout {
-            activityColumn
+            activityColumn(frozenDays: frozenDays)
             // Only mirror the activity height side-by-side; stacked, the card sizes
             // to its own content at full width.
             QuotaCard(matchHeight: stacked ? 0 : activityHeight)
@@ -134,10 +128,10 @@ struct HomeView: View {
         })
     }
 
-    private var activityColumn: some View {
+    private func activityColumn(frozenDays: Set<Date>) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Activity").font(.headline)
-            ActivityGrid(activityByDay: store.activityByDay)
+            ActivityGrid(activityByDay: store.activityByDay, frozenDays: frozenDays)
             HStack(spacing: 5) {
                 Text("Less").font(.caption2).foregroundStyle(.secondary)
                 ForEach(0..<4, id: \.self) { level in
@@ -146,6 +140,13 @@ struct HomeView: View {
                         .frame(width: 11, height: 11)
                 }
                 Text("More").font(.caption2).foregroundStyle(.secondary)
+                // A streak freeze covered a missed day, keeping the run alive — set apart from
+                // the activity ramp so the blue reads as "saved", not "more active".
+                Spacer().frame(width: 12)
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(palette.frozen)
+                    .frame(width: 11, height: 11)
+                Text("Frozen").font(.caption2).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -199,6 +200,10 @@ struct HomeView: View {
                     }
                 }
                 .menuStyle(.button)
+                // The button menu style draws its own disclosure chevron; we supply a
+                // custom-styled one in the label above, so hide the built-in to avoid
+                // a double chevron.
+                .menuIndicator(.hidden)
                 .fixedSize()
                 // nvrsion projects have no per-session base branch and no per-session worktree —
                 // every session runs on the one shared workspace — so neither the branch picker
@@ -457,6 +462,9 @@ struct HomeView: View {
             }
         }
         .menuStyle(.button)
+        // See the project selector above: hide the built-in disclosure chevron so
+        // the custom one in the label isn't doubled up.
+        .menuIndicator(.hidden)
         .fixedSize()
         .disabled(branches.isEmpty)
         .help("Base branch the new chat starts from")
@@ -494,7 +502,11 @@ struct HomeView: View {
 struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
     let days: Int
+    /// Streak freezes in reserve (one earned per five days), each able to cover a missed day.
+    /// Shown as a small iced-blue snowflake tally beside the count when any are banked.
+    var freezes: Int = 0
 
+    @Environment(\.appPalette) private var palette
     /// Drives the repeating charge pulse; toggled on appear so the animation runs forever.
     @State private var charged = false
 
@@ -548,15 +560,38 @@ struct StreakBadge: View {
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
+            // Banked freezes: a small iced-blue snowflake tally, shown only when the streak is
+            // live and at least one freeze is in reserve.
+            if active && freezes > 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: "snowflake")
+                    Text("\(freezes)").monospacedDigit()
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(palette.frozen)
+            }
         }
         .opacity(active ? 1 : 0.55)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
-        .help(active
-            ? "\(days)-day activity streak — consecutive days with at least one message."
-            : "No active streak — send a message today to start one.")
+        .help(helpText)
+    }
+
+    /// Tooltip: the streak length plus how freezes stand — how many are banked, or how soon
+    /// the next one is earned — so the mechanic is discoverable from the badge alone.
+    private var helpText: String {
+        guard days > 0 else { return "No active streak — send a message today to start one." }
+        let base = "\(days)-day activity streak — consecutive days with at least one message, "
+            + "with streak freezes bridging any missed day."
+        if freezes > 0 {
+            let s = freezes == 1 ? "" : "s"
+            return base + " \(freezes) freeze\(s) banked — each covers one missed day."
+        }
+        let toNext = StreakState.freezeEveryDays - (days % StreakState.freezeEveryDays)
+        let dayWord = toNext == 1 ? "day" : "days"
+        return base + " Earn a freeze every \(StreakState.freezeEveryDays) days — \(toNext) \(dayWord) to the next."
     }
 }
 
@@ -584,6 +619,9 @@ private struct StatCard: View {
 struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
+    /// Missed days a streak freeze kept alive — drawn in the frozen blue instead of the
+    /// empty-day gray, so a bridged gap reads as "saved" rather than skipped.
+    var frozenDays: Set<Date> = []
     private let cell: CGFloat = 16
     private let gap: CGFloat = 3
     private let minWeeks = 16
@@ -618,11 +656,16 @@ struct ActivityGrid: View {
 
     private func cellView(date: Date, today: Date) -> some View {
         let isFuture = date > today
+        let isFrozen = !isFuture && frozenDays.contains(date)
         let count = activityByDay[date] ?? 0
+        let fill = isFuture ? Color.clear
+            : (isFrozen ? palette.frozen : palette.activity(level: Self.level(count)))
         return RoundedRectangle(cornerRadius: 2)
-            .fill(isFuture ? Color.clear : palette.activity(level: Self.level(count)))
+            .fill(fill)
             .frame(width: cell, height: cell)
-            .help(isFuture ? "" : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
+            .help(isFuture ? ""
+                : isFrozen ? "Streak freeze · \(Self.dayLabel(date))"
+                : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
     }
 
     static func level(_ count: Int) -> Int {
