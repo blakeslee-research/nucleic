@@ -92,6 +92,33 @@ public enum TranscriptProjection {
     /// instead of leaking into the main transcript (and interleaving there, which would break
     /// the run of all-subagent calls that the orchestration card is built from).
     public static func items(_ events: [AgentEvent]) -> [TranscriptItem] {
+        let (topLevel, byParent) = partition(events)
+        return project(topLevel, byParent: byParent, depth: 0)
+    }
+
+    /// Display projection: like `items(_:)` but additionally **folds lock-lifecycle notes onto the
+    /// edit's tool card they bracket** (LOCKING §4). Each lock note (`NoteEvent.lock`) is matched to
+    /// the nearest *preceding* top-level edit tool call whose edited paths overlap the note's paths,
+    /// and returned in `lockLines` keyed by that call's id — so the view renders the lock as part of
+    /// the card rather than as a free-floating row that, because the card anchors at the tool-use
+    /// *start* (before the permission-gate acquire), always sorts after the call. A note matching no
+    /// card (a lock reconstructed at launch, a release whose edit isn't in view) stays a standalone
+    /// row in `items`, exactly as before. `worktreeRoot` lets a tool call's absolute `file_path` be
+    /// made repo-relative to compare against the note's repo-relative paths.
+    public static func items(_ events: [AgentEvent], worktreeRoot: String?)
+        -> (items: [TranscriptItem], lockLines: [String: [NoteLock]])
+    {
+        let (topLevel, byParent) = partition(events)
+        let (folded, lockLines) = foldLockNotes(flatItems(topLevel), worktreeRoot: worktreeRoot)
+        let items = coalesceToolRuns(folded).map { attachSubagentChildren($0, byParent: byParent, depth: 0) }
+        return (items, lockLines)
+    }
+
+    /// Split a scope's events into the main agent's own (`topLevel`) and each subagent's, keyed by
+    /// the spawning `Task`'s id — the partition both `items` overloads build on.
+    private static func partition(_ events: [AgentEvent])
+        -> (topLevel: [AgentEvent], byParent: [String: [AgentEvent]])
+    {
         let parentOf = toolParentMap(events)
         var topLevel: [AgentEvent] = []
         var byParent: [String: [AgentEvent]] = [:]
@@ -102,7 +129,59 @@ public enum TranscriptProjection {
                 topLevel.append(event)
             }
         }
-        return project(topLevel, byParent: byParent, depth: 0)
+        return (topLevel, byParent)
+    }
+
+    /// Match each lock-lifecycle note in `flat` to the nearest preceding tool item whose edited
+    /// paths overlap, returning the list with matched notes removed and a `toolCallID → [NoteLock]`
+    /// map of what was folded (in transcript order). Overlap is directory-aware
+    /// (`ConflictDetector.pathsOverlap`); a tool call's `file_path` is stripped of `worktreeRoot`
+    /// and normalized so it compares against the note's repo-relative paths. A note overlapping no
+    /// preceding tool item is left untouched in the list (it renders standalone).
+    private static func foldLockNotes(_ flat: [TranscriptItem], worktreeRoot: String?)
+        -> (items: [TranscriptItem], lockLines: [String: [NoteLock]])
+    {
+        // Each tool item's repo-relative edited paths (only edit-class tools have any), by index.
+        var editsByIndex: [Int: (id: String, paths: [String])] = [:]
+        for (i, item) in flat.enumerated() {
+            guard case .tool(_, let call, _, _, _) = item else { continue }
+            let paths = RiskClassifier.editedPaths(toolName: call.name, input: call.input)
+                .map { normalizeForLock($0, worktreeRoot: worktreeRoot) }
+                .filter { !$0.isEmpty }
+            if !paths.isEmpty { editsByIndex[i] = (call.toolCallID, paths) }
+        }
+        guard !editsByIndex.isEmpty else { return (flat, [:]) }
+
+        var lockLines: [String: [NoteLock]] = [:]
+        var folded = Set<Int>()
+        for (i, item) in flat.enumerated() {
+            guard case .event(let event) = item, case .note(let note) = event.kind,
+                  let lock = note.lock, !lock.paths.isEmpty else { continue }
+            var match: (id: String, paths: [String])?
+            for j in stride(from: i - 1, through: 0, by: -1) {
+                guard let edit = editsByIndex[j] else { continue }
+                if edit.paths.contains(where: { e in lock.paths.contains { ConflictDetector.pathsOverlap(e, $0) } }) {
+                    match = edit; break
+                }
+            }
+            guard let match else { continue }
+            lockLines[match.id, default: []].append(lock)
+            folded.insert(i)
+        }
+        guard !folded.isEmpty else { return (flat, lockLines) }
+        let remaining = flat.enumerated().filter { !folded.contains($0.offset) }.map(\.element)
+        return (remaining, lockLines)
+    }
+
+    /// Make a raw tool-call path comparable to a lock note's repo-relative path: strip the worktree
+    /// root prefix (as the arbiter does before locking) and normalize. A path that isn't under the
+    /// root is left as-is — it simply won't overlap, so its note stays standalone.
+    private static func normalizeForLock(_ path: String, worktreeRoot: String?) -> String {
+        var p = path
+        if let root = worktreeRoot, !root.isEmpty, p.hasPrefix(root) {
+            p = String(p.dropFirst(root.count))
+        }
+        return ConflictDetector.normalize(p)
     }
 
     /// Projects one scope's events into items, then nests each subagent spawn's own activity
