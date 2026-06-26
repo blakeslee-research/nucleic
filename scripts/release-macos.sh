@@ -16,7 +16,8 @@
 #   NUCLEIC_SIGN_ID        signing identity (default: auto-detect Developer ID Application)
 #   NUCLEIC_VERSION        marketing version (default 0.1.0; forwarded to package-app.sh)
 #   NUCLEIC_NOTARIZE_APP   notarize+staple the .app too (default 1; the DMG is always done)
-#   NUCLEIC_APPCAST        regenerate + the Sparkle appcast afterwards (default 1)
+#   NUCLEIC_APPCAST        regenerate the Sparkle appcast afterwards (default 1)
+#   NUCLEIC_R2_UPLOAD      publish the DMG + appcast to R2 afterwards (default 1; needs wrangler)
 
 set -euo pipefail
 
