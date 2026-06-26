@@ -78,7 +78,14 @@ if [ "${NUCLEIC_APPCAST:-1}" = "1" ] && [ -x scripts/generate-appcast.sh ]; then
   scripts/generate-appcast.sh "$CHANNEL"
 fi
 
+# 6. Publish the DMG + appcast to R2 (updates.nucleic.blakeslee.xyz), the Sparkle feed host.
+#    Default on; needs wrangler + R2 auth. Set NUCLEIC_R2_UPLOAD=0 to upload manually instead.
+if [ "${NUCLEIC_R2_UPLOAD:-1}" = "1" ] && [ -x scripts/upload-r2.sh ]; then
+  scripts/upload-r2.sh "$CHANNEL" \
+    || echo "  (R2 upload skipped/failed — upload dist/ to the bucket manually; see signing/README.md)"
+fi
+
 echo
 echo "✓ Release artifact ready:"
 echo "    $DMG"
-echo "  Upload it (and the channel appcast) to the GitHub release — see signing/README.md."
+echo "  Hosted via R2 at ${NUCLEIC_FEED_BASE:-https://updates.nucleic.blakeslee.xyz} (GitHub release is a fallback) — see signing/README.md."
