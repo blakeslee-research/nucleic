@@ -177,11 +177,14 @@ struct SessionDetailView: View {
                 }
                 Menu {
                     if nvrsionActive {
+                        // Block promotion while any chat in this project is mid-turn — integrating
+                        // a half-written trunk out from under a running agent would land partial work.
+                        let chatsRunning = session.map { store.isAnySessionRunning(in: $0.projectID) } ?? false
                         Section("nvrsion") {
                             Button("Integrate trunk → \(nvrsionPromoteTarget)") {
                                 Task { await promoteTrunk() }
                             }
-                            .disabled(promoting)
+                            .disabled(promoting || chatsRunning)
                         }
                     }
                     Section("Merge into \(targetBranch)") {
