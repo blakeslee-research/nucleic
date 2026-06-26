@@ -217,12 +217,25 @@ else
   echo "▸ Code-signing for distribution (identity: $SIGN_ID)"
 fi
 
-# Sign inside-out: every nested Mach-O (frameworks, dylibs, helper tools — e.g. the
-# Sparkle updater's XPC services once added under Contents/Frameworks) MUST be signed
-# with the hardened runtime BEFORE the enclosing bundle, or notarization rejects the
-# unsigned inner code. No Frameworks dir today, so this is a no-op until Sparkle lands.
+# Sign inside-out: every nested Mach-O MUST be signed with the hardened runtime BEFORE the
+# enclosing bundle, or notarization rejects the unsigned inner code. Sparkle.framework carries
+# its own helper executables (the Autoupdate tool, the Updater app, and the Installer/Downloader
+# XPC services) which codesign does NOT sign transitively when it seals the framework, so each is
+# signed explicitly here, deepest-first, exactly as Sparkle's "sign outside Xcode" guidance says.
+sign_one() { [ -e "$1" ] && codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$1"; }
+SPK="$CONTENTS/Frameworks/Sparkle.framework"
+if [ -d "$SPK" ]; then
+  V="$SPK/Versions/B"
+  sign_one "$V/XPCServices/Installer.xpc"
+  sign_one "$V/XPCServices/Downloader.xpc"
+  sign_one "$V/Autoupdate"
+  sign_one "$V/Updater.app"
+  sign_one "$SPK"
+fi
+# Any other embedded frameworks (none today) — sign the bundle.
 shopt -s nullglob
-for nested in "$CONTENTS/Frameworks"/*; do
+for nested in "$CONTENTS/Frameworks"/*.framework; do
+  [ "$nested" = "$SPK" ] && continue
   codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
 done
 shopt -u nullglob
