@@ -502,7 +502,11 @@ struct HomeView: View {
 struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
     let days: Int
+    /// Streak freezes in reserve (one earned per five days), each able to cover a missed day.
+    /// Shown as a small iced-blue snowflake tally beside the count when any are banked.
+    var freezes: Int = 0
 
+    @Environment(\.appPalette) private var palette
     /// Drives the repeating charge pulse; toggled on appear so the animation runs forever.
     @State private var charged = false
 
