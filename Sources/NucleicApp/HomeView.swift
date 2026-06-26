@@ -656,11 +656,16 @@ struct ActivityGrid: View {
 
     private func cellView(date: Date, today: Date) -> some View {
         let isFuture = date > today
+        let isFrozen = !isFuture && frozenDays.contains(date)
         let count = activityByDay[date] ?? 0
+        let fill = isFuture ? Color.clear
+            : (isFrozen ? palette.frozen : palette.activity(level: Self.level(count)))
         return RoundedRectangle(cornerRadius: 2)
-            .fill(isFuture ? Color.clear : palette.activity(level: Self.level(count)))
+            .fill(fill)
             .frame(width: cell, height: cell)
-            .help(isFuture ? "" : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
+            .help(isFuture ? ""
+                : isFrozen ? "Streak freeze · \(Self.dayLabel(date))"
+                : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
     }
 
     static func level(_ count: Int) -> Int {
