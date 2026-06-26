@@ -52,8 +52,11 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// and caches the rootfs by this exact ref, so bump the version tag whenever the Dockerfile
     /// changes — the new tag has no cache yet, so the next session pulls it fresh and launch-time
     /// reconcile prunes the superseded cache. (`v2` added the cross-language build tools:
-    /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`.)
-    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v3"
+    /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`. `v4` added the
+    /// Codex + Grok CLIs and `control-bridge.js` — the latter is REQUIRED by the now-default vsock
+    /// control plane, so `v4` must ship before `vsockControlPlaneEnabled` defaults on.)
+    /// Keep in lockstep with `.github/workflows/sandbox-image.yml`'s `IMAGE_TAG`.
+    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v4"
 
     /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
     /// **package** — an OCI artifact carrying the single `vmlinux-arm64` blob, pushed by
@@ -355,13 +358,17 @@ public enum ContainerServiceSettings {
     /// git/gh/command interceptor endpoint) runs over a **vsock-relayed unix socket** instead of
     /// TCP/HTTP on the VM gateway — so macOS raises no incoming-connection / local-network prompts.
     /// The agent and the interceptor shims reach the host through an in-container loopback bridge
-    /// that forwards to the relayed socket (see `docs/VSOCK_CONTROL_PLANE.md`). Off by default; it
-    /// requires the sandbox image to carry the bridge, so flip it only with a matching image. When
-    /// off, the legacy gateway-TCP path is used unchanged.
+    /// that forwards to the relayed socket (see `docs/VSOCK_CONTROL_PLANE.md`). **On by default** as
+    /// of sandbox image `v4` (which ships `control-bridge.js`); set the key to `false` to fall back to
+    /// the legacy gateway-TCP path. Because it requires the bridge in the image, the default must move
+    /// in lockstep with `ProjectSandbox.defaultImage` being a bridge-bearing tag (≥ `v4`).
     public static let vsockControlPlaneEnabledKey = "nucleic.container.vsockControlPlane"
 
+    /// Defaults to `true` when unset (so a fresh install gets the vsock control plane); an explicit
+    /// stored `false` still wins. `object(forKey:)` distinguishes "unset" from a stored `false`,
+    /// which `UserDefaults.bool(forKey:)` (always `false` when absent) cannot.
     public static var vsockControlPlaneEnabled: Bool {
-        UserDefaults.standard.bool(forKey: vsockControlPlaneEnabledKey)
+        UserDefaults.standard.object(forKey: vsockControlPlaneEnabledKey) as? Bool ?? true
     }
 
     /// Whether the in-container **bash command tracer** is active. The tracer installs a `DEBUG`/
