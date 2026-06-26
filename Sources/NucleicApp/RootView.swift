@@ -845,6 +845,16 @@ struct RootView: View {
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
             .contextMenu {
+                // "Awaiting Input" that's actually done: let the user flip it to "Done" by hand
+                // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
+                // cleared without sending it another turn. Only offered while the row reads
+                // "Awaiting Input" — hidden once it's already Done or in any other state.
+                if summary.status == .awaitingInput, summary.disposition != .completed {
+                    Button("Mark Done", systemImage: "checkmark.circle") {
+                        Task { await store.markSessionDone(summary.id) }
+                    }
+                    Divider()
+                }
                 Button(summary.favorite ? "Unfavorite" : "Favorite",
                        systemImage: summary.favorite ? "star.slash" : "star") {
                     Task { await store.setSessionFavorite(summary.id, !summary.favorite) }

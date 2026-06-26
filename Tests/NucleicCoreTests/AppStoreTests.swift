@@ -2001,6 +2001,49 @@ struct AppStoreTests {
         #expect(store.summaries.first { $0.id == doer }?.disposition == .completed)
     }
 
+    @Test func markSessionDoneFlipsAwaitingInputToCompleted() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // Every chat ends by asking the user something, so the heuristic classifier lands the
+        // turn on `.awaitingInput` — the "stuck on Awaiting Input" state the sidebar's Mark Done
+        // action is there to clear.
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: session.worktreePath ?? "", toolNames: [])))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "I found two options. Which would you prefer?", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let chat = try await store.createSession(in: project, title: "ask-chat", prompt: "go")
+        await waitFor({
+            store.summaries.first { $0.id == chat }?.disposition == .awaitingInput
+        }, timeoutMs: 8000)
+
+        // Marking it done by hand flips the disposition to `.completed` — the row now reads "Done"
+        // and drops out of "needs attention" — without leaving `.awaitingInput`.
+        await store.markSessionDone(chat)
+        #expect(store.summaries.first { $0.id == chat }?.status == .awaitingInput)
+        #expect(store.summaries.first { $0.id == chat }?.disposition == .completed)
+        #expect(store.summaries.first { $0.id == chat }?.isCompleted == true)
+        #expect(store.summaries.first { $0.id == chat }?.needsAttention == false)
+
+        // Re-marking an already-done chat is a harmless no-op.
+        await store.markSessionDone(chat)
+        #expect(store.summaries.first { $0.id == chat }?.disposition == .completed)
+    }
+
     @Test func dashboardCountsProjectsChatsAndMessages() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

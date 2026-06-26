@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#
+# One-command macOS release for a channel: build → sign (Developer ID) → notarize +
+# staple the .app → build + sign the DMG → notarize + staple the DMG → (optionally)
+# regenerate the Sparkle appcast.
+#
+#   scripts/release-macos.sh {beta|rc|stable}        # dev isn't a distribution channel
+#
+# Prerequisites (one-time — see signing/README.md):
+#   • A "Developer ID Application" certificate in the keychain (auto-detected, or set
+#     NUCLEIC_SIGN_ID to its identity string / hash).
+#   • Notary credentials: a stored profile (NUCLEIC_NOTARY_PROFILE, default
+#     'nucleic-notary') OR the NUCLEIC_ASC_* API-key env vars (see scripts/notarize.sh).
+#
+# Env:
+#   NUCLEIC_SIGN_ID        signing identity (default: auto-detect Developer ID Application)
+#   NUCLEIC_VERSION        marketing version (default 0.1.0; forwarded to package-app.sh)
+#   NUCLEIC_NOTARIZE_APP   notarize+staple the .app too (default 1; the DMG is always done)
+#   NUCLEIC_APPCAST        regenerate + the Sparkle appcast afterwards (default 1)
+
+set -euo pipefail
+
+CHANNEL="${1:?usage: release-macos.sh (beta|rc|stable)}"
+case "$CHANNEL" in
+  beta)   APP_NAME="Nucleic Beta" ;;
+  rc)     APP_NAME="Nucleic RC" ;;
+  stable) APP_NAME="Nucleic" ;;
+  dev)    echo "release-macos: 'dev' is a local channel, not for distribution. Use make app-dev." >&2; exit 2 ;;
+  *) echo "usage: $0 {beta|rc|stable}" >&2; exit 2 ;;
+esac
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+# Resolve a Developer ID Application identity; refuse to "release" an ad-hoc build.
+SIGN_ID="${NUCLEIC_SIGN_ID:-}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+    | grep 'Developer ID Application' | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+fi
+if [ -z "$SIGN_ID" ] || [ "$SIGN_ID" = "-" ]; then
+  cat >&2 <<EOF
+release-macos: no "Developer ID Application" identity found.
+
+Create one in Xcode → Settings → Accounts → (your paid team) → Manage Certificates
+→ + → Developer ID Application, then re-run. Or set NUCLEIC_SIGN_ID explicitly.
+Installed identities:
+$(security find-identity -v -p codesigning 2>/dev/null | sed 's/^/  /')
+EOF
+  exit 1
+fi
+export NUCLEIC_SIGN_ID="$SIGN_ID"
+echo "▸ Releasing $CHANNEL with identity: $SIGN_ID"
+
+# 1. Build + assemble + Developer-ID-sign the .app.
+scripts/package-app.sh "$CHANNEL"
+
+# 2. Notarize + staple the .app (so a copied-out app is trusted offline; default on).
+APP="$ROOT/dist/$APP_NAME.app"
+if [ "${NUCLEIC_NOTARIZE_APP:-1}" = "1" ]; then
+  scripts/notarize.sh "$APP"
+fi
+
+# 3. Build + sign the DMG (from the now-stapled app).
+scripts/make-dmg.sh "$CHANNEL"
+plist="$APP/Contents/Info.plist"
+SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
+case "$CHANNEL" in beta) SLUG="Nucleic-Beta";; rc) SLUG="Nucleic-RC";; stable) SLUG="Nucleic";; esac
+DMG="$ROOT/dist/${SLUG}-${SHORT_VERSION}.${BUILD_NUMBER}.dmg"
+
+# 4. Notarize + staple the DMG.
+scripts/notarize.sh "$DMG"
+
+# 5. Regenerate the Sparkle appcast for this channel (default on; skipped if absent).
+if [ "${NUCLEIC_APPCAST:-1}" = "1" ] && [ -x scripts/generate-appcast.sh ]; then
+  scripts/generate-appcast.sh "$CHANNEL"
+fi
+
+echo
+echo "✓ Release artifact ready:"
+echo "    $DMG"
+echo "  Upload it (and the channel appcast) to the GitHub release — see signing/README.md."
