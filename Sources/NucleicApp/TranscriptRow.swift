@@ -149,6 +149,9 @@ struct TranscriptRow: View {
                     calls: calls.map { (call: $0.call, result: $0.result, finished: $0.finished) })
                     .modifier(NonResponsePadding())
             }
+        case .thinkingTokens(_, let total, let delta, let elapsed):
+            thinkingTokensRow(total: total, delta: delta, elapsed: elapsed)
+                .modifier(NonResponsePadding())
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
         }
