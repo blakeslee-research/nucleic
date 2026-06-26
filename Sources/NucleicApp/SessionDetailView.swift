@@ -1184,6 +1184,22 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Promote the project's nvrsion trunk into its real default branch and note the
+    /// outcome in the chat — the chat-surface equivalent of the settings "Promote trunk"
+    /// button, mirroring `integrate()`'s success/failure note pattern.
+    private func promoteTrunk() async {
+        guard let session, let project = store.project(session.projectID) else { return }
+        promoting = true
+        defer { promoting = false }
+        let base = project.defaultBranch.value
+        if await store.promoteNvrsionTrunk(project.id) {
+            await store.noteToOpenSession("Integrated trunk → \(base)", icon: "checkmark.seal")
+        } else {
+            await store.noteToOpenSession(
+                store.lastError ?? "Integrate → \(base): failed", icon: "exclamationmark.triangle")
+        }
+    }
+
     private func openInTerminal() {
         guard let path = session?.worktreePath else { return }
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
