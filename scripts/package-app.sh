@@ -87,6 +87,24 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
+# Sparkle.framework — the in-app auto-updater (direct/non-App-Store distribution). SwiftPM
+# emits it into the build products dir; it must live in Contents/Frameworks and be reachable
+# from the executable via @executable_path/../Frameworks. It is deep-signed inside-out below.
+SPARKLE_FW=""
+for cand in "$BIN_DIR/Sparkle.framework" "$BIN_DIR/../Sparkle.framework"; do
+  [ -d "$cand" ] && { SPARKLE_FW="$cand"; break; }
+done
+if [ -n "$SPARKLE_FW" ]; then
+  mkdir -p "$CONTENTS/Frameworks"
+  cp -R "$SPARKLE_FW" "$CONTENTS/Frameworks/"
+  # The SwiftPM-linked binary may not already carry the embedded-frameworks rpath; add it
+  # (idempotent — a duplicate just errors harmlessly and is ignored).
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$CONTENTS/MacOS/$PRODUCT" 2>/dev/null || true
+  echo "  • embedded Sparkle.framework (auto-update)"
+else
+  echo "  • Sparkle.framework not found in build products — auto-update will be inert"
+fi
+
 # Container runtime: NOTHING is required to be bundled. The kernel, the vminitd initfs, and the
 # sandbox image all download + cache automatically on first use. Optionally, a kernel staged at
 # Resources/vmlinux-arm64 (scripts/fetch-kernel.sh) is bundled here as an offline/dev fast-path so
