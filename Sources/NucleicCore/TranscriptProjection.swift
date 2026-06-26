@@ -379,6 +379,10 @@ public enum TranscriptProjection {
     private static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
         var items: [TranscriptItem] = []
         var indexByKey: [String: Int] = [:]
+        // The in-flight thinking-tokens meter (if a run is still open) and the time of its
+        // first ping, so each later ping updates that one row and reports elapsed time.
+        var openTokensIndex: Int?
+        var tokensRunStart = Date.distantPast
 
         func upsert(_ key: String, make: () -> TranscriptItem, update: (inout TranscriptItem) -> Void) {
             if let i = indexByKey[key] {
@@ -389,7 +393,36 @@ public enum TranscriptProjection {
             }
         }
 
+        // Fold a `system/thinking_tokens` ping into one live meter. The cumulative estimate
+        // climbs within a thinking session, so a ping at or above the open row's total just
+        // updates it (refreshing the delta and elapsed); a ping that drops below — a fresh
+        // thinking session — starts a new meter.
+        func updateThinkingTokens(total: Int, delta: Int, at when: Date, seq: UInt64) {
+            if let i = openTokensIndex, case .thinkingTokens(let id, let prior, _, _) = items[i],
+               total >= prior {
+                items[i] = .thinkingTokens(
+                    id: id, totalTokens: total, deltaTokens: delta,
+                    elapsed: when.timeIntervalSince(tokensRunStart))
+            } else {
+                tokensRunStart = when
+                openTokensIndex = items.count
+                items.append(.thinkingTokens(
+                    id: "thinktok-\(seq)", totalTokens: total, deltaTokens: delta, elapsed: 0))
+            }
+        }
+
         for event in events {
+            // Thinking-tokens pings coalesce into the open meter; an interleaved thinking
+            // delta keeps the run alive (it updates an existing row, appending nothing).
+            // Any other event is a boundary that ends the run, so a later ping opens a new
+            // meter in place rather than extending a stale one across a tool call or reply.
+            if let tokens = parseThinkingTokens(event) {
+                updateThinkingTokens(
+                    total: tokens.total, delta: tokens.delta, at: event.at, seq: event.seq)
+                continue
+            }
+            if case .thinking = event.kind {} else { openTokensIndex = nil }
+
             switch event.kind {
             case .assistantText(let chunk):
                 upsert("assist-\(chunk.messageID)") {
