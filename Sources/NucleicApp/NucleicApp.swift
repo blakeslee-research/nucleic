@@ -10,6 +10,9 @@ import NucleicCore
 @main
 struct NucleicApp: App {
     @State private var store: AppStore
+    // In-app auto-update for direct (non-App-Store) distribution. Dormant unless the build
+    // embeds an appcast feed (packaged beta/rc/stable); see AppUpdater.
+    @StateObject private var updater = AppUpdater()
 
     init() {
         // A GUI-launched app inherits the launchd environment, which here carries a *blank*
