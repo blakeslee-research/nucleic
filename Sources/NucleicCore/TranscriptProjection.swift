@@ -21,6 +21,13 @@ public enum TranscriptItem: Identifiable {
     /// `signature` content-addresses the calls (the AppStore's AFM-summary cache key);
     /// `id` is stable across streaming since runs only ever append.
     case toolGroup(id: String, signature: Int, calls: [ToolEntry])
+    /// A live "thinking tokens" meter: Claude's `system/thinking_tokens` progress pings —
+    /// each a cumulative token estimate (`totalTokens`) plus the per-ping change
+    /// (`deltaTokens`) — coalesced into one row that updates as the model reasons, with the
+    /// `elapsed` time since the run's first ping. Debug-level: shown only with "advanced
+    /// detail" on (the pings arrive only then). `id` is stable across the run so it updates
+    /// in place rather than re-appearing.
+    case thinkingTokens(id: String, totalTokens: Int, deltaTokens: Int, elapsed: TimeInterval)
 
     public var id: String {
         switch self {
@@ -29,6 +36,7 @@ public enum TranscriptItem: Identifiable {
         case .thinking(let id, _, _): return "think-\(id)"
         case .tool(let id, _, _, _, _): return "tool-\(id)"
         case .toolGroup(let id, _, _): return id
+        case .thinkingTokens(let id, _, _, _): return id
         }
     }
 
