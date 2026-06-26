@@ -162,6 +162,11 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session ADD COLUMN auto_ship_conflict INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v20-nvrsion") { db in
+            // Per-project nvrsion (Beta) config, JSON-encoded like sandbox_config; NULL → off
+            // (NVRSION §8, §10). New fields are additive within the JSON, no further migration.
+            try db.execute(sql: "ALTER TABLE project ADD COLUMN nvrsion_config TEXT;")
+        }
         return migrator
     }
 
@@ -291,6 +296,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var setup_script: String?
     var setup_policy: String
     var sandbox_config: String?
+    var nvrsion_config: String?
     var created_at: Date
     var archived_at: Date?
 
@@ -306,6 +312,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
         setup_policy = p.setupPolicy.rawValue
         sandbox_config = p.sandbox.flatMap { sandbox in
             (try? JSONEncoder().encode(sandbox)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        nvrsion_config = p.nvrsion.flatMap { nvrsion in
+            (try? JSONEncoder().encode(nvrsion)).map { String(decoding: $0, as: UTF8.self) }
         }
         created_at = p.createdAt
         archived_at = p.archivedAt
@@ -324,6 +333,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             setupPolicy: SetupPolicy(rawValue: setup_policy) ?? .block,
             sandbox: sandbox_config.flatMap { json in
                 try? JSONDecoder().decode(ProjectSandbox.self, from: Data(json.utf8))
+            },
+            nvrsion: nvrsion_config.flatMap { json in
+                try? JSONDecoder().decode(ProjectNvrsion.self, from: Data(json.utf8))
             },
             createdAt: created_at,
             archivedAt: archived_at)
