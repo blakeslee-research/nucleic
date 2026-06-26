@@ -300,9 +300,13 @@ liability on day one.
 
 - **Sparkle:** `scripts/package-app.sh:137`, `scripts/generate-appcast.sh:32`,
   `scripts/release-macos.sh` (add R2 upload), `BUILD.md`, `signing/README.md`.
-- **Heartbeat (Swift):** new `Sources/NucleicCore/HeartbeatReporter.swift` + install-ID store
+- **Heartbeat (macOS):** new `Sources/NucleicCore/HeartbeatReporter.swift` + install-ID store
   (modeled on `Sources/NucleicCore/Sync/HostIdentityStore.swift`); toggle in
   `Sources/NucleicApp/SettingsView.swift`; fire from `Sources/NucleicApp/NucleicApp.swift`.
+- **Heartbeat (iOS):** reporter + install-ID store under `ios/NucleicRemote/` (modeled on
+  `ios/NucleicRemote/NucleicRemote/Models/IdentityStore.swift`); toggle in
+  `ios/NucleicRemote/NucleicRemote/Views/SettingsView.swift`; fire on `scenePhase` → `.active`.
+  Consider sharing the wire payload type via the `NucleicProtocol` module.
 - **APNS / relay (iOS):** new `ios/NucleicRemote/NucleicRemote.entitlements`; push registration
   in the iOS app entry; token → `Hello.pushToken`
   (`Sources/NucleicProtocol/Sync/WireMessages.swift:49` + `SyncClient`).
