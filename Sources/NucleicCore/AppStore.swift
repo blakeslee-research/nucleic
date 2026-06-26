@@ -2255,9 +2255,13 @@ public final class AppStore: ConflictArbiter {
         {
         case .promoted(let sha):
             lastError = nil
+            // The trunk is now squashed into base and resynced onto it — nothing left to integrate.
+            nvrsionPendingByID[projectID] = false
             lockLog.notice("nvrsion promoted project=\(projectID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
             return true
         case .nothingToPromote:
+            // Already in sync — settle the icon to its checkmark state in case it was stale.
+            nvrsionPendingByID[projectID] = false
             lastError = "Nothing on the nvrsion trunk to promote to \(base)."
             return false
         case .conflicted(let files):
