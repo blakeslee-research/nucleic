@@ -2172,16 +2172,15 @@ public final class AppStore: ConflictArbiter {
             let rel = ConflictDetector.normalize(stripWorktreePrefix(change.path, trunkPath))
             guard !rel.isEmpty else { return }
             let message = session.title.isEmpty ? "nvrsion edit" : session.title
-            switch await nvrsionTrunk.land(
+            let result = await nvrsionTrunk.land(
                 trunkPath: trunkPath, session: sessionID, paths: [rel], message: message,
                 prelandHook: project.nvrsion?.resolvedPrelandHook)
-            {
-            case .landed, .noop(let landed):
+            switch result {
+            case .landed, .noop:
                 // A real commit advanced the trunk past base, so there's now work to integrate —
                 // flip the sidebar's Integrate icon to its up-arrow (a `.noop` left HEAD unchanged,
                 // so it can't have added anything). Optimistic: avoids a git diff on every edit.
                 if case .landed = result { nvrsionPendingByID[session.projectID] = true }
-                _ = landed
                 // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
                 // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
                 let idle = project.nvrsion?.keepWarmIdleSeconds ?? ProjectNvrsion.defaultKeepWarmIdleSeconds
