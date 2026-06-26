@@ -200,18 +200,19 @@ struct HomeView: View {
                 }
                 .menuStyle(.button)
                 .fixedSize()
-                // nvrsion projects have no per-session base branch — every session runs on the
-                // shared trunk — so there's nothing to pick; hide the branch selector.
+                // nvrsion projects have no per-session base branch and no per-session worktree —
+                // every session runs on the one shared workspace — so neither the branch picker
+                // nor the worktree toggle has anything to control; hide both.
                 if selectedProject?.nvrsionActive != true {
                     branchMenu
+                    Toggle(isOn: $useWorktree) {
+                        Label("Worktree", systemImage: "arrow.triangle.branch")
+                    }
+                    .toggleStyle(.checkbox)
+                    .help(useWorktree
+                        ? "Run on an isolated worktree branched from \(effectiveBranch)."
+                        : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                 }
-                Toggle(isOn: $useWorktree) {
-                    Label("Worktree", systemImage: "arrow.triangle.branch")
-                }
-                .toggleStyle(.checkbox)
-                .help(useWorktree
-                    ? "Run on an isolated worktree branched from \(effectiveBranch)."
-                    : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                 Spacer()
                 // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
                 // expanding to the current incidents on click/hover. Trailing-inset so its right
