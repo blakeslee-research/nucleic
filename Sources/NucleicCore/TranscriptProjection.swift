@@ -46,9 +46,14 @@ public enum TranscriptItem: Identifiable {
     /// thinking, tool calls, results, file changes, approvals, and errors are never
     /// treated as debug.
     public var isDebug: Bool {
-        guard case .event(let event) = self else { return false }
-        switch event.kind {
-        case .usage, .rateLimit, .turnCompleted, .raw: return true
+        switch self {
+        // The thinking-tokens meter is a diagnostic tally, surfaced only with advanced detail.
+        case .thinkingTokens: return true
+        case .event(let event):
+            switch event.kind {
+            case .usage, .rateLimit, .turnCompleted, .raw: return true
+            default: return false
+            }
         default: return false
         }
     }
