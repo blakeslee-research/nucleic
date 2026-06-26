@@ -58,7 +58,10 @@ struct HomeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        // Computed once per render and threaded down, so the badge and the grid agree on the
+        // streak and which days a freeze bridged without recomputing it several times.
+        let streak = streakState
+        return VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     HStack(alignment: .center, spacing: 16) {
@@ -69,7 +72,7 @@ struct HomeView: View {
                         }
                         if showStreak {
                             Spacer(minLength: 16)
-                            StreakBadge(days: streak)
+                            StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
                         }
                     }
 
@@ -78,7 +81,7 @@ struct HomeView: View {
                     // model's provider is reporting an incident or a failover is in effect.
                     ModelFailoverBanner()
 
-                    dashboardRow
+                    dashboardRow(frozenDays: streak.frozenDays)
 
                     HStack(spacing: 16) {
                         StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
