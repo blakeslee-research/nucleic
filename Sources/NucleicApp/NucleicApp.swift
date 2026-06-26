@@ -10,6 +10,9 @@ import NucleicCore
 @main
 struct NucleicApp: App {
     @State private var store: AppStore
+    // In-app auto-update for direct (non-App-Store) distribution. Dormant unless the build
+    // embeds an appcast feed (packaged beta/rc/stable); see AppUpdater.
+    @StateObject private var updater = AppUpdater()
 
     init() {
         // A GUI-launched app inherits the launchd environment, which here carries a *blank*
@@ -128,6 +131,13 @@ struct NucleicApp: App {
         }
         .windowToolbarStyle(.unified)
         .commands {
+            // "Check for Updates…" under the app menu — only for builds wired for auto-update.
+            CommandGroup(after: .appInfo) {
+                if updater.isConfigured {
+                    Button("Check for Updates…") { updater.checkForUpdates() }
+                        .disabled(!updater.canCheckForUpdates)
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 // Cmd-N goes to the home dashboard — the surface for starting a new
                 // chat (its chat bar picks the project, model, and effort).

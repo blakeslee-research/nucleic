@@ -16,7 +16,8 @@
 
 BUILDSYS := --build-system native
 
-.PHONY: dev run beta rc stable test clean app-dev app-beta app-rc app-stable apps
+.PHONY: dev run beta rc stable test clean app-dev app-beta app-rc app-stable apps \
+        dmg-beta dmg-rc dmg-stable release-beta release-rc release-stable ios-release
 
 ## dev: build the dev channel (process: nucleic-local)
 dev:
@@ -56,6 +57,34 @@ app-stable:
 
 ## apps: package all channels
 apps: app-dev app-beta app-rc app-stable
+
+## dmg-beta: build a signed DMG from dist/Nucleic Beta.app (run app-beta first)
+dmg-beta:
+	./scripts/make-dmg.sh beta
+
+## dmg-rc: build a signed DMG from dist/Nucleic RC.app (run app-rc first)
+dmg-rc:
+	./scripts/make-dmg.sh rc
+
+## dmg-stable: build a signed DMG from dist/Nucleic.app (run app-stable first)
+dmg-stable:
+	./scripts/make-dmg.sh stable
+
+## release-beta: full signed + notarized + stapled DMG release (beta channel)
+release-beta:
+	./scripts/release-macos.sh beta
+
+## release-rc: full signed + notarized + stapled DMG release (rc channel)
+release-rc:
+	./scripts/release-macos.sh rc
+
+## release-stable: full signed + notarized + stapled DMG release (stable channel)
+release-stable:
+	./scripts/release-macos.sh stable
+
+## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight)
+ios-release:
+	./scripts/ios-release.sh
 
 ## test: run the test suite
 test:

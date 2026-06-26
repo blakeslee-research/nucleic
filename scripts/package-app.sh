@@ -87,6 +87,24 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
+# Sparkle.framework — the in-app auto-updater (direct/non-App-Store distribution). SwiftPM
+# emits it into the build products dir; it must live in Contents/Frameworks and be reachable
+# from the executable via @executable_path/../Frameworks. It is deep-signed inside-out below.
+SPARKLE_FW=""
+for cand in "$BIN_DIR/Sparkle.framework" "$BIN_DIR/../Sparkle.framework"; do
+  [ -d "$cand" ] && { SPARKLE_FW="$cand"; break; }
+done
+if [ -n "$SPARKLE_FW" ]; then
+  mkdir -p "$CONTENTS/Frameworks"
+  cp -R "$SPARKLE_FW" "$CONTENTS/Frameworks/"
+  # The SwiftPM-linked binary may not already carry the embedded-frameworks rpath; add it
+  # (idempotent — a duplicate just errors harmlessly and is ignored).
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$CONTENTS/MacOS/$PRODUCT" 2>/dev/null || true
+  echo "  • embedded Sparkle.framework (auto-update)"
+else
+  echo "  • Sparkle.framework not found in build products — auto-update will be inert"
+fi
+
 # Container runtime: NOTHING is required to be bundled. The kernel, the vminitd initfs, and the
 # sandbox image all download + cache automatically on first use. Optionally, a kernel staged at
 # Resources/vmlinux-arm64 (scripts/fetch-kernel.sh) is bundled here as an offline/dev fast-path so
@@ -108,6 +126,30 @@ if [ -n "$ICON_SRC" ]; then
   ICON_PLIST="
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>"
+fi
+
+# Sparkle auto-update keys. Embedded only for the distribution channels (beta/rc/stable) and
+# only when a public EdDSA key is available — a dev/local build ships no feed, so its updater
+# stays dormant and the "Check for Updates…" menu item hides itself. The per-channel feed lives
+# under NUCLEIC_FEED_BASE (the GitHub release that hosts the appcasts + DMGs); the public key is
+# the counterpart of the private signing key generated once by Sparkle's `generate_keys` (the
+# public half is safe to commit at signing/sparkle_public_ed_key). Both are overridable by env.
+FEED_BASE="${NUCLEIC_FEED_BASE:-https://github.com/abkslm/nucleic/releases/download/appcast}"
+SPARKLE_PUB="${NUCLEIC_SPARKLE_PUB:-}"
+[ -z "$SPARKLE_PUB" ] && [ -f "$ROOT/signing/sparkle_public_ed_key" ] && \
+  SPARKLE_PUB="$(tr -d '[:space:]' < "$ROOT/signing/sparkle_public_ed_key")"
+SPARKLE_PLIST=""
+if [ "$CHANNEL" != "dev" ] && [ -n "$SPARKLE_PUB" ]; then
+  SPARKLE_PLIST="
+	<key>SUFeedURL</key>
+	<string>$FEED_BASE/appcast-$CHANNEL.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>$SPARKLE_PUB</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>"
+  echo "  • Sparkle feed: $FEED_BASE/appcast-$CHANNEL.xml"
+else
+  echo "  • Sparkle feed: not embedded for this build (updater dormant)"
 fi
 
 cat > "$CONTENTS/Info.plist" <<PLIST
@@ -132,7 +174,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundleShortVersionString</key>
 	<string>$MARKETING_VERSION</string>
 	<key>CFBundleVersion</key>
-	<string>$BUILD_NUMBER</string>$ICON_PLIST
+	<string>$BUILD_NUMBER</string>$ICON_PLIST$SPARKLE_PLIST
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -156,13 +198,54 @@ printf 'APPL????' > "$CONTENTS/PkgInfo"
 chmod -R u+w "$APP"
 xattr -cr "$APP"
 
-echo "▸ Code-signing (identity: $SIGN_ID)"
-# The virtualization entitlement is required to boot Linux VMs in-process (ContainerEngine).
-# Honored with ad-hoc signing for local dev on Apple silicon; distribution needs it provisioned.
-codesign --force --options runtime --timestamp=none \
+# ── Code signing ────────────────────────────────────────────────────────────────
+# Distribution builds are signed with a "Developer ID Application" identity, the
+# hardened runtime (--options runtime, required by notarization), and a SECURE
+# TIMESTAMP (also required by notarization). An ad-hoc/local build ("-") can't get a
+# secure timestamp, so it's only requested for a real identity.
+#
+# The virtualization entitlement is applied to the main executable so the app can
+# boot Linux VMs in-process (ContainerEngine). `com.apple.security.virtualization`
+# is NOT a restricted/managed entitlement: it needs no special Apple approval and no
+# provisioning profile — a Developer ID cert + notarization is enough. (The
+# restricted entitlement we deliberately avoid is com.apple.vm.networking; see BUILD.md.)
+if [ "$SIGN_ID" = "-" ]; then
+  TS_FLAG=(--timestamp=none)          # ad-hoc: no secure timestamp available
+  echo "▸ Code-signing ad-hoc (local only — not distributable, not notarizable)"
+else
+  TS_FLAG=(--timestamp)               # Developer ID: secure timestamp for notarization
+  echo "▸ Code-signing for distribution (identity: $SIGN_ID)"
+fi
+
+# Sign inside-out: every nested Mach-O MUST be signed with the hardened runtime BEFORE the
+# enclosing bundle, or notarization rejects the unsigned inner code. Sparkle.framework carries
+# its own helper executables (the Autoupdate tool, the Updater app, and the Installer/Downloader
+# XPC services) which codesign does NOT sign transitively when it seals the framework, so each is
+# signed explicitly here, deepest-first, exactly as Sparkle's "sign outside Xcode" guidance says.
+sign_one() { [ -e "$1" ] && codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$1"; }
+SPK="$CONTENTS/Frameworks/Sparkle.framework"
+if [ -d "$SPK" ]; then
+  V="$SPK/Versions/B"
+  sign_one "$V/XPCServices/Installer.xpc"
+  sign_one "$V/XPCServices/Downloader.xpc"
+  sign_one "$V/Autoupdate"
+  sign_one "$V/Updater.app"
+  sign_one "$SPK"
+fi
+# Any other embedded frameworks (none today) — sign the bundle.
+shopt -s nullglob
+for nested in "$CONTENTS/Frameworks"/*.framework; do
+  [ "$nested" = "$SPK" ] && continue
+  codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
+done
+shopt -u nullglob
+
+# Finally the app bundle itself — signs the main executable with the virtualization
+# entitlement and seals the bundle.
+codesign --force --options runtime "${TS_FLAG[@]}" \
   --entitlements "$ROOT/signing/nucleic.entitlements" \
   --sign "$SIGN_ID" "$APP"
-codesign --verify --verbose=1 "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 
 echo "✓ $APP"
 echo "  bundle id   $BUNDLE_ID"

@@ -83,10 +83,21 @@ Env overrides: `NUCLEIC_VERSION` sets `CFBundleShortVersionString` (default `0.1
 sets the codesign identity (default `-`, ad-hoc). Drop an icon at
 `Resources/AppIcon.icns` (or `Resources/AppIcon-<channel>.icns`) to have it bundled.
 
-**Distribution beyond local** (Developer ID + notarization, or upload to Apple's beta
-service / App Store) is **not yet wired** — it needs an Apple Developer signing identity
-and, for beta distribution, an App Store Connect app record + provisioning. Set
-`NUCLEIC_SIGN_ID` to a real identity as the first step when that's set up.
+## Distribution & auto-update
+
+The full distribution pipeline is wired — see [`signing/README.md`](signing/README.md) for the
+one-time setup (certificates, App Store Connect API key, Sparkle key, App Store record).
+
+- **macOS — direct (not App Store):** `make release-{beta,rc,stable}` builds → Developer-ID-signs
+  the `.app` → notarizes + staples → builds + signs the DMG → notarizes + staples → regenerates the
+  channel's Sparkle appcast. Upload the DMG + `dist/appcast-<channel>.xml` to the release that hosts
+  updates. Each channel ships in-app **Sparkle** auto-update from its own appcast feed (baked in as
+  `SUFeedURL` per channel); the dev/local channel embeds no feed, so its updater stays dormant.
+- **iOS — App Store:** `make ios-release` archives and uploads `NucleicRemote` to App Store Connect;
+  betas/RCs are distributed via **TestFlight** and promoted to store releases.
+
+(`scripts/package-app.sh` still signs ad-hoc by default — `NUCLEIC_SIGN_ID=-` — for local runs;
+the release targets auto-detect the Developer ID identity.)
 
 ## Container runtime (sandboxing)
 
@@ -100,8 +111,10 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
   (`containerization` is a dependency of `NucleicCore` only, never of the iOS-linked
   `NucleicProtocol`, so the iPhone client's build is unaffected.)
 - **Virtualization entitlement.** Booting a VM requires `com.apple.security.virtualization`
-  (`signing/nucleic.entitlements`), applied at codesign time by `package-app.sh`. Ad-hoc signing
-  honors it for local dev; distribution needs it provisioned for the signing identity.
+  (`signing/nucleic.entitlements`), applied at codesign time by `package-app.sh`. It is honored by
+  ad-hoc signing for local dev. It is **not** a restricted/managed entitlement, so distribution needs
+  no special Apple approval and no provisioning profile — a Developer ID cert + notarization is
+  enough. (The restricted entitlement we deliberately avoid is `com.apple.vm.networking`.)
 - **Nothing is bundled — the kernel, vminitd, and sandbox image all download + cache automatically
   on first use, so the user runs no setup.**
   - **Kernel**: published as a GHCR *package* — an OCI artifact carrying the single `vmlinux-arm64`
