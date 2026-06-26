@@ -83,6 +83,14 @@ struct SessionDetailView: View {
 
     private var session: Session? { store.openSession }
 
+    /// Whether the open session's project is governed by nvrsion (shared trunk). When it is,
+    /// every session edits and lands into the one `nucleic/trunk` and the real branch only moves
+    /// by project-level promotion — so a per-session branch indicator and a redirectable merge
+    /// destination are meaningless, and both are hidden in the composer.
+    private var nvrsionActive: Bool {
+        session.flatMap { store.project($0.projectID) }?.nvrsionActive == true
+    }
+
     /// An archived chat is read-only: the composer is dimmed and inert, its messages
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
@@ -406,7 +414,10 @@ struct SessionDetailView: View {
                 }
             }
 
-            if on {
+            // The destination is redirectable only on the classic per-session-branch path. Under
+            // nvrsion there is a single shared trunk promoted at the project level, so there's no
+            // per-session destination to choose — show just the Merge toggle, no branch picker.
+            if on && !nvrsionActive {
                 Divider().frame(height: 16)
                 shipDestinationMenu(inherited: inherited, override: override, current: current)
                     .transition(.move(edge: .leading).combined(with: .opacity))
@@ -688,7 +699,8 @@ struct SessionDetailView: View {
                 if transcriptLoaded {
                     // The hidden twin only needs to reserve space while the card floats
                     // over the column; a margin-docked card overlaps no content.
-                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin)
+                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin,
+                                         containerWidth: geo.size.width)
                         .id(store.openSessionID)
                 } else {
                     // Brief placeholder while the (fast, local) reload fills the transcript.
@@ -737,7 +749,7 @@ struct SessionDetailView: View {
         return transcriptBottomEdge <= transcriptViewportHeight + bottomFollowThreshold
     }
 
-    private func scrollableTranscript(reserveCardSpace: Bool) -> some View {
+    private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 // Eager VStack (not Lazy): the whole transcript is already in memory,
@@ -794,6 +806,14 @@ struct SessionDetailView: View {
                 .padding(.horizontal, transcriptInset)
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity)
+                // Smooth the prose reflow during a horizontal window resize. Keying the
+                // animation to the container width (rather than a blanket `.animation()`)
+                // makes SwiftUI re-lay the wrapping text at each *interpolated* width
+                // across the easing curve, so words glide across line breaks instead of
+                // snapping frame-by-frame on a fast drag. Scoping it to `containerWidth`
+                // leaves streaming text and newly appended messages instant — those don't
+                // change the width, so this modifier never touches them.
+                .animation(.easeOut(duration: 0.2), value: containerWidth)
             }
             // On macOS 14 the single-argument `defaultScrollAnchor(.bottom)` governs
             // BOTH the initial offset AND how the scroll view re-pins on content size
@@ -941,7 +961,12 @@ struct SessionDetailView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                branchLabel
+                // nvrsion sessions all live on the shared trunk, so a per-session branch label
+                // would just read "nucleic/trunk" everywhere and imply an isolation that doesn't
+                // exist — hide it.
+                if !nvrsionActive {
+                    branchLabel
+                }
                 Spacer()
                 // Provider status + context window + subscription quota, sitting just above
                 // the chat box's upper-right corner. Trailing-inset to line the text up with
