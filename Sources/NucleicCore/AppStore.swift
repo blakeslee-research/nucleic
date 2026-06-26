@@ -477,6 +477,11 @@ public final class AppStore: ConflictArbiter {
     /// How often the keep-warm sweep runs while files are warm. Internal so tests can shorten it (or
     /// drive `runNvrsionSweep()` directly with a controlled clock).
     var nvrsionKeepWarmInterval: Duration = .seconds(1)
+    /// Per-project: does the nvrsion trunk hold work not yet integrated into the base branch? Drives
+    /// the sidebar's Integrate button — an up-arrow when there's work to promote, a checkmark once
+    /// everything's integrated. Updated optimistically when work lands and after a promote, and
+    /// recomputed from git on launch (`reconcileNvrsionTrunks`). Absent/`false` ⇒ nothing to integrate.
+    public private(set) var nvrsionPendingByID: [ProjectID: Bool] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
