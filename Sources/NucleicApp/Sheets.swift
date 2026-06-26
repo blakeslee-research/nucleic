@@ -350,6 +350,9 @@ struct ProjectSettingsSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
 
                         Divider()
+                        // Block promotion while any chat in this project is mid-turn — promoting a
+                        // half-written trunk out from under a running agent would land partial work.
+                        let chatsRunning = store.isAnySessionRunning(in: project.id)
                         HStack(spacing: 8) {
                             Button {
                                 Task {
@@ -364,11 +367,13 @@ struct ProjectSettingsSheet: View {
                                     Text("Promote trunk → \(defaultBranchPlaceholder)")
                                 }
                             }
-                            .disabled(nvrsionPromoting)
+                            .disabled(nvrsionPromoting || chatsRunning)
                             Spacer()
                         }
-                        Text("Squash everything currently on the trunk into your real branch as one "
-                            + "commit. Trunk reaches your real branch only when you promote.")
+                        Text(chatsRunning
+                            ? "Finish or stop this project's running chats before promoting."
+                            : "Squash everything currently on the trunk into your real branch as one "
+                                + "commit. Trunk reaches your real branch only when you promote.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
