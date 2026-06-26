@@ -2176,7 +2176,12 @@ public final class AppStore: ConflictArbiter {
                 trunkPath: trunkPath, session: sessionID, paths: [rel], message: message,
                 prelandHook: project.nvrsion?.resolvedPrelandHook)
             {
-            case .landed, .noop:
+            case .landed, .noop(let landed):
+                // A real commit advanced the trunk past base, so there's now work to integrate —
+                // flip the sidebar's Integrate icon to its up-arrow (a `.noop` left HEAD unchanged,
+                // so it can't have added anything). Optimistic: avoids a git diff on every edit.
+                if case .landed = result { nvrsionPendingByID[session.projectID] = true }
+                _ = landed
                 // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
                 // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
                 let idle = project.nvrsion?.keepWarmIdleSeconds ?? ProjectNvrsion.defaultKeepWarmIdleSeconds
