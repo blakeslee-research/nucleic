@@ -1015,7 +1015,9 @@ struct SessionRow: View {
             // Selection sits underneath; a chat blocked on the user gets a breathing
             // amber wash layered over it (over the gray, so a selected-and-blocked chat
             // still reads as needing you). The pulse view only exists while needed, so
-            // its appearance/removal starts and ends the animation.
+            // its appearance/removal starts and ends the animation. A finished-but-unseen
+            // chat (the same state that bolds its title) gets a steady green wash instead —
+            // calmer than the pulse, and it clears the moment the chat is viewed.
             ZStack {
                 if isSelected {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -1023,6 +1025,8 @@ struct SessionRow: View {
                 }
                 if summary.needsAttention {
                     AttentionPulseFill()
+                } else if summary.unseenCompletion {
+                    UnseenCompletionFill()
                 }
             }
         }
