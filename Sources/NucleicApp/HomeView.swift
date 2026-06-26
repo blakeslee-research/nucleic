@@ -560,15 +560,38 @@ struct StreakBadge: View {
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
+            // Banked freezes: a small iced-blue snowflake tally, shown only when the streak is
+            // live and at least one freeze is in reserve.
+            if active && freezes > 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: "snowflake")
+                    Text("\(freezes)").monospacedDigit()
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(palette.frozen)
+            }
         }
         .opacity(active ? 1 : 0.55)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
-        .help(active
-            ? "\(days)-day activity streak — consecutive days with at least one message."
-            : "No active streak — send a message today to start one.")
+        .help(helpText)
+    }
+
+    /// Tooltip: the streak length plus how freezes stand — how many are banked, or how soon
+    /// the next one is earned — so the mechanic is discoverable from the badge alone.
+    private var helpText: String {
+        guard days > 0 else { return "No active streak — send a message today to start one." }
+        let base = "\(days)-day activity streak — consecutive days with at least one message, "
+            + "with streak freezes bridging any missed day."
+        if freezes > 0 {
+            let s = freezes == 1 ? "" : "s"
+            return base + " \(freezes) freeze\(s) banked — each covers one missed day."
+        }
+        let toNext = StreakState.freezeEveryDays - (days % StreakState.freezeEveryDays)
+        let dayWord = toNext == 1 ? "day" : "days"
+        return base + " Earn a freeze every \(StreakState.freezeEveryDays) days — \(toNext) \(dayWord) to the next."
     }
 }
 
