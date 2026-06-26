@@ -952,7 +952,7 @@ struct SessionDetailView: View {
     /// shared-workspace branch the way a raw branch name would.
     private var nvrsionLabel: some View {
         HStack(spacing: 4) {
-            Image(systemName: "bolt.fill").font(.caption)
+            Image(systemName: "infinity").font(.caption)
             Text("nvrsion")
         }
         .font(.callout)
