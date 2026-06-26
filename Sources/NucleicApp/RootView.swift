@@ -581,6 +581,10 @@ struct RootView: View {
                 // every other project leaves this slot empty.
                 if project.nvrsionActive {
                     let promoting = promotingProjects.contains(project.id)
+                    // Integration squashes the shared trunk into the real branch, so it has to
+                    // wait until no chat in this project is mid-turn — promoting under a running
+                    // agent would land a half-written trunk.
+                    let chatsRunning = store.isAnySessionRunning(in: project.id)
                     Button {
                         Task {
                             promotingProjects.insert(project.id)
@@ -597,10 +601,12 @@ struct RootView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(move != nil || promoting)
+                    .disabled(move != nil || promoting || chatsRunning)
                     .padding(.trailing, 6)
-                    .help("Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
-                        + "squash the trunk into your real branch as one commit.")
+                    .help(chatsRunning
+                        ? "Finish or stop \(project.name)'s running chats before integrating."
+                        : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
+                            + "squash the trunk into your real branch as one commit.")
                 }
             }
             if let move {
