@@ -21,7 +21,8 @@ Egress (the agent's outbound internet — Anthropic API, `git`, `npm`, `gh`) sta
 | | Transport | Carries | Status |
 |---|---|---|---|
 | stdio | virtio-vsock | `stream-json` / NDJSON prompt | already vsock — untouched |
-| control plane | **moving** TCP/HTTP → unix socket relayed over vsock | approvals (MCP), git/gh/command interceptor events | in progress |
+| control plane | unix socket relayed over vsock (via in-guest loopback bridge) | approvals (MCP), git/gh/command interceptor events | **default** as of sandbox image `v4`; legacy gateway-TCP kept behind the off switch |
+| egress | vmnet NAT (gateway) | agent's outbound internet — Anthropic API, `git`, `npm`, `gh` + DNS | stays on NAT by design (§7) — can't ride vsock |
 
 ## Current state of Channel 2 (before this work)
 
@@ -137,13 +138,16 @@ Host side (`ClaudeCodeBackend`): when the run's container carries a `controlSock
 handed to the agent + shims becomes `127.0.0.1:<bridge port>` (`mcpConfig` + the `NUCLEIC_*_HOOK_URL`
 env). Otherwise the legacy gateway-TCP path is used unchanged.
 
-### 4. Wiring + the gate — DONE (behind a flag)
+### 4. Wiring + the gate — DONE; default ON as of image `v4`
 
-One flag gates the whole vertical: `ContainerServiceSettings.vsockControlPlaneEnabled` (default
-**off**; Settings → "Control plane over vsock"). `SessionController.containerSpec()` sets
+One flag gates the whole vertical: `ContainerServiceSettings.vsockControlPlaneEnabled` (now **default
+on** — `true` when unset, an explicit stored `false` still wins; Settings → "Control plane over
+vsock"). `SessionController.containerSpec()` sets
 `controlSocketHostPath = ApprovalServerRegistry.controlSocketPath(for: name)` only for a shared
 control container when the flag is on; everything downstream keys off that one field (relay attach,
-init bridge, UDS-only server, loopback endpoint). Flag off → byte-for-byte the legacy path.
+init bridge, UDS-only server, loopback endpoint). Flag off → byte-for-byte the legacy path. The
+default was moved in lockstep with `ProjectSandbox.defaultImage` reaching a bridge-bearing tag (`v4`),
+since the path requires `control-bridge.js` in the image.
 
 ### 5. Auth — unchanged
 
@@ -153,10 +157,11 @@ the shared per-container socket.
 
 ### 6. Remove the IP listener — DONE on the flag path
 
-On the flag-on path the server never binds TCP (`start(unixSocketPath:)` only), so there is no
-control-plane `NWListener` and `mcpConfig` carries no gateway host/port — the macOS
-incoming-connection / local-network prompts have nothing to fire on. The legacy TCP path stays for
-flag-off until the vsock path is validated on real hardware and promoted to default.
+On the flag-on (now default) path the server never binds TCP (`start(unixSocketPath:)` only), so there
+is no control-plane `NWListener` and `mcpConfig` carries no gateway host/port — the macOS
+incoming-connection / local-network prompts have nothing to fire on. The legacy TCP path is retained
+behind an explicit `vsockControlPlane = false` for fallback; it can be deleted once the vsock path has
+soaked on real hardware.
 
 ### 6b. Grok & Codex control containers — PARTIAL (behind the flag)
 
@@ -177,10 +182,13 @@ gap. Done this pass:
 
 **Done for Grok/Codex:**
 
-- **Image binaries:** `containers/nucleic-sandbox/Dockerfile` now installs Codex (`npm i -g
-  @openai/codex`) and Grok (`curl -fsSL https://x.ai/cli/install.sh | bash`, symlinked onto the global
-  PATH so the non-root agent can run it, with a `grok --version` build-time check that fails loudly if
-  the arm64 binary didn't land).
+- **Image binaries (`v4`):** `containers/nucleic-sandbox/Dockerfile` installs Codex (`npm i -g
+  @openai/codex`) and Grok (`curl -fsSL https://x.ai/cli/install.sh | bash`). The Grok installer drops
+  its toolchain under `/root/.grok` and symlinks `/usr/local/bin/grok` there — unreachable by the
+  non-root agent (`/root` is `0700`), and the original re-link made a self-referential symlink ("Too
+  many levels of symbolic links") that silently failed CI, which is why the registry image was stuck on
+  the pre-bridge build. Fixed by relocating the install to a world-traversable `/opt/grok` and
+  relinking; a `grok --version` build-time check still fails loudly if the arm64 binary didn't land.
 - **Auth seeding:** `SessionController.containerSpec()` seeds per backend. Both store auth as plain
   files (no Keychain), so `seedAgentHome` copies the host's `~/.codex` / `~/.grok` into the per-session
   writable home — and since the container's `$HOME` is that dir, the agents find `$HOME/.codex` /
@@ -217,22 +225,24 @@ re-trigger them). **Only if** a Local Network prompt persists, tunnel egress ove
 `HTTPS_PROXY` → vsock → host forward proxy) and drop the IP interface — larger effort (DNS, non-HTTP
 protocols); do not start unless needed.
 
-## Turning it on (requires a matching image)
+## Now the default (image `v4`)
 
-The vertical is implemented but **gated off** because it needs the sandbox image to carry the bridge,
-and that image is built in CI — so the default image tag is intentionally **not** bumped yet (bumping
-it before the image is published would make every control session pull a non-existent tag). To enable
-and validate on real hardware:
+Promoted to default once the bridge-bearing image existed:
 
-1. Build + push a `nucleic-sandbox` image that includes `control-bridge.js` (the Dockerfile already
-   `COPY`s it), under a new tag.
-2. Bump `ProjectSandbox.defaultImage` to that tag (and force a re-pull).
-3. Turn on **Settings → Container → "Control plane over vsock"** (or
-   `defaults write … nucleic.container.vsockControlPlane -bool YES`).
-4. Start a Nucleic Control session and verify (checklist below). Once solid, promote to default and
-   delete the legacy TCP path (§6).
+1. `nucleic-sandbox:v4` — built + pushed by CI (`.github/workflows/sandbox-image.yml`, `IMAGE_TAG: v4`),
+   carrying `control-bridge.js` (+ the Codex/Grok CLIs). The earlier tags were never bumped precisely
+   because bumping ahead of a published image makes every control session pull a non-existent tag.
+2. `ProjectSandbox.defaultImage` bumped to `:v4`; the launch-time rootfs prune
+   (`reconcileDisk`/`pruneObsoleteRootfs`) drops the stale `v3` cache and pulls `v4` fresh — no manual
+   re-pull needed.
+3. `vsockControlPlaneEnabled` defaults on, so **Settings → Container → "Control plane over vsock"** is
+   on. Turn it off (or `defaults write … nucleic.container.vsockControlPlane -bool NO`) to fall back to
+   the legacy gateway-TCP path — no rebuild needed.
 
-### Manual verification checklist (flag on, new image)
+The first Nucleic Control session on real hardware is the validation: run the checklist below. Once it
+has soaked, the legacy TCP path (§6) can be deleted.
+
+### Manual verification checklist (first real-hardware run)
 
 - The control session works end to end: approval round-trip, `AskUserQuestion`, `host_exec`, and a
   `git`/`gh` interceptor event all land.
@@ -263,5 +273,7 @@ and validate on real hardware:
 - The control-plane mechanism is shared by all containerized backends — keep the host socket, relay
   attachment, and hook-env injection backend-agnostic so additional containerized backends pick it up
   without a parallel implementation.
-- A persistent UDS connection holds an outstanding JSON-RPC request naturally, so the very large
-  `MCP_TIMEOUT`/`MCP_TOOL_TIMEOUT` pin can be revisited once the agent path is on the UDS.
+- A persistent UDS connection holds an outstanding JSON-RPC request naturally. `MCP_TIMEOUT` (the
+  initial connection) is now bounded to 60s so an unreachable server can't wedge startup; only
+  `MCP_TOOL_TIMEOUT` stays pinned high, because a gated tool call legitimately suspends until a human
+  answers.
