@@ -174,7 +174,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundleShortVersionString</key>
 	<string>$MARKETING_VERSION</string>
 	<key>CFBundleVersion</key>
-	<string>$BUILD_NUMBER</string>$ICON_PLIST
+	<string>$BUILD_NUMBER</string>$ICON_PLIST$SPARKLE_PLIST
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
