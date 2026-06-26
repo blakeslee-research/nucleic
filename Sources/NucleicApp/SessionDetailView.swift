@@ -986,35 +986,6 @@ struct SessionDetailView: View {
         session.flatMap { store.project($0.projectID) }?.defaultBranch.value ?? "main"
     }
 
-    /// "Integrate" action shown beside the nvrsion badge in the composer — the chat-level
-    /// shortcut for the "Promote trunk → <default>" button buried in project settings.
-    /// Squashes everything on the shared nvrsion trunk into the real branch. Styled to
-    /// match the Auto/Merge controls on the composer's bottom row (quaternary chip, accent
-    /// text) rather than a bold prominent button.
-    private var integrateButton: some View {
-        Button { Task { await promoteTrunk() } } label: {
-            Group {
-                if promoting {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Label("Integrate", systemImage: "arrow.up.to.line")
-                }
-            }
-            .font(.callout)
-            .foregroundStyle(palette.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
-        .fixedSize()
-        .disabled(promoting)
-        .help("Squash everything on the nvrsion trunk into \(nvrsionPromoteTarget) as one commit. "
-            + "The real branch only moves when you integrate.")
-    }
-
     /// Whether the service-status pill shows beside this chat's composer. Always when the
     /// visibility setting is "Everywhere"; under "Only on home view" it still surfaces here when
     /// the chat-incident override is on and this chat's model's provider has an active incident —
