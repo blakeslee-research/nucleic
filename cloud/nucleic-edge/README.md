@@ -55,3 +55,49 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 | `build` | `blob5` |
 | `arch` | `blob6` |
 | `locale` | `blob7` |
+
+## Relay + APNS (Phase B/C)
+
+The relay is **E2EE-opaque**: binary WebSocket frames are forwarded byte-for-byte and never
+inspected (Noise runs end-to-end through it). A separate *text* control plane carries non-secret
+relay metadata. See `docs/CLOUD_INFRA.md` §2–§3 and §2.1 for the token lifecycle.
+
+### Endpoints
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `GET /relay?t=<connToken>` (Upgrade) | connection token | Join a room's WebSocket |
+| `POST /v1/relay/token` | `RELAY_ADMIN_SECRET` | Host mints a 90-day membership token for a paired device |
+| `POST /v1/relay/connect` | membership token (Bearer) | Trade membership → a ~2-min connection token |
+| `POST /v1/relay/revoke` | `RELAY_ADMIN_SECRET` | Revoke a device on unpair (`{deviceId}`) |
+| `POST /v1/push/notify` | `RELAY_ADMIN_SECRET` | Out-of-band APNS wake for `{deviceId}` |
+
+Control-plane frames (text JSON over the room socket):
+- phone → relay: `{"t":"register","pushToken":"<hex>","env":"sandbox|production"}`
+- host → relay: `{"t":"wake","deviceId":"<id>"}` — pushes only if that device's socket is absent
+- relay → all: `{"t":"presence","peers":[{deviceId,role}]}`
+
+### Provision (one-time)
+
+1. **KV:** `wrangler kv namespace create RELAY_TOKENS` and `... PUSH_TOKENS`; paste the ids into
+   `wrangler.jsonc`.
+2. **Relay secrets:** `wrangler secret put RELAY_TOKEN_SECRET` (random 32+ bytes), `RELAY_ADMIN_SECRET`.
+3. **APNS:** create a `.p8` auth key (Apple Developer → Keys, Push enabled), then
+   `wrangler secret put APNS_KEY_P8` (paste the PEM), `APNS_KEY_ID`, `APNS_TEAM_ID` (`3XPAYVD6BP`),
+   `APNS_TOPIC` (`com.nucleic.remote`), `APNS_ENV` (`sandbox` for TestFlight/dev, `production` for App Store).
+4. Enable **Push Notifications** on the `com.nucleic.remote` App ID; ship the iOS app with `aps-environment`.
+5. `npm run deploy` (creates the `Room` DO on first deploy).
+
+### Smoke test (after deploy)
+
+```sh
+M=$(curl -s -XPOST https://api.nucleic.blakeslee.xyz/v1/relay/token \
+      -H "authorization: Bearer $RELAY_ADMIN_SECRET" \
+      -d '{"roomId":"r1","deviceId":"host1","role":"host"}' | jq -r .token)
+C=$(curl -s -XPOST https://api.nucleic.blakeslee.xyz/v1/relay/connect \
+      -H "authorization: Bearer $M" | jq -r .token)
+websocat "wss://relay.nucleic.blakeslee.xyz/relay?t=$C"     # then a second client in room r1
+```
+
+> APNS delivery must be exercised from the **deployed** Worker — local `wrangler dev` can't do
+> HTTP/2 to Apple ([workerd #4841](https://github.com/cloudflare/workerd/issues/4841)).
