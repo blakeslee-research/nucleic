@@ -765,7 +765,8 @@ struct SessionDetailView: View {
     }
 
     private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
-        ScrollViewReader { proxy in
+        let projection = projectedTranscript()
+        return ScrollViewReader { proxy in
             ScrollView {
                 // Eager VStack (not Lazy): the whole transcript is already in memory,
                 // and eager layout gives the ScrollView the true total content height
