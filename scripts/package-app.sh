@@ -156,13 +156,41 @@ printf 'APPL????' > "$CONTENTS/PkgInfo"
 chmod -R u+w "$APP"
 xattr -cr "$APP"
 
-echo "▸ Code-signing (identity: $SIGN_ID)"
-# The virtualization entitlement is required to boot Linux VMs in-process (ContainerEngine).
-# Honored with ad-hoc signing for local dev on Apple silicon; distribution needs it provisioned.
-codesign --force --options runtime --timestamp=none \
+# ── Code signing ────────────────────────────────────────────────────────────────
+# Distribution builds are signed with a "Developer ID Application" identity, the
+# hardened runtime (--options runtime, required by notarization), and a SECURE
+# TIMESTAMP (also required by notarization). An ad-hoc/local build ("-") can't get a
+# secure timestamp, so it's only requested for a real identity.
+#
+# The virtualization entitlement is applied to the main executable so the app can
+# boot Linux VMs in-process (ContainerEngine). `com.apple.security.virtualization`
+# is NOT a restricted/managed entitlement: it needs no special Apple approval and no
+# provisioning profile — a Developer ID cert + notarization is enough. (The
+# restricted entitlement we deliberately avoid is com.apple.vm.networking; see BUILD.md.)
+if [ "$SIGN_ID" = "-" ]; then
+  TS_FLAG=(--timestamp=none)          # ad-hoc: no secure timestamp available
+  echo "▸ Code-signing ad-hoc (local only — not distributable, not notarizable)"
+else
+  TS_FLAG=(--timestamp)               # Developer ID: secure timestamp for notarization
+  echo "▸ Code-signing for distribution (identity: $SIGN_ID)"
+fi
+
+# Sign inside-out: every nested Mach-O (frameworks, dylibs, helper tools — e.g. the
+# Sparkle updater's XPC services once added under Contents/Frameworks) MUST be signed
+# with the hardened runtime BEFORE the enclosing bundle, or notarization rejects the
+# unsigned inner code. No Frameworks dir today, so this is a no-op until Sparkle lands.
+shopt -s nullglob
+for nested in "$CONTENTS/Frameworks"/*; do
+  codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
+done
+shopt -u nullglob
+
+# Finally the app bundle itself — signs the main executable with the virtualization
+# entitlement and seals the bundle.
+codesign --force --options runtime "${TS_FLAG[@]}" \
   --entitlements "$ROOT/signing/nucleic.entitlements" \
   --sign "$SIGN_ID" "$APP"
-codesign --verify --verbose=1 "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 
 echo "✓ $APP"
 echo "  bundle id   $BUNDLE_ID"
