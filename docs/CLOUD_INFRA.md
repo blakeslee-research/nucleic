@@ -1,9 +1,14 @@
 # Nucleic Cloud Infrastructure Plan (Cloudflare)
 
-> **Status: design — not yet implemented.** This document specifies the Cloudflare
-> infrastructure for Sparkle update hosting, the relay + APNS approval-push path, and a
-> privacy-respecting DAU heartbeat. See [Suggested build phasing](#suggested-build-phasing)
-> for the order of execution.
+> **Status (2026-06-26):** Phase A shipped (DAU heartbeat both platforms + Sparkle→R2). Phase
+> B/C **cloud infrastructure is built and tested** in `cloud/nucleic-edge/` (relay Worker +
+> `Room` Durable Object + APNS sender + two-tier relay tokens; typecheck + unit tests + dry-run
+> green), and the iOS push-registration client is in place (`PushRegistrar`, entitlements, token
+> wired into `Hello.pushToken`). **Remaining:** account provisioning (R2 bucket/custom domain,
+> KV namespaces, secrets, APNS `.p8` + deploy); the iOS **Push Notifications capability** (manual
+> Xcode step) + an `xcodebuild` pass; and the **host-side relay client** — transport
+> selection (LAN↔relay) and relayToken issuance at pairing — which is gated on LAN sync (M4).
+> See [Suggested build phasing](#suggested-build-phasing).
 
 ## Context
 
