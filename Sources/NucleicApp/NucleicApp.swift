@@ -127,6 +127,8 @@ struct NucleicApp: App {
                     store.startQuotaPolling()
                     store.startStatusPolling()
                     store.startAutoArchivePolling()
+                    // Anonymous, opt-out, once-a-day DAU heartbeat (docs/CLOUD_INFRA.md §4).
+                    Task { await HeartbeatReporter.reportIfDue() }
                 }
         }
         .windowToolbarStyle(.unified)
