@@ -7,15 +7,15 @@
 # Sparkle's `generate_appcast` scans a folder of updates (our signed+notarized DMGs),
 # writes an appcast XML describing them, and EdDSA-signs each entry with the private
 # update key stored in your login keychain (created once by Sparkle's `generate_keys`
-# — see signing/README.md). The enclosure URLs are rewritten to the GitHub release that
-# hosts the binaries, so the emitted appcast can be uploaded as-is.
+# — see signing/README.md). The enclosure URLs are rewritten to NUCLEIC_FEED_BASE (the R2
+# host), so the emitted appcast can be uploaded as-is.
 #
-# Output: dist/appcast-<channel>.xml  (upload it + the channel's DMG(s) to the GitHub
-# release whose download base is NUCLEIC_FEED_BASE).
+# Output: dist/appcast-<channel>.xml  (upload it + the channel's DMG(s) to the R2 bucket
+# whose download base is NUCLEIC_FEED_BASE — scripts/upload-r2.sh does this).
 #
 # Env:
 #   NUCLEIC_FEED_BASE   download base for enclosure URLs
-#                       (default: https://github.com/abkslm/nucleic/releases/download/appcast)
+#                       (default: https://updates.nucleic.blakeslee.xyz)
 #   GENERATE_APPCAST    path to the generate_appcast tool (default: auto-detect)
 
 set -euo pipefail
