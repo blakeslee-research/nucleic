@@ -332,6 +332,60 @@ struct GitHubCredentialsTests {
         cleanup()  // no-op; must not crash
     }
 
+    // MARK: - Extra SSH config (custom Hostname/Port/ProxyCommand)
+
+    @Test func sshConfigWritesFileAndPointsSSHAtIt() throws {
+        let home = tempHome()
+        let containerHome = "/root/.claude"
+        let cfg = "Host github.com\n  Hostname ssh.github.com\n  Port 443"
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, sshConfig: cfg),
+            hostHomeDir: home, containerHomeDir: containerHome)
+
+        let cmd = try #require(env["GIT_SSH_COMMAND"])
+        // Identity/agent stay pinned on the command line…
+        #expect(cmd.contains("IdentitiesOnly=yes"))
+        #expect(cmd.contains("IdentityAgent=none"))
+        // …and ssh is pointed at the user's config (container path), honoring its connectivity.
+        let containerConfig = (containerHome as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
+        #expect(cmd.contains("-F \(containerConfig)"))
+
+        // The config is written host-side, 0600, with a single trailing newline.
+        let hostConfig = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
+        #expect(try String(contentsOfFile: hostConfig, encoding: .utf8) == cfg + "\n")
+        let perms = try FileManager.default.attributesOfItem(atPath: hostConfig)[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+    }
+
+    @Test func noSSHConfigWritesNoFileAndNoDashF() {
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey),
+            hostHomeDir: home, containerHomeDir: home)
+        // The sandbox command carries no `-F` when there's no extra config (the container has no
+        // personal ssh_config to shut out); the host adds `-F /dev/null` itself.
+        #expect(env["GIT_SSH_COMMAND"]?.contains(" -F ") == false)
+        let hostConfig = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
+        #expect(!FileManager.default.fileExists(atPath: hostConfig))
+    }
+
+    @Test func provisionHostWithSSHConfigHonorsItInsteadOfDevNull() throws {
+        let cfg = "Host github.com\n  Port 443"
+        let (env, cleanup) = GitHubCredentialProvisioner.provisionHost(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, sshConfig: cfg))
+        defer { cleanup() }
+        let cmd = try #require(env["GIT_SSH_COMMAND"])
+        // The user's config file is used (in the temp dir); the hermetic /dev/null fallback is not,
+        // and the agent is still pinned off.
+        #expect(cmd.contains(" -F "))
+        #expect(cmd.contains(GitHubCredentialProvisioner.sshConfigFile))
+        #expect(!cmd.contains("/dev/null"))
+        #expect(cmd.contains("IdentityAgent=none"))
+    }
+
     @Test func isGitHubRemoteRecognizesGitHubTransportsOnly() {
         // Every transport for github.com is recognized.
         #expect(GitHubCredentialProvisioner.isGitHubRemote("git@github.com:org/repo.git"))

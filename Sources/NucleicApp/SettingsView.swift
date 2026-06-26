@@ -222,13 +222,48 @@ private struct SandboxSettingsTab: View {
 
 /// The Git tab: Nucleic's Managed Git credential and where it's used. The credential is always
 /// used for Nucleic's own host-side git (cloning a project, pushing a branch, opening a PR) and is
-/// optionally made available to sandboxed sessions.
+/// optionally made available to sandboxed sessions. The SSH config section re-supplies any
+/// connectivity Managed Git's hermetic ssh would otherwise miss.
 private struct GitSettingsTab: View {
     var body: some View {
         Form {
             GitHubAccessSection()
+            ManagedGitSSHConfigSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// Extra OpenSSH config for Managed Git's connections to GitHub. Managed Git deliberately ignores
+/// the user's real `~/.ssh/config` (to stay off their personal keys and ssh-agent), which also drops
+/// any connectivity directives there — so this section lets the user re-supply just the connectivity
+/// they need (a custom `Hostname`/`Port`, a `ProxyCommand`…). Identity/agent directives are ignored:
+/// Managed Git always uses its own key. Applies to host and sandbox ssh alike, and only in the SSH /
+/// Nucleic-managed-key modes (it's inert for token/none).
+private struct ManagedGitSSHConfigSection: View {
+    @AppStorage(GitHubCredentialSettings.sshConfigKey) private var sshConfig = ""
+
+    var body: some View {
+        Section("SSH config") {
+            TextEditor(text: $sshConfig)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 80)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
+            Text("Extra OpenSSH config for Managed Git's connection to GitHub (host and sandbox). "
+                 + "Managed Git ignores your personal ~/.ssh/config to stay off your own keys and "
+                 + "agent, so use this to re-add only the connectivity it needs — for example, "
+                 + "reaching GitHub over port 443:")
+                .settingsCaption()
+            Text("Host github.com\n  Hostname ssh.github.com\n  Port 443")
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 4).fill(.quaternary.opacity(0.4)))
+            Text("IdentityFile / IdentityAgent directives are ignored — Managed Git always uses its "
+                 + "own key and never an ssh-agent.")
+                .settingsCaption()
+        }
     }
 }
 
