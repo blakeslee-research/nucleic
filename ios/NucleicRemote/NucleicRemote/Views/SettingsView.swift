@@ -36,6 +36,14 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Share anonymous usage", isOn: $shareAnonymousUsage)
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("A once-a-day anonymous ping — a random install ID, app version, iOS version, and language — so we can count active installs. No account, no IP, no content.")
+                }
+
+                Section {
                     Button {
                         showScanner = true
                     } label: {
