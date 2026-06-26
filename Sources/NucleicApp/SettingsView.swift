@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import NucleicCore
+import NucleicProtocol
 
 /// App settings, organized into focused tabs so the panel stays legible as the
 /// number of preferences grows: General (appearance included), Chats, Agents,
