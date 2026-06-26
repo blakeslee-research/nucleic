@@ -433,12 +433,12 @@ public enum GitHubCredentialProvisioner {
 
     /// Provision the current GitHub credential config for a **host-side** `git` invocation that
     /// targets GitHub (a project clone, the `createPR` push) — as opposed to a sandbox. The app runs
-    /// these on the host, inheriting the user's environment, so OpenSSH would otherwise fall back to
-    /// the user's personal `~/.ssh` keys — prompting the macOS login keychain for them — even when
+    /// these on the host, inheriting the user's environment *and* their `~/.ssh/config`, so OpenSSH
+    /// would otherwise fall back to the user's personal keys / agent — prompting for them — even when
     /// the user picked a Nucleic-managed / SSH key for GitHub. This writes the configured secret into
-    /// a private 0700 temp dir and returns an env that pins `git`/`ssh` to *only* that key
-    /// (`IdentitiesOnly=yes` + `IdentityAgent=none`), so the user's own keys are never read, offered,
-    /// or prompted for. In token mode it returns the same HTTPS credential helper used in the sandbox.
+    /// a private 0700 temp dir and returns an env that pins `git`/`ssh` to *only* that key, hermetic
+    /// from the user's ssh setup (see below). In token mode it returns the same HTTPS credential
+    /// helper used in the sandbox.
     ///
     /// The caller MUST invoke `cleanup()` once the git command finishes, to shred the temp secret.
     /// Returns an empty env and a no-op cleanup when nothing is configured (mode `.none`/inactive) —
@@ -456,10 +456,18 @@ public enum GitHubCredentialProvisioner {
         // host home and the "container" home are the same directory.
         var env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
         if let ssh = env["GIT_SSH_COMMAND"] {
-            // `IdentitiesOnly=yes` (set by `provision`) already stops ssh from *using* the user's
-            // keys; `IdentityAgent=none` additionally stops it from even contacting the
-            // keychain-backed ssh-agent, so a personal key loaded there is never offered or prompted.
-            env["GIT_SSH_COMMAND"] = ssh + " -o IdentityAgent=none"
+            // Make the host's ssh hermetic from the user's personal ssh setup, so Managed Git uses
+            // *only* the provisioned key — its whole point. `IdentitiesOnly=yes` (set by `provision`)
+            // already stops ssh from offering the default `~/.ssh/id_*` keys; on top of that:
+            //   • `-F /dev/null` ignores `~/.ssh/config` and the system config entirely. A `Host *`
+            //     stanza with a non-default `IdentityAgent` (e.g. 1Password's SSH agent) or an extra
+            //     `IdentityFile` can't redirect us onto a different agent/key — and ignoring the
+            //     config also drops those config `IdentityFile`s, which `IdentitiesOnly` would
+            //     otherwise still honor. (Command-line `-o` already wins over config per
+            //     first-obtained-value, but ignoring the file is bulletproof.)
+            //   • `IdentityAgent=none` covers the config-independent path too: an agent pointed at by
+            //     an inherited `SSH_AUTH_SOCK` env var. Together: no ssh-agent is consulted at all.
+            env["GIT_SSH_COMMAND"] = ssh + " -o IdentityAgent=none -F /dev/null"
         }
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (env, cleanup)

@@ -306,7 +306,11 @@ struct GitHubCredentialsTests {
             GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey))
         let cmd = try #require(env["GIT_SSH_COMMAND"])
         #expect(cmd.contains("IdentitiesOnly=yes"))
+        // Hermetic from the user's ssh setup: no agent (covers a config `IdentityAgent` and an
+        // inherited `SSH_AUTH_SOCK`), and the user/system ssh_config ignored entirely (covers a
+        // `Host * IdentityAgent`/`IdentityFile`, e.g. 1Password's agent).
         #expect(cmd.contains("IdentityAgent=none"))
+        #expect(cmd.contains("-F /dev/null"))
 
         // The `-i <path>` key is written into a private temp dir, 0600…
         let parts = cmd.split(separator: " ").map(String.init)
