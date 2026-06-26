@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: release-macos.sh {beta|rc|stable}}"
+CHANNEL="${1:?usage: release-macos.sh (beta|rc|stable)}"
 case "$CHANNEL" in
   beta)   APP_NAME="Nucleic Beta" ;;
   rc)     APP_NAME="Nucleic RC" ;;
