@@ -2775,6 +2775,30 @@ public final class AppStore: ConflictArbiter {
         return path
     }
 
+    /// The trunk-relative path for an agent-reported edit, or `nil` when the edit lands *outside* the
+    /// trunk worktree and so isn't a trunk file at all (NVRSION §3). Agents report absolute paths; a
+    /// session that writes a plan, memory, or transcript under the app-support dir (claude-home)
+    /// yields an absolute path that isn't under the trunk. Unlike `stripWorktreePrefix` — which
+    /// returns such a path unchanged, so a downstream `normalize` would just drop its leading "/" and
+    /// hand git an unresolvable pathspec — this distinguishes "not a trunk file" (→ `nil`, skip) from
+    /// a real repo-relative path. A relative path is taken as already worktree-relative (kept for
+    /// decoders that report cwd-relative paths). Matches the worktree on its raw and canonical
+    /// (symlink-resolved) forms, since a sandboxed agent's cwd is the canonicalized container path.
+    private func trunkRelativePath(_ path: String, in worktree: String) -> String? {
+        guard !worktree.isEmpty else { return nil }
+        guard path.hasPrefix("/") else {
+            let rel = ConflictDetector.normalize(path)  // already worktree-relative
+            return rel.isEmpty ? nil : rel
+        }
+        for base in [worktree, GitWorktreeManager.canonical(worktree)] {
+            let prefix = base.hasSuffix("/") ? base : base + "/"
+            guard path.hasPrefix(prefix) else { continue }
+            let rel = ConflictDetector.normalize(String(path.dropFirst(prefix.count)))
+            return rel.isEmpty ? nil : rel
+        }
+        return nil  // absolute, but not under the trunk worktree — not a trunk file
+    }
+
     // MARK: - Dashboard
 
     /// Aggregate stats + per-day activity for the home dashboard. Reads each
