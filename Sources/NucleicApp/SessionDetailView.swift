@@ -795,6 +795,14 @@ struct SessionDetailView: View {
                 .padding(.horizontal, transcriptInset)
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity)
+                // Smooth the prose reflow during a horizontal window resize. Keying the
+                // animation to the container width (rather than a blanket `.animation()`)
+                // makes SwiftUI re-lay the wrapping text at each *interpolated* width
+                // across the easing curve, so words glide across line breaks instead of
+                // snapping frame-by-frame on a fast drag. Scoping it to `containerWidth`
+                // leaves streaming text and newly appended messages instant — those don't
+                // change the width, so this modifier never touches them.
+                .animation(.easeOut(duration: 0.2), value: containerWidth)
             }
             // On macOS 14 the single-argument `defaultScrollAnchor(.bottom)` governs
             // BOTH the initial offset AND how the scroll view re-pins on content size
