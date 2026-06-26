@@ -2169,8 +2169,13 @@ public final class AppStore: ConflictArbiter {
         else { return }
         switch event.kind {
         case .fileChange(let change):
-            let rel = ConflictDetector.normalize(stripWorktreePrefix(change.path, trunkPath))
-            guard !rel.isEmpty else { return }
+            // Land only edits that live inside the trunk worktree. Agents report absolute paths
+            // (NVRSION §3.1); a session writing a plan, memory, or transcript under the app-support
+            // dir (claude-home) produces an absolute path that ISN'T under the trunk. Such a path
+            // can't be reduced to repo-relative, so handing it to `land` makes `git add` reject a
+            // pathspec it can't resolve ("did not match any file(s) known to git") — those aren't
+            // trunk files, so skip them rather than surfacing a spurious "could not land" note.
+            guard let rel = trunkRelativePath(change.path, in: trunkPath) else { return }
             let message = session.title.isEmpty ? "nvrsion edit" : session.title
             let result = await nvrsionTrunk.land(
                 trunkPath: trunkPath, session: sessionID, paths: [rel], message: message,
