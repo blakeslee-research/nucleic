@@ -2175,8 +2175,7 @@ public final class AppStore: ConflictArbiter {
             // can't be reduced to repo-relative, so handing it to `land` makes `git add` reject a
             // pathspec it can't resolve ("did not match any file(s) known to git") — those aren't
             // trunk files, so skip them rather than surfacing a spurious "could not land" note.
-            let rel = ConflictDetector.normalize(stripWorktreePrefix(change.path, trunkPath))
-            guard !rel.isEmpty else { return }
+            guard let rel = trunkRelativePath(change.path, in: trunkPath) else { return }
             let message = session.title.isEmpty ? "nvrsion edit" : session.title
             let result = await nvrsionTrunk.land(
                 trunkPath: trunkPath, session: sessionID, paths: [rel], message: message,
