@@ -274,16 +274,24 @@ struct AppStoreTests {
         let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
         let project = await enableNvrsion(store, created)
 
+        // Nothing landed yet → the sidebar Integrate button rests at its checkmark.
+        #expect(store.nvrsionHasPendingIntegration(project.id) == false)
+
         // A scripted session lands made.txt on the trunk.
         let session = try await store.createSession(in: project, title: "alpha", prompt: "go")
         store.openSessionID = session
         await store.awaitOpenSessionSettled()
+
+        // The landed edit flips the button to its up-arrow — there's work to integrate.
+        #expect(store.nvrsionHasPendingIntegration(project.id) == true)
 
         let mainBefore = try await repo.revParse("refs/heads/main")
         // Promote → the real branch (main) gets the trunk's work as one squashed commit.
         #expect(await store.promoteNvrsionTrunk(project.id) == true)
         #expect(try await repo.revParse("refs/heads/main") != mainBefore)
         #expect(repo.read("made.txt", in: repo.root) == "by agent\n")
+        // And once promoted, it settles back to the checkmark — nothing left to integrate.
+        #expect(store.nvrsionHasPendingIntegration(project.id) == false)
 
         // Nothing new on the trunk now → a second promote reports nothing-to-promote.
         #expect(await store.promoteNvrsionTrunk(project.id) == false)

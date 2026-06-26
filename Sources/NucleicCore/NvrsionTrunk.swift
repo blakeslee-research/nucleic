@@ -274,6 +274,24 @@ public actor NvrsionTrunk {
         }
     }
 
+    // MARK: Integration status — does the trunk hold work to promote? (NVRSION §6)
+
+    /// Whether the trunk carries work not yet in `base` — i.e. the explicit Integrate action would
+    /// have something to promote. Mirrors `promote`'s fast-path gate (`git diff --quiet base trunk`,
+    /// run in `root`): a non-zero exit means the trees differ, so there's work to integrate. Drives
+    /// the sidebar's Integrate affordance — an up-arrow while there's work, a checkmark once the
+    /// trunk is back in sync. Read-only (a ref-to-ref diff that never touches the index), so it
+    /// needn't take the gate and can't stall a land. Best-effort: if the trunk branch doesn't exist
+    /// yet — or git won't run — it reports `false` (nothing landed ⇒ nothing to integrate).
+    public func hasPendingWork(root: String, trunkBranch: String, base: String) async -> Bool {
+        let exists = (try? await git.run(
+            ["rev-parse", "--verify", "--quiet", "\(trunkBranch)^{commit}"], in: root))?.ok == true
+        guard exists else { return false }
+        guard let diff = try? await git.run(["diff", "--quiet", base, trunkBranch], in: root)
+        else { return false }
+        return diff.status != 0  // non-zero ⇒ trunk differs from base ⇒ there's work to integrate
+    }
+
     // MARK: Pre-land hook (NVRSION §5)
 
     /// How long a pre-land hook may run before it's killed and the edit rejected.
