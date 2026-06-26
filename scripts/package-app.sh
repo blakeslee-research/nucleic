@@ -128,6 +128,30 @@ if [ -n "$ICON_SRC" ]; then
 	<string>AppIcon</string>"
 fi
 
+# Sparkle auto-update keys. Embedded only for the distribution channels (beta/rc/stable) and
+# only when a public EdDSA key is available — a dev/local build ships no feed, so its updater
+# stays dormant and the "Check for Updates…" menu item hides itself. The per-channel feed lives
+# under NUCLEIC_FEED_BASE (the GitHub release that hosts the appcasts + DMGs); the public key is
+# the counterpart of the private signing key generated once by Sparkle's `generate_keys` (the
+# public half is safe to commit at signing/sparkle_public_ed_key). Both are overridable by env.
+FEED_BASE="${NUCLEIC_FEED_BASE:-https://github.com/abkslm/nucleic/releases/download/appcast}"
+SPARKLE_PUB="${NUCLEIC_SPARKLE_PUB:-}"
+[ -z "$SPARKLE_PUB" ] && [ -f "$ROOT/signing/sparkle_public_ed_key" ] && \
+  SPARKLE_PUB="$(tr -d '[:space:]' < "$ROOT/signing/sparkle_public_ed_key")"
+SPARKLE_PLIST=""
+if [ "$CHANNEL" != "dev" ] && [ -n "$SPARKLE_PUB" ]; then
+  SPARKLE_PLIST="
+	<key>SUFeedURL</key>
+	<string>$FEED_BASE/appcast-$CHANNEL.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>$SPARKLE_PUB</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>"
+  echo "  • Sparkle feed: $FEED_BASE/appcast-$CHANNEL.xml"
+else
+  echo "  • Sparkle feed: not embedded for this build (updater dormant)"
+fi
+
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
