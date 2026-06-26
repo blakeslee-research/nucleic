@@ -1767,10 +1767,12 @@ public final class AppStore: ConflictArbiter {
         do {
             // Reuses the manual-merge path: finalize (commit the worktree) then merge into
             // the live default-branch tip under the worktree manager's per-repo lock. The
-            // two closures surface the otherwise-invisible sub-steps as transcript notes,
+            // closures surface the otherwise-invisible sub-steps as transcript notes,
             // bracketing the queue's "merging…"/"merged" lines: a `committed` note when
-            // finalize records the worktree's work, and a `set aside` note when a dirty
-            // target checkout had to be stashed so the merge could run on a clean tree.
+            // finalize records the worktree's work, a `set aside` note when a dirty target
+            // checkout had to be stashed so the merge could run on a clean tree, a `synced`
+            // note when the session branch was pulled forward, and a `signed` note when the
+            // host's signing config recorded a signature on the commit this merge created.
             let target = await shipTargetLabel(request.sessionID)
             let result = try await controller.integrate(
                 strategy: request.strategy,
@@ -1787,6 +1789,11 @@ public final class AppStore: ConflictArbiter {
                     await controller?.note(
                         "\(NoteEvent.autoshipPrefix) synced this chat's branch from \(target)",
                         icon: "arrow.triangle.2.circlepath")
+                },
+                onSigned: { [weak controller] commit in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) signed commit \(commit.prefix(7))",
+                        icon: "signature")
                 })
             switch result {
             case .clean(_, let commit):

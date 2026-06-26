@@ -1046,7 +1046,8 @@ public actor SessionController {
         strategy: IntegrationStrategy, commit: CommitOption? = nil,
         onCommit: (@Sendable () async -> Void)? = nil,
         onStash: (@Sendable () async -> Void)? = nil,
-        onSync: (@Sendable () async -> Void)? = nil
+        onSync: (@Sendable () async -> Void)? = nil,
+        onSigned: (@Sendable (String) async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let (manager, worktree) = try gitContext()
         guard let project else { throw BackendError.unsupported("no project configured") }
@@ -1054,7 +1055,7 @@ public actor SessionController {
         try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
         return try await manager.integrate(
             worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
-            onStash: onStash, onSync: onSync)
+            onStash: onStash, onSync: onSync, onSigned: onSigned)
     }
 
     /// Update-on-grant (LOCKING §4.5): bring the session's worktree up to date before it proceeds,

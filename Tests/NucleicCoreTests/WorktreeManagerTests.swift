@@ -523,6 +523,76 @@ struct WorktreeManagerTests {
         #expect(await synced.fired == false)
     }
 
+    // Autoship surfaces a "signed" note only when the host actually signs the commit the
+    // integration creates. With SSH commit signing configured on the repo, the merge commit
+    // is signed, so `onSigned` fires once with that commit's SHA. Conditionally skips on a
+    // host whose ssh-keygen can't sign, so the test never flakes on missing tooling.
+    @Test func integrateFiresOnSignedWhenCommitIsSigned() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+
+        // Hermetic SSH commit signing — no GPG keyring needed.
+        let keyPath = (repo.container as NSString).appendingPathComponent("sign_ed25519")
+        let keygen = GitRunner(executable: "ssh-keygen")
+        let gen = try await keygen.run(
+            ["-t", "ed25519", "-N", "", "-C", "nucleic-test", "-f", keyPath], in: repo.container)
+        guard gen.ok else { return }  // host can't generate keys — skip
+        try await repo.run(["config", "gpg.format", "ssh"])
+        try await repo.run(["config", "user.signingkey", keyPath + ".pub"])
+        try await repo.run(["config", "commit.gpgsign", "true"])
+
+        // Probe: confirm this host actually produces a signed commit before asserting.
+        try repo.write("probe.txt", "p\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "probe"])
+        let probe = try await repo.run(["show", "-s", "--format=%G?", "HEAD"])
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard probe != "N", !probe.isEmpty else { return }  // signing unsupported here — skip
+
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "signed")
+        try repo.write("work.txt", "w\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "work"))
+
+        let signed = SignedCapture()
+        guard case .clean(_, let commit) = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .merge,
+            onSigned: { sha in await signed.capture(sha) })
+        else {
+            Issue.record("expected clean merge")
+            return
+        }
+        // Fired exactly once, carrying the SHA of the commit this integration created…
+        #expect(await signed.count == 1)
+        #expect(await signed.sha == commit)
+        // …and git really recorded a signature on it.
+        let status = try await repo.run(["show", "-s", "--format=%G?", commit])
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(status != "N" && !status.isEmpty)
+    }
+
+    // On the common path — no commit signing configured — the merge commit is unsigned, so
+    // `onSigned` never fires and autoship logs no spurious "signed" note.
+    @Test func integrateDoesNotFireOnSignedWhenUnsigned() async throws {
+        let repo = try await GitTestRepo()  // commit.gpgsign=false by construction
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "unsigned")
+        try repo.write("u.txt", "u\n", in: wt.path)
+        try await manager.finalize(wt, commit: .auto(message: "u"))
+
+        let signed = CallbackFlag()
+        guard case .clean = try await manager.integrate(
+            wt, in: project, into: "main", strategy: .merge, onSigned: { _ in await signed.fire() })
+        else {
+            Issue.record("expected clean merge")
+            return
+        }
+        #expect(await signed.fired == false)
+    }
+
     // When the set-aside dirt collides with what was merged (a stray untracked file sharing
     // a merged file's name), the merge still lands cleanly and the user's bytes are retained
     // safely in the stash rather than left as conflict markers in the target tree.
@@ -840,4 +910,11 @@ private actor CallbackFlag {
     private(set) var count = 0
     var fired: Bool { count > 0 }
     func fire() { count += 1 }
+}
+
+/// Captures the commit SHA handed to an `onSigned` callback, across actor hops.
+private actor SignedCapture {
+    private(set) var count = 0
+    private(set) var sha: String?
+    func capture(_ s: String) { count += 1; sha = s }
 }
