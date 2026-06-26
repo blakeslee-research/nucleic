@@ -518,6 +518,10 @@ public actor ContainerEngine {
             try await container.create()
             try await container.start()
         } catch {
+            // The interface was allocated above but the VM never came up, so it'll never be released
+            // via `stop` (nothing landed in `live`). Release it here so a retry can re-allocate the
+            // same name instead of failing with "allocation with id … already exists".
+            try? network?.releaseInterface(spec.name)
             throw ContainerError.startFailed(String(describing: error))
         }
 
@@ -571,6 +575,12 @@ public actor ContainerEngine {
         guard let entry = live[name] else { return }
         try? await entry.container.stop()
         live[name] = nil
+        // Release the container's vmnet address allocation so the same name can get a fresh
+        // interface on the next `ensureRunning`. The allocator keys reservations by container id;
+        // without this release it still holds `name`, and the recreate's `createInterface(name)`
+        // throws "allocation with id \(name) already exists" — turning every idle-stop / restart
+        // into a container that can't be brought back up (e.g. sending a chat after an idle stop).
+        try? network?.releaseInterface(name)
         syncBackgroundActivity()
     }
 
