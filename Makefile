@@ -16,7 +16,8 @@
 
 BUILDSYS := --build-system native
 
-.PHONY: dev run beta rc stable test clean app-dev app-beta app-rc app-stable apps
+.PHONY: dev run beta rc stable test clean app-dev app-beta app-rc app-stable apps \
+        dmg-beta dmg-rc dmg-stable release-beta release-rc release-stable ios-release
 
 ## dev: build the dev channel (process: nucleic-local)
 dev:
