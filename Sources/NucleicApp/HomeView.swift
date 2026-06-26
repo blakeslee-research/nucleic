@@ -108,13 +108,13 @@ struct HomeView: View {
     /// Activity and usage cards: side by side when there's room, but once the row
     /// narrows past `dashboardStackThreshold` the usage card drops below the activity
     /// card rather than being squeezed up over it.
-    private var dashboardRow: some View {
+    private func dashboardRow(frozenDays: Set<Date>) -> some View {
         let stacked = dashboardWidth > 0 && dashboardWidth < dashboardStackThreshold
         let layout = stacked
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 28))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 28))
         return layout {
-            activityColumn
+            activityColumn(frozenDays: frozenDays)
             // Only mirror the activity height side-by-side; stacked, the card sizes
             // to its own content at full width.
             QuotaCard(matchHeight: stacked ? 0 : activityHeight)
