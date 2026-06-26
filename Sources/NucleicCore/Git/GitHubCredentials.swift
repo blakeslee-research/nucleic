@@ -1,23 +1,25 @@
 import Foundation
 import Security
 
-// MARK: - GitHub credentials for sandboxed sessions
+// MARK: - Managed Git credentials
 //
-// An app-level choice of how a sandboxed agent's `git` / `gh` reach GitHub: nothing, an
-// HTTPS personal access token, a user-supplied SSH key (optionally passphrase-protected, and
-// optionally used to sign commits too), or a Nucleic-owned SSH key Nucleic generates and never
-// reveals. One setting for every sandbox — per-session containers and the shared Nucleic Control
-// container alike. The *mode* and the sign-commits flag live in `UserDefaults`; the actual
-// secrets (token, private key, passphrase) live in the login Keychain, never in defaults and
-// never on a command line.
+// An app-level choice of how Nucleic's `git` / `gh` reach GitHub: nothing, an HTTPS personal
+// access token, a user-supplied SSH key (optionally passphrase-protected, and optionally used to
+// sign commits too), or a Nucleic-owned SSH key Nucleic generates and never reveals. This one
+// credential serves two consumers: Nucleic's own *host-side* git (cloning a project, pushing a
+// branch, opening a PR — see `provisionHost`), pinned so the host never falls back to the user's
+// personal `~/.ssh` keys; and, when "Make available in sandbox" is on (always for Nucleic Control,
+// whose shared container has no other way out), a sandboxed session's git/gh. The *mode* and the
+// flags live in `UserDefaults`; the actual secrets (token, private key, passphrase) live in the
+// login Keychain, never in defaults and never on a command line.
 //
-// Provisioning is host-side and mirrors `SessionController.exportLoginCredentials`: the
+// Sandbox provisioning is host-side and mirrors `SessionController.exportLoginCredentials`: the
 // secret files are written into the session's bind-mounted claude-home (0600), and the
 // container's git/ssh are pointed at them via environment variables. Nothing is `container
 // exec`'d in; the files refresh each turn, so changing the secret takes effect on the next
 // turn without recreating the container.
 
-/// How a sandboxed session authenticates to GitHub. App-level — one choice for all sandboxes.
+/// How Nucleic authenticates to GitHub. App-level — one credential for host git and sandboxes.
 public enum GitHubAuthMode: String, Sendable, Codable, CaseIterable, Identifiable {
     /// No credentials injected — git/gh reach only public repos (today's behavior).
     case none
@@ -54,6 +56,12 @@ public enum GitHubCredentialSettings {
     /// in `UserDefaults` for the UI to display/export; the matching private key is in the Keychain
     /// (`GitHubCredentialStore.managedPrivateKey`). Empty/absent → no managed key has been generated.
     public static let managedPublicKeyKey = "nucleic.github.managedPublicKey"
+    /// Whether the Managed Git credential is also provisioned into sandboxes. The credential is
+    /// always used for Nucleic's own host-side git (cloning, pushing, PRs); this governs whether it's
+    /// *also* injected into a sandboxed session's `git`/`gh`. Nucleic Control sessions always get it
+    /// (their shared container has no other way to reach GitHub), so this only affects per-session
+    /// sandboxes. Absent → `true`, preserving the prior always-provision behavior.
+    public static let availableInSandboxKey = "nucleic.github.availableInSandbox"
 
     public static var authMode: GitHubAuthMode {
         GitHubAuthMode(rawValue: UserDefaults.standard.string(forKey: authModeKey) ?? "") ?? .none
@@ -65,6 +73,12 @@ public enum GitHubCredentialSettings {
 
     public static var ghForceSSH: Bool { UserDefaults.standard.bool(forKey: ghForceSSHKey) }
     public static var gitForceSSH: Bool { UserDefaults.standard.bool(forKey: gitForceSSHKey) }
+
+    /// Whether to provision the Managed Git credential into a (per-session) sandbox. Defaults to
+    /// `true` when unset — a fresh install behaves as before, injecting the credential into sandboxes.
+    public static var availableInSandbox: Bool {
+        UserDefaults.standard.object(forKey: availableInSandboxKey) as? Bool ?? true
+    }
 
     /// The stored Nucleic-managed public key, or `nil` when none has been generated.
     public static var managedPublicKey: String? {

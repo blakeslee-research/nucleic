@@ -350,13 +350,17 @@ public actor SessionController {
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
 
-        // App-level GitHub credentials: write the configured token / SSH key into this session's
+        // App-level Managed Git credentials: write the configured token / SSH key into this session's
         // bind-mounted claude-home and point the container's git/ssh at it (the files live in
-        // `writableHost`, visible inside the container at `writablePath`). No-op when unset.
-        env.merge(
-            GitHubCredentialProvisioner.provision(
-                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
-        ) { _, new in new }
+        // `writableHost`, visible inside the container at `writablePath`). No-op when unset. A Control
+        // session's shared container always gets it (it has no other way to reach GitHub); a
+        // per-session sandbox gets it only when "Make available in sandbox" is on.
+        if shared || GitHubCredentialSettings.availableInSandbox {
+            env.merge(
+                GitHubCredentialProvisioner.provision(
+                    .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+            ) { _, new in new }
+        }
 
         // The shared control container can run its control plane over a vsock-relayed unix socket
         // (no IP listener → no macOS prompts) when enabled — it's the long-lived, token-multiplexed

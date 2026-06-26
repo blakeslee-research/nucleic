@@ -3,8 +3,8 @@ import AppKit
 import NucleicCore
 
 /// App settings, organized into focused tabs so the panel stays legible as the
-/// number of preferences grows: General, Appearance, Chats, Agents, Sandbox,
-/// Control, Intelligence, Remote.
+/// number of preferences grows: General (appearance included), Chats, Agents,
+/// Sandbox, Control, Git, Intelligence, Remote.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
@@ -22,9 +22,6 @@ struct SettingsView: View {
             GeneralSettingsTab()
                 .tabItem { Label("General", systemImage: "gearshape") }
                 .tag(0 as Int?)
-            AppearanceSettingsTab()
-                .tabItem { Label("Appearance", systemImage: "paintbrush") }
-                .tag(1 as Int?)
             ChatSettingsTab()
                 .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
                 .tag(2 as Int?)
@@ -37,6 +34,9 @@ struct SettingsView: View {
             ControlSettingsTab()
                 .tabItem { Label("Control", systemImage: "lock.shield") }
                 .tag(7 as Int?)
+            GitSettingsTab()
+                .tabItem { Label("Git", systemImage: "arrow.triangle.branch") }
+                .tag(8 as Int?)
             IntelligenceSettingsTab()
                 .tabItem { Label("Intelligence", systemImage: "sparkles") }
                 .tag(4 as Int?)
@@ -73,8 +73,13 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
     }
 }
 
-/// Interface behavior that isn't strictly visual styling — home and to-do presentation.
+/// General interface preferences: appearance (theme, text size, color vision) plus home,
+/// to-do, and diagnostics behavior. Appearance lives here rather than in its own tab to keep
+/// the tab bar compact.
 private struct GeneralSettingsTab: View {
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
+    @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+    @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
@@ -82,6 +87,21 @@ private struct GeneralSettingsTab: View {
 
     var body: some View {
         Form {
+            Section("Appearance") {
+                Picker("Theme", selection: $appearanceRaw) {
+                    ForEach(AppAppearance.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                Picker("Text size", selection: $textSizeRaw) {
+                    ForEach(AppTextSize.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Picker("Color vision", selection: $colorVisionRaw) {
+                    ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable.")
+                    .settingsCaption()
+            }
+
             Section("Home") {
                 Toggle("Show streak counter", isOn: $showStreak)
                 Text("Shows a day-streak badge next to the home greeting, counting consecutive days with activity.")
@@ -189,30 +209,44 @@ private struct SandboxSettingsTab: View {
                 TextField("Registry username (optional)", text: $registryUsername)
                     .disabled(!containerServiceEnabled)
                 Text("Only needed if the sandbox image lives in a private registry. It's pulled with "
-                     + "this username and your GitHub token (Git access below — needs the "
+                     + "this username and your GitHub token (Git tab → Managed Git — needs the "
                      + "`read:packages` scope for GHCR). Leave blank to pull public images "
                      + "anonymously. Per-launch override: NUCLEIC_REGISTRY_USER / "
                      + "NUCLEIC_REGISTRY_TOKEN.")
                     .settingsCaption()
             }
+        }
+        .formStyle(.grouped)
+    }
+}
 
+/// The Git tab: Nucleic's Managed Git credential and where it's used. The credential is always
+/// used for Nucleic's own host-side git (cloning a project, pushing a branch, opening a PR) and is
+/// optionally made available to sandboxed sessions.
+private struct GitSettingsTab: View {
+    var body: some View {
+        Form {
             GitHubAccessSection()
         }
         .formStyle(.grouped)
     }
 }
 
-/// App-level Git credentials injected into every sandboxed session so the agent's `git`
-/// and `gh` can reach GitHub (clone/fetch/push private repos, open PRs). One choice for all
-/// sandboxes — per-session containers and the shared Nucleic Control container alike. The
-/// secret lives in the login Keychain (via `GitHubCredentialStore`), never in UserDefaults;
-/// only the mode and the sign-commits flag are plain preferences. The Nucleic-managed key never
-/// surfaces its private half — only its public key can be copied or exported.
+/// The app-level Managed Git credential. It's always used for Nucleic's own host-side `git`
+/// (cloning a project, pushing a branch, opening a PR) — pinned via SSH `IdentitiesOnly` so the
+/// host never falls back to the user's personal `~/.ssh` keys — and is optionally injected into
+/// sandboxed sessions ("Make available in sandbox"; Control sessions always get it). The secret
+/// lives in the login Keychain (via `GitHubCredentialStore`), never in UserDefaults; only the mode
+/// and flags are plain preferences. The Nucleic-managed key never surfaces its private half — only
+/// its public key can be copied or exported.
 private struct GitHubAccessSection: View {
+    @Environment(AppStore.self) private var store
+
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
     @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
     @AppStorage(GitHubCredentialSettings.gitForceSSHKey) private var gitForceSSH = false
+    @AppStorage(GitHubCredentialSettings.availableInSandboxKey) private var availableInSandbox = true
 
     /// Draft input for the secret being entered; never pre-filled from the Keychain (we don't
     /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
@@ -235,17 +269,26 @@ private struct GitHubAccessSection: View {
 
     private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
 
+    /// True when Nucleic Control is in use — either turned on for new projects, or there's already
+    /// at least one Control project. Control sessions run in the shared container, which has no other
+    /// way to reach GitHub, so the credential is always made available to them; the toggle is then
+    /// forced on and locked.
+    private var controlActive: Bool {
+        ContainerServiceSettings.controlByDefault
+            || store.projects.contains { $0.isNucleicControlled }
+    }
+
     var body: some View {
-        Section("Git in Sandbox") {
+        Section("Managed Git") {
             Picker("Authentication", selection: $modeRaw) {
                 Text("None").tag(GitHubAuthMode.none.rawValue)
                 Text("Token (HTTPS)").tag(GitHubAuthMode.token.rawValue)
                 Text("SSH key").tag(GitHubAuthMode.ssh.rawValue)
                 Text("Nucleic-managed key").tag(GitHubAuthMode.managed.rawValue)
             }
-            Text("Gives a sandboxed agent's git and gh access to GitHub — cloning, fetching, "
-                 + "pushing private repos, and opening PRs. Applies to every sandboxed session, "
-                 + "including Nucleic Control. The secret is kept in your login Keychain.")
+            Text("The credential Nucleic uses for git over GitHub — cloning a project, pushing a "
+                 + "branch, and opening PRs. It's pinned so the host uses only this key, never your "
+                 + "personal ~/.ssh keys. The secret is kept in your login Keychain.")
                 .settingsCaption()
 
             switch mode {
@@ -260,10 +303,30 @@ private struct GitHubAccessSection: View {
                 managedKeyEntry
                 sshOptions
             }
+
+            // Whether sandboxed sessions also get this credential. Control sessions always do (their
+            // shared container can't reach GitHub otherwise), so it's forced on and locked then.
+            if controlActive {
+                Toggle("Make available in sandbox", isOn: .constant(true))
+                    .disabled(true)
+                Text("Locked on because Nucleic Control is active: its shared container has no other "
+                     + "way to reach GitHub.")
+                    .settingsCaption()
+            } else {
+                Toggle("Make available in sandbox", isOn: $availableInSandbox)
+                    .disabled(mode == .none)
+                Text("Also inject this credential into sandboxed sessions, so an agent's git and gh "
+                     + "can reach GitHub from inside the sandbox. Off keeps it to Nucleic's own "
+                     + "host-side git.")
+                    .settingsCaption()
+            }
         }
         .onAppear {
             refreshStoredFlags()
             managedPublicKey = ManagedSSHKey.publicKey
+            // Keep the stored value consistent with the locked-on display, so per-session sandboxes
+            // also see it as available while Control is in use.
+            if controlActive { availableInSandbox = true }
         }
     }
 
@@ -703,36 +766,6 @@ private struct ControlSettingsTab: View {
                      + "rebuilds both from scratch on the next Control session — use this to pick "
                      + "up a new toolchain or recover a wedged container. A Control session that's "
                      + "mid-turn will lose its container and need to retry.")
-                    .settingsCaption()
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
-
-/// Pure visual styling: theme, text size, color-vision remapping.
-private struct AppearanceSettingsTab: View {
-    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
-    @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
-    @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
-
-    var body: some View {
-        Form {
-            Section("Theme") {
-                Picker("Theme", selection: $appearanceRaw) {
-                    ForEach(AppAppearance.allCases) { Text($0.label).tag($0.rawValue) }
-                }
-                .pickerStyle(.segmented)
-                Picker("Text size", selection: $textSizeRaw) {
-                    ForEach(AppTextSize.allCases) { Text($0.label).tag($0.rawValue) }
-                }
-            }
-
-            Section("Color vision") {
-                Picker("Mode", selection: $colorVisionRaw) {
-                    ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
-                }
-                Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable.")
                     .settingsCaption()
             }
         }
