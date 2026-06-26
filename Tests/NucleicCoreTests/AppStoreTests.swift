@@ -317,24 +317,31 @@ struct AppStoreTests {
         })
     }
 
-    @Test func nvrsionFlipIsRefusedWhileAChatIsLive() async throws {
+    @Test func nvrsionCanBeEnabledWithIdleChatsAndExistingSessionsKeepTheirMode() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let project = await enableNvrsion(store, created)  // enabled with no live chats — allowed
+        let project0 = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        // A worktree-mode chat (nvrsion off) finishes its turn and rests at awaitingInput
+        // ("complete"). It made its own isolated per-session worktree branch.
+        let legacy = try await store.createSession(in: project0, title: "legacy", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == legacy }?.status == .awaitingInput }
+        #expect(try await repo.run(["branch", "--list"]).stdout.contains("nucleic/legacy"))
+
+        // Enabling nvrsion is ALLOWED despite the idle chat — there is no flip-safety block, because
+        // a session's mode is fixed at creation (the user's reported bug: "complete" chats blocked it).
+        let project = await enableNvrsion(store, project0)
         #expect(project.nvrsionActive)
 
-        // A non-terminal chat now exists (the scripted run settles it at awaitingInput).
-        let session = try await store.createSession(in: project, title: "alpha", prompt: "go")
-        await waitFor { store.summaries.first { $0.id == session }?.status == .awaitingInput }
-
-        // Turning nvrsion OFF is refused while the chat is live — the project stays nvrsion-active.
-        var off = project
-        off.nvrsion = ProjectNvrsion(enabled: false)
-        await store.updateProject(off)
-        #expect(store.project(project.id)?.nvrsionActive == true)
-        #expect(store.lastError?.contains("nvrsion") == true)
+        // A NEW chat uses the shared trunk; the existing chat keeps its worktree, so the two models
+        // never mix on live work.
+        let fresh = try await store.createSession(in: project, title: "fresh", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == fresh }?.status == .awaitingInput }
+        let branches = try await repo.run(["branch", "--list"]).stdout
+        #expect(branches.contains("nucleic/legacy"))   // legacy still on its own worktree branch
+        #expect(branches.contains("nucleic/trunk"))    // fresh's edit landed on the shared trunk
+        #expect(!branches.contains("nucleic/fresh"))   // fresh made NO per-session worktree
     }
 
     @Test func archivedWorktreeCleanupReclaimsPastThresholdThenRestoresOnUnarchive() async throws {

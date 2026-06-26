@@ -274,8 +274,11 @@ models never run for the same project at once (gated whole-project).
 | Git interceptor → `observeGitOp` | **Still on** (reports agent-run git), but not required for release. |
 | Autoship `MergeQueue` | **Reused** only at trunk→base promotion (§6). |
 
-A startup/runtime audit must ensure a project never has *both* live per-session worktrees and nvrsion
-on (flip is allowed only when the project is quiescent; §10).
+**A session's versioning mode is fixed at creation, not re-derived from the project's current toggle**
+(`AppStore.isNvrsionSession` = "its working dir is the trunk"). So a project can hold both a worktree
+chat and an nvrsion chat without them mixing: each keeps the mode it was born with, and they sit in
+different lock domains. Toggling nvrsion therefore changes only how *new* chats are created — it never
+disturbs an in-flight or idle chat — so it is always safe and needs **no flip guard** (§10).
 
 ---
 
@@ -334,11 +337,13 @@ carry across a crash is the **trunk's working tree** — hence:
 - **UI:** a **Beta**-labeled toggle in `ProjectSettingsSheet`
   ([Sheets.swift](../Sources/NucleicApp/Sheets.swift)), shown only for control projects, disabled
   (with an explanatory caption) when `perSessionContainers` is on. Optional `keepWarmIdle` /
-  `prelandHook` fields behind a disclosure.
-- **Flip safety:** toggling nvrsion is only allowed when the project has **no live sessions** (so the
-  two models never coexist on live work); enforced in `updateProject`.
-- **No app-wide default-on for v0** (the chosen rollout is opt-in/off). A
-  `nvrsionByDefault` UserDefaults key can be added later beside `controlByDefault` if wanted.
+  `prelandHook` fields and a **Promote trunk** button. Plus an app-wide **`nvrsionByDefault`** toggle
+  in **Settings → Control** ([SettingsView.swift](../Sources/NucleicApp/SettingsView.swift)) that seeds
+  new Control projects with nvrsion on (mirrors `controlByDefault`/`sandboxByDefault`).
+- **No flip guard needed.** Because a session's mode is fixed at creation (`isNvrsionSession`, §7),
+  toggling nvrsion only affects *new* chats — existing chats keep their mode and never mix — so
+  `updateProject` flips it freely, mid-flight or not. (An earlier draft blocked the flip while any
+  non-terminal chat existed; that wrongly caught idle "complete" chats and was removed.)
 
 ---
 
@@ -405,12 +410,13 @@ Each phase builds + `swift test --build-system native` green before the next.
 | --- | --- | --- |
 | **A — Opt-in scaffolding** (§10) | `ProjectNvrsion`, migration `v20-nvrsion`, `ProjectRow` column, `Project.nvrsionActive`/`resolvedTrunkPath`, Beta toggle in `ProjectSettingsSheet`. No behavior change (gate is read nowhere yet). | ✅ **Landed** — `Project.swift`, `GRDBMetadataStore.swift`, `Sheets.swift`; tests in `GRDBMetadataStoreTests`. |
 | **B — Trunk topology + land loop** (§2, §3) | `NvrsionTrunk` actor (`ensureTrunk`, `land`, `regroundOnGrant`); skip worktree creation for nvrsion sessions (CWD = shared trunk); `lockDomain` = trunk; the edit-completion seam (§3.1, `.fileChange` → host-mediated path-scoped commit); **release at turn-end** (keep-warm's conservative form — idle/file-switch eviction is C). | ✅ **Landed** — `NvrsionTrunk.swift` + `AppStore` wiring; `NvrsionTrunkTests` + 2 `AppStore` integration tests. |
-| **C — Keep-warm eviction + crash-recovery** (§4, §8) | `NvrsionReleaseGovernor` idle eviction on top of B's turn-end release (sweep loop in `AppStore`); launch trunk-recovery (`NvrsionTrunk.recover`); flip-safety guard in `updateProject`. (`nvr_file_state` dropped — see §8.) | ✅ **Landed** — `NvrsionReleaseGovernor.swift`, `NvrsionTrunk.recover`, `AppStore` wiring; `NvrsionReleaseGovernorTests` + trunk-recover + 2 `AppStore` tests. |
+| **C — Keep-warm eviction + crash-recovery** (§4, §8) | `NvrsionReleaseGovernor` idle eviction on top of B's turn-end release (sweep loop in `AppStore`); launch trunk-recovery (`NvrsionTrunk.recover`); session mode fixed at creation (`isNvrsionSession`) so flipping is always safe. (`nvr_file_state` dropped — see §8.) | ✅ **Landed** — `NvrsionReleaseGovernor.swift`, `NvrsionTrunk.recover`, `AppStore` wiring; `NvrsionReleaseGovernorTests` + trunk-recover + 2 `AppStore` tests. |
 | **D — Pre-land hook + promotion** (§5, §6) | Per-edit `prelandHook` (host-side, 10s timeout, `.rejected` → not committed); explicit whole-trunk → base promotion (`promoteNvrsionTrunk`, squash + resync) + a "Promote trunk" button. Per-session autoship-on-completion deferred (§6). | ✅ **Landed** — `NvrsionTrunk.land(prelandHook:)`/`.promote`, `AppStore.promoteNvrsionTrunk`, `Sheets.swift` button; `NvrsionTrunkTests` (hook + promote) + 2 `AppStore` tests. |
 
 **All four phases are landed.** An nvrsion session edits the shared trunk, lands each completed edit
 as a path-scoped commit (optionally gated by a pre-land hook), holds a file warm until idle past
-`keepWarmIdle` or turn-end, recovers cleanly from a crash, refuses an unsafe mid-flight mode flip, and
+`keepWarmIdle` or turn-end, recovers cleanly from a crash, can be toggled on/off freely (existing
+chats keep their mode), and
 the user promotes the trunk's accumulated work into the real branch as one squashed commit on demand.
 Everything is behind the per-project Beta opt-in (default off, Control-only).
 
@@ -439,7 +445,7 @@ New: `NvrsionTrunkTests`, `NvrsionReleaseGovernorTests`.
 | 8 | Crash mid-edit | Launch reconcile: dirty trunk path + `nvr_file_state` row → committed or re-seeded; no strand. |
 | 9 | Promotion squashes | Trunk's session-attributed commits squash into base as one commit; trunk preserved. |
 | 10 | Gate off-paths | Non-control / per-session-container / disabled → classic worktree path; no trunk created. |
-| 11 | Flip safety | Toggling nvrsion with a live session is refused. |
+| 11 | Flip is always safe | Toggling nvrsion is allowed even with idle chats present; existing chats keep their mode (worktree vs trunk), new chats follow the new setting. |
 | 12 | No conflict possible | Concurrent disjoint edits + serialized commits never produce a git conflict on trunk. |
 
 ---

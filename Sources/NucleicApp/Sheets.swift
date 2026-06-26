@@ -223,6 +223,7 @@ struct ProjectSettingsSheet: View {
                             + "`container` tool installed.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 // Control projects are sandboxed project-wide; the toggle is forced on + locked.
                 .disabled(!containerServiceEnabled || controlled)
@@ -243,6 +244,7 @@ struct ProjectSettingsSheet: View {
                                 + "primary one. Chosen at project creation; not yet available.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(true)
                 } else if !containerServiceEnabled {
@@ -279,6 +281,7 @@ struct ProjectSettingsSheet: View {
                                 + "explicit approval and is never auto-approved.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Divider()
@@ -302,18 +305,19 @@ struct ProjectSettingsSheet: View {
                     Toggle(isOn: $nvrsionEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text("nvrsion — shared trunk")
+                                Text("nvrsion")
                                 Text("BETA")
                                     .font(.caption2).bold()
                                     .padding(.horizontal, 5).padding(.vertical, 1)
                                     .background(AppTheme.hairline, in: .capsule)
                             }
-                            Text("Sessions share one `nucleic/trunk` checkout and land each edit "
-                                + "into it the instant it completes, releasing the file's lock right "
-                                + "away — instead of holding it until the whole chat ships. Trunk "
-                                + "reaches your real branch only when promoted.")
+                            Text("nvrsion is a version-control system built for agentic workflows. "
+                                + "It lets Nucleic Control operate orders of magnitude faster and "
+                                + "integrates with your existing Git repos, but may complicate some "
+                                + "workflows.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(!nvrsionAvailable)
 

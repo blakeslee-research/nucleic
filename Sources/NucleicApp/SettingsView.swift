@@ -595,6 +595,7 @@ private struct ControlSettingsTab: View {
 
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
+    @AppStorage(ContainerServiceSettings.nvrsionByDefaultKey) private var nvrsionByDefault = false
     @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
     private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
     @AppStorage(ContainerServiceSettings.controlContainerMemoryGiBKey)
@@ -652,6 +653,36 @@ private struct ControlSettingsTab: View {
                      + "off for an individual clone, or convert a project later from its "
                      + "settings. Requires the container service (Sandbox tab).")
                     .settingsCaption()
+            }
+
+            Section {
+                Text("nvrsion is a version-control system built for agentic workflows. It lets "
+                     + "Nucleic Control operate orders of magnitude faster and integrates with your "
+                     + "existing Git repos, but may complicate some workflows.")
+                    .settingsCaption()
+
+                if !containerServiceEnabled {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Turn on the container service in Settings → Sandbox to use nvrsion.")
+                            .font(.caption)
+                    }
+                }
+
+                Toggle("Use nvrsion for new Control projects", isOn: $nvrsionByDefault)
+                    .disabled(!containerServiceEnabled)
+                Text("New Nucleic Control projects start with nvrsion on. Override it per project "
+                     + "from its settings.")
+                    .settingsCaption()
+            } header: {
+                HStack(spacing: 6) {
+                    Text("nvrsion")
+                    Text("BETA")
+                        .font(.caption2).bold()
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(AppTheme.hairline, in: .capsule)
+                }
             }
 
             Section("Container authentication") {
