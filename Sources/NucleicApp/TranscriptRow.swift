@@ -233,6 +233,24 @@ struct TranscriptRow: View {
         }
     }
 
+    // MARK: - Thinking tokens (advanced detail)
+
+    /// The live "thinking tokens" meter: the running token estimate of the model's current
+    /// reasoning, the latest per-ping change, and the elapsed time — coalesced by the
+    /// projection into one row that updates as it thinks. A debug-level row, so it shows only
+    /// when "advanced detail" is on, alongside the other diagnostic tallies.
+    private func thinkingTokensRow(total: Int, delta: Int, elapsed: TimeInterval) -> some View {
+        label("brain", Self.thinkingTokensText(total: total, delta: delta, elapsed: elapsed), .secondary)
+    }
+
+    /// "Thinking · 1.4k tokens (+50) · 12.3s" — the cumulative estimate (compacted past 999
+    /// into `n.nk`), the latest delta when it's a real increase, and the elapsed time.
+    static func thinkingTokensText(total: Int, delta: Int, elapsed: TimeInterval) -> String {
+        var text = "Thinking · \(TokenFormatting.short(total)) tokens"
+        if delta > 0 { text += " (+\(TokenFormatting.short(delta)))" }
+        return text + " · \(TokenFormatting.elapsed(elapsed))"
+    }
+
     // MARK: - Tool call / result
 
     private func toolResultRow(_ result: ToolResult) -> some View {
