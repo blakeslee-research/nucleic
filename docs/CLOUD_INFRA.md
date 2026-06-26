@@ -238,6 +238,25 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
 collection — no IDFA, no tracking) and update App Store privacy answers; document the heartbeat
 in a short privacy note reachable from Settings.
 
+### 4.1 Analytics Engine vs D1 (why AE first)
+
+Both can store the heartbeat; they answer different questions.
+
+| | **Workers Analytics Engine (chosen)** | **D1 (SQLite)** |
+|---|---|---|
+| Model | write-only time-series events; query with a ClickHouse-style SQL API | relational table you own; full SQL |
+| DAU accuracy | `count(DISTINCT index1)` on the install-ID index is accurate at this scale; AE adaptively **samples** event volume at high write rates (estimates, weighted by `_sample_interval`) | **exact** counts, no sampling |
+| Retention | auto-expires (**~90 days**); no rows to manage | **you own it** — rows persist until you prune; enables cohort/retention (WAU/MAU, "week-N still active in week-N+4") |
+| Identifier footprint | install ID lives only in a short-lived, aggregate-oriented store | install ID kept in a growing table → larger "tracking surface"; needs a prune Cron |
+| Ops & cost | schema-less, fire-and-forget, very cheap/generous free tier | schema + migrations + storage growth; still cheap, more to run |
+| Best at | "how many DAU per day, split by platform/channel/version" — the headline metric | exact retention/cohort/funnel analysis |
+
+**Decision: start with AE.** It nails the headline DAU metric, auto-expires, stores no IP, and
+keeps the smallest identifier footprint — the right fit for a local-first, privacy-respecting app.
+Reach for D1 (or add it alongside) only when you specifically want exact retention/cohort
+analysis; the two aren't mutually exclusive, but there's no reason to carry D1's retention
+liability on day one.
+
 ---
 
 ## Cloudflare resources & wrangler bindings (target state)
