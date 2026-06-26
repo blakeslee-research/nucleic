@@ -63,15 +63,12 @@ import Testing
     }
 
     @Test func missedYesterdayBridgedEvenWhenTodayIdle() {
-        // 5 active, yesterday missed (bridged by the earned freeze), today still idle.
-        let s = compute([-5, -4, -3, -2, -1 /* yesterday */])
-        // -5…-1 are five days back from today; -1 is yesterday. Re-express with explicit gap:
-        _ = s
-        let s2 = compute([-6, -5, -4, -3, -2 /* 5 active, ending two days ago */])
-        // -2 is the day before yesterday; -1 (yesterday) is missed, today idle.
-        #expect(s2.streak == 5)
-        #expect(s2.frozenDays == [day(-1)])
-        #expect(s2.availableFreezes == 0)
+        // 5 active days ending two days ago (earns 1 freeze); yesterday is missed and today is
+        // still idle. The freeze bridges yesterday, so the streak holds at 5 pending today.
+        let s = compute([-6, -5, -4, -3, -2 /* yesterday (-1) missed, today (0) idle */])
+        #expect(s.streak == 5)
+        #expect(s.frozenDays == [day(-1)])
+        #expect(s.availableFreezes == 0)
     }
 
     @Test func consecutiveFreezesSpendMultipleBanked() {
