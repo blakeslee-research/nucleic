@@ -578,7 +578,9 @@ private struct ToolCallRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     @Environment(\.transcriptInSubagent) private var inSubagent
+    @Environment(\.lockLinesByToolCall) private var lockLinesByToolCall
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
     private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     let call: ToolCall
