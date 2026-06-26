@@ -12,6 +12,9 @@ struct NucleicRemoteApp: App {
                 .environmentObject(store)
                 .onAppear {
                     store.onAppear()
+                    // Surface the notifications prompt + register for APNS. The token rides along
+                    // in the sync Hello; the relay uses it to wake the phone for approvals (§3).
+                    PushRegistrar.shared.requestAuthorizationAndRegister()
                     // Anonymous, opt-out, once-a-day DAU heartbeat (docs/CLOUD_INFRA.md §4).
                     Task { await HeartbeatReporter.reportIfDue() }
                 }
