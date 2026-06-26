@@ -176,6 +176,14 @@ struct SessionDetailView: View {
                         compact: true)
                 }
                 Menu {
+                    if nvrsionActive {
+                        Section("nvrsion") {
+                            Button("Integrate trunk → \(nvrsionPromoteTarget)") {
+                                Task { await promoteTrunk() }
+                            }
+                            .disabled(promoting)
+                        }
+                    }
                     Section("Merge into \(targetBranch)") {
                         Button("Squash & merge") { Task { await integrate(.squash) } }
                         Button("Merge commit") { Task { await integrate(.merge) } }
