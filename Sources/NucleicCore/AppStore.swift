@@ -2270,6 +2270,22 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Whether `projectID`'s nvrsion trunk has work waiting to be integrated into its base branch.
+    /// Drives the sidebar Integrate button's icon (up-arrow when there's work, checkmark when the
+    /// trunk is in sync). Defaults to `false` (nothing to integrate) until the first check resolves.
+    public func nvrsionHasPendingIntegration(_ projectID: ProjectID) -> Bool {
+        nvrsionPendingByID[projectID] ?? false
+    }
+
+    /// Recompute — from git — whether `projectID`'s trunk holds work to integrate, and publish it so
+    /// the sidebar's Integrate icon reflects it. No-op for non-nvrsion projects.
+    public func refreshNvrsionPending(_ projectID: ProjectID) async {
+        guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
+        else { return }
+        nvrsionPendingByID[projectID] = await nvrsionTrunk.hasPendingWork(
+            root: project.rootPath, trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+    }
+
     private func reconcileLocks() async {
         for sid in await lockManager.sessionsHoldingLocks() {
             let heldPaths = await lockManager.heldPaths(sid)
