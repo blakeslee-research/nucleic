@@ -982,6 +982,7 @@ struct SessionDetailView: View {
                 // simple "nvrsion is on" badge in the same spot.
                 if nvrsionActive {
                     nvrsionLabel
+                    integrateButton
                 } else {
                     branchLabel
                 }
