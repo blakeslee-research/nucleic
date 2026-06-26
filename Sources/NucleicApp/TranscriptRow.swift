@@ -638,8 +638,16 @@ private struct ToolCallRow: View {
         return text
     }
 
+    /// The lock-lifecycle lines folded onto this call (LOCKING §4), newest last, or empty when the
+    /// "Show lock events" setting is off — so the lock reads as part of the edit instead of as a
+    /// separate row that sorts after the call.
+    private var lockLines: [NoteLock] {
+        showLockEvents ? (lockLinesByToolCall[call.toolCallID] ?? []) : []
+    }
+
     var body: some View {
         let output = outputText
+        let locks = lockLines
         let content = VStack(alignment: .leading, spacing: 0) {
             header(hasOutput: output != nil)
                 .contentShape(Rectangle())
@@ -647,6 +655,15 @@ private struct ToolCallRow: View {
                     guard output != nil else { return }
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }
+            if !locks.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
+                        LockLineRow(lock: lock)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+            }
             if expanded, let output {
                 Divider().overlay(palette.accent.opacity(0.14))
                 resultBody(output)
