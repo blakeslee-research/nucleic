@@ -221,15 +221,16 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
   not log/store the client IP**.
 - **Primary store: Workers Analytics Engine** dataset `nucleic_dau`. Write with the install ID
   as the **index** so unique counts are accurate:
-  `env.DAU.writeDataPoint({ indexes:[installId], blobs:[channel,appVersion,os,arch,locale], doubles:[1] })`.
-  Query via the SQL API:
-  `SELECT toStartOfDay(timestamp) d, count(DISTINCT index1) dau FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d`.
+  `env.DAU.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
+  Query via the SQL API (DAU split by platform):
+  `SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform`.
   AE auto-timestamps, retains ~90 days, requires no schema, and stores no IP — aligns with the
   privacy posture. (AE adaptively samples at high volume; fine at this scale.)
 - **Alternative if you later want exact counts + retention/cohorts (WAU/MAU):** a D1 table
-  `heartbeat(day, install_id, channel, version, os, PRIMARY KEY(day, install_id))` with
-  `INSERT OR IGNORE`; `DAU = COUNT(*) GROUP BY day`. Add a Cron trigger to prune raw rows >90d.
-  This stores the ID longer-term, so the default is AE unless exact cohorts are needed.
+  `heartbeat(day, install_id, platform, channel, version, PRIMARY KEY(day, install_id))` with
+  `INSERT OR IGNORE`; `DAU = COUNT(*) GROUP BY day, platform`. Add a Cron trigger to prune raw
+  rows >90d. This stores the ID longer-term, so the default is AE unless exact cohorts are needed
+  (trade-offs detailed in §4.1).
 - **Abuse:** add a light Cloudflare Rate Limiting rule on `/v1/heartbeat` (metrics-only, not
   security-critical).
 
