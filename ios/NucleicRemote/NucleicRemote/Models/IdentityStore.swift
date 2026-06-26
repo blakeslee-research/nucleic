@@ -17,7 +17,7 @@ struct PairedHost: Codable, Equatable {
 /// Loads/persists this device's long-term `DeviceIdentity` (Keychain) and the pinned host
 /// (UserDefaults). The identity is generated once on first launch and reused thereafter.
 enum IdentityStore {
-    private static let keychainAccount = "com.nucleic.remote.identity"
+    private static let keychainAccount = "xyz.blakeslee.nucleic.remote.identity"
     private static let pairedHostKey = "nucleic.pairedHost"
     private static let deviceIDKey = "nucleic.deviceID"
 

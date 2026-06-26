@@ -38,5 +38,5 @@
   //   RELAY_TOKEN_SECRET   HMAC key for relay tokens
   //   RELAY_ADMIN_SECRET   bearer the host presents to mint/revoke/push
   //   APNS_KEY_P8          PKCS#8 PEM of the APNS .p8 auth key
-  //   APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC (com.nucleic.remote), APNS_ENV (sandbox|production)
+  //   APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC (xyz.blakeslee.nucleic.remote), APNS_ENV (sandbox|production)
 }
