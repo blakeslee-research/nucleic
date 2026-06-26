@@ -7,10 +7,11 @@
     "types": ["@cloudflare/workers-types"],
     "strict": true,
     "noEmit": true,
-    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  // Typecheck the Worker source against the Workers runtime types. The test is plain
+  // JS-with-type-annotations run by Node's own runner (node:test), so it's excluded here.
+  "include": ["src/**/*.ts"]
 }
