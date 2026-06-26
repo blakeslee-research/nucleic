@@ -12,6 +12,9 @@ struct SessionDetailView: View {
     @Environment(PanelLayoutStore.self) private var panels
     @Environment(TerminalCommandBus.self) private var terminalCommands
     @State private var integrating = false
+    /// In-flight flag for the nvrsion trunk promotion ("Integrate") action, mirroring
+    /// `integrating` for the per-session merge — disables the button while it runs.
+    @State private var promoting = false
     @State private var draft = ""
     @State private var composerHeight = ChatInputField.restingHeight
     @State private var renaming = false
