@@ -19,6 +19,8 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
 
     private let process: LinuxProcess
     private let stdin: StreamReader
+    private let stdoutWriter: StreamWriter
+    private let stderrWriter: StreamWriter
     private let exitTask: Task<Int32, Never>
 
     /// The guest process id. Best-effort: the framework exposes it once started.
@@ -38,6 +40,8 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     ) {
         self.process = process
         self.stdin = stdin
+        self.stdoutWriter = stdoutWriter
+        self.stderrWriter = stderrWriter
         self.stdoutLines = stdoutLines
         self.stderrLines = stderrLines
         // `LinuxProcess.wait()` resolves once the guest process exits; cache the code so the backend
@@ -85,6 +89,21 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     /// exit-handling / OOM-diagnosis path exactly as a host exit status does.
     public func wait() async -> Int32 {
         await exitTask.value
+    }
+
+    /// Finish the stdout/stderr line streams NOW, without waiting for the guest's wait RPC.
+    ///
+    /// Normally the streams finish when `exitTask`'s `process.wait()` resolves and closes the writers.
+    /// But that wait rides the same guest⇄host vsock agent channel as the stdio relay, so if that
+    /// channel stalls (the bug behind "no output"), `wait()` can hang and the writers never close —
+    /// leaving the backend's `for await stdoutLines` decode loop stuck forever, so a Stop kills the
+    /// process yet the session never settles. Calling this right after a force-kill closes the writers
+    /// host-side, ending the decode loop so the run always settles. Idempotent: the writers' `close()`
+    /// finishes each `AsyncThrowingStream` once, and any later guest write is yielded into an
+    /// already-finished stream (a no-op).
+    public func forceCloseStreams() {
+        try? stdoutWriter.close()
+        try? stderrWriter.close()
     }
 }
 

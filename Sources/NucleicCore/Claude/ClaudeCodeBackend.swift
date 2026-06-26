@@ -65,17 +65,34 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Gated MCP calls (`approve`, `AskUserQuestion`, `check_conflict`, `host_exec`)
-    /// SUSPEND until a human responds — which may be many minutes if they step away.
-    /// The CLI's default MCP tool-call timeout would otherwise abandon the suspended
-    /// call and let the model proceed *without* an answer (observed as questions/approvals
-    /// "timing out"). Pin both MCP timeouts to Node's max delay (~24.8 days, the largest
-    /// `setTimeout` accepts before it wraps) so a call blocked on user input effectively
-    /// never times out. An explicit `RunSpec.extraEnv` still wins.
+    /// MCP timeouts for the spawned CLI. Two knobs with deliberately different values:
+    ///
+    /// * `MCP_TOOL_TIMEOUT` — per *tool call*. Our gated calls (`approve`, `AskUserQuestion`,
+    ///   `check_conflict`, `host_exec`) SUSPEND until a human responds, which may be many minutes
+    ///   if they step away. The CLI's default would abandon the suspended call and let the model
+    ///   proceed *without* an answer (observed as questions/approvals "timing out"), so this stays
+    ///   pinned to Node's max delay (~24.8 days, the largest `setTimeout` accepts before it wraps).
+    ///
+    /// * `MCP_TIMEOUT` — the initial server *connection/handshake*, which involves no human. Pinning
+    ///   it as high as the tool timeout meant an unreachable approval server would wedge startup for
+    ///   ~24.8 days instead of failing fast, so it's bounded to a generous-but-finite 60s. The
+    ///   approval server is in-process and already listening before the child execs, so a real
+    ///   connection completes in milliseconds; 60s only ever bounds a genuine failure.
+    ///
+    /// An explicit `RunSpec.extraEnv` still wins.
     static let mcpTimeoutEnv: [String: String] = [
-        "MCP_TIMEOUT": "2147483647",
+        "MCP_TIMEOUT": "60000",
         "MCP_TOOL_TIMEOUT": "2147483647",
     ]
+
+    /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
+    /// The first event (`system/init`) is emitted within seconds of launch, before any model call,
+    /// so a containerized run silent this long has hit a stdio-transport failure: the agent is
+    /// running (it reached the approval server) but its stdout/stdin isn't getting through the
+    /// guest⇄host vsock relay. Generous enough never to false-fire on a slow cold container start;
+    /// host runs are exempt (a host pipe either works at once or the spawn throws). See
+    /// ``reportStalledSpawnIfSilent(stderrTail:)``.
+    static let firstOutputTimeoutNanos: UInt64 = 60 * 1_000_000_000
 
     private let configuration: Configuration
     private let processHost: ProcessHost
@@ -111,6 +128,13 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var interruptRequested = false
     private var terminating = false
     private var sawRunFinished = false
+    /// True once the agent's first stdout line reaches the decode loop. The containerized spawn
+    /// watchdog disarms on this; while it's false past the deadline the run is a stalled spawn.
+    private var sawFirstOutput = false
+    /// Set when the spawn watchdog fired (no first output in time), so the post-loop exit handling
+    /// settles the run as a stalled-spawn error and doesn't also report the watchdog's own SIGKILL
+    /// as an abnormal/OOM exit.
+    private var spawnStalled = false
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
@@ -214,6 +238,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.sessionID = run.sessionID
         self.sawRunFinished = false
         self.interruptRequested = false
+        self.sawFirstOutput = false
+        self.spawnStalled = false
         self.autoApprove = run.autoApprove
 
         do {
@@ -431,9 +457,25 @@ public actor ClaudeCodeBackend: AgentBackend {
             // 5. Optional raw native capture (OBSERVABILITY A.5).
             let capture = try makeCaptureFile()
 
+            // 5b. Spawn watchdog (containerized runs only). The first event lands within seconds of
+            // launch, so if NO stdout reaches the decode loop within `firstOutputTimeoutNanos`, the
+            // agent started but its stdio transport stalled — surface a retryable error and kill the
+            // wedged process so the run settles, instead of spinning "Working…" forever. Disarmed by
+            // the first decoded line below; cancelled unconditionally after the loop.
+            let watchdog: Task<Void, Never>? = (run.container != nil)
+                ? Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: Self.firstOutputTimeoutNanos)
+                    await self?.reportStalledSpawnIfSilent(stderrTail: stderrTail)
+                }
+                : nil
+
             // 6. Decode loop — the single consuming task of the native stream.
             let decoder = ClaudeStreamDecoder()
             for try await line in handle.stdoutLines {
+                if !sawFirstOutput {
+                    sawFirstOutput = true
+                    watchdog?.cancel()  // output flows → the spawn isn't stalled
+                }
                 capture?.append(line: line)
                 for decoded in decoder.decode(line: line) {
                     if case .sessionStarted(let started) = decoded.kind {
@@ -461,13 +503,16 @@ public actor ClaudeCodeBackend: AgentBackend {
 
             // 7. Exit handling: if the CLI died without a result event, synthesize
             //    the run outcome (ADAPTERS §1.5).
+            watchdog?.cancel()
             let exitCode = await handle.wait()
             stderrTask.cancel()
             capture?.close()
             if !sawRunFinished {
                 // A nonzero exit is only an error if we didn't ask the process to stop
-                // (interrupt or session shutdown both end it deliberately).
-                if exitCode != 0 && !interruptRequested && !terminating {
+                // (interrupt or session shutdown both end it deliberately). A stalled spawn already
+                // emitted its own error and SIGKILLed the process, so don't also report that kill as
+                // an abnormal/OOM exit.
+                if exitCode != 0 && !interruptRequested && !terminating && !spawnStalled {
                     let message: String
                     // A SIGKILL inside the sandbox is ambiguous (real OOM vs. the whole container
                     // going down vs. another process) — so probe the container now and report what
@@ -486,7 +531,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                     emit(.error(AgentError(recoverable: false, message: message)), nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =
-                    interruptRequested ? .interrupted
+                    spawnStalled ? .errored
+                    : interruptRequested ? .interrupted
                     : (terminating || exitCode == 0) ? .completed : .errored
                 emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
             }
@@ -505,9 +551,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             // session settles to `awaitingInput` (resumable) instead of being thrown
             // as an error, which `SessionController.consume` would turn into a terminal
             // `.error` and lock the composer.
-            if interruptRequested || terminating {
+            if interruptRequested || terminating || spawnStalled {
                 if !sawRunFinished {
-                    let outcome: RunFinished.Outcome = interruptRequested ? .interrupted : .completed
+                    let outcome: RunFinished.Outcome =
+                        spawnStalled ? .errored
+                        : interruptRequested ? .interrupted : .completed
                     emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
                 }
                 await approvals.cancelOutstanding(reason: "Run interrupted")
@@ -535,6 +583,39 @@ public actor ClaudeCodeBackend: AgentBackend {
             activeContainerName = nil
         }
         self.handle = nil
+    }
+
+    /// Spawn-watchdog handler (containerized runs). Fires `firstOutputTimeoutNanos` after launch; if
+    /// the agent STILL hasn't produced any stdout, the spawn has stalled — the agent is running (it
+    /// reached the approval server) but its stdout/stdin isn't crossing the guest⇄host vsock relay,
+    /// so it sits idle forever and the UI spins "Working…" with nothing to show. Convert that dead
+    /// end into an actionable, *recoverable* error (the session stays resumable) and SIGKILL the
+    /// wedged process group so its stdio closes, the decode loop ends, and the run settles. No-op if
+    /// output has since arrived or the run is already interrupting/terminating/finished.
+    private func reportStalledSpawnIfSilent(stderrTail: StderrTail) async {
+        guard !sawFirstOutput, !sawRunFinished, !interruptRequested, !terminating,
+            let handle
+        else { return }
+        spawnStalled = true
+        var message =
+            "The agent started inside the container but produced no output within "
+            + "\(Self.firstOutputTimeoutNanos / 1_000_000_000)s. It reached the approval server, so "
+            + "it is running, but its output never streamed back — the container's stdio transport "
+            + "stalled. This is usually transient; run the turn again."
+        let tail = stderrTail.joined()
+        if !tail.isEmpty { message += "\n\nLast container stderr:\n\(tail)" }
+        if let name = activeContainerName, let containerManager {
+            let diagnosis = await containerManager.diagnoseContainerKill(name: name)
+            message += diagnosis.containerRunning
+                ? "\n\n(The container is still running — this is a stdio relay stall, not an "
+                    + "out-of-memory kill.)"
+                : "\n\n(The container is no longer reachable — it may have stopped or crashed.)"
+        }
+        emit(.error(AgentError(recoverable: true, message: message)), nativeType: nil)
+        // Force the wedged process group down, then finish the line streams host-side so the decode
+        // loop ends (EOF) and the run settles even if the guest's wait/stdio RPC is itself stalled.
+        handle.sendSignal(SIGKILL)
+        handle.forceCloseStreams()
     }
 
     // MARK: - Approval bridge
