@@ -313,9 +313,14 @@ liability on day one.
 - **Worker (new):** `cloud/nucleic-edge/` — `wrangler.jsonc`, heartbeat handler, APNS module,
   `Room` DO, relay handler.
 
-## Open items to confirm during implementation
+## Resolved open items
 
-- `relayToken` issuance/rotation/revocation and the QR forward-compat field
-  (`SYNC_PROTOCOL.md §10.3`).
-- Whether iOS also sends the DAU heartbeat, or macOS-only for v1.
-- AE vs D1 for DAU if exact retention/cohort analysis is wanted later.
+- **`relayToken` lifecycle** — specified in **§2.1** (two-tier host-minted credential, hashed in
+  KV, rotated over the encrypted channel, revoked on unpair). The QR forward-compat field stays
+  an implementation detail of pairing (`SYNC_PROTOCOL.md §10.3`).
+- **iOS heartbeat** — **yes**, iOS sends too; macOS and iOS are differentiated by the `platform`
+  dimension (§4).
+- **AE vs D1** — **AE first**; D1 only if exact retention/cohort analysis is later wanted (§4.1).
+
+Still to confirm during implementation: exact membership-credential TTL/rotation cadence, and
+the iOS `channel` mapping (TestFlight vs App Store detection).
