@@ -536,6 +536,15 @@ struct RootView: View {
                                 .foregroundStyle(pal.accent)
                                 .help("\(project.name) runs sessions in a sandbox container")
                         }
+                        // nvrsion projects carry the ∞ badge — the same "nvrsion is on" mark
+                        // shown beside the composer in chat — just right of the control symbol.
+                        if project.nvrsionActive {
+                            Image(systemName: "infinity")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(pal.accent)
+                                .help("nvrsion is on for \(project.name) — edits version "
+                                    + "continuously in a shared workspace.")
+                        }
                         // While moving, a "this may take a while" tag sits to the right of the
                         // name (and badge) in place of the open-chevron, since the project's
                         // locked and can't be opened.
