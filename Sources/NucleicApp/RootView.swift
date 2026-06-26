@@ -989,13 +989,49 @@ struct SessionRow: View {
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(AppTheme.selection)
+            // Selection sits underneath; a chat blocked on the user gets a breathing
+            // amber wash layered over it (over the gray, so a selected-and-blocked chat
+            // still reads as needing you). The pulse view only exists while needed, so
+            // its appearance/removal starts and ends the animation.
+            ZStack {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(AppTheme.selection)
+                }
+                if summary.needsAttention {
+                    AttentionPulseFill()
+                }
             }
         }
         .padding(.vertical, 1)
         .contentShape(Rectangle())
+    }
+}
+
+/// A soft amber wash behind a sidebar row that's blocked on the user, breathing to pull
+/// the eye. It swells from a faint resting tint up to a brighter peak and back on a slow
+/// beat — never collapsing to nothing, so the row stays marked even at the trough. Self
+/// contained: the caller gates it on `needsAttention`, so it only ever exists while a
+/// row needs attention; appearing kicks off the repeating pulse, disappearing ends it.
+/// Honors Reduce Motion — holds at a steady mid tint instead of pulsing.
+private struct AttentionPulseFill: View {
+    @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Toggled true on appear, which — combined with the autoreversing `repeatForever`
+    /// animation below — bounces the tint between its resting and peak opacity forever.
+    @State private var pulsing = false
+
+    var body: some View {
+        // Steady mid tint under Reduce Motion; otherwise oscillate faint (0.10) ↔ bright
+        // (0.30). The status dot and trailing icons stay legible over the wash.
+        let opacity = reduceMotion ? 0.18 : (pulsing ? 0.30 : 0.10)
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(palette.attention.opacity(opacity))
+            .animation(reduceMotion ? nil
+                       : .easeInOut(duration: 1.3).repeatForever(autoreverses: true),
+                       value: pulsing)
+            .onAppear { pulsing = true }
+            .accessibilityHidden(true)
     }
 }
 
