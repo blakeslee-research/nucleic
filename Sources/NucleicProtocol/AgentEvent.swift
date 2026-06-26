@@ -271,6 +271,31 @@ public struct RunFinished: Sendable, Codable, Equatable {
     }
 }
 
+/// Structured file-lock lifecycle detail carried on a lock `NoteEvent` (LOCKING §4): which
+/// moment it records and the repo-relative paths it concerns. Lets the transcript projection
+/// **fold the event onto the edit's tool card** it brackets (by path overlap) so the lock reads
+/// as part of that edit — rather than as a free-floating row that, because the card is anchored
+/// at the tool-use *start* (before the lock is acquired at the permission gate), always sorts
+/// *after* the call. `nil` on non-lock notes and on the re-ground / update-conflict notes, which
+/// carry no structured paths.
+public struct NoteLock: Sendable, Codable, Equatable {
+    public enum State: String, Sendable, Codable {
+        /// Queued — blocked waiting for these paths, which another session holds.
+        case waiting
+        /// Newly granted — the session now holds these paths and may edit.
+        case acquired
+        /// Released these paths.
+        case released
+    }
+    public let state: State
+    /// Repo-relative, normalized, sorted paths this lock moment concerns.
+    public let paths: [String]
+    public init(state: State, paths: [String]) {
+        self.state = state
+        self.paths = paths
+    }
+}
+
 public struct NoteEvent: Sendable, Codable, Equatable {
     /// The log line to show in the transcript.
     public let text: String
@@ -287,15 +312,23 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// without coupling the view to the notes' exact wording or glyphs. `false` for every
     /// non-lock note.
     public let lockEvent: Bool
+    /// Structured lock detail when this is a lock note, so the transcript can fold it onto the
+    /// edit's tool card instead of leaving it as a standalone row. `nil` for non-lock notes and
+    /// for the re-ground / update-conflict notes (which set `lockEvent` but carry no paths).
+    public let lock: NoteLock?
 
-    public init(text: String, icon: String? = nil, autoshipShipped: Bool = false, lockEvent: Bool = false) {
+    public init(
+        text: String, icon: String? = nil, autoshipShipped: Bool = false,
+        lockEvent: Bool = false, lock: NoteLock? = nil
+    ) {
         self.text = text
         self.icon = icon
         self.autoshipShipped = autoshipShipped
         self.lockEvent = lockEvent
+        self.lock = lock
     }
 
-    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped, lockEvent }
+    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped, lockEvent, lock }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -306,6 +339,8 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.autoshipShipped = try c.decodeIfPresent(Bool.self, forKey: .autoshipShipped) ?? false
         // Likewise tolerate notes predating the lock-event flag (default "not a lock note").
         self.lockEvent = try c.decodeIfPresent(Bool.self, forKey: .lockEvent) ?? false
+        // Older lock notes have no structured detail; they render as plain standalone rows.
+        self.lock = try c.decodeIfPresent(NoteLock.self, forKey: .lock)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -315,6 +350,7 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         // Keep transcript lines lean — only emit each flag when it's actually set.
         if autoshipShipped { try c.encode(autoshipShipped, forKey: .autoshipShipped) }
         if lockEvent { try c.encode(lockEvent, forKey: .lockEvent) }
+        try c.encodeIfPresent(lock, forKey: .lock)
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).

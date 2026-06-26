@@ -38,6 +38,10 @@ private struct TranscriptInSubagentKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct LockLinesKey: EnvironmentKey {
+    static let defaultValue: [String: [NoteLock]] = [:]
+}
+
 extension EnvironmentValues {
     /// True while rendering rows *inside* a subagent's activity stream. Inner tool rows then
     /// show their literal "Read <path>" / "Bash <command>" lines rather than the AFM-rephrased
@@ -46,6 +50,63 @@ extension EnvironmentValues {
     var transcriptInSubagent: Bool {
         get { self[TranscriptInSubagentKey.self] }
         set { self[TranscriptInSubagentKey.self] = newValue }
+    }
+
+    /// File-lock lifecycle lines folded onto each tool card, keyed by tool-call id
+    /// (`TranscriptProjection.items(_:worktreeRoot:)`). A card renders these as a 🔒 line so the
+    /// lock reads as bracketing its edit rather than as a free-floating row after the call.
+    var lockLinesByToolCall: [String: [NoteLock]] {
+        get { self[LockLinesKey.self] }
+        set { self[LockLinesKey.self] = newValue }
+    }
+}
+
+/// The leading glyph and muted one-liner for a lock line folded onto a tool card.
+enum LockLineStyle {
+    static func icon(_ state: NoteLock.State) -> String {
+        switch state {
+        case .waiting: "hourglass"
+        case .acquired: "lock.fill"
+        case .released: "lock.open"
+        }
+    }
+
+    static func text(_ lock: NoteLock) -> String {
+        let paths = pathList(lock.paths)
+        switch lock.state {
+        case .waiting: return "Waiting for lock · \(paths)"
+        case .acquired: return "Locked · \(paths)"
+        case .released: return "Lock released · \(paths)"
+        }
+    }
+
+    /// Up to two repo-relative paths (basename kept readable), then a "+N more" tail.
+    private static func pathList(_ paths: [String]) -> String {
+        guard !paths.isEmpty else { return "no files" }
+        let shown = paths.prefix(2).joined(separator: ", ")
+        let extra = paths.count - min(paths.count, 2)
+        return extra > 0 ? "\(shown) +\(extra) more" : shown
+    }
+}
+
+/// One folded lock line on a tool card: a small muted glyph + status, matching the card's
+/// secondary detail styling. Hidden by the caller when the "Show lock events" setting is off.
+private struct LockLineRow: View {
+    let lock: NoteLock
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: LockLineStyle.icon(lock.state))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .frame(width: 15)
+            Text(LockLineStyle.text(lock))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
     }
 }
 
@@ -517,7 +578,9 @@ private struct ToolCallRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     @Environment(\.transcriptInSubagent) private var inSubagent
+    @Environment(\.lockLinesByToolCall) private var lockLinesByToolCall
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
     private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     let call: ToolCall
@@ -575,8 +638,16 @@ private struct ToolCallRow: View {
         return text
     }
 
+    /// The lock-lifecycle lines folded onto this call (LOCKING §4), newest last, or empty when the
+    /// "Show lock events" setting is off — so the lock reads as part of the edit instead of as a
+    /// separate row that sorts after the call.
+    private var lockLines: [NoteLock] {
+        showLockEvents ? (lockLinesByToolCall[call.toolCallID] ?? []) : []
+    }
+
     var body: some View {
         let output = outputText
+        let locks = lockLines
         let content = VStack(alignment: .leading, spacing: 0) {
             header(hasOutput: output != nil)
                 .contentShape(Rectangle())
@@ -584,6 +655,15 @@ private struct ToolCallRow: View {
                     guard output != nil else { return }
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }
+            if !locks.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
+                        LockLineRow(lock: lock)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+            }
             if expanded, let output {
                 Divider().overlay(palette.accent.opacity(0.14))
                 resultBody(output)
@@ -789,7 +869,9 @@ private struct ToolGroupRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     @Environment(\.transcriptInSubagent) private var inSubagent
+    @Environment(\.lockLinesByToolCall) private var lockLinesByToolCall
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
+    @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey)
     private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     let signature: Int
@@ -974,8 +1056,28 @@ private struct ToolGroupRow: View {
         }
     }
 
+    /// The lock state of any call in the block that is currently waiting/held (newest wins), so a
+    /// collapsed block can flag at a glance that it holds a file lock. `nil` when nothing is locked,
+    /// every lock has been released, or the "Show lock events" setting is off — expand to see which
+    /// calls and paths (each per-call row carries its own lock line).
+    private var blockLockState: NoteLock.State? {
+        guard showLockEvents else { return nil }
+        for entry in calls.reversed() {
+            if let state = lockLinesByToolCall[entry.call.toolCallID]?.last?.state, state != .released {
+                return state
+            }
+        }
+        return nil
+    }
+
     private var trailingControls: some View {
         HStack(spacing: 6) {
+            // A held/waiting lock anywhere in the block shows as a small glyph, collapsed.
+            if let lockState = blockLockState {
+                Image(systemName: LockLineStyle.icon(lockState))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
             // The call count makes the block's collapsed scope obvious at a glance.
             Text("\(calls.count)")
                 .font(.caption2.weight(.semibold).monospacedDigit())

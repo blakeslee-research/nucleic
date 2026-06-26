@@ -12,6 +12,9 @@ struct SessionDetailView: View {
     @Environment(PanelLayoutStore.self) private var panels
     @Environment(TerminalCommandBus.self) private var terminalCommands
     @State private var integrating = false
+    /// In-flight flag for the nvrsion trunk promotion ("Integrate") action, mirroring
+    /// `integrating` for the per-session merge — disables the button while it runs.
+    @State private var promoting = false
     @State private var draft = ""
     @State private var composerHeight = ChatInputField.restingHeight
     @State private var renaming = false
@@ -82,6 +85,14 @@ struct SessionDetailView: View {
     }
 
     private var session: Session? { store.openSession }
+
+    /// Whether the open session's project is governed by nvrsion (shared trunk). When it is,
+    /// every session edits and lands into the one `nucleic/trunk` and the real branch only moves
+    /// by project-level promotion — so a per-session branch indicator and a redirectable merge
+    /// destination are meaningless, and both are hidden in the composer.
+    private var nvrsionActive: Bool {
+        session.flatMap { store.project($0.projectID) }?.nvrsionActive == true
+    }
 
     /// An archived chat is read-only: the composer is dimmed and inert, its messages
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
@@ -165,6 +176,14 @@ struct SessionDetailView: View {
                         compact: true)
                 }
                 Menu {
+                    if nvrsionActive {
+                        Section("nvrsion") {
+                            Button("Integrate trunk → \(nvrsionPromoteTarget)") {
+                                Task { await promoteTrunk() }
+                            }
+                            .disabled(promoting)
+                        }
+                    }
                     Section("Merge into \(targetBranch)") {
                         Button("Squash & merge") { Task { await integrate(.squash) } }
                         Button("Merge commit") { Task { await integrate(.merge) } }
@@ -406,7 +425,10 @@ struct SessionDetailView: View {
                 }
             }
 
-            if on {
+            // The destination is redirectable only on the classic per-session-branch path. Under
+            // nvrsion there is a single shared trunk promoted at the project level, so there's no
+            // per-session destination to choose — show just the Merge toggle, no branch picker.
+            if on && !nvrsionActive {
                 Divider().frame(height: 16)
                 shipDestinationMenu(inherited: inherited, override: override, current: current)
                     .transition(.move(edge: .leading).combined(with: .opacity))
@@ -639,12 +661,16 @@ struct SessionDetailView: View {
     }
 
     /// The live, coalesced transcript: streaming deltas merged into single rows so
-    /// thoughts, tool calls, and assistant text show as they're produced.
-    private var displayItems: [TranscriptItem] {
-        var items = TranscriptProjection.items(store.openTranscript)
-        if !showDebugLines { items = items.filter { !$0.isDebug } }
-        if !showLockEvents { items = items.filter { !$0.isLockEvent } }
-        return items
+    /// thoughts, tool calls, and assistant text show as they're produced. Lock-lifecycle notes are
+    /// folded onto the edit's tool card they bracket (LOCKING §4); `lockLines` carries them keyed by
+    /// tool-call id for the rows to render, and a note that matched no card stays a standalone row
+    /// (and is still gated by the "Show lock events" filter below).
+    private func projectedTranscript() -> (items: [TranscriptItem], lockLines: [String: [NoteLock]]) {
+        var result = TranscriptProjection.items(
+            store.openTranscript, worktreeRoot: store.openSession?.worktreePath)
+        if !showDebugLines { result.items = result.items.filter { !$0.isDebug } }
+        if !showLockEvents { result.items = result.items.filter { !$0.isLockEvent } }
+        return result
     }
 
     /// True once the agent's first turn has completed. The summary card stays hidden
@@ -688,7 +714,8 @@ struct SessionDetailView: View {
                 if transcriptLoaded {
                     // The hidden twin only needs to reserve space while the card floats
                     // over the column; a margin-docked card overlaps no content.
-                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin)
+                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin,
+                                         containerWidth: geo.size.width)
                         .id(store.openSessionID)
                 } else {
                     // Brief placeholder while the (fast, local) reload fills the transcript.
@@ -737,8 +764,9 @@ struct SessionDetailView: View {
         return transcriptBottomEdge <= transcriptViewportHeight + bottomFollowThreshold
     }
 
-    private func scrollableTranscript(reserveCardSpace: Bool) -> some View {
-        ScrollViewReader { proxy in
+    private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
+        let projection = projectedTranscript()
+        return ScrollViewReader { proxy in
             ScrollView {
                 // Eager VStack (not Lazy): the whole transcript is already in memory,
                 // and eager layout gives the ScrollView the true total content height
@@ -758,7 +786,7 @@ struct SessionDetailView: View {
                             .hidden()
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    ForEach(displayItems) { item in
+                    ForEach(projection.items) { item in
                         // Revert is a transcript rewrite, so it's only offered while idle —
                         // never mid-turn (the controller also refuses then) and never in an
                         // archived chat, where messages are read-only until unarchived.
@@ -790,10 +818,21 @@ struct SessionDetailView: View {
                         )
                 }
                 .font(.system(size: transcriptFontSize))
+                // Hand each tool card the lock lines folded onto it (keyed by tool-call id), so the
+                // lock renders as part of the edit rather than as a row that sorts after the call.
+                .environment(\.lockLinesByToolCall, projection.lockLines)
                 .frame(maxWidth: contentMaxWidth, alignment: .leading)
                 .padding(.horizontal, transcriptInset)
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity)
+                // Smooth the prose reflow during a horizontal window resize. Keying the
+                // animation to the container width (rather than a blanket `.animation()`)
+                // makes SwiftUI re-lay the wrapping text at each *interpolated* width
+                // across the easing curve, so words glide across line breaks instead of
+                // snapping frame-by-frame on a fast drag. Scoping it to `containerWidth`
+                // leaves streaming text and newly appended messages instant — those don't
+                // change the width, so this modifier never touches them.
+                .animation(.easeOut(duration: 0.2), value: containerWidth)
             }
             // On macOS 14 the single-argument `defaultScrollAnchor(.bottom)` governs
             // BOTH the initial offset AND how the scroll view re-pins on content size
@@ -927,6 +966,48 @@ struct SessionDetailView: View {
         .help(session?.worktreePath.map { "Worktree: \($0)" } ?? "Branch for this chat")
     }
 
+    /// Replaces `branchLabel` for nvrsion sessions: a small "nvrsion" badge in the same spot,
+    /// in the project accent so it reads as an active mode — without surfacing the underlying
+    /// shared-workspace branch the way a raw branch name would.
+    private var nvrsionLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "infinity").font(.caption)
+            Text("nvrsion")
+        }
+        .font(.callout)
+        .foregroundStyle(palette.accent)
+        .help("nvrsion is on for this project — edits version continuously in a shared workspace.")
+    }
+
+    /// The branch an nvrsion promote ships into — the project's real default branch (the
+    /// promote target), distinct from `targetBranch`, which is the per-session autoship
+    /// destination and meaningless under nvrsion's shared trunk.
+    private var nvrsionPromoteTarget: String {
+        session.flatMap { store.project($0.projectID) }?.defaultBranch.value ?? "main"
+    }
+
+    /// Prominent "Integrate" action shown beside the nvrsion badge in the composer — the
+    /// chat-level shortcut for the "Promote trunk → <default>" button buried in project
+    /// settings. Squashes everything on the shared nvrsion trunk into the real branch.
+    private var integrateButton: some View {
+        Button { Task { await promoteTrunk() } } label: {
+            Group {
+                if promoting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Label("Integrate", systemImage: "arrow.up.to.line")
+                }
+            }
+            .font(.callout.weight(.medium))
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .tint(palette.accent)
+        .disabled(promoting)
+        .help("Squash everything on the nvrsion trunk into \(nvrsionPromoteTarget) as one commit. "
+            + "The real branch only moves when you integrate.")
+    }
+
     /// Whether the service-status pill shows beside this chat's composer. Always when the
     /// visibility setting is "Everywhere"; under "Only on home view" it still surfaces here when
     /// the chat-incident override is on and this chat's model's provider has an active incident —
@@ -941,7 +1022,15 @@ struct SessionDetailView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                branchLabel
+                // A per-session branch name only makes sense on the classic worktree path. nvrsion
+                // sessions share one workspace, so instead of leaking that internal name we show a
+                // simple "nvrsion is on" badge in the same spot.
+                if nvrsionActive {
+                    nvrsionLabel
+                    integrateButton
+                } else {
+                    branchLabel
+                }
                 Spacer()
                 // Provider status + context window + subscription quota, sitting just above
                 // the chat box's upper-right corner. Trailing-inset to line the text up with
@@ -1108,6 +1197,22 @@ struct SessionDetailView: View {
                 icon: "exclamationmark.triangle")
         case .none:
             await store.noteToOpenSession("\(label) → \(targetBranch): failed", icon: "exclamationmark.triangle")
+        }
+    }
+
+    /// Promote the project's nvrsion trunk into its real default branch and note the
+    /// outcome in the chat — the chat-surface equivalent of the settings "Promote trunk"
+    /// button, mirroring `integrate()`'s success/failure note pattern.
+    private func promoteTrunk() async {
+        guard let session, let project = store.project(session.projectID) else { return }
+        promoting = true
+        defer { promoting = false }
+        let base = project.defaultBranch.value
+        if await store.promoteNvrsionTrunk(project.id) {
+            await store.noteToOpenSession("Integrated trunk → \(base)", icon: "checkmark.seal")
+        } else {
+            await store.noteToOpenSession(
+                store.lastError ?? "Integrate → \(base): failed", icon: "exclamationmark.triangle")
         }
     }
 
