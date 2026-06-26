@@ -77,16 +77,21 @@ external testers (external groups need a one-time Beta App Review).
 
 ### 6. Update-hosting location (macOS appcast + DMGs)
 
-The embedded feed URL defaults to the GitHub release whose download base is
+Updates are hosted on **Cloudflare R2** behind a custom domain; the embedded feed URL defaults to
 
 ```
-https://github.com/abkslm/nucleic/releases/download/appcast
+https://updates.nucleic.blakeslee.xyz
 ```
 
-Create a release tagged `appcast` to hold the per-channel appcast XMLs and the DMGs. Override
-the base anytime with `NUCLEIC_FEED_BASE` (e.g. to use GitHub Pages or another host) — it must
-match between `package-app.sh` (which bakes `SUFeedURL` in) and `generate-appcast.sh` (which
-writes the enclosure URLs).
+Provision once: create an R2 bucket `nucleic-updates` and attach the custom domain
+`updates.nucleic.blakeslee.xyz` (R2 → bucket → Settings → Custom Domains). `release-macos.sh`
+publishes each release there via `scripts/upload-r2.sh` (needs `wrangler login` or
+`CLOUDFLARE_API_TOKEN` with R2 write). The GitHub release tagged `appcast` remains a documented
+fallback origin.
+
+Override the base anytime with `NUCLEIC_FEED_BASE` — it must match between `package-app.sh`
+(which bakes `SUFeedURL` in) and `generate-appcast.sh` (which writes the enclosure URLs). Because
+`SUFeedURL` is baked into every shipped build permanently, keep this domain stable.
 
 ---
 

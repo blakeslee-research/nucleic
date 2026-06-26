@@ -203,6 +203,12 @@ struct AppStoreTests {
         // The scripted edit (made.txt) landed on `nucleic/trunk` as a path-scoped, attributed commit.
         let names = try await repo.run(["show", "--name-only", "--format=", "HEAD"], in: trunkPath).stdout
         #expect(names.contains("made.txt"))
+        // The land is logged into the session's chat (nvrsion's in-chat ops log, the analog of
+        // autoship's commit/merge notes), tagged with the shared nvrsion prefix.
+        #expect(store.openTranscript.contains {
+            if case .note(let n) = $0.kind { return n.isNvrsion && n.text.contains("landed made.txt") }
+            return false
+        })
         let body = try await repo.run(["log", "-1", "--format=%B", "HEAD"], in: trunkPath).stdout
         #expect(body.contains("Nucleic-Session: \(session.rawValue)"))
         // No isolated per-session worktree/branch — only the shared trunk branch exists.
@@ -321,6 +327,61 @@ struct AppStoreTests {
         // And a rejection note was posted.
         #expect(store.openTranscript.contains {
             if case .note(let n) = $0.kind { return n.text.contains("pre-land check rejected") }
+            return false
+        })
+    }
+
+    /// Regression: a session that writes a file *outside* the trunk worktree — e.g. a plan or
+    /// memory file under the app-support `claude-home` dir — must NOT be landed. Agents report
+    /// absolute paths, and one outside the trunk can't reduce to a repo-relative pathspec; handing
+    /// it to `git add` drew `pathspec '…' did not match any file(s) known to git` and surfaced a
+    /// spurious "nvrsion could not land" note. The out-of-trunk edit is now ignored, while a real
+    /// in-trunk edit in the same turn still lands cleanly.
+    @Test func nvrsionIgnoresEditsOutsideTheTrunkWorktree() async throws {
+        let repo = try await GitTestRepo(controlled: true)  // nvrsion is Control-only (NVRSION §10)
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // A claude-home-style plan path under app-support — absolute, but NOT under the trunk.
+        let outsidePlan = (repo.container as NSString)
+            .appendingPathComponent("claude-home/plans/tidy-plotting-yeti.md")
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                // A real in-trunk edit — lands.
+                try? "by agent\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent("made.txt"),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: "made.txt", kind: .add)))
+                // The agent also writes a plan under claude-home (outside the trunk) — must be ignored.
+                e.emit(.fileChange(FileChange(path: outsidePlan, kind: .add)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+        #expect(project.nvrsionActive)
+
+        let session = try await store.createSession(in: project, title: "make a file", prompt: "go")
+        store.openSessionID = session
+        await store.awaitOpenSessionSettled()
+
+        let trunkPath = project.resolvedTrunkPath
+        // The in-trunk edit landed as a path-scoped commit; the out-of-trunk plan did not.
+        let names = try await repo.run(["show", "--name-only", "--format=", "HEAD"], in: trunkPath).stdout
+        #expect(names.contains("made.txt"))
+        #expect(!names.contains("tidy-plotting-yeti.md"))
+        // And no spurious land-failure note was surfaced for the out-of-trunk write.
+        #expect(!store.openTranscript.contains {
+            if case .note(let n) = $0.kind { return n.text.contains("could not land") }
             return false
         })
     }

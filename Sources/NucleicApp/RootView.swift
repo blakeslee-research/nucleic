@@ -1015,7 +1015,9 @@ struct SessionRow: View {
             // Selection sits underneath; a chat blocked on the user gets a breathing
             // amber wash layered over it (over the gray, so a selected-and-blocked chat
             // still reads as needing you). The pulse view only exists while needed, so
-            // its appearance/removal starts and ends the animation.
+            // its appearance/removal starts and ends the animation. A finished-but-unseen
+            // chat (the same state that bolds its title) gets a steady green wash instead —
+            // calmer than the pulse, and it clears the moment the chat is viewed.
             ZStack {
                 if isSelected {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -1023,6 +1025,8 @@ struct SessionRow: View {
                 }
                 if summary.needsAttention {
                     AttentionPulseFill()
+                } else if summary.unseenCompletion {
+                    UnseenCompletionFill()
                 }
             }
         }
@@ -1054,6 +1058,24 @@ private struct AttentionPulseFill: View {
                        : .easeInOut(duration: 1.3).repeatForever(autoreverses: true),
                        value: pulsing)
             .onAppear { pulsing = true }
+            .accessibilityHidden(true)
+    }
+}
+
+/// A soft green wash behind a sidebar row that finished its work but hasn't been opened yet
+/// — the same `unseenCompletion` state that bolds the row's title. It's the calm sibling of
+/// `AttentionPulseFill`: a finished chat is read-when-you-can, not blocked-on-you, so it holds
+/// a steady tint instead of breathing. Self contained: the caller gates it on `unseenCompletion`,
+/// so it only exists while the chat is unseen, clearing the instant the chat is viewed. Uses the
+/// palette's `success` colour, which stays distinct from `attention` across colour-vision modes.
+private struct UnseenCompletionFill: View {
+    @Environment(\.appPalette) private var palette
+
+    var body: some View {
+        // A steady mid tint — matching the resting weight of the attention wash so the two
+        // read as siblings — minus the pulse. The status dot and trailing icons stay legible.
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(palette.success.opacity(0.18))
             .accessibilityHidden(true)
     }
 }

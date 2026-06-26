@@ -16,7 +16,8 @@
 #   NUCLEIC_SIGN_ID        signing identity (default: auto-detect Developer ID Application)
 #   NUCLEIC_VERSION        marketing version (default 0.1.0; forwarded to package-app.sh)
 #   NUCLEIC_NOTARIZE_APP   notarize+staple the .app too (default 1; the DMG is always done)
-#   NUCLEIC_APPCAST        regenerate + the Sparkle appcast afterwards (default 1)
+#   NUCLEIC_APPCAST        regenerate the Sparkle appcast afterwards (default 1)
+#   NUCLEIC_R2_UPLOAD      publish the DMG + appcast to R2 afterwards (default 1; needs wrangler)
 
 set -euo pipefail
 
@@ -77,7 +78,14 @@ if [ "${NUCLEIC_APPCAST:-1}" = "1" ] && [ -x scripts/generate-appcast.sh ]; then
   scripts/generate-appcast.sh "$CHANNEL"
 fi
 
+# 6. Publish the DMG + appcast to R2 (updates.nucleic.blakeslee.xyz), the Sparkle feed host.
+#    Default on; needs wrangler + R2 auth. Set NUCLEIC_R2_UPLOAD=0 to upload manually instead.
+if [ "${NUCLEIC_R2_UPLOAD:-1}" = "1" ] && [ -x scripts/upload-r2.sh ]; then
+  scripts/upload-r2.sh "$CHANNEL" \
+    || echo "  (R2 upload skipped/failed — upload dist/ to the bucket manually; see signing/README.md)"
+fi
+
 echo
 echo "✓ Release artifact ready:"
 echo "    $DMG"
-echo "  Upload it (and the channel appcast) to the GitHub release — see signing/README.md."
+echo "  Hosted via R2 at ${NUCLEIC_FEED_BASE:-https://updates.nucleic.blakeslee.xyz} (GitHub release is a fallback) — see signing/README.md."

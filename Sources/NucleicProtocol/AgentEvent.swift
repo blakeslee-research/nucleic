@@ -361,6 +361,16 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// Whether this note records autoship activity of any outcome. Use
     /// `autoshipShipped` to single out a *successful* merge.
     public var isAutoship: Bool { text.hasPrefix(Self.autoshipPrefix) }
+
+    /// Prefix shared by every nvrsion transcript note (landed / pre-land-rejected /
+    /// could-not-land). The nvrsion-mode analog of `autoshipPrefix`: where autoship logs
+    /// commit/merge lines into a worktree session's chat, nvrsion logs its per-edit
+    /// trunk lands here, so the pipeline/UI can recognize them as a class without coupling
+    /// to each line's exact wording.
+    public static let nvrsionPrefix = "nvrsion:"
+
+    /// Whether this note records nvrsion trunk activity of any outcome.
+    public var isNvrsion: Bool { text.hasPrefix(Self.nvrsionPrefix) }
 }
 
 public struct AgentError: Sendable, Codable, Equatable {

@@ -163,7 +163,7 @@ final class RemoteStore: ObservableObject {
         let client = SyncClient(
             channel: channel, identity: identity, hostStaticKey: payload.hostStaticKey,
             mode: .pair(secret: payload.pairingSecret), deviceID: deviceID,
-            deviceLabel: UIDevice.current.name)
+            deviceLabel: UIDevice.current.name, pushToken: PushRegistrar.shared.tokenHex)
         self.client = client
         consume(client, pairingPayload: payload)
     }
@@ -181,7 +181,8 @@ final class RemoteStore: ObservableObject {
         let channel = makeChannel(endpoint)
         let client = SyncClient(
             channel: channel, identity: identity, hostStaticKey: host.hostStaticKey,
-            mode: .reconnect, deviceID: host.deviceID, deviceLabel: UIDevice.current.name)
+            mode: .reconnect, deviceID: host.deviceID, deviceLabel: UIDevice.current.name,
+            pushToken: PushRegistrar.shared.tokenHex)
         self.client = client
         consume(client, pairingPayload: nil)
     }

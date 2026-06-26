@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import NucleicCore
+import NucleicProtocol
 
 /// App settings, organized into focused tabs so the panel stays legible as the
 /// number of preferences grows: General (appearance included), Chats, Agents,
@@ -84,6 +85,7 @@ private struct GeneralSettingsTab: View {
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
+    @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
 
     var body: some View {
         Form {
@@ -134,6 +136,15 @@ private struct GeneralSettingsTab: View {
                     }
                 }
                 .controlSize(.small)
+            }
+
+            Section("Privacy") {
+                Toggle("Share anonymous usage", isOn: $shareAnonymousUsage)
+                Text("Sends a once-a-day anonymous ping — a random install ID, this app's "
+                     + "channel and version, your macOS version, and language — so we can count "
+                     + "active installs. No account, no IP, no project content, ever. Turn this "
+                     + "off to stop entirely.")
+                    .settingsCaption()
             }
 
             Section("Singularity preparation") {

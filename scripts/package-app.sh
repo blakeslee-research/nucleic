@@ -131,10 +131,11 @@ fi
 # Sparkle auto-update keys. Embedded only for the distribution channels (beta/rc/stable) and
 # only when a public EdDSA key is available — a dev/local build ships no feed, so its updater
 # stays dormant and the "Check for Updates…" menu item hides itself. The per-channel feed lives
-# under NUCLEIC_FEED_BASE (the GitHub release that hosts the appcasts + DMGs); the public key is
+# under NUCLEIC_FEED_BASE (the R2 bucket behind updates.nucleic.blakeslee.xyz that hosts the
+# appcasts + DMGs; the GitHub release is a documented fallback origin); the public key is
 # the counterpart of the private signing key generated once by Sparkle's `generate_keys` (the
 # public half is safe to commit at signing/sparkle_public_ed_key). Both are overridable by env.
-FEED_BASE="${NUCLEIC_FEED_BASE:-https://github.com/abkslm/nucleic/releases/download/appcast}"
+FEED_BASE="${NUCLEIC_FEED_BASE:-https://updates.nucleic.blakeslee.xyz}"
 SPARKLE_PUB="${NUCLEIC_SPARKLE_PUB:-}"
 [ -z "$SPARKLE_PUB" ] && [ -f "$ROOT/signing/sparkle_public_ed_key" ] && \
   SPARKLE_PUB="$(tr -d '[:space:]' < "$ROOT/signing/sparkle_public_ed_key")"
