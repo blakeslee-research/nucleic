@@ -598,17 +598,9 @@ private struct ControlSettingsTab: View {
             }
 
             Section("Nucleic Control container") {
-                Stepper("CPUs: \(controlCPUs)", value: $controlCPUs, in: 1...32)
-                    .disabled(!containerServiceEnabled)
-                Stepper("Memory: \(controlMemoryGiB) GB", value: $controlMemoryGiB, in: 1...maxControlMemoryGiB)
-                    .disabled(!containerServiceEnabled)
-                Text("Resources for the one shared container that serves every Nucleic Control "
-                     + "session at once. Memory defaults to this Mac's full RAM (\(maxControlMemoryGiB) "
-                     + "GB) — it's a ceiling the VM grows into, not a reservation, so a high value "
-                     + "just keeps the in-VM out-of-memory killer from cutting agents off (\"status "
-                     + "137\") prematurely. Unused memory is returned to your Mac automatically (see "
-                     + "Memory management below). Takes effect for containers created after the "
-                     + "change. Requires the container service.")
+                LabeledContent("CPUs", value: "Auto")
+                LabeledContent("Memory", value: "Auto")
+                Text("Nucleic Control container resources are controlled dynamically and cannot be set.")
                     .settingsCaption()
 
                 Picker("Memory management", selection: $memoryManagement) {
