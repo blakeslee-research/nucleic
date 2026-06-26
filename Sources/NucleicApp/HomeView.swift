@@ -619,6 +619,9 @@ private struct StatCard: View {
 struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
+    /// Missed days a streak freeze kept alive — drawn in the frozen blue instead of the
+    /// empty-day gray, so a bridged gap reads as "saved" rather than skipped.
+    var frozenDays: Set<Date> = []
     private let cell: CGFloat = 16
     private let gap: CGFloat = 3
     private let minWeeks = 16
