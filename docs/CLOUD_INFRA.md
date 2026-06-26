@@ -1,0 +1,249 @@
+# Nucleic Cloud Infrastructure Plan (Cloudflare)
+
+> **Status: design — not yet implemented.** This document specifies the Cloudflare
+> infrastructure for Sparkle update hosting, the relay + APNS approval-push path, and a
+> privacy-respecting DAU heartbeat. See [Suggested build phasing](#suggested-build-phasing)
+> for the order of execution.
+
+## Context
+
+Nucleic is a local-first macOS host app (orchestrates Claude Code / Codex / Grok agents in
+git worktrees) with an iOS companion (`NucleicRemote`, `com.nucleic.remote`, Team `3XPAYVD6BP`)
+that answers approval prompts. Today there is **no cloud infrastructure**:
+
+- **Sparkle** auto-update (v2.9.3, channels dev/beta/rc/stable) is wired to host appcasts on
+  **GitHub Releases** (`NUCLEIC_FEED_BASE`, `scripts/package-app.sh:137`,
+  `scripts/generate-appcast.sh:32`). The signing key isn't generated yet and there's no release
+  CI — **nothing has shipped**, so moving the host is a clean cutover with no stranded feeds.
+- **APNS** is designed but unbuilt (roadmap M5). The wire protocol already reserves
+  `Hello.pushToken: String?` (`Sources/NucleicProtocol/Sync/WireMessages.swift:49`,
+  threaded through `SyncClient`). `docs/SYNC_PROTOCOL.md §3.2 / §10.2` specify a **Worker +
+  Durable Object relay** that is E2EE-opaque, and lean toward **push being delegated to the
+  relay** (no remote push until the relay exists).
+- **Telemetry**: none. No install ID, no analytics. Positioned as privacy-respecting.
+
+**Goal:** stand up Cloudflare infrastructure for (1) Sparkle update hosting, (2) the relay +
+APNS approval-push path, and (3) a privacy-respecting DAU heartbeat — all under
+`*.nucleic.blakeslee.xyz`, Workers-first.
+
+## Decisions
+
+| Decision | Choice |
+|---|---|
+| Zone / naming | `blakeslee.xyz` (Cloudflare), pattern `*.nucleic.blakeslee.xyz` |
+| Sparkle hosting | Migrate to **R2** (custom domain, CDN-cached); GitHub release kept as documented fallback origin |
+| DAU posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
+
+## Topology
+
+| Hostname | Backed by | Purpose |
+|---|---|---|
+| `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain, no Worker in path) | Sparkle appcast XML + DMGs, CDN-cached |
+| `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAU); internal APNS sender module |
+| `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger |
+
+One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signing code shared
+between the heartbeat path and the relay's push trigger, and keeps ops to a single deploy. It
+can be split into `nucleic-api` + `nucleic-relay` later if needed. R2 is served directly via
+its custom domain — no Worker on the update path (simpler, cheaper, fully cacheable).
+
+Suggested repo location for the Worker (when built): `cloud/nucleic-edge/` (wrangler project),
+or a sibling repo if you prefer to decouple deploy cadence from the Swift app.
+
+---
+
+## 1. Sparkle update hosting on R2  *(independent — buildable now)*
+
+**What moves:** only the *host*. EdDSA signing is unchanged (signatures live inside the appcast
+XML; `SUPublicEDKey` in the app is the verifier). `generate_appcast` already rewrites enclosure
+URLs via `--download-url-prefix "$FEED_BASE/"` (`scripts/generate-appcast.sh:63`), so pointing
+`NUCLEIC_FEED_BASE` at R2 is sufficient for both the baked-in `SUFeedURL` and the enclosure URLs.
+
+**Provisioning**
+1. Create R2 bucket `nucleic-updates`; attach custom domain `updates.nucleic.blakeslee.xyz`
+   (R2 auto-creates the CNAME; objects become public + CDN-cached at that host).
+2. Cache policy: short TTL on `appcast-*.xml` (e.g. `Cache-Control: max-age=300`) so new
+   releases propagate quickly; long/immutable cache on `*.dmg` (content-addressed by version).
+   Set via object metadata on upload and/or a Cache Rule on the hostname.
+
+**Code changes (when implemented)**
+- Default `NUCLEIC_FEED_BASE` → `https://updates.nucleic.blakeslee.xyz` in
+  `scripts/package-app.sh:137` and `scripts/generate-appcast.sh:32` (env still overridable).
+- Add an upload step to `scripts/release-macos.sh` after appcast generation: push the channel's
+  DMG(s) + `appcast-<channel>.xml` to R2 (`wrangler r2 object put`, or `aws s3 --endpoint-url`
+  against R2's S3 API in CI). Keep the **flat** object layout the current `--download-url-prefix`
+  expects.
+- Update docs: `BUILD.md` "Auto-update" and `signing/README.md` (host is R2, GitHub = fallback).
+
+**Caveat:** `SUFeedURL` is baked into each build's Info.plist permanently — the chosen domain
+must be stable forever. `updates.nucleic.blakeslee.xyz` (not a `*.workers.dev`) satisfies this.
+
+---
+
+## 2. Relay: Worker + Durable Object  *(M5 — after LAN sync is solid)*
+
+Implements `docs/SYNC_PROTOCOL.md §3.2`. The relay only ever sees opaque Noise frames.
+
+- **Worker** (`relay.nucleic.blakeslee.xyz`): on `Upgrade: websocket`, validate `relayToken`,
+  derive `roomID` (from the pairing group / host identity), get the DO stub
+  (`env.ROOMS.idFromName(roomID)`), and hand the socket to the DO.
+- **Durable Object `Room`**: holds the host + client sockets, forwards `Frame`s between them,
+  tracks presence. Use the **WebSocket Hibernation API** (`ctx.acceptWebSocket`,
+  `webSocketMessage`/`webSocketClose`) so idle rooms evict from memory — important for a relay
+  that's mostly idle. DO sees only `roomID`, frame sizes, timing.
+- **Admission — `relayToken`**: short-lived, issued at pairing, rotatable (open question #3 in
+  the protocol doc). Store a hash in KV `RELAY_TOKENS` keyed by room/device; Worker checks it
+  before upgrading. Authorizes routing, not content. The QR pairing payload gains a
+  forward-compat slot so the room is provisionable before the relay exists.
+- **Transport selection (app side):** client tries LAN (Bonjour) first, falls back to relay;
+  host registers with the relay whenever reachable. `SecureChannel` + `seq` cursors already make
+  mid-stream transport migration seamless.
+
+The relay is where APNS plugs in (§3): when the host posts an `approval.request` for a client
+whose socket is **absent**, the Room triggers a push to wake that phone.
+
+---
+
+## 3. APNS approval push  *(M5 — interlocks with the relay)*
+
+Resolves protocol open question #2 in favor of **relay-delegated push**. Because the relay can't
+decrypt, **the push carries no sensitive content** — it's a "tickle" that says *an approval is
+waiting*; the phone wakes, connects over the encrypted channel, and pulls the real approval.
+
+**Apple-side provisioning**
+- Apple Developer → Keys → create an **APNS Auth Key (.p8)** (token-based auth — preferred over
+  certs; one key serves sandbox + production). Record **Key ID**; Team ID is `3XPAYVD6BP`.
+- Enable the **Push Notifications** capability on App ID `com.nucleic.remote`; regenerate the
+  provisioning profile with `aps-environment`. APNS **topic = `com.nucleic.remote`**.
+
+**Worker-side sender (module in `nucleic-edge`)**
+- Sign an ES256 JWT with **WebCrypto** (`crypto.subtle`, import the PKCS#8 EC P-256 key, sign
+  P-256/SHA-256). Header `{alg:"ES256", kid:<KeyID>}`, claims `{iss:<TeamID>, iat:<now>}`. Cache
+  the JWT ~30–40 min (Apple requires refresh < 60 min).
+- `POST https://api.push.apple.com/3/device/<token>` with `authorization: bearer <jwt>`,
+  `apns-topic: com.nucleic.remote`, `apns-push-type`, `apns-priority`. **HTTP/2 works on
+  *deployed* Workers**; local `wrangler dev` may fail the HTTP/2 handshake to APNS
+  ([workerd #4841](https://github.com/cloudflare/workerd/issues/4841)) — test via a deployed
+  Worker or `wrangler dev --remote`. Reference: [paje](https://github.com/jonesphillip/paje),
+  [cloudflare-apns2](https://github.com/FiveSheepCo/cloudflare-apns2).
+- Content-free payload, e.g.
+  `{"aps":{"alert":{"loc-key":"approval.pending"},"interruption-level":"time-sensitive","sound":"default"},"roomID":"…","nudge":1}`.
+  Optionally pair a `content-available:1` background push so the app can pre-connect silently.
+- Secrets (`wrangler secret put`): `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`,
+  `APNS_ENV` (sandbox/production).
+
+**Device-token handling**
+- The phone already carries its token in `Hello.pushToken`
+  (`Sources/NucleicProtocol/Sync/WireMessages.swift:49`). For relay push, the host forwards the
+  `deviceID → pushToken` map to the relay at registration (the token isn't sensitive content).
+  Store in KV `PUSH_TOKENS` keyed by `roomID + deviceID`, tagged with APNS env (sandbox vs
+  production tokens differ).
+
+**iOS app work (when built)**
+- Add `NucleicRemote.entitlements` with `aps-environment`; enable the Push Notifications
+  capability.
+- Request `UNUserNotificationCenter` authorization; call `registerForRemoteNotifications()`;
+  capture the token in `didRegisterForRemoteNotificationsWithDeviceToken` and feed it into the
+  existing `Hello.pushToken` slot via `SyncClient`.
+- Notification actions per `docs/UX_IOS.md`: inline Approve/Deny for low/medium-risk;
+  high-risk opens the app behind a biometric gate. Use `UNNotificationCategory` actions and
+  `interruption-level: time-sensitive`.
+
+---
+
+## 4. DAU heartbeat  *(independent — buildable now; opt-out + anonymous)*
+
+**Client (Swift, host first; iOS optional later)**
+- **Install ID:** generate a random `UUID` once, store in Keychain — mirror
+  `Sources/NucleicCore/Sync/HostIdentityStore.swift` (use a distinct account, e.g.
+  `com.nucleic.host.installid`, `kSecAttrAccessibleAfterFirstUnlock`). Keep it **separate from
+  the Noise identity keypair** so telemetry is never correlatable with the crypto identity.
+- **Opt-out setting:** `UserDefaults` `shareAnonymousUsage` (default `true`), surfaced as a
+  toggle in `Sources/NucleicApp/SettingsView.swift` with a one-line privacy note. When off,
+  never send. Skip the `dev` channel entirely to avoid dev noise.
+- **Cadence:** at most once per active calendar day — gate on a `UserDefaults` `lastHeartbeatDay`
+  before firing from app launch (`Sources/NucleicApp/NucleicApp.swift`, alongside the existing
+  `startQuotaPolling()` / `startStatusPolling()`).
+- **Payload (anonymous, no PII):** `installId`, `channel`, `appVersion`
+  (`CFBundleShortVersionString`), `build` (`CFBundleVersion`), `os` (`"macOS"`, major version),
+  `arch` (`arm64`), `locale` (language only, coarse). No IP, no content, no account.
+
+**Endpoint + storage**
+- Worker route `POST /v1/heartbeat` on `nucleic-edge`. Validate shape, ignore malformed, **do
+  not log/store the client IP**.
+- **Primary store: Workers Analytics Engine** dataset `nucleic_dau`. Write with the install ID
+  as the **index** so unique counts are accurate:
+  `env.DAU.writeDataPoint({ indexes:[installId], blobs:[channel,appVersion,os,arch,locale], doubles:[1] })`.
+  Query via the SQL API:
+  `SELECT toStartOfDay(timestamp) d, count(DISTINCT index1) dau FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d`.
+  AE auto-timestamps, retains ~90 days, requires no schema, and stores no IP — aligns with the
+  privacy posture. (AE adaptively samples at high volume; fine at this scale.)
+- **Alternative if you later want exact counts + retention/cohorts (WAU/MAU):** a D1 table
+  `heartbeat(day, install_id, channel, version, os, PRIMARY KEY(day, install_id))` with
+  `INSERT OR IGNORE`; `DAU = COUNT(*) GROUP BY day`. Add a Cron trigger to prune raw rows >90d.
+  This stores the ID longer-term, so the default is AE unless exact cohorts are needed.
+- **Abuse:** add a light Cloudflare Rate Limiting rule on `/v1/heartbeat` (metrics-only, not
+  security-critical).
+
+**Privacy compliance:** add a `PrivacyInfo.xcprivacy` (declare the minimal, not-linked-to-user
+collection — no IDFA, no tracking) and update App Store privacy answers; document the heartbeat
+in a short privacy note reachable from Settings.
+
+---
+
+## Cloudflare resources & wrangler bindings (target state)
+
+| Resource | Name | Used by |
+|---|---|---|
+| R2 bucket | `nucleic-updates` (+ custom domain) | Sparkle host |
+| Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, APNS, relay |
+| Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
+| Analytics Engine | dataset `nucleic_dau` (binding `DAU`) | DAU |
+| KV | `RELAY_TOKENS`, `PUSH_TOKENS` | relay admission, device tokens |
+| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV` | APNS sender |
+| Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
+| DNS | `updates.` (R2), `api.` + `relay.` (Worker custom domains) | all |
+
+## Suggested build phasing
+
+- **Phase A — ship independently of the relay:**
+  (a) Sparkle → R2 migration (§1); (b) DAU heartbeat Worker + Swift client (§4). Neither needs
+  E2EE or the relay. This is the natural "do it now" slice when implementation starts.
+- **Phase B — relay (M5):** Worker + `Room` DO + `relayToken` issuance at pairing + app-side
+  transport selection (§2).
+- **Phase C — APNS (M5, interlocks with B):** iOS push registration/entitlements + relay-triggered
+  content-free push (§3).
+
+## Verification (per phase, when implemented)
+
+- **Sparkle:** build a beta DMG (`host_exec` for the Swift/Sparkle toolchain), run
+  `generate-appcast.sh` with `NUCLEIC_FEED_BASE=https://updates.nucleic.blakeslee.xyz`, upload to
+  R2, `curl` the appcast, install an older build, confirm Sparkle finds + EdDSA-validates the
+  update.
+- **Heartbeat:** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query the
+  AE SQL API for DAU; flip the Settings toggle and confirm no request is sent; confirm dev
+  channel never sends.
+- **APNS:** deploy the Worker, send a test push to a sandbox device token (`wrangler dev --remote`
+  or deployed), confirm delivery and that the content-free payload wakes the app to pull detail.
+- **Relay:** connect two test clients with a `relayToken` to one `roomID`, confirm frames are
+  forwarded and opaque; drop the phone socket, post an approval, confirm APNS fires.
+
+## Critical files (for the implementation passes)
+
+- **Sparkle:** `scripts/package-app.sh:137`, `scripts/generate-appcast.sh:32`,
+  `scripts/release-macos.sh` (add R2 upload), `BUILD.md`, `signing/README.md`.
+- **Heartbeat (Swift):** new `Sources/NucleicCore/HeartbeatReporter.swift` + install-ID store
+  (modeled on `Sources/NucleicCore/Sync/HostIdentityStore.swift`); toggle in
+  `Sources/NucleicApp/SettingsView.swift`; fire from `Sources/NucleicApp/NucleicApp.swift`.
+- **APNS / relay (iOS):** new `ios/NucleicRemote/NucleicRemote.entitlements`; push registration
+  in the iOS app entry; token → `Hello.pushToken`
+  (`Sources/NucleicProtocol/Sync/WireMessages.swift:49` + `SyncClient`).
+- **Worker (new):** `cloud/nucleic-edge/` — `wrangler.jsonc`, heartbeat handler, APNS module,
+  `Room` DO, relay handler.
+
+## Open items to confirm during implementation
+
+- `relayToken` issuance/rotation/revocation and the QR forward-compat field
+  (`SYNC_PROTOCOL.md §10.3`).
+- Whether iOS also sends the DAU heartbeat, or macOS-only for v1.
+- AE vs D1 for DAU if exact retention/cohort analysis is wanted later.
