@@ -461,6 +461,9 @@ struct HomeView: View {
             }
         }
         .menuStyle(.button)
+        // See the project selector above: hide the built-in disclosure chevron so
+        // the custom one in the label isn't doubled up.
+        .menuIndicator(.hidden)
         .fixedSize()
         .disabled(branches.isEmpty)
         .help("Base branch the new chat starts from")
