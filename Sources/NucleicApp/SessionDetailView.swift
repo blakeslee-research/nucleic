@@ -83,6 +83,14 @@ struct SessionDetailView: View {
 
     private var session: Session? { store.openSession }
 
+    /// Whether the open session's project is governed by nvrsion (shared trunk). When it is,
+    /// every session edits and lands into the one `nucleic/trunk` and the real branch only moves
+    /// by project-level promotion — so a per-session branch indicator and a redirectable merge
+    /// destination are meaningless, and both are hidden in the composer.
+    private var nvrsionActive: Bool {
+        session.flatMap { store.project($0.projectID) }?.nvrsionActive == true
+    }
+
     /// An archived chat is read-only: the composer is dimmed and inert, its messages
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
