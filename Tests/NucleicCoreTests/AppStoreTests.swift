@@ -2328,8 +2328,8 @@ struct AppStoreTests {
             let session = Session(
                 id: .generate(), projectID: .generate(), backend: .claudeCode,
                 title: "t", status: status, transcriptPath: "/tmp/t",
-                lastTurnDisposition: disposition,
                 autoShipFailed: autoShipFailed, autoShipConflict: autoShipConflict,
+                lastTurnDisposition: disposition,
                 createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0))
             return SessionSummary(session, pendingApprovalCount: approvals)
         }
