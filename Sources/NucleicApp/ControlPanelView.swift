@@ -150,19 +150,18 @@ struct SidebarControlPanel: View {
                                     .lineLimit(1).truncationMode(.middle)
                             }
                             Spacer(minLength: 8)
-                            Text(entry.running ? "Running" : "Stopped")
+                            Text(statusText(running: entry.running, in: c))
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                 }
                 if c.serviceEnabled {
-                    HStack(spacing: 10) {
-                        Label("\(c.cpus) CPU", systemImage: "cpu")
-                        Label("\(c.memoryGiB) GB", systemImage: "memorychip")
-                        Label("\(c.activeSessions) active", systemImage: "bubble.left.and.bubble.right")
-                    }
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .labelStyle(.titleAndIcon).lineLimit(1)
+                    // CPU count and RAM allocation are intentionally not shown: nucleic-control
+                    // containers auto-manage resources (allocated at the host maximum), so those
+                    // figures are constant and uninformative. The live active-session count rides
+                    // the container row above instead (see `statusText`); the real-time load meter
+                    // below remains, since it reflects actual usage rather than the fixed ceiling.
+                    //
                     // Resource monitor: live CPU + RAM of the running container, color-coded by load
                     // (green < 70%, amber 70–89%, red 90%+). Present only while running and the probe
                     // succeeded — RAM nearing 100% is the lead-up to a status-137 OOM kill.
@@ -194,9 +193,18 @@ struct SidebarControlPanel: View {
 
     private func containerStatusText(_ c: ControlContainerInfo) -> String {
         if !c.serviceEnabled { return "Service off" }
-        if c.running { return "Running" }
+        if c.running { return statusText(running: true, in: c) }
         if c.exists { return "Stopped" }
         return "Not created"
+    }
+
+    /// Trailing status for a running container row. Once any Control session is active, the live
+    /// session count replaces a bare "Running" — with the (maxed-out) CPU/RAM figures hidden, the
+    /// active-session count is the at-a-glance signal worth surfacing. Idle running falls back to
+    /// "Running"; not-running falls back to "Stopped".
+    private func statusText(running: Bool, in c: ControlContainerInfo) -> String {
+        guard running else { return "Stopped" }
+        return c.activeSessions > 0 ? "\(c.activeSessions) active" : "Running"
     }
 
     /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip.

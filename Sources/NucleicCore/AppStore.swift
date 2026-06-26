@@ -447,6 +447,19 @@ public final class AppStore: ConflictArbiter {
     /// replace the old `unmergedFiles`-derived "lock". Acquired via `arbitrate` on edit, released
     /// by `reconcileLocks` once work lands in the parent (any merger), plus mediated/lifecycle.
     private let lockManager = LockManager()
+    /// Host-side coordinator for the shared nvrsion trunk (NVRSION). Owns each nvrsion project's
+    /// `nucleic/trunk` checkout and lands per-edit commits into it; nil-effect for non-nvrsion
+    /// projects (it's only ever invoked when `project.nvrsionActive`).
+    private let nvrsionTrunk = NvrsionTrunk()
+    /// Keep-warm governor (NVRSION §4): tracks which landed files a session still holds and which
+    /// have gone idle past their project's `keepWarmIdle`, so the sweep can release them mid-turn.
+    /// Internal (not private) so tests can drive `warmed`/`sweep` against a controlled clock.
+    let nvrsionGovernor: NvrsionReleaseGovernor
+    /// The keep-warm sweep loop; nil when nothing is warm (NVRSION §4). Restarts on the next land.
+    private var nvrsionKeepWarmTask: Task<Void, Never>?
+    /// How often the keep-warm sweep runs while files are warm. Internal so tests can shorten it (or
+    /// drive `runNvrsionSweep()` directly with a controlled clock).
+    var nvrsionKeepWarmInterval: Duration = .seconds(1)
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -568,6 +581,7 @@ public final class AppStore: ConflictArbiter {
         self.containerManager = containerManager
         self.conflictCoordinator = conflictCoordinator
         self.now = now
+        self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
     }
 
@@ -619,6 +633,8 @@ public final class AppStore: ConflictArbiter {
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
         // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
         await reconstructLocks()
+        // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
+        await reconcileNvrsionTrunks()
     }
 
     /// The last complete assistant reply in a transcript, or nil if unreadable/empty —
@@ -660,6 +676,10 @@ public final class AppStore: ConflictArbiter {
         }
         var project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
         if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Seed nvrsion on a new Control project when it's the app-wide default (NVRSION §10).
+        if ContainerServiceSettings.nvrsionByDefault, project.isNucleicControlled {
+            project.nvrsion = ProjectNvrsion(enabled: true)
+        }
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -728,6 +748,10 @@ public final class AppStore: ConflictArbiter {
         let branch = await cloner.detectDefaultBranch(at: destination)
         var project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
         if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Seed nvrsion on a new Control clone when it's the app-wide default (NVRSION §10).
+        if ContainerServiceSettings.nvrsionByDefault, nucleicControl {
+            project.nvrsion = ProjectNvrsion(enabled: true)
+        }
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -743,6 +767,10 @@ public final class AppStore: ConflictArbiter {
     /// in-memory list. Sandbox changes take effect on the next turn started in the project.
     public func updateProject(_ project: Project) async {
         let wasSandboxed = projectsByID[project.id]?.sandbox?.enabled == true
+        // Toggling nvrsion is always safe: a session's versioning mode is fixed at creation (its
+        // working dir is either the shared trunk or a per-session worktree, see `isNvrsionSession`),
+        // so flipping the project only affects *new* chats — existing chats keep their mode and never
+        // mix. No guard needed.
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -1767,10 +1795,12 @@ public final class AppStore: ConflictArbiter {
         do {
             // Reuses the manual-merge path: finalize (commit the worktree) then merge into
             // the live default-branch tip under the worktree manager's per-repo lock. The
-            // two closures surface the otherwise-invisible sub-steps as transcript notes,
+            // closures surface the otherwise-invisible sub-steps as transcript notes,
             // bracketing the queue's "merging…"/"merged" lines: a `committed` note when
-            // finalize records the worktree's work, and a `set aside` note when a dirty
-            // target checkout had to be stashed so the merge could run on a clean tree.
+            // finalize records the worktree's work, a `set aside` note when a dirty target
+            // checkout had to be stashed so the merge could run on a clean tree, a `synced`
+            // note when the session branch was pulled forward, and a `signed` note when the
+            // host's signing config recorded a signature on the commit this merge created.
             let target = await shipTargetLabel(request.sessionID)
             let result = try await controller.integrate(
                 strategy: request.strategy,
@@ -1787,6 +1817,11 @@ public final class AppStore: ConflictArbiter {
                     await controller?.note(
                         "\(NoteEvent.autoshipPrefix) synced this chat's branch from \(target)",
                         icon: "arrow.triangle.2.circlepath")
+                },
+                onSigned: { [weak controller] commit in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) signed commit \(commit.prefix(7))",
+                        icon: "signature")
                 })
             switch result {
             case .clean(_, let commit):
@@ -1903,10 +1938,21 @@ public final class AppStore: ConflictArbiter {
     /// control container (the `git` interceptor shim, [[git-event]]). Outside it we couldn't
     /// reliably unlock, so we don't lock at all rather than strand files.
     private func lockDomain(for session: Session) -> LockDomain? {
-        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return nil }
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled else { return nil }
+        // An nvrsion session already carries the trunk branch as its `rootRef` (set at creation,
+        // NVRSION §10), so the whole project shares one domain — no project-toggle check needed here,
+        // which is also what keeps an existing worktree session on its own domain after a flip.
         if let root = session.rootRef { return LockDomain(root) }
         if let parent = session.parentRef { return LockDomain(parent) }
-        return projectsByID[session.projectID].map { LockDomain($0.defaultBranch.value) }
+        return LockDomain(project.defaultBranch.value)
+    }
+
+    /// Whether this session edits the project's shared nvrsion trunk (NVRSION) — its working dir *is*
+    /// the trunk. Fixed at creation, so it's independent of the project's *current* nvrsion toggle:
+    /// flipping the project changes only how *new* chats are created; existing chats keep their mode.
+    private func isNvrsionSession(_ session: Session, in project: Project) -> Bool {
+        guard let wt = session.worktreePath else { return false }
+        return wt == project.resolvedTrunkPath
     }
 
     /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
@@ -1914,6 +1960,14 @@ public final class AppStore: ConflictArbiter {
     /// proceeding. `.clean` if gone; `.changed` when the parent moved one of those files.
     private func runUpdateOnGrant(_ id: SessionID, files: [String]) async -> LockUpdateResult {
         guard let controller = controllers[id] else { return .clean }
+        let session = await controller.snapshot.session
+        // nvrsion (NVRSION §3.2): there's no per-session worktree to merge a parent into — the
+        // session edits the shared trunk live. "Re-ground" = did a requested file move in the trunk
+        // since this session last had it? If so, tell the agent to re-read before editing.
+        if let project = projectsByID[session.projectID], isNvrsionSession(session, in: project),
+            let trunk = session.worktreePath {
+            return await nvrsionTrunk.regroundOnGrant(trunkPath: trunk, session: id, files: files)
+        }
         return await controller.updateFromParent(requestedFiles: files)
     }
 
@@ -2065,6 +2119,128 @@ public final class AppStore: ConflictArbiter {
     /// user — by reusing `unmergedFiles`), and release everything for a terminal/archived holder.
     /// Refreshes the "waiting"/deadlock indicators. Liveness is owned by the driver (`isIdle`), so
     /// this no longer decides when to stop — it just does the work.
+    /// The nvrsion edit loop (NVRSION §3–4), driven off each session's event stream. On every
+    /// completed edit (`.fileChange`, emitted only after a successful tool_result) land the file
+    /// into the shared trunk as a path-scoped commit. At turn-end (`.runFinished`) release the
+    /// turn's held files — "keep-warm within a turn", so a sibling can't interleave between two of
+    /// the agent's edits to one file, but can take it once the turn settles (NVRSION §4). No-op
+    /// unless the session's project has nvrsion active.
+    private func handleNvrsionEvent(
+        _ sessionID: SessionID, _ controller: SessionController, _ event: AgentEvent
+    ) async {
+        // Cheap pre-filter: only a completed edit or a turn boundary drives nvrsion — skip the
+        // snapshot fetch for the common text/thinking/tool-delta events (every session, every run).
+        switch event.kind {
+        case .fileChange, .runFinished: break
+        default: return
+        }
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID], isNvrsionSession(session, in: project),
+            let trunkPath = session.worktreePath
+        else { return }
+        switch event.kind {
+        case .fileChange(let change):
+            let rel = ConflictDetector.normalize(stripWorktreePrefix(change.path, trunkPath))
+            guard !rel.isEmpty else { return }
+            let message = session.title.isEmpty ? "nvrsion edit" : session.title
+            switch await nvrsionTrunk.land(
+                trunkPath: trunkPath, session: sessionID, paths: [rel], message: message,
+                prelandHook: project.nvrsion?.resolvedPrelandHook)
+            {
+            case .landed, .noop:
+                // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
+                // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
+                let idle = project.nvrsion?.keepWarmIdleSeconds ?? ProjectNvrsion.defaultKeepWarmIdleSeconds
+                await nvrsionGovernor.warmed(sessionID, rel, idleSeconds: idle)
+                startNvrsionKeepWarmIfNeeded()
+            case .rejected(let why):
+                await controller.note("nvrsion pre-land check rejected \(rel): \(why)",
+                                      icon: "exclamationmark.triangle")
+            case .failed(let why):
+                await controller.note("nvrsion could not land \(rel): \(why)",
+                                      icon: "exclamationmark.triangle")
+            }
+        case .runFinished:
+            // Turn-end: release every file the turn held warm (NVRSION §4).
+            await lockManager.releaseAll(sessionID)
+            await nvrsionGovernor.forget(sessionID)
+        default:
+            break
+        }
+    }
+
+    /// Start the keep-warm sweep loop if it isn't running (NVRSION §4). It wakes on its interval,
+    /// releases any landed file that's gone idle past its window, and parks itself once nothing is
+    /// warm — the next land restarts it. Cheap: it only runs while files are actually held warm.
+    private func startNvrsionKeepWarmIfNeeded() {
+        guard nvrsionKeepWarmTask == nil else { return }
+        nvrsionKeepWarmTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                try? await Task.sleep(for: self.nvrsionKeepWarmInterval)
+                if Task.isCancelled { break }
+                if await self.runNvrsionSweep() { break }  // nothing left warm → park
+            }
+            await self?.clearNvrsionKeepWarmTask()
+        }
+    }
+    private func clearNvrsionKeepWarmTask() { nvrsionKeepWarmTask = nil }
+
+    /// One keep-warm sweep pass: release each landed file that's gone idle past its window, then
+    /// report whether the governor is now empty (so the loop can park). Internal so tests can drive
+    /// it deterministically against a controlled clock.
+    @discardableResult
+    func runNvrsionSweep() async -> Bool {
+        for (session, paths) in await nvrsionGovernor.sweep() {
+            await lockManager.release(session, paths: paths)
+        }
+        return await nvrsionGovernor.isEmpty
+    }
+
+    /// Launch crash-recovery (NVRSION §8): for each nvrsion project, ensure its trunk exists and
+    /// commit any uncommitted residue a crash mid-edit may have left, so the trunk starts clean.
+    /// Lock state itself needs no reconstruction — a restart kills every agent, so in-flight nvrsion
+    /// locks correctly vanish (and worktree-less nvrsion sessions are already skipped by
+    /// `reconstructLocks`); only the trunk's working tree can carry residue across a crash.
+    private func reconcileNvrsionTrunks() async {
+        for project in projects where project.nvrsionActive {
+            guard let nvrsion = project.nvrsion else { continue }
+            await nvrsionTrunk.recover(
+                root: project.rootPath, trunkPath: project.resolvedTrunkPath,
+                trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+        }
+    }
+
+    /// Promote an nvrsion project's accumulated trunk work into its real base branch (NVRSION §6) —
+    /// the explicit "ship everything on the trunk" action. Squashes the trunk into the base as one
+    /// commit. Returns true on success; reports nothing-to-promote / conflicts / failure via
+    /// `lastError`. (Per-session autoship-on-completion is a future refinement; see docs/NVRSION.md.)
+    @discardableResult
+    public func promoteNvrsionTrunk(_ projectID: ProjectID) async -> Bool {
+        guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
+        else { lastError = "nvrsion is not active for this project."; return false }
+        let base = project.defaultBranch.value
+        switch await nvrsionTrunk.promote(
+            root: project.rootPath, trunkPath: project.resolvedTrunkPath,
+            trunkBranch: nvrsion.trunkBranch, base: base,
+            message: "nvrsion: promote trunk to \(base)")
+        {
+        case .promoted(let sha):
+            lastError = nil
+            lockLog.notice("nvrsion promoted project=\(projectID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
+            return true
+        case .nothingToPromote:
+            lastError = "Nothing on the nvrsion trunk to promote to \(base)."
+            return false
+        case .conflicted(let files):
+            lastError = "Promoting the nvrsion trunk conflicted in \(Self.lockPathList(files)). "
+                + "Resolve on \(base) and retry."
+            return false
+        case .failed(let why):
+            lastError = "nvrsion promote failed: \(why)"
+            return false
+        }
+    }
+
     private func reconcileLocks() async {
         for sid in await lockManager.sessionsHoldingLocks() {
             let heldPaths = await lockManager.heldPaths(sid)
@@ -2393,6 +2569,9 @@ public final class AppStore: ConflictArbiter {
 
         // Walk the live controllers once: count Control sessions and build their autoship entries.
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
+        // Sessions holding at least one file lock — `autoshipDisplayStatus` keeps a just-shipped
+        // session reading "Armed" until its follow-up work has fully landed (released its locks).
+        let lockHolders = Set(await lockManager.sessionsHoldingLocks())
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
         for (id, controller) in controllers {
@@ -2403,8 +2582,8 @@ public final class AppStore: ConflictArbiter {
             // spans armed → queued → merging → landed/failed).
             if session.autoShip || shipStatuses[id] != nil {
                 autoship.append(AutoshipEntry(
-                    id: id, title: session.title,
-                    target: await shipTargetLabel(id), status: shipStatuses[id]))
+                    id: id, title: session.title, target: await shipTargetLabel(id),
+                    status: autoshipDisplayStatus(id, session, lockHolders: lockHolders)))
             }
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -2423,6 +2602,25 @@ public final class AppStore: ConflictArbiter {
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
             commands: Array(commandInterceptorEvents.prefix(80)))
+    }
+
+    /// The ship status to *display* in the Control panel's Autoship section for `session`: the
+    /// recorded `shipStatuses` value, except the sticky "Shipped" (`.merged`) reverts to "Armed"
+    /// (nil) once the user follows up after a ship. Otherwise a session that shipped stays pinned
+    /// to "Shipped" forever — even while the agent is working a fresh prompt whose changes haven't
+    /// landed. So while the agent works the follow-up (`hasTurnInFlight`), or after it returns but
+    /// still holds locks (its new work is in flight / not yet released), show "Armed"; only once
+    /// the agent is idle *and* holds no locks does the row settle back to "Shipped". Recomputed
+    /// every snapshot poll, so the row flips to "Shipped" on the first poll after the locks
+    /// release. Only the live `.merged` is demoted (other statuses pass through unchanged), and
+    /// only while autoship stays armed — a disarmed session keeps its final "Shipped".
+    private func autoshipDisplayStatus(
+        _ id: SessionID, _ session: Session, lockHolders: Set<SessionID>
+    ) -> ShipStatus? {
+        let status = shipStatuses[id]
+        guard session.autoShip, case .merged = status else { return status }
+        let working = session.status.hasTurnInFlight
+        return (working || lockHolders.contains(id)) ? nil : status
     }
 
     /// Refresh the cached container resource sample off the snapshot's critical path. Single-flight:
@@ -2635,13 +2833,23 @@ public final class AppStore: ConflictArbiter {
         let backendID = BackendID.forModel(resolvedModel) ?? project.defaultBackend ?? .claudeCode
         let resolvedBase = base ?? project.defaultBranch
 
+        // nvrsion (NVRSION §2): the whole project shares one `nucleic/trunk` checkout — the session
+        // makes NO isolated worktree; it edits the shared trunk directly and lands each edit into it.
+        // So it behaves like a worktree-less session whose working dir is the trunk.
+        let nvrsionTrunkPath: String? = project.nvrsionActive ? project.resolvedTrunkPath : nil
+        if let nvrsionTrunkPath, let nvrsion = project.nvrsion {
+            try await nvrsionTrunk.ensureTrunk(
+                root: project.rootPath, trunkPath: nvrsionTrunkPath,
+                trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+        }
+
         // With a worktree (the default), the chat runs on its own isolated branch.
         // Without one, it runs directly in the project's main checkout on the chosen
         // branch — no isolation, so merges/discards have nothing to remove.
-        let worktree: Worktree? = useWorktree
+        let worktree: Worktree? = (useWorktree && nvrsionTrunkPath == nil)
             ? try await worktrees.create(for: sessionID, in: project, base: resolvedBase, slug: title)
             : nil
-        let worktreePath = worktree?.path ?? project.rootPath
+        let worktreePath = nvrsionTrunkPath ?? worktree?.path ?? project.rootPath
 
         let transcriptURL = transcriptsDir
             .appendingPathComponent(sessionID.rawValue)
@@ -2661,14 +2869,17 @@ public final class AppStore: ConflictArbiter {
         // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
         // this base *is* the root of a new tree.
         let parentSession = await liveSession(whoseBranchIs: resolvedBase.value)
+        // nvrsion sessions all live on the shared trunk branch (their lock domain, NVRSION §10);
+        // they have no fork point (`baseSHA`) and no nesting — the trunk is the one shared base.
+        let nvrsionBranch = nvrsionTrunkPath != nil ? project.nvrsion?.trunkBranch : nil
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
-            worktreePath: worktreePath, branch: worktree?.branch ?? resolvedBase.value,
+            worktreePath: worktreePath, branch: nvrsionBranch ?? worktree?.branch ?? resolvedBase.value,
             baseSHA: worktree?.baseSHA,
-            parentRef: resolvedBase.value,
-            rootRef: parentSession?.rootRef ?? resolvedBase.value,
-            parentSessionID: parentSession?.id,
+            parentRef: nvrsionBranch ?? resolvedBase.value,
+            rootRef: nvrsionBranch ?? parentSession?.rootRef ?? resolvedBase.value,
+            parentSessionID: nvrsionBranch != nil ? nil : parentSession?.id,
             model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
@@ -3134,6 +3345,7 @@ public final class AppStore: ConflictArbiter {
 
     private func ingestUI(_ sessionID: SessionID, _ event: AgentEvent) async {
         guard let controller = controllers[sessionID] else { return }
+        await handleNvrsionEvent(sessionID, controller, event)
         // The account-wide rate-limit window the CLI reports out of band: mirror the
         // latest one as the coarse fallback for the global quota indicator.
         if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }

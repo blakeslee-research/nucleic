@@ -108,6 +108,64 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     }
 }
 
+/// Per-project **nvrsion** settings (NVRSION, Beta). When active a control project's sessions
+/// share a single `nucleic/trunk` checkout and land each edit into it immediately — instead of
+/// each session forking an isolated worktree/branch held until ship (LOCKING). `nil` on a Project
+/// (or `enabled == false`) means off — the default, classic per-session-worktree behavior.
+///
+/// Persisted as `nvrsion_config` JSON on the `project` row (mirrors `ProjectSandbox`), so new
+/// fields are additive without a migration. Only meaningful for Nucleic Control projects that use
+/// the shared control container — see `Project.nvrsionActive` (NVRSION §10).
+public struct ProjectNvrsion: Sendable, Codable, Equatable {
+    /// Master switch for the mode. Default off (Beta, opt-in).
+    public var enabled: Bool
+    /// The shared trunk branch all the project's nvrsion sessions edit and land into.
+    public var trunkBranch: String
+    /// Optional fast validation command run after an edit is written and **before** it lands in
+    /// trunk (NVRSION §5). Receives the edited paths; non-zero exit rejects the edit back to the
+    /// agent (kept warm, not committed). `nil`/empty → land immediately (the default).
+    public var prelandHook: String?
+    /// Keep-warm idle window in seconds (NVRSION §4): a held file untouched this long is released
+    /// mid-turn so a waiter can take it. Lower = faster hand-off, more re-reads.
+    public var keepWarmIdleSeconds: Int
+
+    public static let defaultTrunkBranch = "nucleic/trunk"
+    public static let defaultKeepWarmIdleSeconds = 4
+
+    public init(
+        enabled: Bool = false,
+        trunkBranch: String = ProjectNvrsion.defaultTrunkBranch,
+        prelandHook: String? = nil,
+        keepWarmIdleSeconds: Int = ProjectNvrsion.defaultKeepWarmIdleSeconds
+    ) {
+        self.enabled = enabled
+        self.trunkBranch = trunkBranch
+        self.prelandHook = prelandHook
+        self.keepWarmIdleSeconds = keepWarmIdleSeconds
+    }
+
+    // Tolerant decode: rows persisted before a field existed decode to its default rather than
+    // failing the whole blob (the store decodes with `try?`, so a strict miss drops the config).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        trunkBranch =
+            try c.decodeIfPresent(String.self, forKey: .trunkBranch).flatMap {
+                $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0
+            } ?? ProjectNvrsion.defaultTrunkBranch
+        prelandHook = try c.decodeIfPresent(String.self, forKey: .prelandHook)
+        keepWarmIdleSeconds =
+            try c.decodeIfPresent(Int.self, forKey: .keepWarmIdleSeconds)
+            ?? ProjectNvrsion.defaultKeepWarmIdleSeconds
+    }
+
+    /// The pre-land hook to actually run, or `nil` when unset/blank (→ land immediately).
+    public var resolvedPrelandHook: String? {
+        guard let h = prelandHook?.trimmingCharacters(in: .whitespaces), !h.isEmpty else { return nil }
+        return h
+    }
+}
+
 /// App-wide container preferences, persisted in `UserDefaults`. These gate and seed the
 /// *per-project* `ProjectSandbox` config above — they never sandbox sessions on their own.
 /// Surfaced in Settings → General; read here so `NucleicCore` (e.g. `SessionController`,
@@ -130,13 +188,10 @@ public enum ControlAuthMode: String, CaseIterable, Sendable {
 /// ``BalloonPolicy``). Replaces the old "the VM never returns freed memory; restart to reclaim"
 /// limitation with automatic reclamation.
 public enum MemoryManagementLevel: String, CaseIterable, Sendable {
-    /// No ballooning: the VM keeps every page it has ever touched until torn down (the legacy
-    /// behavior). Reclaim manually with a container restart.
-    case off
-    /// Reclaim gently — generous headroom, a high floor, slow cadence. Safest against in-guest
-    /// memory pressure; frees the least.
+    /// The default — reclaim gently: generous headroom, a high floor, slow cadence. Safest against
+    /// in-guest memory pressure; frees the least.
     case conservative
-    /// The default — reclaim steadily with a comfortable safety margin.
+    /// Reclaim steadily with a comfortable safety margin.
     case balanced
     /// Reclaim tightly and react quickly — frees the most host memory, likeliest to squeeze a
     /// spiky workload.
@@ -148,10 +203,6 @@ public enum MemoryManagementLevel: String, CaseIterable, Sendable {
     /// The concrete autoballoon parameters this level maps to.
     public var policy: BalloonPolicy {
         switch self {
-        case .off:
-            return BalloonPolicy(
-                enabled: false, headroom: 1, reserveBytes: 0, floorBytes: 0,
-                cadenceSeconds: 0, hysteresisBytes: 0)
         case .conservative:
             return BalloonPolicy(
                 enabled: true, headroom: 2.0, reserveBytes: 3 * 1_073_741_824 / 2,
@@ -171,7 +222,8 @@ public enum MemoryManagementLevel: String, CaseIterable, Sendable {
 /// The concrete memory-balloon parameters a ``MemoryManagementLevel`` maps to. A pure value type so
 /// the target math is unit-testable without booting a VM.
 public struct BalloonPolicy: Sendable, Equatable {
-    /// `false` for `.off` — no balloon is attached and memory is never reclaimed.
+    /// `false` means no balloon is attached and memory is never reclaimed. Every current
+    /// ``MemoryManagementLevel`` enables it; the flag remains so a policy can still be built disabled.
     public let enabled: Bool
     /// Multiplier applied to the working set when picking the target (>1 leaves slack so the guest
     /// isn't squeezed the instant it allocates again). Always ≥ 1, so the target never drops below
@@ -237,6 +289,11 @@ public enum ContainerServiceSettings {
     /// autoship-eligible). Off by default. The Add-Project sheet seeds its Nucleic Control
     /// switch from this.
     public static let controlByDefaultKey = "nucleic.container.controlByDefault"
+
+    /// When on, new Nucleic Control projects start with **nvrsion** enabled (NVRSION) — the
+    /// shared-trunk versioning mode. Beta, off by default. Only meaningful for Control projects with
+    /// the container service on; a per-project toggle still overrides it.
+    public static let nvrsionByDefaultKey = "nucleic.container.nvrsionByDefault"
 
     /// CPU count and memory (GiB) for Nucleic container VMs, split into two pools: the shared
     /// primary Nucleic Control container serves *every* control session at once (so it wants
@@ -305,6 +362,13 @@ public enum ContainerServiceSettings {
     /// this is only reported true while the service is on.
     public static var controlByDefault: Bool {
         serviceEnabled && UserDefaults.standard.bool(forKey: controlByDefaultKey)
+    }
+
+    /// Whether new Nucleic Control projects should start with nvrsion on (NVRSION). Beta; only
+    /// reported true while the container service is enabled (nvrsion needs the shared control
+    /// container). A per-project setting still overrides this default.
+    public static var nvrsionByDefault: Bool {
+        serviceEnabled && UserDefaults.standard.bool(forKey: nvrsionByDefaultKey)
     }
 
     /// A stored integer for `key`, clamped to ≥ 1, falling back when unset/invalid.
@@ -386,22 +450,24 @@ public enum ContainerServiceSettings {
     }
 
     /// How aggressively running container VMs reclaim unused memory to the host (via each VM's
-    /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to `.off`.
+    /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to
+    /// `.conservative`.
     ///
-    /// Off by default deliberately: the balloon's target is derived from the per-**container** cgroup
-    /// working set but applied to the **whole VM** (`targetVirtualMachineMemorySize`), which also
-    /// hosts the guest kernel, vminitd, init and the virtiofs page cache. With no guest swap, a turn
-    /// that allocates past the (cadence-stale) target sent the guest into a perpetual direct-reclaim
-    /// spin — a guest vCPU pegged at ~100% and the agent wedged mid-allocation (output froze and
-    /// never recovered, ending in OOM-137). ``BalloonPolicy/target(workingSetBytes:ceilingBytes:)``
-    /// now reserves a whole-VM margin so the enabled levels are safe to opt into, but ballooning
-    /// stays off out of the box until the corrected policy is validated against live VMs. Unset/
-    /// invalid → the default.
+    /// Conservative by default — the gentlest reclaiming level (generous headroom, a high floor, slow
+    /// cadence). Ballooning was historically off out of the box because the balloon's target is
+    /// derived from the per-**container** cgroup working set but applied to the **whole VM**
+    /// (`targetVirtualMachineMemorySize`), which also hosts the guest kernel, vminitd, init and the
+    /// virtiofs page cache. With no guest swap, a turn that allocated past the (cadence-stale) target
+    /// sent the guest into a perpetual direct-reclaim spin — a guest vCPU pegged at ~100% and the
+    /// agent wedged mid-allocation (output froze and never recovered, ending in OOM-137).
+    /// ``BalloonPolicy/target(workingSetBytes:ceilingBytes:)`` now reserves a whole-VM margin so every
+    /// level clears the guest's true footprint, so the default reclaims conservatively rather than not
+    /// at all. Unset/invalid → the default.
     public static let memoryManagementKey = "nucleic.container.memoryManagement"
 
     public static var memoryManagement: MemoryManagementLevel {
         MemoryManagementLevel(rawValue: UserDefaults.standard.string(forKey: memoryManagementKey) ?? "")
-            ?? .off
+            ?? .conservative
     }
 }
 
@@ -423,6 +489,9 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     public var setupPolicy: SetupPolicy
     /// Execution-sandbox settings. `nil` → sessions run on the host (default).
     public var sandbox: ProjectSandbox?
+    /// nvrsion (Beta) settings. `nil`/`enabled == false` → classic per-session-worktree behavior
+    /// (the default). See `nvrsionActive` for the full gate (NVRSION §10).
+    public var nvrsion: ProjectNvrsion?
     public var createdAt: Date
     /// When the project was archived, or `nil` if it's active. Archiving hides the project
     /// from the active list and stops its live sessions, but leaves all files and records in
@@ -440,6 +509,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         setupScript: String? = nil,
         setupPolicy: SetupPolicy = .block,
         sandbox: ProjectSandbox? = nil,
+        nvrsion: ProjectNvrsion? = nil,
         createdAt: Date = Date(),
         archivedAt: Date? = nil
     ) {
@@ -453,6 +523,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.setupScript = setupScript
         self.setupPolicy = setupPolicy
         self.sandbox = sandbox
+        self.nvrsion = nvrsion
         self.createdAt = createdAt
         self.archivedAt = archivedAt
     }
@@ -497,6 +568,22 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// that hasn't opted into per-session containers — the default for control projects.
     public var usesSharedControlContainer: Bool {
         isNucleicControlled && !(effectiveSandbox?.perSessionContainers ?? false)
+    }
+
+    /// Whether **nvrsion** (Beta) governs this project's sessions — the single gate both the spawn
+    /// path and teardown read so they can't drift (NVRSION §10). Requires a Nucleic Control project,
+    /// the mode enabled, and the shared control container (v0 doesn't support per-session
+    /// containers). Like `effectiveSandbox` it stays subordinate to the app-wide container-service
+    /// master switch, which callers check first.
+    public var nvrsionActive: Bool {
+        isNucleicControlled && (nvrsion?.enabled ?? false) && usesSharedControlContainer
+    }
+
+    /// Host path of the shared nvrsion trunk checkout: `<repoRoot>/.nucleic/trunk` — kept inside the
+    /// project under `.nucleic/` (git-excluded) on the same volume, beside the worktrees dir.
+    public var resolvedTrunkPath: String {
+        let nucleicDir = (rootPath as NSString).appendingPathComponent(".nucleic")
+        return (nucleicDir as NSString).appendingPathComponent("trunk")
     }
 
     /// `<repoSlug>` used in the worktree path and branch derivation.

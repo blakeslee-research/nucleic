@@ -350,13 +350,17 @@ public actor SessionController {
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
 
-        // App-level GitHub credentials: write the configured token / SSH key into this session's
+        // App-level Managed Git credentials: write the configured token / SSH key into this session's
         // bind-mounted claude-home and point the container's git/ssh at it (the files live in
-        // `writableHost`, visible inside the container at `writablePath`). No-op when unset.
-        env.merge(
-            GitHubCredentialProvisioner.provision(
-                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
-        ) { _, new in new }
+        // `writableHost`, visible inside the container at `writablePath`). No-op when unset. A Control
+        // session's shared container always gets it (it has no other way to reach GitHub); a
+        // per-session sandbox gets it only when "Make available in sandbox" is on.
+        if shared || GitHubCredentialSettings.availableInSandbox {
+            env.merge(
+                GitHubCredentialProvisioner.provision(
+                    .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+            ) { _, new in new }
+        }
 
         // The shared control container can run its control plane over a vsock-relayed unix socket
         // (no IP listener → no macOS prompts) when enabled — it's the long-lived, token-multiplexed
@@ -1042,7 +1046,8 @@ public actor SessionController {
         strategy: IntegrationStrategy, commit: CommitOption? = nil,
         onCommit: (@Sendable () async -> Void)? = nil,
         onStash: (@Sendable () async -> Void)? = nil,
-        onSync: (@Sendable () async -> Void)? = nil
+        onSync: (@Sendable () async -> Void)? = nil,
+        onSigned: (@Sendable (String) async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let (manager, worktree) = try gitContext()
         guard let project else { throw BackendError.unsupported("no project configured") }
@@ -1050,7 +1055,7 @@ public actor SessionController {
         try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
         return try await manager.integrate(
             worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
-            onStash: onStash, onSync: onSync)
+            onStash: onStash, onSync: onSync, onSigned: onSigned)
     }
 
     /// Update-on-grant (LOCKING §4.5): bring the session's worktree up to date before it proceeds,

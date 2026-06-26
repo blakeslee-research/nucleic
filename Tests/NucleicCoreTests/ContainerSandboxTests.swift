@@ -201,10 +201,9 @@ struct ContainerSandboxTests {
 
     // MARK: - memory management (balloon)
 
-    /// `.off` disables ballooning; the active levels get progressively tighter (less headroom, lower
+    /// Every level enables ballooning, and they get progressively tighter (less headroom, lower
     /// floor, faster cadence) from conservative → balanced → aggressive.
     @Test func memoryLevelsMapToProgressivelyTighterPolicies() {
-        #expect(MemoryManagementLevel.off.policy.enabled == false)
         let conservative = MemoryManagementLevel.conservative.policy
         let balanced = MemoryManagementLevel.balanced.policy
         let aggressive = MemoryManagementLevel.aggressive.policy
@@ -222,9 +221,9 @@ struct ContainerSandboxTests {
         #expect(aggressive.reserveBytes > 0)
         #expect(conservative.cadenceSeconds > balanced.cadenceSeconds)
         #expect(balanced.cadenceSeconds > aggressive.cadenceSeconds)
-        // Single-word labels.
+        // Single-word labels (Off was removed; Conservative is the default and gentlest).
         #expect(MemoryManagementLevel.allCases.map(\.label) ==
-            ["Off", "Conservative", "Balanced", "Aggressive"])
+            ["Conservative", "Balanced", "Aggressive"])
     }
 
     /// The balloon target leaves headroom over the working set, never drops below the working set
@@ -254,10 +253,10 @@ struct ContainerSandboxTests {
         #expect(t3 == 64 * gib)
     }
 
-    /// The setting defaults to Off (no ballooning out of the box — see the regression note on
+    /// The setting defaults to Conservative (ballooning on out of the box — see the note on
     /// `memoryManagement`) and round-trips through UserDefaults; an unknown stored value falls back
     /// to the default.
-    @Test func memoryManagementSettingDefaultsToOffAndRoundTrips() {
+    @Test func memoryManagementSettingDefaultsToConservativeAndRoundTrips() {
         let key = ContainerServiceSettings.memoryManagementKey
         let saved = UserDefaults.standard.string(forKey: key)
         defer {
@@ -266,13 +265,13 @@ struct ContainerSandboxTests {
         }
 
         UserDefaults.standard.removeObject(forKey: key)
-        #expect(ContainerServiceSettings.memoryManagement == .off)
+        #expect(ContainerServiceSettings.memoryManagement == .conservative)
 
         UserDefaults.standard.set(MemoryManagementLevel.aggressive.rawValue, forKey: key)
         #expect(ContainerServiceSettings.memoryManagement == .aggressive)
 
         UserDefaults.standard.set("nonsense", forKey: key)
-        #expect(ContainerServiceSettings.memoryManagement == .off)
+        #expect(ContainerServiceSettings.memoryManagement == .conservative)
     }
 
     // MARK: - sandbox config persistence

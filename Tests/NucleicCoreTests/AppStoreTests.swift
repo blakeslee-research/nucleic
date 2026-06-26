@@ -177,6 +177,173 @@ struct AppStoreTests {
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
     }
 
+    // MARK: - nvrsion (NVRSION) — shared-trunk mode, end to end
+
+    /// Turn a control project into an nvrsion project and return the refreshed `Project`.
+    private func enableNvrsion(_ store: AppStore, _ project: Project) async -> Project {
+        var p = project
+        p.nvrsion = ProjectNvrsion(enabled: true)
+        await store.updateProject(p)
+        return store.project(project.id) ?? p
+    }
+
+    @Test func nvrsionLandsEditOnTrunkAndMakesNoPerSessionWorktree() async throws {
+        let repo = try await GitTestRepo(controlled: true)  // nvrsion is Control-only (NVRSION §10)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+        #expect(project.nvrsionActive)
+
+        let session = try await store.createSession(in: project, title: "make a file", prompt: "go")
+        store.openSessionID = session
+        await store.awaitOpenSessionSettled()
+
+        let trunkPath = project.resolvedTrunkPath
+        // The scripted edit (made.txt) landed on `nucleic/trunk` as a path-scoped, attributed commit.
+        let names = try await repo.run(["show", "--name-only", "--format=", "HEAD"], in: trunkPath).stdout
+        #expect(names.contains("made.txt"))
+        let body = try await repo.run(["log", "-1", "--format=%B", "HEAD"], in: trunkPath).stdout
+        #expect(body.contains("Nucleic-Session: \(session.rawValue)"))
+        // No isolated per-session worktree/branch — only the shared trunk branch exists.
+        let branches = try await repo.run(["branch", "--list"]).stdout
+        #expect(branches.contains("nucleic/trunk"))
+        #expect(!branches.contains("make-a-file"))
+        // And no per-session worktree directory was created under .nucleic/worktrees.
+        #expect(!FileManager.default.fileExists(
+            atPath: (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")))
+    }
+
+    @Test func nvrsionSessionsShareTheOneTrunkLockDomain() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        let a = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        let b = try await store.createSession(in: project, title: "bravo", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == a }?.status == .awaitingInput
+                && store.summaries.first { $0.id == b }?.status == .awaitingInput
+        }
+
+        // A acquires shared.txt. Because every nvrsion session shares ONE lock domain (the trunk),
+        // B asking for the same file must queue — not proceed independently.
+        #expect(await store.arbitrate(sessionID: a, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        let arbitration = Task { await store.arbitrate(sessionID: b, task: "edit", files: ["shared.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(b) }
+        #expect(store.sessionsWaitingForAccess.contains(b))
+
+        // Releasing A grants B — proving they contended in the same domain.
+        await store.forceReleaseLocks(a)
+        #expect(await arbitration.value.resolution == .proceed)
+    }
+
+    @Test func nvrsionKeepWarmSweepReleasesAnIdleHeldLock() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let store = makeStore(repo: repo, now: clock.now)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        // A session that doesn't run (empty prompt) — so no turn-end clears the warm set under us.
+        let a = try await store.createSession(in: project, title: "alpha", prompt: "")
+        // It holds shared.txt (acquired via arbitrate); mark it warm with a 1s window, as a land would.
+        #expect(await store.arbitrate(sessionID: a, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        await store.nvrsionGovernor.warmed(a, "shared.txt", idleSeconds: 1)
+
+        // Before the window elapses, the sweep keeps the lock held (keep-warm).
+        #expect(await store.runNvrsionSweep() == false)
+        let held = await store.lockQueueSnapshot()
+        #expect(held.files.contains { $0.path == "shared.txt" && $0.holders.contains { $0.sessionID == a } })
+
+        // Past the window, the sweep releases it without waiting for the turn to end (NVRSION §4).
+        clock.advance(2)
+        #expect(await store.runNvrsionSweep() == true)
+        let freed = await store.lockQueueSnapshot()
+        #expect(!freed.files.contains { $0.path == "shared.txt" })
+    }
+
+    @Test func nvrsionPromoteShipsTrunkWorkToTheRealBranch() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        // A scripted session lands made.txt on the trunk.
+        let session = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        store.openSessionID = session
+        await store.awaitOpenSessionSettled()
+
+        let mainBefore = try await repo.revParse("refs/heads/main")
+        // Promote → the real branch (main) gets the trunk's work as one squashed commit.
+        #expect(await store.promoteNvrsionTrunk(project.id) == true)
+        #expect(try await repo.revParse("refs/heads/main") != mainBefore)
+        #expect(repo.read("made.txt", in: repo.root) == "by agent\n")
+
+        // Nothing new on the trunk now → a second promote reports nothing-to-promote.
+        #expect(await store.promoteNvrsionTrunk(project.id) == false)
+        #expect(store.lastError?.contains("Nothing on the nvrsion trunk") == true)
+    }
+
+    @Test func nvrsionPrelandHookRejectsAnEditFromLanding() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        // Enable nvrsion with a pre-land hook that always fails.
+        var p = created
+        p.nvrsion = ProjectNvrsion(enabled: true, prelandHook: "exit 1")
+        await store.updateProject(p)
+        let project = try #require(store.project(created.id))
+        #expect(project.nvrsionActive)
+
+        let session = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        store.openSessionID = session
+        await store.awaitOpenSessionSettled()
+
+        // The scripted edit was rejected by the hook, so it never landed on the trunk.
+        let trunkPath = project.resolvedTrunkPath
+        let inTrunk = try await repo.run(["cat-file", "-e", "HEAD:made.txt"], in: trunkPath)
+        #expect(inTrunk.status != 0)  // made.txt is not in the trunk's committed tree
+        // And a rejection note was posted.
+        #expect(store.openTranscript.contains {
+            if case .note(let n) = $0.kind { return n.text.contains("pre-land check rejected") }
+            return false
+        })
+    }
+
+    @Test func nvrsionCanBeEnabledWithIdleChatsAndExistingSessionsKeepTheirMode() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project0 = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        // A worktree-mode chat (nvrsion off) finishes its turn and rests at awaitingInput
+        // ("complete"). It made its own isolated per-session worktree branch.
+        let legacy = try await store.createSession(in: project0, title: "legacy", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == legacy }?.status == .awaitingInput }
+        #expect(try await repo.run(["branch", "--list"]).stdout.contains("nucleic/legacy"))
+
+        // Enabling nvrsion is ALLOWED despite the idle chat — there is no flip-safety block, because
+        // a session's mode is fixed at creation (the user's reported bug: "complete" chats blocked it).
+        let project = await enableNvrsion(store, project0)
+        #expect(project.nvrsionActive)
+
+        // A NEW chat uses the shared trunk; the existing chat keeps its worktree, so the two models
+        // never mix on live work.
+        let fresh = try await store.createSession(in: project, title: "fresh", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == fresh }?.status == .awaitingInput }
+        let branches = try await repo.run(["branch", "--list"]).stdout
+        #expect(branches.contains("nucleic/legacy"))   // legacy still on its own worktree branch
+        #expect(branches.contains("nucleic/trunk"))    // fresh's edit landed on the shared trunk
+        #expect(!branches.contains("nucleic/fresh"))   // fresh made NO per-session worktree
+    }
+
     @Test func archivedWorktreeCleanupReclaimsPastThresholdThenRestoresOnUnarchive() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -1070,6 +1237,104 @@ struct AppStoreTests {
             Issue.record("expected shipStatuses[landed] == .merged, got \(String(describing: store.shipStatuses[landed]))")
             return
         }
+    }
+
+    @Test func autoshipRowRevertsToArmedOnFollowUpUntilSettledAndUnlocked() async throws {
+        // Regression: once autoship shipped a session, the Control panel's Autoship row stuck on
+        // "Shipped" forever — even after the user followed up. The row must instead revert to
+        // "Armed" while the agent works the follow-up, and stay "Armed" whenever the agent has
+        // returned but still holds locks (its new work hasn't landed), settling back to "Shipped"
+        // only once the agent is idle *and* holds no locks.
+        let repo = try await GitTestRepo(controlled: true)  // autoship + locking need Control
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let gate = TestGate()      // holds turn 2 in flight while the test inspects the row
+        let turns = LockedBox(0)   // counts body invocations (one per turn: start, then resume)
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend(multiTurn: { e, _, _ in
+                let n = turns.get(); turns.set(n + 1)
+                if n == 0 {
+                    // Turn 1: write work and let the merge queue ship it → row reads "Shipped".
+                    e.emit(.sessionStarted(SessionStarted(
+                        backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                    try? "by agent\n".write(
+                        toFile: (wtPath as NSString).appendingPathComponent("made.txt"),
+                        atomically: true, encoding: .utf8)
+                    e.emit(.fileChange(FileChange(path: "made.txt", kind: .add)))
+                    e.emit(.assistantText(TextChunk(messageID: "a",
+                        text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
+                } else {
+                    // Turn 2 (follow-up): make a fresh, unshipped change, then block on the gate so
+                    // the session stays `.running` while the test inspects the row. No assistant
+                    // prose → the turn isn't classified `.completed`, so this work is NOT
+                    // auto-shipped — it stays unmerged for the held-lock check further down.
+                    try? "more\n".write(
+                        toFile: (wtPath as NSString).appendingPathComponent("made2.txt"),
+                        atomically: true, encoding: .utf8)
+                    e.emit(.fileChange(FileChange(path: "made2.txt", kind: .add)))
+                    await gate.wait()
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            })
+        }
+        await store.activateConflictArbitration()  // wires the autoship merge queue
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let landed = try await store.createSession(
+            in: project, title: "landed", prompt: "go", useWorktree: true, autoShip: true)
+        store.openSessionID = landed
+        await store.awaitOpenSessionSettled()
+
+        func row() async -> AutoshipEntry? {
+            await store.controlSnapshot().autoship.first { $0.id == landed }
+        }
+        func isShipped() async -> Bool {
+            if case .merged = (await row())?.status { return true } else { return false }
+        }
+        // "Armed" = the session is still in the section (autoship armed) but with no live status.
+        func isArmed() async -> Bool {
+            guard let r = await row() else { return false }
+            return r.status == nil
+        }
+
+        // Turn 1 ships → the row settles on "Shipped" (the agent is idle and holds no locks).
+        await waitForAsync({ await isShipped() }, timeoutMs: 8000)
+        #expect(await isShipped())
+
+        // The user follows up. While the agent works the new turn, the row reverts to "Armed".
+        await store.sendToOpenSession("more please")
+        await waitFor({ turns.get() >= 2 })  // turn 2 is in flight (blocked on the gate)
+        await waitForAsync({ await isArmed() }, timeoutMs: 4000)
+        #expect(await isArmed())
+        #expect(await store.lockQueueSnapshot().files.isEmpty)  // armed because working, not locks
+
+        // The agent returns. Holding no locks, the row settles back to "Shipped".
+        await gate.open()
+        await waitForAsync({ await isShipped() }, timeoutMs: 4000)
+        #expect(await isShipped())
+
+        // The agent's follow-up work then takes a lock (still unmerged). Even though the agent is
+        // now idle, the row stays "Armed" until that lock releases.
+        #expect(await store.arbitrate(
+            sessionID: landed, task: "more", files: ["made2.txt"]).resolution == .proceed)
+        await waitForAsync({ await isArmed() }, timeoutMs: 4000)
+        #expect(await isArmed())
+        #expect(!(await store.lockQueueSnapshot().files.isEmpty))  // armed because a lock is held
+
+        // The work lands and the lock releases → the row returns to "Shipped".
+        let worktree = try #require(store.openSession?.worktreePath)
+        try FileManager.default.removeItem(
+            atPath: (worktree as NSString).appendingPathComponent("made2.txt"))
+        await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
+        await waitForAsync({ await isShipped() }, timeoutMs: 4000)
+        #expect(await isShipped())
     }
 
     @Test func observeGitOpRecordsInterceptorEventForControlSessions() async throws {

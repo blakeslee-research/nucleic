@@ -32,6 +32,60 @@ struct GRDBMetadataStoreTests {
         #expect(loaded == [project])
     }
 
+    @Test func nvrsionConfigRoundTrips() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        // Default project: no nvrsion config → nil (off).
+        let plain = makeProject()
+        try await store.saveProject(plain)
+        #expect(try await store.loadProjects().first(where: { $0.id == plain.id })?.nvrsion == nil)
+
+        // Project with an explicit nvrsion config round-trips every field (v20).
+        var project = makeProject()
+        project.nvrsion = ProjectNvrsion(
+            enabled: true, trunkBranch: "nucleic/trunk", prelandHook: "nvrsion-check",
+            keepWarmIdleSeconds: 9)
+        try await store.saveProject(project)
+        let loaded = try await store.loadProjects().first(where: { $0.id == project.id })?.nvrsion
+        #expect(loaded == ProjectNvrsion(
+            enabled: true, trunkBranch: "nucleic/trunk", prelandHook: "nvrsion-check",
+            keepWarmIdleSeconds: 9))
+
+        // A blank pre-land hook decodes back to nil (→ land immediately), and a missing
+        // trunk-branch falls back to the default — the tolerant decode (NVRSION §10).
+        let blankHook = #"{"enabled":true,"prelandHook":"  ","keepWarmIdleSeconds":2}"#
+        let decoded = try JSONDecoder().decode(ProjectNvrsion.self, from: Data(blankHook.utf8))
+        #expect(decoded.resolvedPrelandHook == nil)
+        #expect(decoded.trunkBranch == ProjectNvrsion.defaultTrunkBranch)
+    }
+
+    @Test func nvrsionActiveGate() {
+        // A control-located repo with nvrsion on and the shared container → active.
+        let controlPath = (ProjectCloner.controlBase as NSString).appendingPathComponent("demo")
+        var control = Project(
+            id: .generate(), name: "demo", rootPath: controlPath, defaultBranch: "main",
+            nvrsion: ProjectNvrsion(enabled: true), createdAt: now)
+        #expect(control.isNucleicControlled)
+        #expect(control.usesSharedControlContainer)
+        #expect(control.nvrsionActive)
+
+        // Disabled → not active.
+        control.nvrsion = ProjectNvrsion(enabled: false)
+        #expect(!control.nvrsionActive)
+
+        // Enabled but per-session containers (no shared container) → not active in v0.
+        control.nvrsion = ProjectNvrsion(enabled: true)
+        control.sandbox = ProjectSandbox(enabled: true, perSessionContainers: true)
+        #expect(!control.usesSharedControlContainer)
+        #expect(!control.nvrsionActive)
+
+        // A non-control repo is never nvrsion-active, even with the flag on.
+        let outside = Project(
+            id: .generate(), name: "demo", rootPath: "/repos/demo", defaultBranch: "main",
+            nvrsion: ProjectNvrsion(enabled: true), createdAt: now)
+        #expect(!outside.isNucleicControlled)
+        #expect(!outside.nvrsionActive)
+    }
+
     @Test func shipDestinationResolutionPrecedence() {
         var project = makeProject()  // defaultBranch == "main", no autoship override
         var session = makeSession(projectID: project.id)

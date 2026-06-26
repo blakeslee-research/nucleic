@@ -145,6 +145,11 @@ struct ProjectSettingsSheet: View {
     @State private var image: String
     @State private var idleMinutes: Int
     @State private var allowHostExec: Bool
+    // nvrsion (Beta) — shared-trunk versioning; control-only (NVRSION §10).
+    @State private var nvrsionEnabled: Bool
+    @State private var nvrsionKeepWarm: Int
+    @State private var nvrsionPrelandHook: String
+    @State private var nvrsionPromoting = false
     @State private var showMove = false
     /// Drives the "Convert to Nucleic Control" confirmation popup (the conversion is permanent —
     /// a Control project can't be released — so it always asks first).
@@ -168,6 +173,16 @@ struct ProjectSettingsSheet: View {
         _image = State(initialValue: sandbox.image ?? "")
         _idleMinutes = State(initialValue: max(1, sandbox.idleTimeoutSeconds / 60))
         _allowHostExec = State(initialValue: sandbox.allowHostExec)
+        let nvrsion = project.nvrsion ?? ProjectNvrsion()
+        _nvrsionEnabled = State(initialValue: nvrsion.enabled)
+        _nvrsionKeepWarm = State(initialValue: nvrsion.keepWarmIdleSeconds)
+        _nvrsionPrelandHook = State(initialValue: nvrsion.prelandHook ?? "")
+    }
+
+    /// nvrsion is offered only on control projects using the shared container, with the service on.
+    /// (Per-session containers aren't supported in v0; see NVRSION §15.)
+    private var nvrsionAvailable: Bool {
+        controlled && containerServiceEnabled && !(project.sandbox?.perSessionContainers ?? false)
     }
 
     var body: some View {
@@ -208,6 +223,7 @@ struct ProjectSettingsSheet: View {
                             + "`container` tool installed.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 // Control projects are sandboxed project-wide; the toggle is forced on + locked.
                 .disabled(!containerServiceEnabled || controlled)
@@ -228,6 +244,7 @@ struct ProjectSettingsSheet: View {
                                 + "primary one. Chosen at project creation; not yet available.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(true)
                 } else if !containerServiceEnabled {
@@ -264,6 +281,7 @@ struct ProjectSettingsSheet: View {
                                 + "explicit approval and is never auto-approved.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Divider()
@@ -281,6 +299,83 @@ struct ProjectSettingsSheet: View {
             .padding(14)
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+
+            if controlled {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle(isOn: $nvrsionEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("nvrsion")
+                                Text("BETA")
+                                    .font(.caption2).bold()
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(AppTheme.hairline, in: .capsule)
+                            }
+                            Text("nvrsion is a version-control system built for agentic workflows. "
+                                + "It lets Nucleic Control operate orders of magnitude faster and "
+                                + "integrates with your existing Git repos, but may complicate some "
+                                + "workflows.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .disabled(!nvrsionAvailable)
+
+                    if !nvrsionAvailable {
+                        Text(project.sandbox?.perSessionContainers ?? false
+                            ? "Unavailable with per-session containers — nvrsion needs the shared "
+                                + "primary container in this version."
+                            : "Turn on the container service in Settings → Sandbox to use nvrsion.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    if nvrsionEnabled && nvrsionAvailable {
+                        Divider()
+                        Stepper(
+                            "Release an idle file after \(nvrsionKeepWarm)s",
+                            value: $nvrsionKeepWarm, in: 1...60)
+                        Text("Keep-warm window: a file you've stopped editing is handed to a "
+                            + "waiting session after this long, even mid-chat. Lower = faster "
+                            + "hand-off, more re-reads.")
+                            .font(.caption).foregroundStyle(.secondary)
+
+                        Divider()
+                        HStack {
+                            Text("Pre-land check")
+                            TextField("optional command — e.g. nvrsion-check", text: $nvrsionPrelandHook)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Text("Runs on the edited files before each lands in trunk. Non-zero exit "
+                            + "rejects that edit back to the agent. Leave blank to land immediately.")
+                            .font(.caption).foregroundStyle(.secondary)
+
+                        Divider()
+                        HStack(spacing: 8) {
+                            Button {
+                                Task {
+                                    nvrsionPromoting = true
+                                    await store.promoteNvrsionTrunk(project.id)
+                                    nvrsionPromoting = false
+                                }
+                            } label: {
+                                if nvrsionPromoting {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text("Promote trunk → \(defaultBranchPlaceholder)")
+                                }
+                            }
+                            .disabled(nvrsionPromoting)
+                            Spacer()
+                        }
+                        Text("Squash everything currently on the trunk into your real branch as one "
+                            + "commit. Trunk reaches your real branch only when you promote.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(14)
+                .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
@@ -390,6 +485,18 @@ struct ProjectSettingsSheet: View {
             allowHostExec: allowHostExec,
             // Per-session containers aren't user-settable yet; preserve any existing choice.
             perSessionContainers: project.sandbox?.perSessionContainers ?? false)
+        // nvrsion (Beta) — only meaningful on control projects; store nil when off so the model
+        // stays clean. Preserve the trunk-branch name from any existing config.
+        let hook = nvrsionPrelandHook.trimmingCharacters(in: .whitespacesAndNewlines)
+        if controlled && nvrsionEnabled {
+            updated.nvrsion = ProjectNvrsion(
+                enabled: true,
+                trunkBranch: project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch,
+                prelandHook: hook.isEmpty ? nil : hook,
+                keepWarmIdleSeconds: nvrsionKeepWarm)
+        } else {
+            updated.nvrsion = nil
+        }
         await store.updateProject(updated)
         dismiss()
     }

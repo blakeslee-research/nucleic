@@ -158,7 +158,7 @@ public protocol WorktreeManaging: Sendable {
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
     func updateFromParent(_ worktree: Worktree, parentRef: GitRef, requestedFiles: [String]) async throws -> ParentUpdate
     func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
-    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?) async throws -> IntegrationResult
+    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?, onSigned: (@Sendable (String) async -> Void)?) async throws -> IntegrationResult
     func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
@@ -476,7 +476,8 @@ public actor GitWorktreeManager: WorktreeManaging {
         _ worktree: Worktree, in project: Project, into target: GitRef,
         strategy: IntegrationStrategy, message: String? = nil,
         onStash: (@Sendable () async -> Void)? = nil,
-        onSync: (@Sendable () async -> Void)? = nil
+        onSync: (@Sendable () async -> Void)? = nil,
+        onSigned: (@Sendable (String) async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let root = project.rootPath
         let commitMessage = message ?? "Merge \(worktree.branch) into \(target.value)"
@@ -570,6 +571,10 @@ public actor GitWorktreeManager: WorktreeManaging {
             }
 
             let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
+            // Surface commit signing as a transcript note: when the host has signing configured
+            // (`commit.gpgsign` + a usable GPG/SSH key) git records a signature on the commit this
+            // integration just created, so callers can report that the shipped commit was signed.
+            if let onSigned, await commitIsSigned(head, in: mergeDir) { await onSigned(head) }
             await restoreDirt()
             // The session's work now lives in `target`, but the session's own branch still
             // forks from the pre-merge base — so its next turn would start out of date with
@@ -581,6 +586,17 @@ public actor GitWorktreeManager: WorktreeManaging {
             await restoreDirt()
             throw error
         }
+    }
+
+    /// Whether the commit at `ref` carries a recorded signature, read from git's `%G?`
+    /// placeholder: "N" means no signature, while every other status (G/U/X/Y/R/E/B) means
+    /// git stored one. Best-effort — a failed query reports "unsigned" rather than throwing,
+    /// so a missing signing note can never fail an otherwise-successful integration.
+    private func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
+        guard let result = try? await git.run(["show", "-s", "--format=%G?", ref], in: cwd),
+              result.ok else { return false }
+        let status = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !status.isEmpty && status != "N"
     }
 
     /// Sets aside any uncommitted changes (tracked edits *and* untracked files) in `cwd`

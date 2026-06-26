@@ -204,6 +204,16 @@ public enum SessionStatus: String, Sendable, Codable {
         }
     }
 
+    /// The agent is actively working a turn — running, blocked mid-turn on an approval, or
+    /// still provisioning to start one — as opposed to idle/done (`.idle`, `.awaitingInput`,
+    /// or terminal). Distinguishes "the agent is busy" from "the agent has returned".
+    public var hasTurnInFlight: Bool {
+        switch self {
+        case .provisioning, .running, .awaitingApproval: return true
+        case .idle, .awaitingInput, .finished, .interrupted, .error: return false
+        }
+    }
+
     public var displayName: String {
         switch self {
         case .idle: "Idle"

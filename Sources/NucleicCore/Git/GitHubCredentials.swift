@@ -1,23 +1,25 @@
 import Foundation
 import Security
 
-// MARK: - GitHub credentials for sandboxed sessions
+// MARK: - Managed Git credentials
 //
-// An app-level choice of how a sandboxed agent's `git` / `gh` reach GitHub: nothing, an
-// HTTPS personal access token, a user-supplied SSH key (optionally passphrase-protected, and
-// optionally used to sign commits too), or a Nucleic-owned SSH key Nucleic generates and never
-// reveals. One setting for every sandbox — per-session containers and the shared Nucleic Control
-// container alike. The *mode* and the sign-commits flag live in `UserDefaults`; the actual
-// secrets (token, private key, passphrase) live in the login Keychain, never in defaults and
-// never on a command line.
+// An app-level choice of how Nucleic's `git` / `gh` reach GitHub: nothing, an HTTPS personal
+// access token, a user-supplied SSH key (optionally passphrase-protected, and optionally used to
+// sign commits too), or a Nucleic-owned SSH key Nucleic generates and never reveals. This one
+// credential serves two consumers: Nucleic's own *host-side* git (cloning a project, pushing a
+// branch, opening a PR — see `provisionHost`), pinned so the host never falls back to the user's
+// personal `~/.ssh` keys; and, when "Make available in sandbox" is on (always for Nucleic Control,
+// whose shared container has no other way out), a sandboxed session's git/gh. The *mode* and the
+// flags live in `UserDefaults`; the actual secrets (token, private key, passphrase) live in the
+// login Keychain, never in defaults and never on a command line.
 //
-// Provisioning is host-side and mirrors `SessionController.exportLoginCredentials`: the
+// Sandbox provisioning is host-side and mirrors `SessionController.exportLoginCredentials`: the
 // secret files are written into the session's bind-mounted claude-home (0600), and the
 // container's git/ssh are pointed at them via environment variables. Nothing is `container
 // exec`'d in; the files refresh each turn, so changing the secret takes effect on the next
 // turn without recreating the container.
 
-/// How a sandboxed session authenticates to GitHub. App-level — one choice for all sandboxes.
+/// How Nucleic authenticates to GitHub. App-level — one credential for host git and sandboxes.
 public enum GitHubAuthMode: String, Sendable, Codable, CaseIterable, Identifiable {
     /// No credentials injected — git/gh reach only public repos (today's behavior).
     case none
@@ -54,6 +56,18 @@ public enum GitHubCredentialSettings {
     /// in `UserDefaults` for the UI to display/export; the matching private key is in the Keychain
     /// (`GitHubCredentialStore.managedPrivateKey`). Empty/absent → no managed key has been generated.
     public static let managedPublicKeyKey = "nucleic.github.managedPublicKey"
+    /// Whether the Managed Git credential is also provisioned into sandboxes. The credential is
+    /// always used for Nucleic's own host-side git (cloning, pushing, PRs); this governs whether it's
+    /// *also* injected into a sandboxed session's `git`/`gh`. Nucleic Control sessions always get it
+    /// (their shared container has no other way to reach GitHub), so this only affects per-session
+    /// sandboxes. Absent → `true`, preserving the prior always-provision behavior.
+    public static let availableInSandboxKey = "nucleic.github.availableInSandbox"
+    /// Extra OpenSSH config applied to Managed Git's SSH connections to GitHub (host and sandbox
+    /// alike). Managed Git ignores the user's real `~/.ssh/config` to stay off their keys and agent,
+    /// which also drops any connectivity directives there — so this lets the user re-supply just the
+    /// connectivity they need (a custom `Hostname`/`Port`, a `ProxyCommand`, etc.) without reopening
+    /// the door to their identities. Plain text, not a secret; empty/absent → none.
+    public static let sshConfigKey = "nucleic.github.sshConfig"
 
     public static var authMode: GitHubAuthMode {
         GitHubAuthMode(rawValue: UserDefaults.standard.string(forKey: authModeKey) ?? "") ?? .none
@@ -65,6 +79,19 @@ public enum GitHubCredentialSettings {
 
     public static var ghForceSSH: Bool { UserDefaults.standard.bool(forKey: ghForceSSHKey) }
     public static var gitForceSSH: Bool { UserDefaults.standard.bool(forKey: gitForceSSHKey) }
+
+    /// Whether to provision the Managed Git credential into a (per-session) sandbox. Defaults to
+    /// `true` when unset — a fresh install behaves as before, injecting the credential into sandboxes.
+    public static var availableInSandbox: Bool {
+        UserDefaults.standard.object(forKey: availableInSandboxKey) as? Bool ?? true
+    }
+
+    /// The user's extra OpenSSH config for Managed Git, or `nil` when none is set.
+    public static var sshConfig: String? {
+        let v = (UserDefaults.standard.string(forKey: sshConfigKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
 
     /// The stored Nucleic-managed public key, or `nil` when none has been generated.
     public static var managedPublicKey: String? {
@@ -228,6 +255,10 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     public var ghForceSSH: Bool
     /// Rewrite github.com HTTPS remotes to SSH for `git`. Applied only in `.ssh` mode.
     public var gitForceSSH: Bool
+    /// Extra OpenSSH config (Hostname/Port/ProxyCommand…) for Managed Git's SSH connections, or
+    /// `nil`/empty for none. Applied in `.ssh`/`.managed` mode: written to a file `ssh -F` points at,
+    /// so connectivity directives are honored while identity/agent stay pinned on the command line.
+    public var sshConfig: String?
 
     public init(
         mode: GitHubAuthMode,
@@ -236,7 +267,8 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         sshPassphrase: String? = nil,
         signCommits: Bool = false,
         ghForceSSH: Bool = false,
-        gitForceSSH: Bool = false
+        gitForceSSH: Bool = false,
+        sshConfig: String? = nil
     ) {
         self.mode = mode
         self.token = token
@@ -245,6 +277,7 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         self.signCommits = signCommits
         self.ghForceSSH = ghForceSSH
         self.gitForceSSH = gitForceSSH
+        self.sshConfig = sshConfig
     }
 
     /// Read the live app-level config from `UserDefaults` + the Keychain. The SSH secret is sourced
@@ -272,7 +305,8 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
             sshPassphrase: passphrase,
             signCommits: GitHubCredentialSettings.signCommitsWithSSHKey,
             ghForceSSH: GitHubCredentialSettings.ghForceSSH,
-            gitForceSSH: GitHubCredentialSettings.gitForceSSH)
+            gitForceSSH: GitHubCredentialSettings.gitForceSSH,
+            sshConfig: GitHubCredentialSettings.sshConfig)
     }
 
     /// True when the selected mode actually has a usable secret behind it.
@@ -302,6 +336,8 @@ public enum GitHubCredentialProvisioner {
     /// to unlock a passphrase-protected `.ssh` key non-interactively via OpenSSH's `SSH_ASKPASS`.
     public static let sshPassphraseFile = ".nucleic-ssh-passphrase"
     public static let sshAskpassFile = ".nucleic-ssh-askpass"
+    /// The user's extra OpenSSH config for Managed Git, written here and pointed at via `ssh -F`.
+    public static let sshConfigFile = ".nucleic-ssh-config"
 
     /// Provision `config` for a sandbox whose home is `hostHomeDir` on the host (where files
     /// are written) and `containerHomeDir` as seen from inside the container (where the env
@@ -347,12 +383,28 @@ public enum GitHubCredentialProvisioner {
             let containerKnown = (containerHomeDir as NSString).appendingPathComponent(knownHostsFile)
             // OpenSSH refuses a private key whose file is group/world-readable, so write 0600.
             writeSecret(key.hasSuffix("\n") ? key : key + "\n", to: hostKey)
-            // `IdentitiesOnly` forces use of exactly this key; `accept-new` trusts GitHub's host
-            // key on first connect and records it in a writable known_hosts inside the sandbox —
-            // avoids bundling host keys that GitHub periodically rotates.
-            env["GIT_SSH_COMMAND"] =
-                "ssh -i \(containerKey) -o IdentitiesOnly=yes"
+            // `IdentitiesOnly` forces use of exactly this key; `IdentityAgent=none` keeps ssh off any
+            // ssh-agent (so an agent — e.g. 1Password's — is never consulted, whether reached via env
+            // or a user `-F` config); `accept-new` trusts GitHub's host key on first connect and
+            // records it in a writable known_hosts inside the sandbox — avoids bundling host keys that
+            // GitHub periodically rotates.
+            var sshCommand =
+                "ssh -i \(containerKey) -o IdentitiesOnly=yes -o IdentityAgent=none"
                 + " -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=\(containerKnown)"
+            if let extraConfig = config.sshConfig?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !extraConfig.isEmpty {
+                // The user's extra ssh config (a custom Hostname/Port, a ProxyCommand…). Written to a
+                // file ssh reads via `-F`, so its connectivity directives are honored. Identity/agent
+                // are pinned on the command line above, which wins over anything the config sets
+                // (first-obtained-value), so a stray `IdentityFile`/`IdentityAgent` here can't divert
+                // Managed Git off its own key. Host-side, `-F` also replaces the `-F /dev/null` that
+                // would otherwise shut out the user's real `~/.ssh/config`.
+                let hostConfig = (hostHomeDir as NSString).appendingPathComponent(sshConfigFile)
+                let containerConfig = (containerHomeDir as NSString).appendingPathComponent(sshConfigFile)
+                writeSecret(extraConfig.hasSuffix("\n") ? extraConfig : extraConfig + "\n", to: hostConfig)
+                sshCommand += " -F \(containerConfig)"
+            }
+            env["GIT_SSH_COMMAND"] = sshCommand
             if let passphrase = config.sshPassphrase, !passphrase.isEmpty {
                 // Encrypted key: OpenSSH can read the passphrase from an askpass helper instead of a
                 // terminal. Write the passphrase to a 0600 file and a 0700 script that prints it,
@@ -419,12 +471,12 @@ public enum GitHubCredentialProvisioner {
 
     /// Provision the current GitHub credential config for a **host-side** `git` invocation that
     /// targets GitHub (a project clone, the `createPR` push) — as opposed to a sandbox. The app runs
-    /// these on the host, inheriting the user's environment, so OpenSSH would otherwise fall back to
-    /// the user's personal `~/.ssh` keys — prompting the macOS login keychain for them — even when
+    /// these on the host, inheriting the user's environment *and* their `~/.ssh/config`, so OpenSSH
+    /// would otherwise fall back to the user's personal keys / agent — prompting for them — even when
     /// the user picked a Nucleic-managed / SSH key for GitHub. This writes the configured secret into
-    /// a private 0700 temp dir and returns an env that pins `git`/`ssh` to *only* that key
-    /// (`IdentitiesOnly=yes` + `IdentityAgent=none`), so the user's own keys are never read, offered,
-    /// or prompted for. In token mode it returns the same HTTPS credential helper used in the sandbox.
+    /// a private 0700 temp dir and returns an env that pins `git`/`ssh` to *only* that key, hermetic
+    /// from the user's ssh setup (see below). In token mode it returns the same HTTPS credential
+    /// helper used in the sandbox.
     ///
     /// The caller MUST invoke `cleanup()` once the git command finishes, to shred the temp secret.
     /// Returns an empty env and a no-op cleanup when nothing is configured (mode `.none`/inactive) —
@@ -441,11 +493,17 @@ public enum GitHubCredentialProvisioner {
         // On the host the secret dir *is* the path the env references (no bind-mount remap), so the
         // host home and the "container" home are the same directory.
         var env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
-        if let ssh = env["GIT_SSH_COMMAND"] {
-            // `IdentitiesOnly=yes` (set by `provision`) already stops ssh from *using* the user's
-            // keys; `IdentityAgent=none` additionally stops it from even contacting the
-            // keychain-backed ssh-agent, so a personal key loaded there is never offered or prompted.
-            env["GIT_SSH_COMMAND"] = ssh + " -o IdentityAgent=none"
+        if let ssh = env["GIT_SSH_COMMAND"], !ssh.contains(" -F ") {
+            // No user-supplied Managed-Git ssh config, so `provision` left `-F` off. Add `-F /dev/null`
+            // to make the host's ssh hermetic from the user's personal setup: it ignores
+            // `~/.ssh/config` and the system config entirely, so a `Host *` stanza with a non-default
+            // `IdentityAgent` (e.g. 1Password's SSH agent) or an extra `IdentityFile` can't redirect
+            // us — and it drops those config `IdentityFile`s, which `IdentitiesOnly` would otherwise
+            // still honor. (`provision` already set `IdentityAgent=none`, covering an `SSH_AUTH_SOCK`
+            // agent too, and `IdentitiesOnly=yes`, dropping the default `~/.ssh/id_*` keys.) When the
+            // user *does* supply a config, `provision` emits `-F <that file>` instead — honoring its
+            // connectivity directives while the command-line identity/agent pins still win.
+            env["GIT_SSH_COMMAND"] = ssh + " -F /dev/null"
         }
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (env, cleanup)
