@@ -157,15 +157,29 @@ public enum TranscriptProjection {
         for (i, item) in flat.enumerated() {
             guard case .event(let event) = item, case .note(let note) = event.kind,
                   let lock = note.lock, !lock.paths.isEmpty else { continue }
-            var match: (id: String, paths: [String])?
-            for j in stride(from: i - 1, through: 0, by: -1) {
-                guard let edit = editsByIndex[j] else { continue }
-                if edit.paths.contains(where: { e in lock.paths.contains { ConflictDetector.pathsOverlap(e, $0) } }) {
-                    match = edit; break
+            // Route each path to the nearest preceding edit card that touches it, so a multi-file
+            // note brackets each file's own card. Fold only when *every* path lands on a card; a
+            // partial match (e.g. a path from a launch-reconstructed lock with no edit in view)
+            // stays a single standalone row rather than splitting across cards and the trail.
+            var perCard: [(id: String, paths: [String])] = []
+            var indexByID: [String: Int] = [:]
+            var matchedAll = true
+            for path in lock.paths {
+                var hitID: String?
+                for j in stride(from: i - 1, through: 0, by: -1) {
+                    guard let edit = editsByIndex[j] else { continue }
+                    if edit.paths.contains(where: { ConflictDetector.pathsOverlap($0, path) }) {
+                        hitID = edit.id; break
+                    }
                 }
+                guard let hitID else { matchedAll = false; break }
+                if let k = indexByID[hitID] { perCard[k].paths.append(path) }
+                else { indexByID[hitID] = perCard.count; perCard.append((hitID, [path])) }
             }
-            guard let match else { continue }
-            lockLines[match.id, default: []].append(lock)
+            guard matchedAll, !perCard.isEmpty else { continue }
+            for card in perCard {
+                lockLines[card.id, default: []].append(NoteLock(state: lock.state, paths: card.paths))
+            }
             folded.insert(i)
         }
         guard !folded.isEmpty else { return (flat, lockLines) }
