@@ -86,7 +86,12 @@ let package = Package(
             swiftSettings: [.define(channelDefine)]),
         .executableTarget(
             name: "NucleicApp",
-            dependencies: ["NucleicCore", .product(name: "SwiftTerm", package: "SwiftTerm")],
+            dependencies: [
+                "NucleicCore",
+                .product(name: "SwiftTerm", package: "SwiftTerm"),
+                // Auto-update for direct (non-App-Store) distribution. macOS-only.
+                .product(name: "Sparkle", package: "Sparkle"),
+            ],
             swiftSettings: [.define(channelDefine)],
             plugins: ["EmbedGitCommit"]),
         // Prebuild plugin: stamps the built-from commit into a generated `GitCommit.swift`
