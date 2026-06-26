@@ -48,6 +48,9 @@ struct RootView: View {
     /// Projects collapsed down to their top `collapsedSessionLimit` chats (favorites +
     /// most-recent). A "Show N more" footer toggles membership; absent ⇒ all chats shown.
     @State private var collapsedProjects: Set<Project.ID> = []
+    /// Projects whose nvrsion trunk is mid-promotion from the sidebar integrate button —
+    /// drives that button's spinner and disabled state so a double-tap can't double-promote.
+    @State private var promotingProjects: Set<Project.ID> = []
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
@@ -573,17 +576,38 @@ struct RootView: View {
                         deletingProject = project
                     }
                 }
-                Button {
-                    Task { await store.newSession(in: project) }
-                } label: {
-                    Image(systemName: "plus.circle")
-                        .font(.title2)
-                        .foregroundStyle(.primary.opacity(0.85))
+                // Where the per-project "new chat" + used to live. nvrsion projects get a
+                // chat-free "Integrate" action here (promote the shared trunk → real branch);
+                // every other project leaves this slot empty.
+                if project.nvrsionActive {
+                    let promoting = promotingProjects.contains(project.id)
+                    // Integration squashes the shared trunk into the real branch, so it has to
+                    // wait until no chat in this project is mid-turn — promoting under a running
+                    // agent would land a half-written trunk.
+                    let chatsRunning = store.isAnySessionRunning(in: project.id)
+                    Button {
+                        Task {
+                            promotingProjects.insert(project.id)
+                            await store.promoteNvrsionTrunk(project.id)
+                            promotingProjects.remove(project.id)
+                        }
+                    } label: {
+                        if promoting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.title2)
+                                .foregroundStyle(pal.accent)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(move != nil || promoting || chatsRunning)
+                    .padding(.trailing, 6)
+                    .help(chatsRunning
+                        ? "Finish or stop \(project.name)'s running chats before integrating."
+                        : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
+                            + "squash the trunk into your real branch as one commit.")
                 }
-                .buttonStyle(.plain)
-                .disabled(move != nil)
-                .padding(.trailing, 6)
-                .help("New chat in \(project.name)")
             }
             if let move {
                 // Re-check liveness every 2s (independent of progress events): if no real progress

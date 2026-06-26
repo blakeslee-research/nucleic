@@ -177,11 +177,14 @@ struct SessionDetailView: View {
                 }
                 Menu {
                     if nvrsionActive {
+                        // Block promotion while any chat in this project is mid-turn — integrating
+                        // a half-written trunk out from under a running agent would land partial work.
+                        let chatsRunning = session.map { store.isAnySessionRunning(in: $0.projectID) } ?? false
                         Section("nvrsion") {
                             Button("Integrate trunk → \(nvrsionPromoteTarget)") {
                                 Task { await promoteTrunk() }
                             }
-                            .disabled(promoting)
+                            .disabled(promoting || chatsRunning)
                         }
                     }
                     Section("Merge into \(targetBranch)") {
@@ -986,28 +989,6 @@ struct SessionDetailView: View {
         session.flatMap { store.project($0.projectID) }?.defaultBranch.value ?? "main"
     }
 
-    /// Prominent "Integrate" action shown beside the nvrsion badge in the composer — the
-    /// chat-level shortcut for the "Promote trunk → <default>" button buried in project
-    /// settings. Squashes everything on the shared nvrsion trunk into the real branch.
-    private var integrateButton: some View {
-        Button { Task { await promoteTrunk() } } label: {
-            Group {
-                if promoting {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Label("Integrate", systemImage: "arrow.up.to.line")
-                }
-            }
-            .font(.callout.weight(.medium))
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-        .tint(palette.accent)
-        .disabled(promoting)
-        .help("Squash everything on the nvrsion trunk into \(nvrsionPromoteTarget) as one commit. "
-            + "The real branch only moves when you integrate.")
-    }
-
     /// Whether the service-status pill shows beside this chat's composer. Always when the
     /// visibility setting is "Everywhere"; under "Only on home view" it still surfaces here when
     /// the chat-incident override is on and this chat's model's provider has an active incident —
@@ -1027,7 +1008,6 @@ struct SessionDetailView: View {
                 // simple "nvrsion is on" badge in the same spot.
                 if nvrsionActive {
                     nvrsionLabel
-                    integrateButton
                 } else {
                     branchLabel
                 }

@@ -2771,6 +2771,16 @@ public final class AppStore: ConflictArbiter {
             }
     }
 
+    /// Whether any non-archived chat in this project is mid-turn (provisioning, running, or
+    /// awaiting approval). Integration squashes the shared nvrsion trunk into the real branch,
+    /// so it must wait until no chat in the project is actively landing work — otherwise it'd
+    /// promote a half-written trunk out from under a running agent.
+    public func isAnySessionRunning(in projectID: ProjectID) -> Bool {
+        summaries.contains {
+            $0.projectID == projectID && !$0.archived && $0.status.hasTurnInFlight
+        }
+    }
+
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
             .filter { $0.projectID == projectID && $0.archived }
