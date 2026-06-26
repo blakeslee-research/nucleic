@@ -378,7 +378,7 @@ public actor ContainerManager {
     }
 
     /// Force an immediate memory-reclaim (balloon) pass across all live containers instead of
-    /// waiting for the autoballoon loop's next tick. No-op when memory management is `.off`.
+    /// waiting for the autoballoon loop's next tick. A no-op for any container whose policy is disabled.
     public func reclaimMemoryNow() async {
         await engine.reclaimMemoryNow()
     }

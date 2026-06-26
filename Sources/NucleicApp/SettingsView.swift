@@ -606,7 +606,7 @@ private struct ControlSettingsTab: View {
     @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
     private var vsockControlPlane = true  // default-on as of sandbox image v4 (ships control-bridge.js)
     @AppStorage(ContainerServiceSettings.memoryManagementKey)
-    private var memoryManagement = MemoryManagementLevel.off.rawValue
+    private var memoryManagement = MemoryManagementLevel.conservative.rawValue
     @AppStorage(ContainerServiceSettings.commandTracingEnabledKey)
     private var commandTracing = false
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
@@ -709,10 +709,9 @@ private struct ControlSettingsTab: View {
                 .disabled(!containerServiceEnabled)
                 Text("How aggressively running sandbox VMs hand unused memory back to your Mac (via a "
                      + "memory balloon). Conservative leaves the most headroom and reclaims the least; "
-                     + "Aggressive frees the most but is likeliest to squeeze a spiky workload; Off "
-                     + "keeps every page until the container restarts. Switching between active levels "
-                     + "takes effect within seconds; turning it Off or back On applies to containers "
-                     + "started after the change. Requires the container service.")
+                     + "Aggressive frees the most but is likeliest to squeeze a spiky workload. "
+                     + "Switching between levels takes effect within seconds. Requires the container "
+                     + "service.")
                     .settingsCaption()
 
                 Toggle("Agenticide Guard", isOn: $splitContainersByBackend)
@@ -758,11 +757,9 @@ private struct ControlSettingsTab: View {
                         Text(reclaiming ? "Reclaiming…" : "Reclaim memory now")
                     }
                 }
-                .disabled(!containerServiceEnabled || reclaiming
-                          || memoryManagement == MemoryManagementLevel.off.rawValue)
+                .disabled(!containerServiceEnabled || reclaiming)
                 Text("Runs an immediate memory-reclaim pass instead of waiting for the next automatic "
-                     + "one — returns idle guest memory to your Mac without restarting anything. "
-                     + "Disabled when Memory management is Off.")
+                     + "one — returns idle guest memory to your Mac without restarting anything.")
                     .settingsCaption()
 
                 Button {

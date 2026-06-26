@@ -130,13 +130,10 @@ public enum ControlAuthMode: String, CaseIterable, Sendable {
 /// ``BalloonPolicy``). Replaces the old "the VM never returns freed memory; restart to reclaim"
 /// limitation with automatic reclamation.
 public enum MemoryManagementLevel: String, CaseIterable, Sendable {
-    /// No ballooning: the VM keeps every page it has ever touched until torn down (the legacy
-    /// behavior). Reclaim manually with a container restart.
-    case off
-    /// Reclaim gently — generous headroom, a high floor, slow cadence. Safest against in-guest
-    /// memory pressure; frees the least.
+    /// The default — reclaim gently: generous headroom, a high floor, slow cadence. Safest against
+    /// in-guest memory pressure; frees the least.
     case conservative
-    /// The default — reclaim steadily with a comfortable safety margin.
+    /// Reclaim steadily with a comfortable safety margin.
     case balanced
     /// Reclaim tightly and react quickly — frees the most host memory, likeliest to squeeze a
     /// spiky workload.
@@ -148,10 +145,6 @@ public enum MemoryManagementLevel: String, CaseIterable, Sendable {
     /// The concrete autoballoon parameters this level maps to.
     public var policy: BalloonPolicy {
         switch self {
-        case .off:
-            return BalloonPolicy(
-                enabled: false, headroom: 1, reserveBytes: 0, floorBytes: 0,
-                cadenceSeconds: 0, hysteresisBytes: 0)
         case .conservative:
             return BalloonPolicy(
                 enabled: true, headroom: 2.0, reserveBytes: 3 * 1_073_741_824 / 2,
@@ -171,7 +164,8 @@ public enum MemoryManagementLevel: String, CaseIterable, Sendable {
 /// The concrete memory-balloon parameters a ``MemoryManagementLevel`` maps to. A pure value type so
 /// the target math is unit-testable without booting a VM.
 public struct BalloonPolicy: Sendable, Equatable {
-    /// `false` for `.off` — no balloon is attached and memory is never reclaimed.
+    /// `false` means no balloon is attached and memory is never reclaimed. Every current
+    /// ``MemoryManagementLevel`` enables it; the flag remains so a policy can still be built disabled.
     public let enabled: Bool
     /// Multiplier applied to the working set when picking the target (>1 leaves slack so the guest
     /// isn't squeezed the instant it allocates again). Always ≥ 1, so the target never drops below
@@ -386,22 +380,24 @@ public enum ContainerServiceSettings {
     }
 
     /// How aggressively running container VMs reclaim unused memory to the host (via each VM's
-    /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to `.off`.
+    /// virtio memory balloon, driven by `ContainerEngine`'s autoballoon loop). Defaults to
+    /// `.conservative`.
     ///
-    /// Off by default deliberately: the balloon's target is derived from the per-**container** cgroup
-    /// working set but applied to the **whole VM** (`targetVirtualMachineMemorySize`), which also
-    /// hosts the guest kernel, vminitd, init and the virtiofs page cache. With no guest swap, a turn
-    /// that allocates past the (cadence-stale) target sent the guest into a perpetual direct-reclaim
-    /// spin — a guest vCPU pegged at ~100% and the agent wedged mid-allocation (output froze and
-    /// never recovered, ending in OOM-137). ``BalloonPolicy/target(workingSetBytes:ceilingBytes:)``
-    /// now reserves a whole-VM margin so the enabled levels are safe to opt into, but ballooning
-    /// stays off out of the box until the corrected policy is validated against live VMs. Unset/
-    /// invalid → the default.
+    /// Conservative by default — the gentlest reclaiming level (generous headroom, a high floor, slow
+    /// cadence). Ballooning was historically off out of the box because the balloon's target is
+    /// derived from the per-**container** cgroup working set but applied to the **whole VM**
+    /// (`targetVirtualMachineMemorySize`), which also hosts the guest kernel, vminitd, init and the
+    /// virtiofs page cache. With no guest swap, a turn that allocated past the (cadence-stale) target
+    /// sent the guest into a perpetual direct-reclaim spin — a guest vCPU pegged at ~100% and the
+    /// agent wedged mid-allocation (output froze and never recovered, ending in OOM-137).
+    /// ``BalloonPolicy/target(workingSetBytes:ceilingBytes:)`` now reserves a whole-VM margin so every
+    /// level clears the guest's true footprint, so the default reclaims conservatively rather than not
+    /// at all. Unset/invalid → the default.
     public static let memoryManagementKey = "nucleic.container.memoryManagement"
 
     public static var memoryManagement: MemoryManagementLevel {
         MemoryManagementLevel(rawValue: UserDefaults.standard.string(forKey: memoryManagementKey) ?? "")
-            ?? .off
+            ?? .conservative
     }
 }
 

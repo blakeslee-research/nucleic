@@ -465,8 +465,8 @@ public actor ContainerEngine {
         let (iface, gateway) = try makeInterface(for: spec.name)
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
-        // Attach a memory balloon unless ballooning is off, so the autoballoon loop can return idle
-        // guest memory to the host (see MemoryBalloon / ContainerServiceSettings.memoryManagement).
+        // Attach a memory balloon unless the policy is disabled, so the autoballoon loop can return
+        // idle guest memory to the host (see MemoryBalloon / ContainerServiceSettings.memoryManagement).
         let balloon: MemoryBalloon? =
             ContainerServiceSettings.memoryManagement.policy.enabled ? MemoryBalloon() : nil
         let container: LinuxContainer
@@ -686,8 +686,8 @@ public actor ContainerEngine {
             return 0
         }
         let policy = ContainerServiceSettings.memoryManagement.policy
-        // Policy can change live (the setting is read each pass). When off, idle-poll so a later
-        // switch back on resumes without needing a container restart.
+        // Policy is read each pass, so it can change live. A disabled policy idle-polls so a later
+        // change resumes without needing a container restart.
         guard policy.enabled else { return 30 }
         for entry in live.values {
             guard let balloon = entry.balloon else { continue }
