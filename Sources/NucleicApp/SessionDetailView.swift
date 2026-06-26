@@ -688,7 +688,8 @@ struct SessionDetailView: View {
                 if transcriptLoaded {
                     // The hidden twin only needs to reserve space while the card floats
                     // over the column; a margin-docked card overlaps no content.
-                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin)
+                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin,
+                                         containerWidth: geo.size.width)
                         .id(store.openSessionID)
                 } else {
                     // Brief placeholder while the (fast, local) reload fills the transcript.
