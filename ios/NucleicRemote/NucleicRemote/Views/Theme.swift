@@ -12,6 +12,9 @@ enum Palette {
     static let success = Color(red: 0.30, green: 0.80, blue: 0.45)  // green
     static let paused = Color(red: 0.62, green: 0.49, blue: 0.93)   // purple
     static let danger = Color(red: 0.92, green: 0.34, blue: 0.34)   // red
+    /// Cold "iced" blue for a streak-frozen day in the activity grid — mirrors the Mac's
+    /// `AppPalette.frozen`.
+    static let frozen = Color(red: 0.26, green: 0.64, blue: 0.96)
     static let neutral = Color.secondary
     /// The orchestra (orchestration mode) signature gold — mirrors the Mac's
     /// `AppTheme.orchestra`. Used for the effort picker's Orchestra option and the
