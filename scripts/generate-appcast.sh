@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: generate-appcast.sh {beta|rc|stable}}"
+CHANNEL="${1:?usage: generate-appcast.sh (beta|rc|stable)}"
 case "$CHANNEL" in
   beta)   SLUG="Nucleic-Beta" ;;
   rc)     SLUG="Nucleic-RC" ;;
