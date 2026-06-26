@@ -1033,7 +1033,6 @@ struct SessionDetailView: View {
                 // sessions share one workspace, so instead of leaking that internal name we show a
                 // simple "nvrsion is on" badge in the same spot.
                 if nvrsionActive {
-                    integrateButton
                     nvrsionLabel
                 } else {
                     branchLabel
