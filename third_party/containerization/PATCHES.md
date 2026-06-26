@@ -21,7 +21,23 @@ in-tree means the patch can't be lost to a dependency re-resolve.
    target at runtime for automatic VM memory reclamation — see `MemoryBalloon.swift` /
    `ContainerEngine` in NucleicCore.
 
-2. **Trimmed for footprint (no behavior change).** `Tests/`, `docs/`, `examples/`, and `images/`
+2. **`Sources/Containerization/LinuxProcess.swift` — process-group kill.**
+   `LinuxProcess` gains `killProcessGroup(_:)`, which signals the negative pid (`-pid`) so the
+   guest's `kill(2)` targets the exec'd process's whole **process group**, not just the leader.
+   Every exec is `setsid()`'d by `vmexec`, so the process is its own group leader (pgid == pid) and
+   a group signal reaches the children it forked. Upstream only exposes the leader-only `kill(_:)`,
+   which let a forked child survive a Stop in a long-lived shared container. Marked with
+   `[Nucleic vendored patch]`; used by `ContainerizedProcessHandle.sendSignal` in NucleicCore.
+
+3. **`Sources/Containerization/LinuxProcess.swift` — stdio-connection diagnostics (log-only).**
+   `setupIO` logs (`os.Logger`, subsystem `com.nucleic`, category `container-io`) when a *configured*
+   stdio stream's guest side never connects — which leaves its host `FileHandle` nil, so the relay /
+   readability handler is never wired and the agent's stdin is never delivered (it hangs) or its
+   stdout is never read (the "no output, just a spinner" symptom in Nucleic Control containers).
+   Behavior is unchanged; it only surfaces the failing stream. Marked `[Nucleic vendored patch]`
+   (the `import os`, the `nucleicIOLog` static, and the per-stream check in `setupIO`).
+
+4. **Trimmed for footprint (no behavior change).** `Tests/`, `docs/`, `examples/`, and `images/`
    were dropped, and the corresponding `.testTarget(...)` entries removed from `Package.swift`. The
    library/executable targets we build are untouched.
 
@@ -30,8 +46,10 @@ in-tree means the patch can't be lost to a dependency re-resolve.
 1. `git clone` upstream (or copy `.build/checkouts/containerization` after bumping the URL pin
    temporarily), check out the desired commit.
 2. `rsync -a --exclude=.git --exclude=.build --exclude=.swiftpm --exclude=Tests/ --exclude=docs/ \
-   --exclude=examples/ --exclude=images/ <upstream>/ third_party/containerization/`
+   --exclude=images/ <upstream>/ third_party/containerization/`
 3. Remove the `.testTarget(...)` blocks from `third_party/containerization/Package.swift`.
-4. Re-apply patch #1 (the `vmExtensions` field + the `vmConfig.extensions = …` forward).
+4. Re-apply patch #1 (the `vmExtensions` field + the `vmConfig.extensions = …` forward), patch #2
+   (`LinuxProcess.killProcessGroup(_:)`), and patch #3 (the `setupIO` stdio-connection log + its
+   `import os` / `nucleicIOLog`). Grep for `[Nucleic vendored patch]` to find every site.
 5. Update the commit hash above and in the root `Package.swift` comment.
 6. `swift build` and run the balloon tests.

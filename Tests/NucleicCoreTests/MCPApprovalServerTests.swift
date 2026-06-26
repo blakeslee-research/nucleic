@@ -338,4 +338,179 @@ import Testing
         #expect(response.status == 200)
         #expect(response.body?["error"]?["code"]?.intValue == -32601)
     }
+
+    // MARK: - Unix-domain-socket transport (vsock-relayed control plane)
+
+    /// Raw HTTP/1.1 over a unix-domain socket via a plain `AF_UNIX` BSD client — what the framework's
+    /// host-side relay (and an in-guest bridge) does once the control server is relayed over vsock.
+    /// Sends one request with `Connection: close` so the server closes after responding and the
+    /// client reads to EOF. Returns (status, parsed JSON body).
+    func unixRequest(
+        socketPath: String, method: String = "POST", route: String, token: String?, body: JSONValue
+    ) async throws -> (status: Int, body: JSONValue?) {
+        let bodyData = try body.encodedData()
+        var head = "\(method) \(route) HTTP/1.1\r\nHost: nucleic\r\n"
+        head += "Content-Type: application/json\r\n"
+        if let token { head += "Authorization: Bearer \(token)\r\n" }
+        head += "Content-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(bodyData)
+
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+                guard fd >= 0 else {
+                    cont.resume(throwing: POSIXError(.EIO))
+                    return
+                }
+                defer { close(fd) }
+
+                var addr = sockaddr_un()
+                addr.sun_family = sa_family_t(AF_UNIX)
+                let pathBytes = Array(socketPath.utf8)
+                let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+                withUnsafeMutablePointer(to: &addr.sun_path) { raw in
+                    raw.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
+                        for (i, b) in pathBytes.enumerated() { dst[i] = CChar(bitPattern: b) }
+                        dst[pathBytes.count] = 0
+                    }
+                }
+                let rc = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                guard rc == 0 else {
+                    cont.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                    return
+                }
+
+                payload.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var off = 0
+                    while off < raw.count {
+                        let n = write(fd, base + off, raw.count - off)
+                        if n > 0 { off += n } else { break }
+                    }
+                }
+
+                var received = Data()
+                var buf = [UInt8](repeating: 0, count: 1 << 16)
+                while true {
+                    let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, 1 << 16) }
+                    if n > 0 { received.append(contentsOf: buf[0..<n]) } else { break }
+                }
+
+                guard let sep = received.range(of: Data("\r\n\r\n".utf8)),
+                    let headText = String(
+                        data: received.subdata(in: received.startIndex..<sep.lowerBound),
+                        encoding: .utf8)
+                else {
+                    cont.resume(returning: (-1, nil))
+                    return
+                }
+                let statusLine = headText.components(separatedBy: "\r\n").first ?? ""
+                let status = Int(
+                    statusLine.split(separator: " ").dropFirst().first.map(String.init) ?? "")
+                let bodyBytes = received.subdata(in: sep.upperBound..<received.endIndex)
+                cont.resume(returning: (status ?? -1, try? JSONValue(parsing: bodyBytes)))
+            }
+        }
+    }
+
+    @Test func unixSocketTransportServesMCPAndInterceptorRoutes() async throws {
+        // AF_UNIX paths are capped (~104 bytes on macOS), so the control socket must live at a short
+        // path — the long Application Support session path would overflow `sun_path`. (NB for the
+        // real wiring: bind the per-session socket under a short dir like /tmp, not under ~/Library.)
+        let socket = "/tmp/nuc-mcp-\(UUID().uuidString.prefix(8)).sock"
+
+        let server = MCPApprovalServer()
+        let bound = try await server.start(unixSocketPath: socket)
+        defer { Task { await server.stop() } }
+        #expect(bound == socket)
+        #expect(await server.boundUnixSocketPath == socket)
+        // A real on-disk AF_UNIX socket the framework relay (an ordinary socket client) can connect
+        // to — not an in-process-only Network.framework endpoint.
+        #expect(FileManager.default.fileExists(atPath: socket))
+        var st = stat()
+        #expect(stat(socket, &st) == 0)
+        #expect((st.st_mode & S_IFMT) == S_IFSOCK)
+
+        // MCP JSON-RPC over the UDS returns the same server info as the TCP path.
+        await server.register(token: "mtok") { _ in .deny(message: "n/a") }
+        let initResp = try await unixRequest(
+            socketPath: socket, route: "/mcp", token: "mtok",
+            body: ["jsonrpc": "2.0", "id": 1, "method": "initialize"])
+        #expect(initResp.status == 200)
+        #expect(initResp.body?["result"]?["serverInfo"]?["name"]?.stringValue == "nucleic-approval")
+
+        // An unknown bearer token is still rejected over the UDS.
+        let unauth = try await unixRequest(
+            socketPath: socket, route: "/mcp", token: "wrong",
+            body: ["jsonrpc": "2.0", "id": 1, "method": "initialize"])
+        #expect(unauth.status == 401)
+
+        // A dedicated interceptor route (`/git-event`) reaches its handler over the UDS and 202s.
+        actor Captured {
+            private(set) var argv: [String]?
+            func record(_ c: MCPApprovalServer.GitReportCall) { argv = c.argv }
+        }
+        let captured = Captured()
+        await server.registerGitReport(token: "gtok") { call in
+            Task { await captured.record(call) }
+        }
+        let gitResp = try await unixRequest(
+            socketPath: socket, route: MCPApprovalServer.gitEventPath, token: "gtok",
+            body: [
+                "argv": ["merge", "feature/x"], "cwd": "/repo", "exitCode": 0,
+                "subcommand": "merge", "sessionId": "s1",
+            ])
+        #expect(gitResp.status == 202)
+        var tries = 0
+        while await captured.argv == nil && tries < 200 {
+            try await Task.sleep(for: .milliseconds(10))
+            tries += 1
+        }
+        #expect(await captured.argv == ["merge", "feature/x"])
+    }
+
+    // MARK: - ApprovalServerRegistry (container-scoped shared server)
+
+    @Test func registrySharesOneServerPerContainer() async {
+        let registry = ApprovalServerRegistry()
+        let a1 = await registry.server(for: "nucleic-control")
+        let a2 = await registry.server(for: "nucleic-control")
+        let b = await registry.server(for: "nucleic-control-claude")
+        #expect(a1 === a2)  // same container → the same shared, token-multiplexed server
+        #expect(a1 !== b)  // different container → its own server
+        await registry.teardown(containerName: "nucleic-control")
+        let a3 = await registry.server(for: "nucleic-control")
+        #expect(a3 !== a1)  // torn down → a fresh server next time
+    }
+
+    @Test func controlSocketPathIsShortAndStable() {
+        let path = ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude")
+        #expect(path == "/tmp/nucleic/nucleic-control-claude.sock")
+        #expect(path.utf8.count < 104)  // AF_UNIX sun_path cap
+    }
+
+    /// Concurrent `start(host:)` calls on the SAME shared server (the default once sessions share a
+    /// control-container server) must all observe the real bound port — never the half-initialized
+    /// `0` that the pre-fix reentrancy race could return, which baked an unreachable `:0` endpoint
+    /// into a racing session's MCP config and stalled it. All callers must agree on one non-zero port.
+    @Test func concurrentStartsAllReturnTheBoundPort() async throws {
+        let server = MCPApprovalServer()
+        let ports = await withTaskGroup(of: UInt16?.self) { group in
+            for _ in 0..<8 {
+                group.addTask { try? await server.start(host: "127.0.0.1") }
+            }
+            var seen: [UInt16] = []
+            for await p in group { if let p { seen.append(p) } }
+            return seen
+        }
+        await server.stop()
+        #expect(ports.count == 8)  // every start resolved (none threw)
+        #expect(!ports.contains(0))  // none got the racy port 0
+        #expect(Set(ports).count == 1)  // and they all agree on the single bound port
+    }
 }

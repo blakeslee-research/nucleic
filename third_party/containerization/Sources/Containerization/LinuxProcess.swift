@@ -21,10 +21,14 @@ import ContainerizationOS
 import Foundation
 import Logging
 import Synchronization
+import os  // [Nucleic vendored patch] stdio-connection diagnostics
 
 /// `LinuxProcess` represents a Linux process and is used to
 /// setup and control the full lifecycle for the process.
 public final class LinuxProcess: Sendable {
+    /// [Nucleic vendored patch] Diagnostic log for stdio stream-connection failures (see `setupIO`).
+    static let nucleicIOLog = os.Logger(subsystem: "com.nucleic", category: "container-io")
+
     /// The ID of the process. This is purely metadata for the caller.
     public let id: String
 
@@ -97,7 +101,7 @@ public final class LinuxProcess: Sendable {
     private let agent: any VirtualMachineAgent
     private let vm: any VirtualMachineInstance
     private let ociRuntimePath: String?
-    private let logger: Logger?
+    private let logger: Logging.Logger?  // [Nucleic vendored patch] disambiguated from os.Logger
     private let onDelete: (@Sendable () async -> Void)?
 
     init(
@@ -108,7 +112,7 @@ public final class LinuxProcess: Sendable {
         ociRuntimePath: String?,
         agent: any VirtualMachineAgent,
         vm: any VirtualMachineInstance,
-        logger: Logger?,
+        logger: Logging.Logger?,  // [Nucleic vendored patch] disambiguated from os.Logger
         onDelete: (@Sendable () async -> Void)? = nil
     ) {
         self.id = id
@@ -144,6 +148,18 @@ extension LinuxProcess {
                 }
                 return results
             }
+        }
+
+        // [Nucleic vendored patch] Diagnostics: a configured stdio stream whose guest side never
+        // connected leaves its host FileHandle `nil`, so the relay / readability handler below is
+        // never wired — the agent's stdin is then never delivered (it hangs waiting for input) or
+        // its stdout is never read ("no output, just a spinner"). Log that specific failure (Console
+        // / `log show`, subsystem com.nucleic, category container-io) so a stall pinpoints the stream
+        // instead of proceeding silently. Log-only; behavior is unchanged.
+        let configured = [self.ioSetup.stdin != nil, self.ioSetup.stdout != nil, self.ioSetup.stderr != nil]
+        for (index, label) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] where configured[index] && handles[index] == nil {
+            Self.nucleicIOLog.error(
+                "setupIO[\(self.id, privacy: .public)]: \(label, privacy: .public) stream never connected from the guest — agent stdio will stall")
         }
 
         // Note: stdin relay is started separately via startStdinRelay() after
@@ -315,6 +331,27 @@ extension LinuxProcess {
             throw ContainerizationError(
                 .internalError,
                 message: "failed to kill process",
+                cause: error
+            )
+        }
+    }
+
+    /// [Nucleic vendored patch] Deliver a signal to the whole process GROUP led by this exec'd
+    /// process, not just the leader. `vmexec` `setsid()`s every exec, so the process is its own
+    /// session/group leader and its pgid equals its pid; a negative pid makes the guest's `kill(2)`
+    /// target the entire group, reaching any children the agent forked (model/turn subprocesses,
+    /// tool shells). `kill(_:)` above signals only the leader, so a wedged child can survive a Stop
+    /// in a long-lived shared container — this is the group-wide counterpart. Best-effort and
+    /// guarded against pid ≤ 1 (a non-positive pid would target the caller's group / every process).
+    public func killProcessGroup(_ signal: Signal) async throws {
+        let leader = self.pid
+        guard leader > 1 else { return }
+        do {
+            _ = try await agent.kill(pid: -leader, signal: signal.rawValue)
+        } catch {
+            throw ContainerizationError(
+                .internalError,
+                message: "failed to kill process group",
                 cause: error
             )
         }

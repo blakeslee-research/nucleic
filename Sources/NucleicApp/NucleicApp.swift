@@ -43,19 +43,32 @@ struct NucleicApp: App {
             // Shared conflict coordinator: every backend consults it from the `check_conflict`
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
+            // Shared approval-server registry: sessions that share a Nucleic Control container share
+            // one token-multiplexed approval server (so they share that container's single relayed
+            // control socket). Handed to every Claude backend; host/per-session runs ignore it.
+            let approvalServerRegistry = ApprovalServerRegistry()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager, conflictCoordinator: conflictCoordinator
             ) { session in
                 switch session.backend {
                 case .codex:
-                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
-                    // §2). Nucleic Control features (conflict locks, git interceptor, host_exec,
-                    // containers) are Claude-only in v0 and layer on later.
-                    return CodexAppServerBackend()
+                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS §2).
+                    // Joins the lock/arbitration system via the conflict coordinator (file-change
+                    // approvals acquire locks; the interceptor releases on merge); execs in its
+                    // control container on the vsock control-plane path. (host_exec stays Claude-only.)
+                    return CodexAppServerBackend(
+                        containerManager: containerManager,
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry)
                 case .codexExec:
-                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3).
-                    return CodexExecBackend()
+                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs in its
+                    // control container on the vsock control-plane path; `--ask-for-approval never`
+                    // means no acquire seam, so it joins the lock system on observe/release only.
+                    return CodexExecBackend(
+                        containerManager: containerManager,
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry)
                 case .claudeCode:
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the
@@ -65,13 +78,18 @@ struct NucleicApp: App {
                     return ClaudeCodeBackend(
                         configuration: .init(closeStdinAfterPrompt: true),
                         containerManager: containerManager,
-                        conflictCoordinator: conflictCoordinator)
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry)
                 case .grok:
                     // Grok over ACP (`grok agent stdio`): standards JSON-RPC over stdio with a
                     // native `session/request_permission` approval request, suspending on the same
-                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4). Host-only in v1; the
-                    // conflict coordinator joins grok sessions to the lock system + autoship.
-                    return GrokACPBackend(conflictCoordinator: conflictCoordinator)
+                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4). The conflict
+                    // coordinator joins grok sessions to the lock system + autoship; on the vsock
+                    // control-plane path it execs in its control container with the interceptor wired.
+                    return GrokACPBackend(
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        approvalServerRegistry: approvalServerRegistry)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()

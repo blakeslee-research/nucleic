@@ -505,8 +505,12 @@ private struct ControlSettingsTab: View {
     private var authMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
+    @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
+    private var vsockControlPlane = true  // default-on as of sandbox image v4 (ships control-bridge.js)
     @AppStorage(ContainerServiceSettings.memoryManagementKey)
-    private var memoryManagement = MemoryManagementLevel.balanced.rawValue
+    private var memoryManagement = MemoryManagementLevel.off.rawValue
+    @AppStorage(ContainerServiceSettings.commandTracingEnabledKey)
+    private var commandTracing = false
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
@@ -628,6 +632,26 @@ private struct ControlSettingsTab: View {
                      + "GPT (Codex), and xAI (Grok) Control sessions each get a separate shared "
                      + "container instead of sharing one. Takes effect for sessions started after the "
                      + "change. Requires the container service.")
+                    .settingsCaption()
+
+                Toggle("Control plane over vsock", isOn: $vsockControlPlane)
+                    .disabled(!containerServiceEnabled)
+                Text("On by default: runs a Nucleic Control container's approval + interceptor "
+                     + "channel over a vsock-relayed socket instead of TCP on the VM gateway, so "
+                     + "macOS stops asking to allow incoming network connections / local-network "
+                     + "access. The agent's own internet egress still uses the gateway. Turn OFF only "
+                     + "to fall back to the legacy gateway-TCP path. Takes effect for containers "
+                     + "started after the change; requires a sandbox image with the control bridge "
+                     + "(v4+).")
+                    .settingsCaption()
+
+                Toggle("Trace shell commands", isOn: $commandTracing)
+                    .disabled(!containerServiceEnabled)
+                Text("Records every command the agent runs in a Bash tool call (command line, cwd, "
+                     + "exit code, duration) for the activity feed, via a bash trap that fires before "
+                     + "each command. Adds per-command shell overhead on build/test-heavy turns, so "
+                     + "it's off by default. The git/gh interception the conflict and merge system "
+                     + "relies on is unaffected. Takes effect for agent turns started after the change.")
                     .settingsCaption()
             }
 

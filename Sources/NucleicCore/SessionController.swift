@@ -238,9 +238,21 @@ public actor SessionController {
         let isNewHome = !FileManager.default.fileExists(atPath: writableHost)
         try? FileManager.default.createDirectory(
             atPath: writableHost, withIntermediateDirectories: true)
-        if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
-        Self.exportLoginCredentials(into: writableHost)
-        Self.ensureClaudeConfigFile(into: writableHost)
+        // Per-agent auth seeding into the per-session writable home (the agent runs non-root and
+        // owns this dir; its `$HOME` is set to it below). Claude: copy ~/.claude + export the
+        // Keychain login into the dir itself (claude uses CLAUDE_CONFIG_DIR). Codex/Grok store auth
+        // as plain files under `$HOME/.codex` / `$HOME/.grok`, so seed those subdirs from the host's
+        // — simpler than Claude (no Keychain). API-key users are covered by the env forwarding below.
+        switch session.backend {
+        case .claudeCode:
+            if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
+            Self.exportLoginCredentials(into: writableHost)
+            Self.ensureClaudeConfigFile(into: writableHost)
+        case .codex, .codexExec:
+            Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs"], into: writableHost)
+        case .grok:
+            Self.seedAgentHome(hostDir: ".grok", skipping: [], into: writableHost)
+        }
 
         let stagingPath = "/nucleic/host-claude"
         var mounts: [ContainerSpec.Mount] = []
@@ -252,6 +264,14 @@ public actor SessionController {
         // (covering host-spawned sessions); this is the matching guard for the container.
         if let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"], !Self.isBlankAPIKey(key) {
             env["ANTHROPIC_API_KEY"] = key
+        }
+        // The Codex/Grok headless-auth path is an env key too; forward each non-blank one (harmless
+        // for a Claude container). Codex reads OPENAI_API_KEY (CODEX_API_KEY is `codex exec`-only);
+        // Grok reads XAI_API_KEY / GROK_CODE_XAI_API_KEY.
+        for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY"] {
+            if let value = ProcessInfo.processInfo.environment[key], !Self.isBlankAPIKey(value) {
+                env[key] = value
+            }
         }
 
         let name: String
@@ -338,6 +358,14 @@ public actor SessionController {
                 .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
         ) { _, new in new }
 
+        // The shared control container can run its control plane over a vsock-relayed unix socket
+        // (no IP listener → no macOS prompts) when enabled — it's the long-lived, token-multiplexed
+        // box the per-container socket + in-guest bridge are designed for. Per-session containers
+        // stay on the gateway-TCP path. `nil` → legacy TCP (the default).
+        let controlSocketHostPath: String? =
+            (shared && ContainerServiceSettings.vsockControlPlaneEnabled)
+            ? ApprovalServerRegistry.controlSocketPath(for: name) : nil
+
         return ContainerSpec(
             name: name,
             image: image,
@@ -351,7 +379,31 @@ public actor SessionController {
             cpus: cpus,
             memoryGiB: memoryGiB,
             runAsUID: hostUID,
-            runAsGID: hostGID)
+            runAsGID: hostGID,
+            controlSocketHostPath: controlSocketHostPath)
+    }
+
+    /// Seed a per-session agent home for Codex/Grok: copy the host's `~/<dirName>` (`.codex` /
+    /// `.grok` — plain-file auth dirs holding the login + config, unlike Claude's Keychain) into
+    /// `<writableHome>/<dirName>`, so the containerized agent — whose `$HOME` is `writableHome` —
+    /// authenticates as the user (`$HOME/.codex`, `$HOME/.grok`). Best-effort and host-side only:
+    /// skipped when the source is absent or the dest already exists (so accumulated session state
+    /// survives later turns); `skip` drops large/per-session subdirs (e.g. Codex `sessions`). The
+    /// host dir is never mutated.
+    private static func seedAgentHome(hostDir dirName: String, skipping skip: Set<String>, into writableHome: String) {
+        let fm = FileManager.default
+        let source = (NSHomeDirectory() as NSString).appendingPathComponent(dirName)
+        let dest = (writableHome as NSString).appendingPathComponent(dirName)
+        guard fm.fileExists(atPath: source), !fm.fileExists(atPath: dest),
+            let entries = try? fm.contentsOfDirectory(atPath: source)
+        else { return }
+        try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
+        for entry in entries where !skip.contains(entry) {
+            try? fm.copyItem(
+                atPath: (source as NSString).appendingPathComponent(entry),
+                toPath: (dest as NSString).appendingPathComponent(entry))
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dest)
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a

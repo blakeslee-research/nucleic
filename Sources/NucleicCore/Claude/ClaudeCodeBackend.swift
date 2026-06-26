@@ -65,21 +65,51 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Gated MCP calls (`approve`, `AskUserQuestion`, `check_conflict`, `host_exec`)
-    /// SUSPEND until a human responds — which may be many minutes if they step away.
-    /// The CLI's default MCP tool-call timeout would otherwise abandon the suspended
-    /// call and let the model proceed *without* an answer (observed as questions/approvals
-    /// "timing out"). Pin both MCP timeouts to Node's max delay (~24.8 days, the largest
-    /// `setTimeout` accepts before it wraps) so a call blocked on user input effectively
-    /// never times out. An explicit `RunSpec.extraEnv` still wins.
+    /// MCP timeouts for the spawned CLI. Two knobs with deliberately different values:
+    ///
+    /// * `MCP_TOOL_TIMEOUT` — per *tool call*. Our gated calls (`approve`, `AskUserQuestion`,
+    ///   `check_conflict`, `host_exec`) SUSPEND until a human responds, which may be many minutes
+    ///   if they step away. The CLI's default would abandon the suspended call and let the model
+    ///   proceed *without* an answer (observed as questions/approvals "timing out"), so this stays
+    ///   pinned to Node's max delay (~24.8 days, the largest `setTimeout` accepts before it wraps).
+    ///
+    /// * `MCP_TIMEOUT` — the initial server *connection/handshake*, which involves no human. Pinning
+    ///   it as high as the tool timeout meant an unreachable approval server would wedge startup for
+    ///   ~24.8 days instead of failing fast, so it's bounded to a generous-but-finite 60s. The
+    ///   approval server is in-process and already listening before the child execs, so a real
+    ///   connection completes in milliseconds; 60s only ever bounds a genuine failure.
+    ///
+    /// An explicit `RunSpec.extraEnv` still wins.
     static let mcpTimeoutEnv: [String: String] = [
-        "MCP_TIMEOUT": "2147483647",
+        "MCP_TIMEOUT": "60000",
         "MCP_TOOL_TIMEOUT": "2147483647",
     ]
 
+    /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
+    /// The first event (`system/init`) is emitted within seconds of launch, before any model call,
+    /// so a containerized run silent this long has hit a stdio-transport failure: the agent is
+    /// running (it reached the approval server) but its stdout/stdin isn't getting through the
+    /// guest⇄host vsock relay. Generous enough never to false-fire on a slow cold container start;
+    /// host runs are exempt (a host pipe either works at once or the spawn throws). See
+    /// ``reportStalledSpawnIfSilent(stderrTail:)``.
+    static let firstOutputTimeoutNanos: UInt64 = 60 * 1_000_000_000
+
     private let configuration: Configuration
     private let processHost: ProcessHost
+    /// The per-backend approval server — used for host runs and per-session sandbox containers.
+    /// Shared-control-container runs use the registry's container-scoped server instead (resolved
+    /// per run into ``runServer``).
     private let approvalServer: MCPApprovalServer
+    /// Vends the shared, token-multiplexed server for a Nucleic Control container, so every session
+    /// in that shared box reaches us at the container's single relayed control socket. `nil` (tests,
+    /// host-only setups) → always use ``approvalServer``.
+    private let approvalServerRegistry: ApprovalServerRegistry?
+    /// The approval server the current run uses (the shared one for a control container, else
+    /// ``approvalServer``). Set at run start; teardown/shutdown unregister this run's token from it.
+    private var runServer: MCPApprovalServer?
+    /// The server to act on for this run's token lifecycle (the resolved run server, or the
+    /// per-backend default before/after a run).
+    private var activeServer: MCPApprovalServer { runServer ?? approvalServer }
     public let approvals: ApprovalCoordinator
     /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
     /// `RunSpec.container` is present and this is set, the run executes inside the container.
@@ -98,6 +128,13 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var interruptRequested = false
     private var terminating = false
     private var sawRunFinished = false
+    /// True once the agent's first stdout line reaches the decode loop. The containerized spawn
+    /// watchdog disarms on this; while it's false past the deadline the run is a stalled spawn.
+    private var sawFirstOutput = false
+    /// Set when the spawn watchdog fired (no first output in time), so the post-loop exit handling
+    /// settles the run as a stalled-spawn error and doesn't also report the watchdog's own SIGKILL
+    /// as an abnormal/OOM exit.
+    private var spawnStalled = false
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
@@ -113,7 +150,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         containerManager: ContainerManager? = nil,
-        conflictCoordinator: ConflictCoordinator? = nil
+        conflictCoordinator: ConflictCoordinator? = nil,
+        approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
@@ -121,6 +159,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.approvals = approvals
         self.containerManager = containerManager
         self.conflictCoordinator = conflictCoordinator
+        self.approvalServerRegistry = approvalServerRegistry
     }
 
     // MARK: - AgentBackend
@@ -159,7 +198,10 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        handle?.sendSignal(SIGINT)
+        // SIGINT lets `claude` end the turn cleanly (it emits an interrupted result); the escalation
+        // SIGKILLs the process group if it ignores the interrupt, so Stop always takes effect even
+        // on a wedged agent. The session stays resumable — a follow-up turn re-spawns the process.
+        handle?.interruptThenKill()
     }
 
     public func shutdown() async {
@@ -167,11 +209,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         await approvals.cancelOutstanding(reason: "Session terminated")
         guard let handle else { return }
         handle.closeStdin()
-        handle.sendSignal(SIGTERM)
-        _ = await handle.wait()
+        await handle.terminate()
         self.handle = nil
         if let serverToken {
-            await approvalServer.unregister(token: serverToken)
+            await activeServer.unregister(token: serverToken)
         }
     }
 
@@ -197,11 +238,28 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.sessionID = run.sessionID
         self.sawRunFinished = false
         self.interruptRequested = false
+        self.sawFirstOutput = false
+        self.spawnStalled = false
         self.autoApprove = run.autoApprove
 
         do {
-            // 0. Sandbox: if this run is containerized, bring the per-session container up
-            // first so we know the host-gateway address the child must use to reach us.
+            // 0. Resolve the approval server for this run. Sessions that share a Nucleic Control
+            // container share ONE token-multiplexed server (so they can share that container's
+            // single relayed control socket); host runs and per-session sandboxes keep the
+            // per-backend server. The bearer token disambiguates sessions on the shared server.
+            let server: MCPApprovalServer
+            if let cspec = run.container,
+                ContainerManager.allSharedControlContainerNames.contains(cspec.name),
+                let registry = approvalServerRegistry
+            {
+                server = await registry.server(for: cspec.name)
+            } else {
+                server = approvalServer
+            }
+            runServer = server
+
+            // 0b. Sandbox: if this run is containerized, bring the container up first so we know the
+            // host-gateway address the child must use to reach us.
             let sandbox = (run.container != nil) ? containerManager : nil
             var mcpHost = "127.0.0.1"
             if let sandbox, let cspec = run.container {
@@ -215,8 +273,29 @@ public actor ClaudeCodeBackend: AgentBackend {
             // us over the VM gateway; otherwise loopback as before.
             let token = UUID().uuidString
             serverToken = token
-            let port = try await approvalServer.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
-            await approvalServer.register(token: token) { [weak self] call in
+            // Transport: with a relayed control socket, serve ONLY on the unix socket — no IP
+            // listener at all, so macOS raises no incoming-connection / local-network prompts. The
+            // agent + interceptor shims reach us via the in-guest loopback bridge (which forwards to
+            // the relayed socket), so the control endpoint is `127.0.0.1:<bridge port>` inside the
+            // VM. Otherwise the legacy path: bind the gateway (containerized) or loopback (host).
+            let port: UInt16
+            let controlHost: String
+            if let controlSock = run.container?.controlSocketHostPath {
+                try await server.start(unixSocketPath: controlSock)
+                controlHost = "127.0.0.1"
+                port = ContainerSpec.controlBridgePort
+            } else {
+                port = try await server.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
+                controlHost = mcpHost
+                // A bound listener always reports a non-zero ephemeral port; a 0 here means the
+                // approval server didn't actually bind, so the agent could never reach us and would
+                // silently stall on its first gated tool. Fail the run loudly instead.
+                guard port != 0 else {
+                    throw BackendError.spawnFailed(
+                        "approval server did not bind a port (control endpoint unreachable)")
+                }
+            }
+            await server.register(token: token) { [weak self] call in
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
@@ -224,7 +303,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // detection (and, if needed, the user) resolves it (internal project management).
             if let conflictCoordinator {
                 let sid = run.sessionID
-                await approvalServer.registerConflict(token: token) { call in
+                await server.registerConflict(token: token) { call in
                     // `check_conflict` is the agent's pre-edit probe — the lock for these files isn't
                     // held yet, so update-on-grant hasn't run and `refreshNotice` is moot here; pass
                     // the resolution through (the re-ground notice rides the actual-edit gate below).
@@ -238,7 +317,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // auto-approved) and, once granted, runs on the host outside the container.
             if run.allowHostExec {
                 let workdir = run.container?.workdir ?? run.worktree
-                await approvalServer.registerHostExec(token: token) { [weak self] call in
+                await server.registerHostExec(token: token) { [weak self] call in
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleHostExecCall(call, workdir: workdir)
                 }
@@ -247,22 +326,22 @@ public actor ClaudeCodeBackend: AgentBackend {
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
             if run.container?.installGitInterceptor == true {
-                await approvalServer.registerGitReport(token: token) { [weak self] call in
+                await server.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
                 }
                 // The sibling `gh` shim reports agentic GitHub actions (PR/release/API) to
                 // `POST /gh-event`. Same fire-and-forget contract as the git report.
-                await approvalServer.registerGhReport(token: token) { [weak self] call in
+                await server.registerGhReport(token: token) { [weak self] call in
                     Task { await self?.handleGhReport(call) }
                 }
                 // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
                 // under the same gate/token — every command the agent's shell ran, for the GUI feed
                 // and logs. Also fire-and-forget so a report never blocks the agent.
-                await approvalServer.registerCommandReport(token: token) { [weak self] call in
+                await server.registerCommandReport(token: token) { [weak self] call in
                     Task { await self?.handleCommandReport(call) }
                 }
             }
-            let mcpConfig = approvalServer.mcpConfigJSON(host: mcpHost, port: port, token: token)
+            let mcpConfig = server.mcpConfigJSON(host: controlHost, port: port, token: token)
 
             // 2. Spawn.
             var args = [
@@ -328,19 +407,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // reached over the VM gateway) and under which per-session bearer token. The
                 // env is inherited by every git subprocess the agent spawns.
                 if cspec.installGitInterceptor {
-                    env["NUCLEIC_GIT_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.gitEventPath)"
-                    env["NUCLEIC_GIT_HOOK_TOKEN"] = token
-                    // Sibling `gh` shim reports to the same server, different route + token reuse.
-                    env["NUCLEIC_GH_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.ghEventPath)"
-                    env["NUCLEIC_GH_HOOK_TOKEN"] = token
-                    env["NUCLEIC_SESSION_ID"] = run.sessionID.rawValue
-                    // The non-git command interceptor: where the shims + tracer report, the shared
-                    // hook token, the list of shimmed commands (so the tracer skips them), and
-                    // BASH_ENV pointing at the tracer so every bash subprocess sources it.
-                    env["NUCLEIC_CMD_HOOK_URL"] = "http://\(mcpHost):\(port)\(MCPApprovalServer.commandEventPath)"
-                    env["NUCLEIC_HOOK_TOKEN"] = token
-                    env["NUCLEIC_SHIMMED"] = CommandInterceptor.shimmedCommands.joined(separator: ",")
-                    env["BASH_ENV"] = CommandInterceptor.traceScriptPath
+                    // Point the in-container git/gh/command interceptor at the host control endpoint
+                    // (gateway+TCP, or the loopback control bridge on the vsock path). Shared helper
+                    // so every containerized backend wires the interceptor identically.
+                    env.merge(
+                        CommandInterceptor.hookEnv(
+                            host: controlHost, port: port, token: token, sessionID: run.sessionID,
+                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
+                    ) { _, new in new }
                 }
                 // Exec inside the running container VM; the returned handle streams the guest
                 // process's stdio over vsock and satisfies the same `ProcessHandle` contract as a
@@ -383,9 +457,25 @@ public actor ClaudeCodeBackend: AgentBackend {
             // 5. Optional raw native capture (OBSERVABILITY A.5).
             let capture = try makeCaptureFile()
 
+            // 5b. Spawn watchdog (containerized runs only). The first event lands within seconds of
+            // launch, so if NO stdout reaches the decode loop within `firstOutputTimeoutNanos`, the
+            // agent started but its stdio transport stalled — surface a retryable error and kill the
+            // wedged process so the run settles, instead of spinning "Working…" forever. Disarmed by
+            // the first decoded line below; cancelled unconditionally after the loop.
+            let watchdog: Task<Void, Never>? = (run.container != nil)
+                ? Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: Self.firstOutputTimeoutNanos)
+                    await self?.reportStalledSpawnIfSilent(stderrTail: stderrTail)
+                }
+                : nil
+
             // 6. Decode loop — the single consuming task of the native stream.
             let decoder = ClaudeStreamDecoder()
             for try await line in handle.stdoutLines {
+                if !sawFirstOutput {
+                    sawFirstOutput = true
+                    watchdog?.cancel()  // output flows → the spawn isn't stalled
+                }
                 capture?.append(line: line)
                 for decoded in decoder.decode(line: line) {
                     if case .sessionStarted(let started) = decoded.kind {
@@ -413,13 +503,16 @@ public actor ClaudeCodeBackend: AgentBackend {
 
             // 7. Exit handling: if the CLI died without a result event, synthesize
             //    the run outcome (ADAPTERS §1.5).
+            watchdog?.cancel()
             let exitCode = await handle.wait()
             stderrTask.cancel()
             capture?.close()
             if !sawRunFinished {
                 // A nonzero exit is only an error if we didn't ask the process to stop
-                // (interrupt or session shutdown both end it deliberately).
-                if exitCode != 0 && !interruptRequested && !terminating {
+                // (interrupt or session shutdown both end it deliberately). A stalled spawn already
+                // emitted its own error and SIGKILLed the process, so don't also report that kill as
+                // an abnormal/OOM exit.
+                if exitCode != 0 && !interruptRequested && !terminating && !spawnStalled {
                     let message: String
                     // A SIGKILL inside the sandbox is ambiguous (real OOM vs. the whole container
                     // going down vs. another process) — so probe the container now and report what
@@ -438,7 +531,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                     emit(.error(AgentError(recoverable: false, message: message)), nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =
-                    interruptRequested ? .interrupted
+                    spawnStalled ? .errored
+                    : interruptRequested ? .interrupted
                     : (terminating || exitCode == 0) ? .completed : .errored
                 emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
             }
@@ -457,9 +551,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             // session settles to `awaitingInput` (resumable) instead of being thrown
             // as an error, which `SessionController.consume` would turn into a terminal
             // `.error` and lock the composer.
-            if interruptRequested || terminating {
+            if interruptRequested || terminating || spawnStalled {
                 if !sawRunFinished {
-                    let outcome: RunFinished.Outcome = interruptRequested ? .interrupted : .completed
+                    let outcome: RunFinished.Outcome =
+                        spawnStalled ? .errored
+                        : interruptRequested ? .interrupted : .completed
                     emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
                 }
                 await approvals.cancelOutstanding(reason: "Run interrupted")
@@ -476,14 +572,50 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// the sandbox container (so its idle timer can arm), and the process handle.
     private func teardownRun() async {
         if let serverToken {
-            await approvalServer.unregister(token: serverToken)
+            // Unregister only this run's token; a shared control-container server keeps serving the
+            // other sessions in the box. The server itself is never stopped here.
+            await activeServer.unregister(token: serverToken)
             self.serverToken = nil
         }
+        runServer = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil
         }
         self.handle = nil
+    }
+
+    /// Spawn-watchdog handler (containerized runs). Fires `firstOutputTimeoutNanos` after launch; if
+    /// the agent STILL hasn't produced any stdout, the spawn has stalled — the agent is running (it
+    /// reached the approval server) but its stdout/stdin isn't crossing the guest⇄host vsock relay,
+    /// so it sits idle forever and the UI spins "Working…" with nothing to show. Convert that dead
+    /// end into an actionable, *recoverable* error (the session stays resumable) and SIGKILL the
+    /// wedged process group so its stdio closes, the decode loop ends, and the run settles. No-op if
+    /// output has since arrived or the run is already interrupting/terminating/finished.
+    private func reportStalledSpawnIfSilent(stderrTail: StderrTail) async {
+        guard !sawFirstOutput, !sawRunFinished, !interruptRequested, !terminating,
+            let handle
+        else { return }
+        spawnStalled = true
+        var message =
+            "The agent started inside the container but produced no output within "
+            + "\(Self.firstOutputTimeoutNanos / 1_000_000_000)s. It reached the approval server, so "
+            + "it is running, but its output never streamed back — the container's stdio transport "
+            + "stalled. This is usually transient; run the turn again."
+        let tail = stderrTail.joined()
+        if !tail.isEmpty { message += "\n\nLast container stderr:\n\(tail)" }
+        if let name = activeContainerName, let containerManager {
+            let diagnosis = await containerManager.diagnoseContainerKill(name: name)
+            message += diagnosis.containerRunning
+                ? "\n\n(The container is still running — this is a stdio relay stall, not an "
+                    + "out-of-memory kill.)"
+                : "\n\n(The container is no longer reachable — it may have stopped or crashed.)"
+        }
+        emit(.error(AgentError(recoverable: true, message: message)), nativeType: nil)
+        // Force the wedged process group down, then finish the line streams host-side so the decode
+        // loop ends (EOF) and the run settles even if the guest's wait/stdio RPC is itself stalled.
+        handle.sendSignal(SIGKILL)
+        handle.forceCloseStreams()
     }
 
     // MARK: - Approval bridge

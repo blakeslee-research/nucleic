@@ -20,11 +20,12 @@ on:
       tag:
         description: "Image tag to push (must match ProjectSandbox.defaultImage)"
         required: false
-        default: v3
+        default: v4
 
 env:
   # Sandbox runs are arm64 (Apple silicon hosts). Keep in sync with ProjectSandbox.defaultImage.
-  IMAGE_TAG: v3
+  # v4 adds control-bridge.js (required by the default-on vsock control plane) + the Codex/Grok CLIs.
+  IMAGE_TAG: v4
 
 jobs:
   build-push:

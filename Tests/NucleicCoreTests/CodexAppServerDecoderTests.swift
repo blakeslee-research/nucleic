@@ -216,4 +216,36 @@ import Testing
         #expect(tags(out) == ["raw"])
         #expect(out[0].nativeType == "thread/somethingNew")
     }
+
+    // MARK: - fileChange item paths (conflict arbitration acquire side)
+
+    @Test func fileChangeItemPathsForArbitration() {
+        // A fileChange item announces its edited paths via item/started; the requestApproval that
+        // follows carries only the item id, so the backend captures paths here to acquire locks
+        // before the patch applies.
+        let params: JSONValue = [
+            "item": [
+                "type": "fileChange", "id": "fc1",
+                "changes": [
+                    ["path": "Sources/A.swift", "kind": ["type": "update"]],
+                    ["path": "Sources/B.swift", "kind": ["type": "add"]],
+                ],
+            ]
+        ]
+        let got = CodexAppServerDecoder.fileChangeItemPaths(method: "item/started", params: params)
+        #expect(got?.id == "fc1")
+        #expect(got?.paths == ["Sources/A.swift", "Sources/B.swift"])
+        // item/completed carries the same shape and is also captured.
+        #expect(
+            CodexAppServerDecoder.fileChangeItemPaths(method: "item/completed", params: params)?.paths
+                == ["Sources/A.swift", "Sources/B.swift"])
+        // Non-fileChange items and non-item methods yield nil.
+        #expect(
+            CodexAppServerDecoder.fileChangeItemPaths(
+                method: "item/started",
+                params: ["item": ["type": "commandExecution", "id": "c1", "command": "ls"]])?.id == nil)
+        #expect(
+            CodexAppServerDecoder.fileChangeItemPaths(
+                method: "turn/completed", params: ["turn": ["status": "completed"]])?.id == nil)
+    }
 }

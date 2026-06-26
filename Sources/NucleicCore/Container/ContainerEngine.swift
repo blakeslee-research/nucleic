@@ -115,6 +115,10 @@ public actor ContainerEngine {
         /// The VM's memory balloon, when memory management is enabled at create time (else `nil`).
         /// Driven by the engine's autoballoon loop to return idle guest memory to the host.
         let balloon: MemoryBalloon?
+        /// The VM's configured memory ceiling in bytes (`spec.memoryGiB`). Kept here so the autoballoon
+        /// loop can fully deflate the balloon (target → ceiling) when a `statistics()` read fails,
+        /// rather than leaving the guest pinned at a stale, inflated target it can never recover from.
+        let memoryCeilingBytes: UInt64
     }
 
     /// On-disk root for engine artifacts (rootfs cache, per-container clones, image content store).
@@ -154,6 +158,11 @@ public actor ContainerEngine {
     /// the pinned `containerization` version** (Package.swift) so the host framework and the guest
     /// vminitd speak the same vsock protocol.
     public static let vminitReference = "ghcr.io/apple/containerization/vminit:0.34.0"
+
+    /// In-guest path of the control bridge the init launches when a control socket is relayed in
+    /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
+    /// port + socket defaults match `ContainerSpec.controlBridgePort` / `controlSocketGuestPath`.
+    static let controlBridgeGuestPath = "/opt/nucleic/control-bridge.js"
 
     // MARK: - Capability
 
@@ -464,8 +473,19 @@ public actor ContainerEngine {
         do {
             container = try LinuxContainer(spec.name, rootfs: rootfs, vmm: vmm) { config in
                 // Keep the VM alive for `exec`: a long-lived no-op init process (the agent and all
-                // tooling run as subsequent `exec`s, exactly like `container exec` did).
-                config.process.arguments = ["/bin/sleep", "infinity"]
+                // tooling run as subsequent `exec`s, exactly like `container exec` did). When a
+                // control socket is relayed in, the init ALSO launches the in-container control
+                // bridge (loopback TCP → the relayed socket), backgrounded under init (PID 1) so it
+                // lives exactly as long as the container; the root init can reach the root-owned
+                // relayed socket while the non-root agent only ever touches loopback TCP.
+                if spec.controlSocketHostPath != nil {
+                    config.process.arguments = [
+                        "/bin/sh", "-c",
+                        "node \(Self.controlBridgeGuestPath) & exec /bin/sleep infinity",
+                    ]
+                } else {
+                    config.process.arguments = ["/bin/sleep", "infinity"]
+                }
                 config.cpus = spec.cpus
                 config.memoryInBytes = memoryBytes
                 config.interfaces = [iface]
@@ -479,6 +499,20 @@ public actor ContainerEngine {
                             source: mount.host, destination: mount.container,
                             options: mount.readOnly ? ["ro"] : []))
                 }
+                // Relay the per-container control socket in over vsock when set: the host approval
+                // server + interceptor endpoint appears in the guest at `controlSocketGuestPath`,
+                // so the agent reaches the host with no IP listener (no macOS network prompts). The
+                // host side is dialed lazily per guest connection, so the server need only be
+                // listening before the agent execs. `permissions` is left default here; the guest
+                // socket's access for the non-root agent uid is set when the bridge lands.
+                if let controlSocket = spec.controlSocketHostPath {
+                    config.sockets = [
+                        UnixSocketConfiguration(
+                            source: URL(fileURLWithPath: controlSocket),
+                            destination: URL(fileURLWithPath: ContainerSpec.controlSocketGuestPath),
+                            direction: .into)
+                    ]
+                }
                 if let balloon { config.vmExtensions = [balloon] }  // [vendored patch] attach balloon
             }
             try await container.create()
@@ -488,7 +522,8 @@ public actor ContainerEngine {
         }
 
         live[spec.name] = LiveContainer(
-            container: container, gateway: gateway, freshlyCloned: freshlyCloned, balloon: balloon)
+            container: container, gateway: gateway, freshlyCloned: freshlyCloned, balloon: balloon,
+            memoryCeilingBytes: memoryBytes)
         syncBackgroundActivity()
         if balloon != nil { startBalloonLoopIfNeeded() }
 
@@ -600,17 +635,22 @@ public actor ContainerEngine {
     // MARK: - Resource usage
 
     /// Sample the container's live CPU and memory for the Control panel's resource monitor. CPU is a
-    /// real delta: two `statistics()` reads around a 200 ms sleep, normalized across the container's
+    /// real delta: two `statistics()` reads around a ~200 ms sleep, normalized across the container's
     /// cores to 0…100. Best-effort: `nil` when the container isn't running or the probe fails.
     public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
         guard let entry = live[name] else { return nil }
         guard let s1 = try? await entry.container.statistics() else { return nil }
+        let t1 = DispatchTime.now().uptimeNanoseconds
         try? await Task.sleep(nanoseconds: 200_000_000)
         guard let s2 = try? await entry.container.statistics() else { return nil }
+        let t2 = DispatchTime.now().uptimeNanoseconds
 
         // `cpu.usageUsec` is cumulative CPU time across all cores. Busy fraction over the window,
-        // normalized by the core count, gives an aggregate 0…100 utilization.
-        let windowUsec = 200_000.0
+        // normalized by the core count, gives an aggregate 0…100 utilization. Divide by the ACTUAL
+        // elapsed wall-clock (the sleep plus scheduling/await latency), not the requested 200 ms —
+        // under load the real interval is longer, and assuming 200 ms over-reads (a true 60% can
+        // show as 100%). Guard against a zero/negative interval.
+        let windowUsec = max(1.0, Double(t2 &- t1) / 1000.0)
         let cores = Double(max(1, entry.container.cpus))
         let deltaUsec = max(0, Double(s2.cpu?.usageUsec ?? 0) - Double(s1.cpu?.usageUsec ?? 0))
         let cpuPercent = deltaUsec / (windowUsec * cores) * 100
@@ -650,11 +690,18 @@ public actor ContainerEngine {
         // switch back on resumes without needing a container restart.
         guard policy.enabled else { return 30 }
         for entry in live.values {
-            guard let balloon = entry.balloon,
-                let stats = try? await entry.container.statistics(),
+            guard let balloon = entry.balloon else { continue }
+            // A failed/empty stats read must NEVER leave the balloon at a stale inflated target —
+            // that pins the guest below its footprint with no way out (the non-recovering freeze).
+            // Fully deflate (target → the configured ceiling) so the guest gets all its memory back,
+            // then try again next pass.
+            guard let stats = try? await entry.container.statistics(),
                 let used = stats.memory?.usageBytes, used > 0,
                 let ceiling = stats.memory?.limitBytes, ceiling > 0
-            else { continue }
+            else {
+                balloon.setTarget(entry.memoryCeilingBytes, hysteresis: 0)
+                continue
+            }
             let target = policy.target(workingSetBytes: used, ceilingBytes: ceiling)
             balloon.setTarget(target, hysteresis: policy.hysteresisBytes)
         }

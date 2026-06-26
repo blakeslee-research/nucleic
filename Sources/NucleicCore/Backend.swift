@@ -102,6 +102,24 @@ public struct ContainerSpec: Sendable, Equatable {
     public let runAsUID: Int?
     /// GID paired with `runAsUID` (the host gid). `nil` → root's group.
     public let runAsGID: Int?
+    /// Host path of the per-**container** control socket — the token-multiplexed approval server +
+    /// interceptor endpoint. When set, ``ContainerEngine`` relays it into the guest over vsock (the
+    /// framework's `UnixSocketConfiguration(.into)`), where it appears at ``controlSocketGuestPath``,
+    /// so the agent's MCP bridge and the git/gh/command shims reach the host with **no IP listener**
+    /// (hence no macOS incoming-connection / local-network prompts). `nil` → no relay (the legacy
+    /// TCP-over-vmnet-gateway path). MUST be short: AF_UNIX `sun_path` caps at ~104 bytes, so it
+    /// lives under a short dir (e.g. `/tmp`), never the long Application-Support session path.
+    public let controlSocketHostPath: String?
+
+    /// Fixed in-guest path the relayed control socket appears at; the in-container control bridge
+    /// forwards to it. Paired with ``controlSocketHostPath`` on the host side.
+    public static let controlSocketGuestPath = "/run/nucleic/control.sock"
+
+    /// Fixed in-guest loopback port the control bridge listens on. The agent's MCP client and the
+    /// git/gh/command interceptor shims target `http://127.0.0.1:<this>` (loopback, inside the VM
+    /// netns — invisible to macOS); the bridge forwards to ``controlSocketGuestPath``. Must match
+    /// the default in `containers/nucleic-sandbox/control-bridge.js`.
+    public static let controlBridgePort: UInt16 = 9099
 
     public init(
         name: String,
@@ -116,7 +134,8 @@ public struct ContainerSpec: Sendable, Equatable {
         cpus: Int = ContainerServiceSettings.defaultContainerCPUs,
         memoryGiB: Int = ContainerServiceSettings.defaultContainerMemoryGiB,
         runAsUID: Int? = nil,
-        runAsGID: Int? = nil
+        runAsGID: Int? = nil,
+        controlSocketHostPath: String? = nil
     ) {
         self.name = name
         self.image = image
@@ -131,6 +150,7 @@ public struct ContainerSpec: Sendable, Equatable {
         self.memoryGiB = max(1, memoryGiB)
         self.runAsUID = runAsUID
         self.runAsGID = runAsGID
+        self.controlSocketHostPath = controlSocketHostPath
     }
 
     /// A copy of this spec under a different container `name`. `ContainerManager` runs shared control
@@ -142,7 +162,8 @@ public struct ContainerSpec: Sendable, Equatable {
             name: newName, image: image, mounts: mounts, workdir: workdir, env: env,
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
-            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID)
+            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
+            controlSocketHostPath: controlSocketHostPath)
     }
 }
 

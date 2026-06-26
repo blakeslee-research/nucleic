@@ -58,6 +58,27 @@ public actor CodexAppServerBackend: AgentBackend {
     private let configuration: Configuration
     private let processHost: ProcessHost
     public let approvals: ApprovalCoordinator
+    /// Optional sandbox orchestrator. When set and a run carries a vsock control container, the
+    /// agent execs inside it (stdio over vsock) — the per-family control container isolation. `nil` →
+    /// always host. Codex's approvals are native (JSON-RPC, no MCP), but a control container still
+    /// runs the git/gh/command interceptor, whose reports reach the shared per-container server.
+    private let containerManager: ContainerManager?
+    /// Name of the container the current run execs in (for the teardown `finished` callback).
+    private var activeContainerName: String?
+    /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: a
+    /// file-change approval acquires locks on the edited paths before the patch applies, and the
+    /// interceptor reports merges/commands for release + the activity feed. `nil` → not joined.
+    private let conflictCoordinator: ConflictCoordinator?
+    /// Vends the shared, token-multiplexed approval server for a control container — Codex uses it
+    /// only for the git/gh/command interceptor report routes (its approvals are native). `nil` → no
+    /// interceptor reporting (host runs, or tests).
+    private let approvalServerRegistry: ApprovalServerRegistry?
+    /// The interceptor server + token for the current containerized run (for teardown unregister).
+    private var interceptorServer: MCPApprovalServer?
+    private var interceptorToken: String?
+    /// Edited paths announced by each `fileChange` item (id → paths), captured from the item
+    /// lifecycle so the file-change approval (which carries only the item id) can arbitrate locks.
+    private var fileChangePathsByItem: [String: [String]] = [:]
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -76,11 +97,17 @@ public actor CodexAppServerBackend: AgentBackend {
     public init(
         configuration: Configuration = Configuration(),
         processHost: ProcessHost = ProcessHost(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator()
+        approvals: ApprovalCoordinator = ApprovalCoordinator(),
+        containerManager: ContainerManager? = nil,
+        conflictCoordinator: ConflictCoordinator? = nil,
+        approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvals = approvals
+        self.containerManager = containerManager
+        self.conflictCoordinator = conflictCoordinator
+        self.approvalServerRegistry = approvalServerRegistry
     }
 
     // MARK: - AgentBackend
@@ -152,14 +179,56 @@ public actor CodexAppServerBackend: AgentBackend {
 
         let stderrTail = CodexStderrTail()
         do {
-            // 1. Spawn `codex app-server` on the host (containerized runs: a later milestone).
-            let spec = ProcessSpec(
-                executable: configuration.executable,
-                args: ["app-server"],
-                cwd: run.worktree,
-                env: run.extraEnv,
-                stdinMode: .pipe)
-            let handle = try await processHost.launch(spec)
+            // 1. Spawn `codex app-server` — inside the shared control container (stdio over vsock)
+            // when this run carries a vsock control socket, else on the host. Gated on that signal,
+            // so default behavior is unchanged. (Requires `codex` + its auth in the sandbox image.)
+            let handle: any ProcessHandle
+            if let containerManager, let cspec = run.container, let controlSock = cspec.controlSocketHostPath {
+                let (name, _) = try await containerManager.ensureRunning(cspec)
+                activeContainerName = name
+                var env = cspec.env.merging(run.extraEnv) { _, new in new }
+                // Git/gh/command interceptor: Codex's in-container shims POST observed ops to the
+                // shared per-container approval server (over the relayed socket, via the in-guest
+                // bridge), which forwards them to the conflict coordinator (release + activity feed),
+                // exactly as Claude/Grok. Codex's approvals stay native, so only the report routes
+                // register — the acquire side is the file-change arbitration in handleReviewApproval.
+                if cspec.installGitInterceptor, conflictCoordinator != nil,
+                    let registry = approvalServerRegistry
+                {
+                    let server = await registry.server(for: cspec.name)
+                    try await server.start(unixSocketPath: controlSock)
+                    let token = UUID().uuidString
+                    interceptorServer = server
+                    interceptorToken = token
+                    await server.registerGitReport(token: token) { [weak self] call in
+                        Task { await self?.handleGitReport(call) }
+                    }
+                    await server.registerGhReport(token: token) { [weak self] call in
+                        Task { await self?.handleGhReport(call) }
+                    }
+                    await server.registerCommandReport(token: token) { [weak self] call in
+                        Task { await self?.handleCommandReport(call) }
+                    }
+                    env.merge(
+                        CommandInterceptor.hookEnv(
+                            host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
+                            token: token, sessionID: run.sessionID,
+                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
+                    ) { _, new in new }
+                }
+                handle = try await containerManager.exec(
+                    name: name, workdir: cspec.workdir, env: env,
+                    argv: [configuration.executable, "app-server"],
+                    uid: cspec.runAsUID, gid: cspec.runAsGID)
+            } else {
+                let spec = ProcessSpec(
+                    executable: configuration.executable,
+                    args: ["app-server"],
+                    cwd: run.worktree,
+                    env: run.extraEnv,
+                    stdinMode: .pipe)
+                handle = try await processHost.launch(spec)
+            }
             self.handle = handle
 
             let stderrTask = Task {
@@ -260,6 +329,13 @@ public actor CodexAppServerBackend: AgentBackend {
             var sawTerminal = false
             var outcome: RunFinished.Outcome = .completed
             for await note in rpc.notifications {
+                // Capture each fileChange item's edited paths (id → paths) so the file-change
+                // approval — which references the item by id and carries no paths — can acquire locks.
+                if let (id, paths) = CodexAppServerDecoder.fileChangeItemPaths(
+                    method: note.method, params: note.params)
+                {
+                    fileChangePathsByItem[id] = paths
+                }
                 for decoded in decoder.decode(method: note.method, params: note.params) {
                     emit(decoded.kind, nativeType: decoded.nativeType)
                 }
@@ -332,16 +408,50 @@ public actor CodexAppServerBackend: AgentBackend {
         self.rpc = nil
         if let handle {
             handle.closeStdin()
-            handle.sendSignal(SIGTERM)
-            _ = await handle.wait()
+            await handle.terminate()
         }
         self.handle = nil
+        if let token = interceptorToken {
+            // Unregister only this run's token; the shared per-container server keeps serving the
+            // other sessions in the box.
+            await interceptorServer?.unregister(token: token)
+            interceptorToken = nil
+            interceptorServer = nil
+        }
+        if let name = activeContainerName {
+            await containerManager?.finished(name: name)
+            activeContainerName = nil
+        }
         currentTurnID = nil
+        fileChangePathsByItem.removeAll()
+    }
+
+    // MARK: - Interceptor reporting (Nucleic Control containers)
+
+    /// Forward a ground-truth git op reported by the in-container `git` shim to the conflict
+    /// coordinator (lock release on merge + autoship), the same seam Claude/Grok use. Best-effort.
+    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGitOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Forward a ground-truth `gh` action (PR/release/API) reported by the in-container `gh` shim.
+    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGhOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Forward a non-git command the interceptor reported (shim or bash tracer) for the command feed.
+    private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
     private func interruptCurrentTurn() async {
         guard let rpc, let threadID = currentThreadID, let turnID = currentTurnID else {
-            handle?.sendSignal(SIGINT)  // no live turn id → fall back to a signal
+            handle?.interruptThenKill()  // no live turn id → signal + escalate so Stop always lands
             return
         }
         // Cooperative: the server replies `{}` then emits turn/completed(interrupted) (§2.6).
@@ -349,6 +459,10 @@ public actor CodexAppServerBackend: AgentBackend {
             "threadId": .string(threadID),
             "turnId": .string(turnID),
         ]))
+        // Safety net: if the agent ignores the cooperative interrupt and the turn never completes,
+        // force-stop the process group after a grace so Stop still takes effect (the next resume
+        // reattaches the same thread, so the session survives).
+        handle?.killGroupAfter(graceNanos: 8 * 1_000_000_000)
     }
 
     // MARK: - Approval bridge (server→client requests, ADAPTERS §2.4)
@@ -378,6 +492,31 @@ public actor CodexAppServerBackend: AgentBackend {
             legacy
                 ? CodexDecisionMapping.reviewReplyV1(for: decision)
                 : CodexDecisionMapping.reviewReply(for: decision)
+        }
+
+        // Conflict pre-check (Nucleic Control): a file-change edit acquires locks on its paths before
+        // the patch applies — joining Codex to the lock/arbitration system. Runs ahead of the
+        // always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
+        // carries no paths, so use the ones captured from its fileChange item. On deferred/cancelled
+        // (or an update-on-grant re-ground) deny, so Codex doesn't apply; its natural retry re-grants.
+        if let conflictCoordinator,
+            request.method == "item/fileChange/requestApproval"
+                || request.method == "applyPatchApproval",
+            let itemId = request.params["itemId"]?.stringValue,
+            let paths = fileChangePathsByItem[itemId], !paths.isEmpty
+        {
+            let outcome = await conflictCoordinator.arbitrate(
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: paths)
+            switch outcome.resolution {
+            case .deferred, .cancelled:
+                try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: nil)))
+                return
+            case .proceed, .noConflict:
+                if outcome.refreshNotice != nil {
+                    try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: nil)))
+                    return
+                }
+            }
         }
 
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).

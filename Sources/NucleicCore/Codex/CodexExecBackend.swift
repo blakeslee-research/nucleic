@@ -36,6 +36,18 @@ public actor CodexExecBackend: AgentBackend {
     private let configuration: Configuration
     private let processHost: ProcessHost
     public let approvals: ApprovalCoordinator  // unused (no interactive approvals); kept for parity
+    /// Optional sandbox orchestrator: execs `codex exec` inside a vsock control container when a run
+    /// carries one (isolation for unattended/autoship runs). `nil` → always host.
+    private let containerManager: ContainerManager?
+    private var activeContainerName: String?
+    /// Conflict coordinator + approval-server registry — for the git/gh/command interceptor only.
+    /// `codex exec` runs `--ask-for-approval never`, so there is no interactive seam to *acquire*
+    /// locks on edits; it joins the lock system on the **observe/release** side (merges → release +
+    /// autoship + the activity feed), not the acquire side.
+    private let conflictCoordinator: ConflictCoordinator?
+    private let approvalServerRegistry: ApprovalServerRegistry?
+    private var interceptorServer: MCPApprovalServer?
+    private var interceptorToken: String?
 
     private var handle: (any ProcessHandle)?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
@@ -49,11 +61,17 @@ public actor CodexExecBackend: AgentBackend {
     public init(
         configuration: Configuration = Configuration(),
         processHost: ProcessHost = ProcessHost(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator()
+        approvals: ApprovalCoordinator = ApprovalCoordinator(),
+        containerManager: ContainerManager? = nil,
+        conflictCoordinator: ConflictCoordinator? = nil,
+        approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvals = approvals
+        self.containerManager = containerManager
+        self.conflictCoordinator = conflictCoordinator
+        self.approvalServerRegistry = approvalServerRegistry
     }
 
     // MARK: - AgentBackend
@@ -66,7 +84,7 @@ public actor CodexExecBackend: AgentBackend {
         let run = RunSpec(
             sessionID: resume.sessionID, worktree: resume.worktree,
             prompt: resume.prompt ?? AgentInput(parts: []),
-            model: resume.model, effort: resume.effort)
+            model: resume.model, effort: resume.effort, container: resume.container)
         return makeStream(run: run, resumeSessionID: resume.backendSessionID)
     }
 
@@ -80,15 +98,16 @@ public actor CodexExecBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        handle?.sendSignal(SIGINT)
+        // `codex exec` is single-shot; SIGINT ends it, escalating to a group SIGKILL if it ignores
+        // the interrupt so Stop always takes effect.
+        handle?.interruptThenKill()
     }
 
     public func shutdown() async {
         terminating = true
         guard let handle else { return }
         handle.closeStdin()
-        handle.sendSignal(SIGTERM)
-        _ = await handle.wait()
+        await handle.terminate()
         self.handle = nil
     }
 
@@ -130,10 +149,50 @@ public actor CodexExecBackend: AgentBackend {
             if let model = run.model { args += ["-m", model] }
             if !prompt.isEmpty { args.append(prompt) }
 
-            let spec = ProcessSpec(
-                executable: configuration.executable, args: args, cwd: run.worktree,
-                env: run.extraEnv, stdinMode: .closed)
-            let handle = try await processHost.launch(spec)
+            // Spawn `codex exec` — inside the shared control container (stdio over vsock) when this
+            // run carries a vsock control socket, else on the host. Gated, so default is unchanged.
+            let handle: any ProcessHandle
+            if let containerManager, let cspec = run.container, let controlSock = cspec.controlSocketHostPath {
+                let (name, _) = try await containerManager.ensureRunning(cspec)
+                activeContainerName = name
+                var env = cspec.env.merging(run.extraEnv) { _, new in new }
+                // Git/gh/command interceptor (observe/release only — no acquire seam): the in-container
+                // shims POST observed ops to the shared per-container server → conflict coordinator.
+                if cspec.installGitInterceptor, conflictCoordinator != nil,
+                    let registry = approvalServerRegistry
+                {
+                    let server = await registry.server(for: cspec.name)
+                    try await server.start(unixSocketPath: controlSock)
+                    let token = UUID().uuidString
+                    interceptorServer = server
+                    interceptorToken = token
+                    await server.registerGitReport(token: token) { [weak self] call in
+                        Task { await self?.handleGitReport(call) }
+                    }
+                    await server.registerGhReport(token: token) { [weak self] call in
+                        Task { await self?.handleGhReport(call) }
+                    }
+                    await server.registerCommandReport(token: token) { [weak self] call in
+                        Task { await self?.handleCommandReport(call) }
+                    }
+                    env.merge(
+                        CommandInterceptor.hookEnv(
+                            host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
+                            token: token, sessionID: run.sessionID,
+                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
+                    ) { _, new in new }
+                }
+                handle = try await containerManager.exec(
+                    name: name, workdir: cspec.workdir, env: env,
+                    argv: [configuration.executable] + args,
+                    uid: cspec.runAsUID, gid: cspec.runAsGID)
+                handle.closeStdin()  // single-shot; no stdin (matches the host .closed mode)
+            } else {
+                let spec = ProcessSpec(
+                    executable: configuration.executable, args: args, cwd: run.worktree,
+                    env: run.extraEnv, stdinMode: .closed)
+                handle = try await processHost.launch(spec)
+            }
             self.handle = handle
 
             let stderrTask = Task {
@@ -171,6 +230,7 @@ public actor CodexExecBackend: AgentBackend {
                 sawRunFinished = true
                 emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
             }
+            await teardownRunState()
             self.handle = nil
             continuation.finish()
         } catch {
@@ -181,9 +241,11 @@ public actor CodexExecBackend: AgentBackend {
                             RunFinished(outcome: interruptRequested ? .interrupted : .completed)),
                         nativeType: nil)
                 }
+                await teardownRunState()
                 self.handle = nil
                 continuation.finish()
             } else {
+                await teardownRunState()
                 self.handle = nil
                 continuation.finish(throwing: error)
             }
@@ -198,6 +260,38 @@ public actor CodexExecBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
                 seq: provisionalSeq, at: configuration.now(),
                 backend: .codexExec, nativeType: nativeType, kind: kind))
+    }
+
+    /// Release the run's interceptor token + container hold at run end. Idempotent.
+    private func teardownRunState() async {
+        if let token = interceptorToken {
+            await interceptorServer?.unregister(token: token)
+            interceptorToken = nil
+            interceptorServer = nil
+        }
+        if let name = activeContainerName {
+            await containerManager?.finished(name: name)
+            activeContainerName = nil
+        }
+    }
+
+    // MARK: - Interceptor reporting (Nucleic Control containers; observe/release)
+
+    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGitOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeGhOp(
+            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 }
 
