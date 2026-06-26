@@ -90,9 +90,10 @@ one-time setup (certificates, App Store Connect API key, Sparkle key, App Store 
 
 - **macOS — direct (not App Store):** `make release-{beta,rc,stable}` builds → Developer-ID-signs
   the `.app` → notarizes + staples → builds + signs the DMG → notarizes + staples → regenerates the
-  channel's Sparkle appcast. Upload the DMG + `dist/appcast-<channel>.xml` to the release that hosts
-  updates. Each channel ships in-app **Sparkle** auto-update from its own appcast feed (baked in as
-  `SUFeedURL` per channel); the dev/local channel embeds no feed, so its updater stays dormant.
+  channel's Sparkle appcast, then publishes the DMG + `dist/appcast-<channel>.xml` to the Cloudflare
+  R2 bucket served at `updates.nucleic.blakeslee.xyz` (`scripts/upload-r2.sh`; the GitHub release is a
+  fallback origin). Each channel ships in-app **Sparkle** auto-update from its own appcast feed (baked
+  in as `SUFeedURL` per channel); the dev/local channel embeds no feed, so its updater stays dormant.
 - **iOS — App Store:** `make ios-release` archives and uploads `NucleicRemote` to App Store Connect;
   betas/RCs are distributed via **TestFlight** and promoted to store releases.
 
