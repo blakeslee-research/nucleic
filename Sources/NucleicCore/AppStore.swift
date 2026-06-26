@@ -2400,6 +2400,9 @@ public final class AppStore: ConflictArbiter {
 
         // Walk the live controllers once: count Control sessions and build their autoship entries.
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
+        // Sessions holding at least one file lock — `autoshipDisplayStatus` keeps a just-shipped
+        // session reading "Armed" until its follow-up work has fully landed (released its locks).
+        let lockHolders = Set(await lockManager.sessionsHoldingLocks())
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
         for (id, controller) in controllers {
@@ -2410,8 +2413,8 @@ public final class AppStore: ConflictArbiter {
             // spans armed → queued → merging → landed/failed).
             if session.autoShip || shipStatuses[id] != nil {
                 autoship.append(AutoshipEntry(
-                    id: id, title: session.title,
-                    target: await shipTargetLabel(id), status: shipStatuses[id]))
+                    id: id, title: session.title, target: await shipTargetLabel(id),
+                    status: autoshipDisplayStatus(id, session, lockHolders: lockHolders)))
             }
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -2430,6 +2433,25 @@ public final class AppStore: ConflictArbiter {
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
             commands: Array(commandInterceptorEvents.prefix(80)))
+    }
+
+    /// The ship status to *display* in the Control panel's Autoship section for `session`: the
+    /// recorded `shipStatuses` value, except the sticky "Shipped" (`.merged`) reverts to "Armed"
+    /// (nil) once the user follows up after a ship. Otherwise a session that shipped stays pinned
+    /// to "Shipped" forever — even while the agent is working a fresh prompt whose changes haven't
+    /// landed. So while the agent works the follow-up (`hasTurnInFlight`), or after it returns but
+    /// still holds locks (its new work is in flight / not yet released), show "Armed"; only once
+    /// the agent is idle *and* holds no locks does the row settle back to "Shipped". Recomputed
+    /// every snapshot poll, so the row flips to "Shipped" on the first poll after the locks
+    /// release. Only the live `.merged` is demoted (other statuses pass through unchanged), and
+    /// only while autoship stays armed — a disarmed session keeps its final "Shipped".
+    private func autoshipDisplayStatus(
+        _ id: SessionID, _ session: Session, lockHolders: Set<SessionID>
+    ) -> ShipStatus? {
+        let status = shipStatuses[id]
+        guard session.autoShip, case .merged = status else { return status }
+        let working = session.status.hasTurnInFlight
+        return (working || lockHolders.contains(id)) ? nil : status
     }
 
     /// Refresh the cached container resource sample off the snapshot's critical path. Single-flight:
