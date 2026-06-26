@@ -958,7 +958,12 @@ struct SessionDetailView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                branchLabel
+                // nvrsion sessions all live on the shared trunk, so a per-session branch label
+                // would just read "nucleic/trunk" everywhere and imply an isolation that doesn't
+                // exist — hide it.
+                if !nvrsionActive {
+                    branchLabel
+                }
                 Spacer()
                 // Provider status + context window + subscription quota, sitting just above
                 // the chat box's upper-right corner. Trailing-inset to line the text up with
