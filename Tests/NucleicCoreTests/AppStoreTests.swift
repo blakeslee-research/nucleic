@@ -203,6 +203,12 @@ struct AppStoreTests {
         // The scripted edit (made.txt) landed on `nucleic/trunk` as a path-scoped, attributed commit.
         let names = try await repo.run(["show", "--name-only", "--format=", "HEAD"], in: trunkPath).stdout
         #expect(names.contains("made.txt"))
+        // The land is logged into the session's chat (nvrsion's in-chat ops log, the analog of
+        // autoship's commit/merge notes), tagged with the shared nvrsion prefix.
+        #expect(store.openTranscript.contains {
+            if case .note(let n) = $0.kind { return n.isNvrsion && n.text.contains("landed made.txt") }
+            return false
+        })
         let body = try await repo.run(["log", "-1", "--format=%B", "HEAD"], in: trunkPath).stdout
         #expect(body.contains("Nucleic-Session: \(session.rawValue)"))
         // No isolated per-session worktree/branch — only the shared trunk branch exists.
