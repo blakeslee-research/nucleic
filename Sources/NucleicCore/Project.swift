@@ -290,6 +290,11 @@ public enum ContainerServiceSettings {
     /// switch from this.
     public static let controlByDefaultKey = "nucleic.container.controlByDefault"
 
+    /// When on, new Nucleic Control projects start with **nvrsion** enabled (NVRSION) — the
+    /// shared-trunk versioning mode. Beta, off by default. Only meaningful for Control projects with
+    /// the container service on; a per-project toggle still overrides it.
+    public static let nvrsionByDefaultKey = "nucleic.container.nvrsionByDefault"
+
     /// CPU count and memory (GiB) for Nucleic container VMs, split into two pools: the shared
     /// primary Nucleic Control container serves *every* control session at once (so it wants
     /// more), while a per-session container serves one. Applied via `container run --cpus N
@@ -357,6 +362,13 @@ public enum ContainerServiceSettings {
     /// this is only reported true while the service is on.
     public static var controlByDefault: Bool {
         serviceEnabled && UserDefaults.standard.bool(forKey: controlByDefaultKey)
+    }
+
+    /// Whether new Nucleic Control projects should start with nvrsion on (NVRSION). Beta; only
+    /// reported true while the container service is enabled (nvrsion needs the shared control
+    /// container). A per-project setting still overrides this default.
+    public static var nvrsionByDefault: Bool {
+        serviceEnabled && UserDefaults.standard.bool(forKey: nvrsionByDefaultKey)
     }
 
     /// A stored integer for `key`, clamped to ≥ 1, falling back when unset/invalid.

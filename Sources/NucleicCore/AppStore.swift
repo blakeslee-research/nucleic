@@ -676,6 +676,10 @@ public final class AppStore: ConflictArbiter {
         }
         var project = Project(name: name, rootPath: rootPath, defaultBranch: defaultBranch, createdAt: now())
         if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Seed nvrsion on a new Control project when it's the app-wide default (NVRSION §10).
+        if ContainerServiceSettings.nvrsionByDefault, project.isNucleicControlled {
+            project.nvrsion = ProjectNvrsion(enabled: true)
+        }
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -744,6 +748,10 @@ public final class AppStore: ConflictArbiter {
         let branch = await cloner.detectDefaultBranch(at: destination)
         var project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
         if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Seed nvrsion on a new Control clone when it's the app-wide default (NVRSION §10).
+        if ContainerServiceSettings.nvrsionByDefault, nucleicControl {
+            project.nvrsion = ProjectNvrsion(enabled: true)
+        }
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -758,20 +766,11 @@ public final class AppStore: ConflictArbiter {
     /// Persist edits to a project's configuration (e.g. sandbox settings) and refresh the
     /// in-memory list. Sandbox changes take effect on the next turn started in the project.
     public func updateProject(_ project: Project) async {
-        var project = project
-        let prev = projectsByID[project.id]
-        let wasSandboxed = prev?.sandbox?.enabled == true
-        // Flip-safety (NVRSION §10): toggling nvrsion (shared-trunk) on/off must not let the two
-        // versioning models coexist on live work. Refuse the flip while the project has a live
-        // (non-terminal) chat — keep its previous nvrsion setting and surface why — but let every
-        // other field of the update through.
-        let nvrsionFlip = (prev?.nvrsion?.enabled ?? false) != (project.nvrsion?.enabled ?? false)
-        if nvrsionFlip,
-            summaries.contains(where: { $0.projectID == project.id && !$0.archived && !$0.status.isTerminal })
-        {
-            project.nvrsion = prev?.nvrsion
-            lastError = "Finish or stop this project's chats before changing nvrsion (shared-trunk) mode."
-        }
+        let wasSandboxed = projectsByID[project.id]?.sandbox?.enabled == true
+        // Toggling nvrsion is always safe: a session's versioning mode is fixed at creation (its
+        // working dir is either the shared trunk or a per-session worktree, see `isNvrsionSession`),
+        // so flipping the project only affects *new* chats — existing chats keep their mode and never
+        // mix. No guard needed.
         do {
             try await database.saveProject(project)
             await loadProjects()
@@ -1940,14 +1939,20 @@ public final class AppStore: ConflictArbiter {
     /// reliably unlock, so we don't lock at all rather than strand files.
     private func lockDomain(for session: Session) -> LockDomain? {
         guard let project = projectsByID[session.projectID], project.isNucleicControlled else { return nil }
-        // nvrsion (NVRSION §10): the whole project shares one lock domain — the trunk branch —
-        // so every nvrsion session contends on a file and lands into the same trunk.
-        if project.nvrsionActive, let nvrsion = project.nvrsion {
-            return LockDomain(nvrsion.trunkBranch)
-        }
+        // An nvrsion session already carries the trunk branch as its `rootRef` (set at creation,
+        // NVRSION §10), so the whole project shares one domain — no project-toggle check needed here,
+        // which is also what keeps an existing worktree session on its own domain after a flip.
         if let root = session.rootRef { return LockDomain(root) }
         if let parent = session.parentRef { return LockDomain(parent) }
         return LockDomain(project.defaultBranch.value)
+    }
+
+    /// Whether this session edits the project's shared nvrsion trunk (NVRSION) — its working dir *is*
+    /// the trunk. Fixed at creation, so it's independent of the project's *current* nvrsion toggle:
+    /// flipping the project changes only how *new* chats are created; existing chats keep their mode.
+    private func isNvrsionSession(_ session: Session, in project: Project) -> Bool {
+        guard let wt = session.worktreePath else { return false }
+        return wt == project.resolvedTrunkPath
     }
 
     /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
@@ -1959,7 +1964,7 @@ public final class AppStore: ConflictArbiter {
         // nvrsion (NVRSION §3.2): there's no per-session worktree to merge a parent into — the
         // session edits the shared trunk live. "Re-ground" = did a requested file move in the trunk
         // since this session last had it? If so, tell the agent to re-read before editing.
-        if let project = projectsByID[session.projectID], project.nvrsionActive,
+        if let project = projectsByID[session.projectID], isNvrsionSession(session, in: project),
             let trunk = session.worktreePath {
             return await nvrsionTrunk.regroundOnGrant(trunkPath: trunk, session: id, files: files)
         }
@@ -2130,7 +2135,7 @@ public final class AppStore: ConflictArbiter {
         default: return
         }
         let session = await controller.snapshot.session
-        guard let project = projectsByID[session.projectID], project.nvrsionActive,
+        guard let project = projectsByID[session.projectID], isNvrsionSession(session, in: project),
             let trunkPath = session.worktreePath
         else { return }
         switch event.kind {
