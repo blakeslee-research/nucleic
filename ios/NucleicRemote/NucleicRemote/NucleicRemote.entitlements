@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- APNS approval push (docs/CLOUD_INFRA.md §3). `development` is the source value; a
+	     distribution build signs as `production` automatically. Enable the Push Notifications
+	     capability in Xcode (Signing & Capabilities) so the provisioning profile matches and
+	     CODE_SIGN_ENTITLEMENTS points here. -->
+	<key>aps-environment</key>
+	<string>development</string>
+</dict>
+</plist>

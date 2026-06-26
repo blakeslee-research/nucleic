@@ -1,10 +1,12 @@
 import SwiftUI
+import NucleicProtocol
 
 struct SettingsView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var showScanner = false
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
     @AppStorage("nucleic.showLockEvents") private var showLockEvents = true
+    @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
 
     var body: some View {
         NavigationStack {
@@ -31,6 +33,14 @@ struct SettingsView: View {
                     Text("Transcript")
                 } footer: {
                     Text("Raw events are unrecognized backend output, shown for debugging.")
+                }
+
+                Section {
+                    Toggle("Share anonymous usage", isOn: $shareAnonymousUsage)
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("A once-a-day anonymous ping — a random install ID, app version, iOS version, and language — so we can count active installs. No account, no IP, no content.")
                 }
 
                 Section {
