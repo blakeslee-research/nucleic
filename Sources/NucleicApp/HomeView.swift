@@ -41,21 +41,12 @@ struct HomeView: View {
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
 
-    /// Consecutive days (ending today, or yesterday if today is still idle) that
-    /// have at least one message. Derived from the same activity data as the grid.
-    private var streak: Int {
-        let calendar = Calendar.current
-        var day = calendar.startOfDay(for: Date())
-        // Today not yet active doesn't break a streak that ran through yesterday.
-        if (store.activityByDay[day] ?? 0) == 0 {
-            day = calendar.date(byAdding: .day, value: -1, to: day)!
-        }
-        var count = 0
-        while (store.activityByDay[day] ?? 0) > 0 {
-            count += 1
-            day = calendar.date(byAdding: .day, value: -1, to: day)!
-        }
-        return count
+    /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
+    /// consecutive days with at least one message, where a banked freeze (one earned per five
+    /// days) bridges a missed day. Drives the badge and tells the grid which missed days a
+    /// freeze kept alive (rendered blue). Derived from the same activity data as the grid.
+    private var streakState: StreakState {
+        StreakState.compute(activityByDay: store.activityByDay)
     }
 
     private var firstName: String {
