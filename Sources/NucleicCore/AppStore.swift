@@ -109,6 +109,23 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         default: return false
         }
     }
+
+    /// Whether this chat is *blocked on the user* and should pull their eye in the
+    /// sidebar (drives the row's attention pulse). True when it's waiting on a decision
+    /// (a pending approval, or status `.awaitingApproval`), ended its last turn asking
+    /// the user something (`.awaitingInput` not classified `.completed`), or autoship
+    /// stalled needing a hand (a hard failure, or an armed-but-conflicted merge). A chat
+    /// that simply *finished* its work is not "needs attention" — it carries the unread
+    /// dot (`unseenCompletion`) instead. Mirrors `ProjectView`'s home "Needs your
+    /// attention" predicate, widened with the approval/autoship markers the row shows.
+    public var needsAttention: Bool {
+        if pendingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
+        switch status {
+        case .awaitingApproval: return true
+        case .awaitingInput: return disposition != .completed
+        default: return false
+        }
+    }
 }
 
 /// Open to-dos for one project (or the unassigned bucket), with a glanceable
@@ -460,6 +477,11 @@ public final class AppStore: ConflictArbiter {
     /// How often the keep-warm sweep runs while files are warm. Internal so tests can shorten it (or
     /// drive `runNvrsionSweep()` directly with a controlled clock).
     var nvrsionKeepWarmInterval: Duration = .seconds(1)
+    /// Per-project: does the nvrsion trunk hold work not yet integrated into the base branch? Drives
+    /// the sidebar's Integrate button — an up-arrow when there's work to promote, a checkmark once
+    /// everything's integrated. Updated optimistically when work lands and after a promote, and
+    /// recomputed from git on launch (`reconcileNvrsionTrunks`). Absent/`false` ⇒ nothing to integrate.
+    public private(set) var nvrsionPendingByID: [ProjectID: Bool] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -2150,11 +2172,15 @@ public final class AppStore: ConflictArbiter {
             let rel = ConflictDetector.normalize(stripWorktreePrefix(change.path, trunkPath))
             guard !rel.isEmpty else { return }
             let message = session.title.isEmpty ? "nvrsion edit" : session.title
-            switch await nvrsionTrunk.land(
+            let result = await nvrsionTrunk.land(
                 trunkPath: trunkPath, session: sessionID, paths: [rel], message: message,
                 prelandHook: project.nvrsion?.resolvedPrelandHook)
-            {
+            switch result {
             case .landed, .noop:
+                // A real commit advanced the trunk past base, so there's now work to integrate —
+                // flip the sidebar's Integrate icon to its up-arrow (a `.noop` left HEAD unchanged,
+                // so it can't have added anything). Optimistic: avoids a git diff on every edit.
+                if case .landed = result { nvrsionPendingByID[session.projectID] = true }
                 // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
                 // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
                 let idle = project.nvrsion?.keepWarmIdleSeconds ?? ProjectNvrsion.defaultKeepWarmIdleSeconds
@@ -2214,6 +2240,10 @@ public final class AppStore: ConflictArbiter {
             await nvrsionTrunk.recover(
                 root: project.rootPath, trunkPath: project.resolvedTrunkPath,
                 trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+            // Seed the sidebar's Integrate icon from git, post-recovery: a trunk carrying
+            // un-promoted work (or residue just recovered) shows the up-arrow; one in sync shows
+            // the checkmark.
+            await refreshNvrsionPending(project.id)
         }
     }
 
@@ -2233,9 +2263,13 @@ public final class AppStore: ConflictArbiter {
         {
         case .promoted(let sha):
             lastError = nil
+            // The trunk is now squashed into base and resynced onto it — nothing left to integrate.
+            nvrsionPendingByID[projectID] = false
             lockLog.notice("nvrsion promoted project=\(projectID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
             return true
         case .nothingToPromote:
+            // Already in sync — settle the icon to its checkmark state in case it was stale.
+            nvrsionPendingByID[projectID] = false
             lastError = "Nothing on the nvrsion trunk to promote to \(base)."
             return false
         case .conflicted(let files):
@@ -2246,6 +2280,22 @@ public final class AppStore: ConflictArbiter {
             lastError = "nvrsion promote failed: \(why)"
             return false
         }
+    }
+
+    /// Whether `projectID`'s nvrsion trunk has work waiting to be integrated into its base branch.
+    /// Drives the sidebar Integrate button's icon (up-arrow when there's work, checkmark when the
+    /// trunk is in sync). Defaults to `false` (nothing to integrate) until the first check resolves.
+    public func nvrsionHasPendingIntegration(_ projectID: ProjectID) -> Bool {
+        nvrsionPendingByID[projectID] ?? false
+    }
+
+    /// Recompute — from git — whether `projectID`'s trunk holds work to integrate, and publish it so
+    /// the sidebar's Integrate icon reflects it. No-op for non-nvrsion projects.
+    public func refreshNvrsionPending(_ projectID: ProjectID) async {
+        guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
+        else { return }
+        nvrsionPendingByID[projectID] = await nvrsionTrunk.hasPendingWork(
+            root: project.rootPath, trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
     }
 
     private func reconcileLocks() async {

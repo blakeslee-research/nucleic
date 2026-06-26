@@ -745,7 +745,7 @@ private struct ControlSettingsTab: View {
                      + "service.")
                     .settingsCaption()
 
-                Toggle("Agenticide Guard", isOn: $splitContainersByBackend)
+                Toggle("Agent Lifecycle Protection", isOn: $splitContainersByBackend)
                     .disabled(!containerServiceEnabled)
                 Text("Its actual effect is agent separation: each kind of agent gets its own sandbox "
                      + "so competing agents can't kill each other's processes (\"agenticide\"). Claude, "

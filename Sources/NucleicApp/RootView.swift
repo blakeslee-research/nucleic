@@ -594,6 +594,18 @@ struct RootView: View {
                     // wait until no chat in this project is mid-turn — promoting under a running
                     // agent would land a half-written trunk.
                     let chatsRunning = store.isAnySessionRunning(in: project.id)
+                    // When there's landed work waiting on the trunk, this is the live "Integrate"
+                    // action (up-arrow). Once everything's promoted and the trunk is back in sync,
+                    // it settles into a dimmed checkmark — nothing to integrate, so there's nothing
+                    // to press.
+                    let pending = store.nvrsionHasPendingIntegration(project.id)
+                    let integrateHelp = !pending
+                        ? "\(project.name)'s nvrsion trunk is fully integrated into "
+                            + "\(project.defaultBranch.value) — nothing to promote."
+                        : chatsRunning
+                            ? "Finish or stop \(project.name)'s running chats before integrating."
+                            : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
+                                + "squash the trunk into your real branch as one commit."
                     Button {
                         Task {
                             promotingProjects.insert(project.id)
@@ -603,19 +615,20 @@ struct RootView: View {
                     } label: {
                         if promoting {
                             ProgressView().controlSize(.small)
-                        } else {
+                        } else if pending {
                             Image(systemName: "arrow.up.to.line")
                                 .font(.title3)
                                 .foregroundStyle(pal.accent)
+                        } else {
+                            Image(systemName: "checkmark.circle")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(move != nil || promoting || chatsRunning)
+                    .disabled(move != nil || promoting || chatsRunning || !pending)
                     .padding(.trailing, 6)
-                    .help(chatsRunning
-                        ? "Finish or stop \(project.name)'s running chats before integrating."
-                        : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
-                            + "squash the trunk into your real branch as one commit.")
+                    .help(integrateHelp)
                 }
             }
             if let move {
@@ -989,13 +1002,49 @@ struct SessionRow: View {
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(AppTheme.selection)
+            // Selection sits underneath; a chat blocked on the user gets a breathing
+            // amber wash layered over it (over the gray, so a selected-and-blocked chat
+            // still reads as needing you). The pulse view only exists while needed, so
+            // its appearance/removal starts and ends the animation.
+            ZStack {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(AppTheme.selection)
+                }
+                if summary.needsAttention {
+                    AttentionPulseFill()
+                }
             }
         }
         .padding(.vertical, 1)
         .contentShape(Rectangle())
+    }
+}
+
+/// A soft amber wash behind a sidebar row that's blocked on the user, breathing to pull
+/// the eye. It swells from a faint resting tint up to a brighter peak and back on a slow
+/// beat — never collapsing to nothing, so the row stays marked even at the trough. Self
+/// contained: the caller gates it on `needsAttention`, so it only ever exists while a
+/// row needs attention; appearing kicks off the repeating pulse, disappearing ends it.
+/// Honors Reduce Motion — holds at a steady mid tint instead of pulsing.
+private struct AttentionPulseFill: View {
+    @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Toggled true on appear, which — combined with the autoreversing `repeatForever`
+    /// animation below — bounces the tint between its resting and peak opacity forever.
+    @State private var pulsing = false
+
+    var body: some View {
+        // Steady mid tint under Reduce Motion; otherwise oscillate faint (0.10) ↔ bright
+        // (0.30). The status dot and trailing icons stay legible over the wash.
+        let opacity = reduceMotion ? 0.18 : (pulsing ? 0.30 : 0.10)
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(palette.attention.opacity(opacity))
+            .animation(reduceMotion ? nil
+                       : .easeInOut(duration: 1.3).repeatForever(autoreverses: true),
+                       value: pulsing)
+            .onAppear { pulsing = true }
+            .accessibilityHidden(true)
     }
 }
 

@@ -180,6 +180,40 @@ struct NvrsionTrunkTests {
             message: "promote") == .nothingToPromote)
     }
 
+    @Test func hasPendingWorkTracksTheTrunkAgainstBase() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+
+        // Fresh trunk == base → nothing to integrate (the sidebar shows the checkmark).
+        #expect(await trunk.hasPendingWork(root: repo.root, trunkBranch: trunkBranch, base: "main") == false)
+
+        // A landed edit puts work on the trunk → there's something to integrate (the up-arrow).
+        try repo.write("a.txt", "from A\n", in: trunkPath)
+        guard case .landed = await trunk.land(
+            trunkPath: trunkPath, session: .generate(), paths: ["a.txt"], message: "A") else {
+            Issue.record("land failed"); return
+        }
+        #expect(await trunk.hasPendingWork(root: repo.root, trunkBranch: trunkBranch, base: "main") == true)
+
+        // Promoting squashes it into base and resyncs the trunk → back to nothing pending.
+        guard case .promoted = await trunk.promote(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            message: "promote") else {
+            Issue.record("promote failed"); return
+        }
+        #expect(await trunk.hasPendingWork(root: repo.root, trunkBranch: trunkBranch, base: "main") == false)
+    }
+
+    @Test func hasPendingWorkIsFalseWhenTrunkBranchAbsent() async throws {
+        // A project whose trunk branch was never created (no session yet) has nothing to integrate —
+        // the check must report false rather than treating the bad revision as a diff.
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let trunk = NvrsionTrunk()
+        #expect(await trunk.hasPendingWork(
+            root: repo.root, trunkBranch: "nucleic/trunk", base: "main") == false)
+    }
+
     @Test func recoverCommitsDirtyTrunkResidueOnLaunch() async throws {
         let (repo, trunk, trunkPath) = try await makeTrunk()
         defer { repo.cleanup() }

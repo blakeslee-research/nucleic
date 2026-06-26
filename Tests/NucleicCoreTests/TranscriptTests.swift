@@ -181,6 +181,104 @@ import Testing
         #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
     }
 
+    // MARK: - Thinking-tokens meter (advanced detail)
+
+    /// A `system/thinking_tokens` progress ping at `atOffset` seconds into the run, carrying
+    /// the cumulative estimate and per-ping delta the projection coalesces into one meter.
+    private func tokensEvent(_ seq: UInt64, total: Int, delta: Int, atOffset: TimeInterval) -> AgentEvent {
+        AgentEvent(
+            sessionID: SessionID(rawValue: "t-session"),
+            seq: seq,
+            at: Date(timeIntervalSince1970: 1_750_000_000 + atOffset),
+            backend: .claudeCode,
+            nativeType: "system/thinking_tokens",
+            kind: .raw(Raw(native: [
+                "subtype": "thinking_tokens",
+                "estimated_tokens": .number(Double(total)),
+                "estimated_tokens_delta": .number(Double(delta)),
+            ])))
+    }
+
+    @Test func thinkingTokensPingsCoalesceIntoOneLiveMeter() {
+        let items = TranscriptProjection.items([
+            tokensEvent(0, total: 50, delta: 50, atOffset: 0),
+            tokensEvent(1, total: 320, delta: 270, atOffset: 1.2),
+            tokensEvent(2, total: 1450, delta: 1130, atOffset: 4.0),
+        ])
+        #expect(items.count == 1)
+        guard case .thinkingTokens(_, let total, let delta, let elapsed) = items[0] else {
+            Issue.record("expected a single coalesced .thinkingTokens meter"); return
+        }
+        #expect(total == 1450)               // latest cumulative estimate wins
+        #expect(delta == 1130)               // latest per-ping delta
+        #expect(abs(elapsed - 4.0) < 0.0001)  // elapsed from the run's first ping to its last
+    }
+
+    @Test func thinkingTokensMeterIsDebugAndDoesNotBreakAToolGroup() {
+        let items = TranscriptProjection.items([
+            toolEvent(0, "t1", "Read", "A.swift"),
+            tokensEvent(1, total: 80, delta: 80, atOffset: 0),
+            toolEvent(2, "t2", "Read", "B.swift"),
+        ])
+        // The meter is invisible to grouping (held aside), so the two reads still coalesce.
+        guard let group = items.first(where: { if case .toolGroup = $0 { return true } else { return false } }),
+              case .toolGroup(_, _, let calls) = group else {
+            Issue.record("a thinking-tokens meter must not split a tool run"); return
+        }
+        #expect(calls.count == 2)
+        // It re-emits after the group as a debug row (shown only with advanced detail on).
+        #expect(items.contains { if case .thinkingTokens = $0 { return $0.isDebug } else { return false } })
+    }
+
+    @Test func thinkingDeltasKeepTheTokenMeterRunOpen() {
+        let items = TranscriptProjection.items([
+            tokensEvent(0, total: 50, delta: 50, atOffset: 0),
+            // A thinking delta interleaves; it updates an existing row, so it must not split
+            // the meter run into two.
+            makeEvent(seq: 1, kind: .thinking(TextChunk(messageID: "m1", text: "pondering", isPartial: true))),
+            tokensEvent(2, total: 200, delta: 150, atOffset: 2),
+        ])
+        let meters = items.filter { if case .thinkingTokens = $0 { return true } else { return false } }
+        #expect(meters.count == 1)
+        guard case .thinkingTokens(_, let total, _, _) = meters[0] else { return }
+        #expect(total == 200)
+    }
+
+    @Test func thinkingTokensRunEndsAtABoundaryAndAResetStartsANewMeter() {
+        let items = TranscriptProjection.items([
+            tokensEvent(0, total: 500, delta: 500, atOffset: 0),
+            tokensEvent(1, total: 900, delta: 400, atOffset: 1),
+            toolEvent(2, "t1", "Read", "A.swift"),   // a real boundary ends the run
+            tokensEvent(3, total: 120, delta: 120, atOffset: 5),  // new session: cumulative drops
+        ])
+        let totals = items.compactMap { item -> Int? in
+            if case .thinkingTokens(_, let total, _, _) = item { return total }
+            return nil
+        }
+        #expect(totals == [900, 120])
+    }
+
+    @Test func tokenCountIsCompactedPast999() {
+        #expect(TokenFormatting.short(0) == "0")
+        #expect(TokenFormatting.short(50) == "50")
+        #expect(TokenFormatting.short(999) == "999")
+        #expect(TokenFormatting.short(1000) == "1.0k")
+        #expect(TokenFormatting.short(1400) == "1.4k")
+        #expect(TokenFormatting.short(1450) == "1.4k")  // truncates, never rounds up
+        #expect(TokenFormatting.short(1499) == "1.4k")
+        #expect(TokenFormatting.short(1500) == "1.5k")
+        #expect(TokenFormatting.short(12345) == "12.3k")
+    }
+
+    @Test func elapsedTimeFormatting() {
+        #expect(TokenFormatting.elapsed(0) == "0.0s")
+        #expect(TokenFormatting.elapsed(12.34) == "12.3s")
+        #expect(TokenFormatting.elapsed(59.9) == "59.9s")
+        #expect(TokenFormatting.elapsed(60) == "1m 00s")
+        #expect(TokenFormatting.elapsed(65) == "1m 05s")
+        #expect(TokenFormatting.elapsed(125) == "2m 05s")
+    }
+
     @Test func toolGroupSignatureIsStableAndContentAddressed() {
         let a = ToolCall(toolCallID: "x", name: "Read", input: ["file_path": "A.swift"])
         let a2 = ToolCall(toolCallID: "y", name: "Read", input: ["file_path": "A.swift"])  // same content, diff id
