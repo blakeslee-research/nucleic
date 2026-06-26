@@ -111,8 +111,10 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
   (`containerization` is a dependency of `NucleicCore` only, never of the iOS-linked
   `NucleicProtocol`, so the iPhone client's build is unaffected.)
 - **Virtualization entitlement.** Booting a VM requires `com.apple.security.virtualization`
-  (`signing/nucleic.entitlements`), applied at codesign time by `package-app.sh`. Ad-hoc signing
-  honors it for local dev; distribution needs it provisioned for the signing identity.
+  (`signing/nucleic.entitlements`), applied at codesign time by `package-app.sh`. It is honored by
+  ad-hoc signing for local dev. It is **not** a restricted/managed entitlement, so distribution needs
+  no special Apple approval and no provisioning profile — a Developer ID cert + notarization is
+  enough. (The restricted entitlement we deliberately avoid is `com.apple.vm.networking`.)
 - **Nothing is bundled — the kernel, vminitd, and sandbox image all download + cache automatically
   on first use, so the user runs no setup.**
   - **Kernel**: published as a GHCR *package* — an OCI artifact carrying the single `vmlinux-arm64`
