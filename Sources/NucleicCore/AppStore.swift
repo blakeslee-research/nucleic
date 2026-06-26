@@ -2185,17 +2185,26 @@ public final class AppStore: ConflictArbiter {
                 // A real commit advanced the trunk past base, so there's now work to integrate —
                 // flip the sidebar's Integrate icon to its up-arrow (a `.noop` left HEAD unchanged,
                 // so it can't have added anything). Optimistic: avoids a git diff on every edit.
-                if case .landed = result { nvrsionPendingByID[session.projectID] = true }
+                if case .landed(let sha) = result {
+                    nvrsionPendingByID[session.projectID] = true
+                    // Surface the land as a transcript note — nvrsion's in-chat ops log. A worktree
+                    // session sees autoship's commit/merge lines in its chat; an nvrsion session
+                    // commits per edit straight to the trunk, so this is the equivalent record of
+                    // what landed (a `.noop` changed nothing, so it stays silent).
+                    await controller.note(
+                        "\(NoteEvent.nvrsionPrefix) landed \(rel) · \(sha.prefix(7))",
+                        icon: "checkmark.circle")
+                }
                 // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
                 // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
                 let idle = project.nvrsion?.keepWarmIdleSeconds ?? ProjectNvrsion.defaultKeepWarmIdleSeconds
                 await nvrsionGovernor.warmed(sessionID, rel, idleSeconds: idle)
                 startNvrsionKeepWarmIfNeeded()
             case .rejected(let why):
-                await controller.note("nvrsion pre-land check rejected \(rel): \(why)",
+                await controller.note("\(NoteEvent.nvrsionPrefix) pre-land check rejected \(rel): \(why)",
                                       icon: "exclamationmark.triangle")
             case .failed(let why):
-                await controller.note("nvrsion could not land \(rel): \(why)",
+                await controller.note("\(NoteEvent.nvrsionPrefix) could not land \(rel): \(why)",
                                       icon: "exclamationmark.triangle")
             }
         case .runFinished:
