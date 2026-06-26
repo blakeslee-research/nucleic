@@ -128,10 +128,10 @@ struct HomeView: View {
         })
     }
 
-    private var activityColumn: some View {
+    private func activityColumn(frozenDays: Set<Date>) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Activity").font(.headline)
-            ActivityGrid(activityByDay: store.activityByDay)
+            ActivityGrid(activityByDay: store.activityByDay, frozenDays: frozenDays)
             HStack(spacing: 5) {
                 Text("Less").font(.caption2).foregroundStyle(.secondary)
                 ForEach(0..<4, id: \.self) { level in
@@ -140,6 +140,13 @@ struct HomeView: View {
                         .frame(width: 11, height: 11)
                 }
                 Text("More").font(.caption2).foregroundStyle(.secondary)
+                // A streak freeze covered a missed day, keeping the run alive — set apart from
+                // the activity ramp so the blue reads as "saved", not "more active".
+                Spacer().frame(width: 12)
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(palette.frozen)
+                    .frame(width: 11, height: 11)
+                Text("Frozen").font(.caption2).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
