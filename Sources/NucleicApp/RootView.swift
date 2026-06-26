@@ -48,6 +48,9 @@ struct RootView: View {
     /// Projects collapsed down to their top `collapsedSessionLimit` chats (favorites +
     /// most-recent). A "Show N more" footer toggles membership; absent ⇒ all chats shown.
     @State private var collapsedProjects: Set<Project.ID> = []
+    /// Projects whose nvrsion trunk is mid-promotion from the sidebar integrate button —
+    /// drives that button's spinner and disabled state so a double-tap can't double-promote.
+    @State private var promotingProjects: Set<Project.ID> = []
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
