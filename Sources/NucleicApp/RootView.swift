@@ -576,17 +576,32 @@ struct RootView: View {
                         deletingProject = project
                     }
                 }
-                Button {
-                    Task { await store.newSession(in: project) }
-                } label: {
-                    Image(systemName: "plus.circle")
-                        .font(.title2)
-                        .foregroundStyle(.primary.opacity(0.85))
+                // Where the per-project "new chat" + used to live. nvrsion projects get a
+                // chat-free "Integrate" action here (promote the shared trunk → real branch);
+                // every other project leaves this slot empty.
+                if project.nvrsionActive {
+                    let promoting = promotingProjects.contains(project.id)
+                    Button {
+                        Task {
+                            promotingProjects.insert(project.id)
+                            await store.promoteNvrsionTrunk(project.id)
+                            promotingProjects.remove(project.id)
+                        }
+                    } label: {
+                        if promoting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.title2)
+                                .foregroundStyle(pal.accent)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(move != nil || promoting)
+                    .padding(.trailing, 6)
+                    .help("Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
+                        + "squash the trunk into your real branch as one commit.")
                 }
-                .buttonStyle(.plain)
-                .disabled(move != nil)
-                .padding(.trailing, 6)
-                .help("New chat in \(project.name)")
             }
             if let move {
                 // Re-check liveness every 2s (independent of progress events): if no real progress
