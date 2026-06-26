@@ -414,7 +414,10 @@ struct SessionDetailView: View {
                 }
             }
 
-            if on {
+            // The destination is redirectable only on the classic per-session-branch path. Under
+            // nvrsion there is a single shared trunk promoted at the project level, so there's no
+            // per-session destination to choose — show just the Merge toggle, no branch picker.
+            if on && !nvrsionActive {
                 Divider().frame(height: 16)
                 shipDestinationMenu(inherited: inherited, override: override, current: current)
                     .transition(.move(edge: .leading).combined(with: .opacity))
