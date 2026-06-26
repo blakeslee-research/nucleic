@@ -594,6 +594,18 @@ struct RootView: View {
                     // wait until no chat in this project is mid-turn — promoting under a running
                     // agent would land a half-written trunk.
                     let chatsRunning = store.isAnySessionRunning(in: project.id)
+                    // When there's landed work waiting on the trunk, this is the live "Integrate"
+                    // action (up-arrow). Once everything's promoted and the trunk is back in sync,
+                    // it settles into a dimmed checkmark — nothing to integrate, so there's nothing
+                    // to press.
+                    let pending = store.nvrsionHasPendingIntegration(project.id)
+                    let integrateHelp = !pending
+                        ? "\(project.name)'s nvrsion trunk is fully integrated into "
+                            + "\(project.defaultBranch.value) — nothing to promote."
+                        : chatsRunning
+                            ? "Finish or stop \(project.name)'s running chats before integrating."
+                            : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
+                                + "squash the trunk into your real branch as one commit."
                     Button {
                         Task {
                             promotingProjects.insert(project.id)
@@ -603,19 +615,20 @@ struct RootView: View {
                     } label: {
                         if promoting {
                             ProgressView().controlSize(.small)
-                        } else {
+                        } else if pending {
                             Image(systemName: "arrow.up.to.line")
                                 .font(.title3)
                                 .foregroundStyle(pal.accent)
+                        } else {
+                            Image(systemName: "checkmark.circle")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(move != nil || promoting || chatsRunning)
+                    .disabled(move != nil || promoting || chatsRunning || !pending)
                     .padding(.trailing, 6)
-                    .help(chatsRunning
-                        ? "Finish or stop \(project.name)'s running chats before integrating."
-                        : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
-                            + "squash the trunk into your real branch as one commit.")
+                    .help(integrateHelp)
                 }
             }
             if let move {
