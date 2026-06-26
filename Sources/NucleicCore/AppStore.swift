@@ -2240,6 +2240,10 @@ public final class AppStore: ConflictArbiter {
             await nvrsionTrunk.recover(
                 root: project.rootPath, trunkPath: project.resolvedTrunkPath,
                 trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+            // Seed the sidebar's Integrate icon from git, post-recovery: a trunk carrying
+            // un-promoted work (or residue just recovered) shows the up-arrow; one in sync shows
+            // the checkmark.
+            await refreshNvrsionPending(project.id)
         }
     }
 
