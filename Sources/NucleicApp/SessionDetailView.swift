@@ -947,6 +947,19 @@ struct SessionDetailView: View {
         .help(session?.worktreePath.map { "Worktree: \($0)" } ?? "Branch for this chat")
     }
 
+    /// Replaces `branchLabel` for nvrsion sessions: a small "nvrsion" badge in the same spot,
+    /// in the project accent so it reads as an active mode — without surfacing the underlying
+    /// shared-workspace branch the way a raw branch name would.
+    private var nvrsionLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "bolt.fill").font(.caption)
+            Text("nvrsion")
+        }
+        .font(.callout)
+        .foregroundStyle(palette.accent)
+        .help("nvrsion is on for this project — edits version continuously in a shared workspace.")
+    }
+
     /// Whether the service-status pill shows beside this chat's composer. Always when the
     /// visibility setting is "Everywhere"; under "Only on home view" it still surfaces here when
     /// the chat-incident override is on and this chat's model's provider has an active incident —
