@@ -8,7 +8,7 @@ How Nucleic is code-signed and shipped:
 - **iOS** (`NucleicRemote`) goes through the **App Store**: archived, uploaded to App
   Store Connect, distributed as **TestFlight** betas/RCs and promoted to store releases.
 
-Everything here uses the **paid team `3XPAYVD6BP`**. (A leftover free-tier
+Everything here uses the **paid team `L7UDTQ6F5W`**. (A leftover free-tier
 `Apple Development: andrew@blakeslee.me` cert under team `X7ZT893MPV` may also be in the
 keychain — it's unrelated to distribution and isn't used by any of this.)
 
@@ -16,7 +16,7 @@ keychain — it's unrelated to distribution and isn't used by any of this.)
 
 ## One-time setup
 
-### 1. Certificates (in Xcode → Settings → Accounts → team `3XPAYVD6BP` → Manage Certificates → +)
+### 1. Certificates (in Xcode → Settings → Accounts → team `L7UDTQ6F5W` → Manage Certificates → +)
 
 | Certificate                  | Used for                          |
 | ---------------------------- | --------------------------------- |
@@ -71,7 +71,7 @@ leaves the keychain; `generate_appcast` uses it to sign each update.
 
 ### 5. iOS App Store record
 
-Register the App ID **`com.nucleic.remote`** (Developer portal → Identifiers) and create the
+Register the App ID **`xyz.blakeslee.nucleic.remote`** (Developer portal → Identifiers) and create the
 matching **app record** in App Store Connect. Fill in the TestFlight test info before adding
 external testers (external groups need a one-time Beta App Review).
 

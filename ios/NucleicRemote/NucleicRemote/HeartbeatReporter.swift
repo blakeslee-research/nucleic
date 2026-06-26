@@ -63,7 +63,7 @@ enum HeartbeatReporter {
 
     // MARK: - Anonymous install id (Keychain; separate from the Noise identity)
 
-    private static let installAccount = "com.nucleic.remote.installid"
+    private static let installAccount = "xyz.blakeslee.nucleic.remote.installid"
 
     private static func installID() -> String {
         if let data = keychainRead(installAccount), let id = String(data: data, encoding: .utf8) {
