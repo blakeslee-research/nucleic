@@ -1056,8 +1056,28 @@ private struct ToolGroupRow: View {
         }
     }
 
+    /// The lock state of any call in the block that is currently waiting/held (newest wins), so a
+    /// collapsed block can flag at a glance that it holds a file lock. `nil` when nothing is locked,
+    /// every lock has been released, or the "Show lock events" setting is off — expand to see which
+    /// calls and paths (each per-call row carries its own lock line).
+    private var blockLockState: NoteLock.State? {
+        guard showLockEvents else { return nil }
+        for entry in calls.reversed() {
+            if let state = lockLinesByToolCall[entry.call.toolCallID]?.last?.state, state != .released {
+                return state
+            }
+        }
+        return nil
+    }
+
     private var trailingControls: some View {
         HStack(spacing: 6) {
+            // A held/waiting lock anywhere in the block shows as a small glyph, collapsed.
+            if let lockState = blockLockState {
+                Image(systemName: LockLineStyle.icon(lockState))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
             // The call count makes the block's collapsed scope obvious at a glance.
             Text("\(calls.count)")
                 .font(.caption2.weight(.semibold).monospacedDigit())
