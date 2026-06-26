@@ -605,7 +605,7 @@ struct RootView: View {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: "arrow.up.to.line")
-                                .font(.title2)
+                                .font(.title3)
                                 .foregroundStyle(pal.accent)
                         }
                     }
