@@ -36,6 +36,18 @@ public protocol ProcessHandle: Sendable {
     func closeStdin()
     func sendSignal(_ sig: Int32)
     func wait() async -> Int32
+    /// Finish the stdout/stderr line streams immediately, independent of the process's exit, so a
+    /// consumer blocked on `for await stdoutLines` is released. Only meaningful when the streams can
+    /// outlive a killed process (the containerized handle, whose stream closure rides a guest RPC
+    /// that can stall); the host pipe handle EOFs reliably on exit, so its default is a no-op.
+    func forceCloseStreams()
+}
+
+extension ProcessHandle {
+    /// Default: nothing to force. The host `ChildProcess` reads OS pipes that EOF the moment the
+    /// process dies, so the line streams always finish on their own. ``ContainerizedProcessHandle``
+    /// overrides this because its streams close only when a guest wait RPC resolves.
+    public func forceCloseStreams() {}
 }
 
 /// One-shot claim guard: the first caller to `claim()` wins, the rest get `false`. Lets two racing
@@ -77,7 +89,10 @@ extension ProcessHandle {
         sendSignal(SIGKILL)
         // SIGKILL is uncatchable, so the process exits and `wait()` resolves; still bound it so a
         // broken wait can never hang teardown.
-        _ = await waitForExit(within: graceNanos)
+        if await waitForExit(within: graceNanos) { return }
+        // Killed, but `wait()` still hasn't resolved — the guest wait/stdio RPC is wedged. Finish the
+        // line streams ourselves so a consumer blocked on `stdoutLines` is released and teardown ends.
+        forceCloseStreams()
     }
 
     /// Best-effort escalation for an interactive Stop: SIGINT now (let the agent end its turn
@@ -90,6 +105,10 @@ extension ProcessHandle {
         Task { [self] in
             if await waitForExit(within: graceNanos) { return }
             sendSignal(SIGKILL)
+            // If even the kill doesn't settle `wait()` (wedged guest RPC), release any consumer
+            // blocked on the line streams so Stop always takes effect.
+            if await waitForExit(within: graceNanos) { return }
+            forceCloseStreams()
         }
     }
 
@@ -102,6 +121,8 @@ extension ProcessHandle {
         Task { [self] in
             if await waitForExit(within: graceNanos) { return }
             sendSignal(SIGKILL)
+            if await waitForExit(within: graceNanos) { return }
+            forceCloseStreams()
         }
     }
 }

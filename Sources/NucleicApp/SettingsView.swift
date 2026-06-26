@@ -506,7 +506,7 @@ private struct ControlSettingsTab: View {
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
     @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
-    private var vsockControlPlane = false
+    private var vsockControlPlane = true  // default-on as of sandbox image v4 (ships control-bridge.js)
     @AppStorage(ContainerServiceSettings.memoryManagementKey)
     private var memoryManagement = MemoryManagementLevel.off.rawValue
     @AppStorage(ContainerServiceSettings.commandTracingEnabledKey)
@@ -634,13 +634,15 @@ private struct ControlSettingsTab: View {
                      + "change. Requires the container service.")
                     .settingsCaption()
 
-                Toggle("Control plane over vsock (experimental)", isOn: $vsockControlPlane)
+                Toggle("Control plane over vsock", isOn: $vsockControlPlane)
                     .disabled(!containerServiceEnabled)
-                Text("Runs a Nucleic Control container's approval + interceptor channel over a "
-                     + "vsock-relayed socket instead of TCP on the VM gateway, so macOS stops asking "
-                     + "to allow incoming network connections / local-network access. Requires a "
-                     + "sandbox image that includes the control bridge. Takes effect for containers "
-                     + "started after the change.")
+                Text("On by default: runs a Nucleic Control container's approval + interceptor "
+                     + "channel over a vsock-relayed socket instead of TCP on the VM gateway, so "
+                     + "macOS stops asking to allow incoming network connections / local-network "
+                     + "access. The agent's own internet egress still uses the gateway. Turn OFF only "
+                     + "to fall back to the legacy gateway-TCP path. Takes effect for containers "
+                     + "started after the change; requires a sandbox image with the control bridge "
+                     + "(v4+).")
                     .settingsCaption()
 
                 Toggle("Trace shell commands", isOn: $commandTracing)

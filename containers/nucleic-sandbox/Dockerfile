@@ -34,13 +34,18 @@ RUN npm install -g @anthropic-ai/claude-code
 # its login as a plain ~/.codex/auth.json (no Keychain), seeded per session host-side.
 RUN npm install -g @openai/codex
 
-# xAI Grok Build via its official installer; symlink onto the global PATH so the non-root agent uid
-# can run it (the installer drops `grok` in a per-user dir). `grok --version` fails the build loudly
-# if the arm64 binary didn't land, rather than shipping a broken image.
+# xAI Grok Build via its official installer. The installer drops the toolchain under /root/.grok and
+# points /usr/local/bin/grok at /root/.grok/bin/grok — but /root is 0700, so the non-root agent uid
+# can't reach it (and the installer's own /usr/local/bin/grok symlink can't simply be re-pointed at
+# itself). Relocate the whole install to a world-traversable /opt and relink onto the global PATH so
+# the agent can run it. `grok --version` fails the build loudly if the arm64 binary didn't land.
 RUN curl -fsSL https://x.ai/cli/install.sh | bash \
-    && grok_bin="$(command -v grok || find /root "$HOME" /usr/local /opt -name grok -type f -perm -u+x 2>/dev/null | head -1)" \
-    && ln -sf "$grok_bin" /usr/local/bin/grok \
-    && /usr/local/bin/grok --version
+    && rm -f /usr/local/bin/grok /usr/local/bin/agent \
+    && mv /root/.grok /opt/grok \
+    && chmod -R a+rX /opt/grok \
+    && ln -s /opt/grok/bin/grok /usr/local/bin/grok \
+    && ln -s /opt/grok/bin/agent /usr/local/bin/agent \
+    && /opt/grok/bin/grok --version
 
 # The in-container control bridge (loopback TCP -> the vsock-relayed host control socket). The
 # container's root init launches it only when Nucleic relays a control socket in; it lets the agent
