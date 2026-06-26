@@ -3075,6 +3075,19 @@ public final class AppStore: ConflictArbiter {
         await mutateSession(id) { await $0.setFavorite(favorite) }
     }
 
+    /// Manually mark a chat "Done" from the sidebar — the recovery action for a chat stuck
+    /// reading "Awaiting Input" whose work is actually finished (e.g. it ended its last turn
+    /// with a question the user has since handled out-of-band, or the classifier read it as
+    /// awaiting when it wasn't). Flips the last turn's disposition to `.completed`, exactly as
+    /// the agent's own completion classification would, so the row reads "Done" and drops out of
+    /// "needs attention". A no-op unless the chat is idle at `.awaitingInput` — the only state the
+    /// disposition refines (`setDisposition` enforces this) — so it can never override a running,
+    /// blocked, or terminal chat. Deliberately does *not* autoship or release the chat's locks:
+    /// it only corrects the displayed state.
+    public func markSessionDone(_ id: SessionID) async {
+        await mutateSession(id) { await $0.setDisposition(.completed) }
+    }
+
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
         await mutateSession(id) { await $0.setArchived(archived) }
         if archived {
