@@ -109,6 +109,23 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         default: return false
         }
     }
+
+    /// Whether this chat is *blocked on the user* and should pull their eye in the
+    /// sidebar (drives the row's attention pulse). True when it's waiting on a decision
+    /// (a pending approval, or status `.awaitingApproval`), ended its last turn asking
+    /// the user something (`.awaitingInput` not classified `.completed`), or autoship
+    /// stalled needing a hand (a hard failure, or an armed-but-conflicted merge). A chat
+    /// that simply *finished* its work is not "needs attention" — it carries the unread
+    /// dot (`unseenCompletion`) instead. Mirrors `ProjectView`'s home "Needs your
+    /// attention" predicate, widened with the approval/autoship markers the row shows.
+    public var needsAttention: Bool {
+        if pendingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
+        switch status {
+        case .awaitingApproval: return true
+        case .awaitingInput: return disposition != .completed
+        default: return false
+        }
+    }
 }
 
 /// Open to-dos for one project (or the unassigned bucket), with a glanceable
