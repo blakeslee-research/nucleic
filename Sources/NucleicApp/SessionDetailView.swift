@@ -661,12 +661,16 @@ struct SessionDetailView: View {
     }
 
     /// The live, coalesced transcript: streaming deltas merged into single rows so
-    /// thoughts, tool calls, and assistant text show as they're produced.
-    private var displayItems: [TranscriptItem] {
-        var items = TranscriptProjection.items(store.openTranscript)
-        if !showDebugLines { items = items.filter { !$0.isDebug } }
-        if !showLockEvents { items = items.filter { !$0.isLockEvent } }
-        return items
+    /// thoughts, tool calls, and assistant text show as they're produced. Lock-lifecycle notes are
+    /// folded onto the edit's tool card they bracket (LOCKING §4); `lockLines` carries them keyed by
+    /// tool-call id for the rows to render, and a note that matched no card stays a standalone row
+    /// (and is still gated by the "Show lock events" filter below).
+    private func projectedTranscript() -> (items: [TranscriptItem], lockLines: [String: [NoteLock]]) {
+        var result = TranscriptProjection.items(
+            store.openTranscript, worktreeRoot: store.openSession?.worktreePath)
+        if !showDebugLines { result.items = result.items.filter { !$0.isDebug } }
+        if !showLockEvents { result.items = result.items.filter { !$0.isLockEvent } }
+        return result
     }
 
     /// True once the agent's first turn has completed. The summary card stays hidden
