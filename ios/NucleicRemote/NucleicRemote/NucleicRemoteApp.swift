@@ -4,6 +4,7 @@ import SwiftUI
 struct NucleicRemoteApp: App {
     @StateObject private var store = RemoteStore()
     @Environment(\.scenePhase) private var scenePhase
+    @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var pushDelegate
 
     var body: some Scene {
         WindowGroup {
