@@ -947,6 +947,19 @@ struct SessionDetailView: View {
         .help(session?.worktreePath.map { "Worktree: \($0)" } ?? "Branch for this chat")
     }
 
+    /// Replaces `branchLabel` for nvrsion sessions: a small "nvrsion" badge in the same spot,
+    /// in the project accent so it reads as an active mode — without surfacing the underlying
+    /// shared-workspace branch the way a raw branch name would.
+    private var nvrsionLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "infinity").font(.caption)
+            Text("nvrsion")
+        }
+        .font(.callout)
+        .foregroundStyle(palette.accent)
+        .help("nvrsion is on for this project — edits version continuously in a shared workspace.")
+    }
+
     /// Whether the service-status pill shows beside this chat's composer. Always when the
     /// visibility setting is "Everywhere"; under "Only on home view" it still surfaces here when
     /// the chat-incident override is on and this chat's model's provider has an active incident —
@@ -961,10 +974,12 @@ struct SessionDetailView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                // nvrsion sessions all live on the shared trunk, so a per-session branch label
-                // would just read "nucleic/trunk" everywhere and imply an isolation that doesn't
-                // exist — hide it.
-                if !nvrsionActive {
+                // A per-session branch name only makes sense on the classic worktree path. nvrsion
+                // sessions share one workspace, so instead of leaking that internal name we show a
+                // simple "nvrsion is on" badge in the same spot.
+                if nvrsionActive {
+                    nvrsionLabel
+                } else {
                     branchLabel
                 }
                 Spacer()
