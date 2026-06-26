@@ -29,7 +29,7 @@ case "$CHANNEL" in
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FEED_BASE="${NUCLEIC_FEED_BASE:-https://github.com/abkslm/nucleic/releases/download/appcast}"
+FEED_BASE="${NUCLEIC_FEED_BASE:-https://updates.nucleic.blakeslee.xyz}"
 
 # Locate generate_appcast: explicit env, then PATH, then the Sparkle SwiftPM artifact.
 GEN="${GENERATE_APPCAST:-}"
