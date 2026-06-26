@@ -184,15 +184,18 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
   Store in KV `PUSH_TOKENS` keyed by `roomID + deviceID`, tagged with APNS env (sandbox vs
   production tokens differ).
 
-**iOS app work (when built)**
-- Add `NucleicRemote.entitlements` with `aps-environment`; enable the Push Notifications
-  capability.
-- Request `UNUserNotificationCenter` authorization; call `registerForRemoteNotifications()`;
-  capture the token in `didRegisterForRemoteNotificationsWithDeviceToken` and feed it into the
-  existing `Hello.pushToken` slot via `SyncClient`.
-- Notification actions per `docs/UX_IOS.md`: inline Approve/Deny for low/medium-risk;
-  high-risk opens the app behind a biometric gate. Use `UNNotificationCategory` actions and
-  `interruption-level: time-sensitive`.
+**iOS app work**
+- **Done:** `ios/.../NucleicRemote.entitlements` (`aps-environment`); `PushRegistrar` +
+  `PushAppDelegate` request `UNUserNotificationCenter` authorization, call
+  `registerForRemoteNotifications()`, capture the token in
+  `didRegisterForRemoteNotificationsWithDeviceToken`, and feed it into the existing
+  `Hello.pushToken` slot via `RemoteStore`'s `SyncClient` calls.
+- **Manual (Xcode, one-time):** add the **Push Notifications** capability (Signing &
+  Capabilities) so the provisioning profile matches and `CODE_SIGN_ENTITLEMENTS` points at the
+  entitlements file; then an `xcodebuild` pass to compile (not buildable in the Linux sandbox).
+- **Remaining:** notification actions per `docs/UX_IOS.md` — inline Approve/Deny for
+  low/medium-risk; high-risk opens the app behind a biometric gate (`UNNotificationCategory`
+  actions, `interruption-level: time-sensitive`).
 
 ---
 
