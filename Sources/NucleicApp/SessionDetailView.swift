@@ -818,6 +818,9 @@ struct SessionDetailView: View {
                         )
                 }
                 .font(.system(size: transcriptFontSize))
+                // Hand each tool card the lock lines folded onto it (keyed by tool-call id), so the
+                // lock renders as part of the edit rather than as a row that sorts after the call.
+                .environment(\.lockLinesByToolCall, projection.lockLines)
                 .frame(maxWidth: contentMaxWidth, alignment: .leading)
                 .padding(.horizontal, transcriptInset)
                 .padding(.top, 14)
