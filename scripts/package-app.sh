@@ -10,10 +10,13 @@
 # app names + bundle IDs, so they coexist:
 #
 #   channel  product (process)  app bundle               bundle id
-#   dev      nucleic-local      Nucleic Dev.app          com.abkslm.nucleic.dev
-#   beta     nucleic-beta       Nucleic Beta.app         com.abkslm.nucleic.beta
-#   rc       nucleic-rc         Nucleic RC.app           com.abkslm.nucleic.rc
-#   stable   nucleic            Nucleic.app              com.abkslm.nucleic
+#   dev      nucleic-local      Nucleic Dev.app          xyz.blakeslee.nucleic.desktop.dev
+#   beta     nucleic-beta       Nucleic Beta.app         xyz.blakeslee.nucleic.desktop.beta
+#   rc       nucleic-rc         Nucleic RC.app           xyz.blakeslee.nucleic.desktop.rc
+#   stable   nucleic            Nucleic.app              xyz.blakeslee.nucleic.desktop.release
+#
+# (The production channel keyword stays "stable" everywhere in the build system; only its
+# bundle-id suffix is "release", per the requested xyz.blakeslee.nucleic.desktop.* scheme.)
 #
 # Env overrides:
 #   NUCLEIC_CONFIG   build configuration (default: release)
@@ -32,10 +35,10 @@ MARKETING_VERSION="${NUCLEIC_VERSION:-0.1.0}"
 SIGN_ID="${NUCLEIC_SIGN_ID:--}"
 
 case "$CHANNEL" in
-  dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="com.abkslm.nucleic.dev" ;;
-  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="com.abkslm.nucleic.beta" ;;
-  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="com.abkslm.nucleic.rc" ;;
-  stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="com.abkslm.nucleic" ;;
+  dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
+  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
+  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
+  stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
   *) echo "usage: $0 {dev|beta|rc|stable}" >&2; exit 2 ;;
 esac
 

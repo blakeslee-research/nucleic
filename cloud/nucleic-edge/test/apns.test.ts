@@ -19,7 +19,7 @@ const T0 = 1_767_322_245_000;
 test("apnsJwt is a verifiable ES256 token with the right claims", async () => {
   const { pem, publicKey } = await freshKey();
   const cfg: ApnsConfig = {
-    keyP8: pem, keyId: "ABCDE12345", teamId: "3XPAYVD6BP", topic: "com.nucleic.remote", env: "sandbox",
+    keyP8: pem, keyId: "ABCDE12345", teamId: "L7UDTQ6F5W", topic: "xyz.blakeslee.nucleic.remote", env: "sandbox",
   };
   const jwt = await apnsJwt(cfg, T0, {}); // fresh cache
   const [h, c, s] = jwt.split(".");
@@ -28,7 +28,7 @@ test("apnsJwt is a verifiable ES256 token with the right claims", async () => {
 
   assert.equal(header.alg, "ES256");
   assert.equal(header.kid, "ABCDE12345");
-  assert.equal(claims.iss, "3XPAYVD6BP");
+  assert.equal(claims.iss, "L7UDTQ6F5W");
   assert.equal(claims.iat, Math.floor(T0 / 1000));
 
   const ok = await crypto.subtle.verify(
@@ -42,7 +42,7 @@ test("apnsJwt is a verifiable ES256 token with the right claims", async () => {
 
 test("apnsJwt reuses a cached token within the window", async () => {
   const { pem } = await freshKey();
-  const cfg: ApnsConfig = { keyP8: pem, keyId: "K", teamId: "T", topic: "com.nucleic.remote", env: "sandbox" };
+  const cfg: ApnsConfig = { keyP8: pem, keyId: "K", teamId: "T", topic: "xyz.blakeslee.nucleic.remote", env: "sandbox" };
   const cache = {};
   const a = await apnsJwt(cfg, T0, cache);
   const b = await apnsJwt(cfg, T0 + 10 * 60 * 1000, cache); // +10 min < 40 min
@@ -59,7 +59,7 @@ test("approvalPayload carries no content", () => {
 test("sendApns posts to the sandbox host with APNS headers", async () => {
   const { pem } = await freshKey();
   const cfg: ApnsConfig = {
-    keyP8: pem, keyId: "ABCDE12345", teamId: "3XPAYVD6BP", topic: "com.nucleic.remote", env: "sandbox",
+    keyP8: pem, keyId: "ABCDE12345", teamId: "L7UDTQ6F5W", topic: "xyz.blakeslee.nucleic.remote", env: "sandbox",
   };
   let captured: { url: string; headers: Record<string, string> } | null = null;
   const fakeFetch = (async (url: string, init: { headers: Record<string, string> }) => {
@@ -72,14 +72,14 @@ test("sendApns posts to the sandbox host with APNS headers", async () => {
   assert.equal(r.id, "xyz");
   assert.ok(captured);
   assert.match(captured!.url, /^https:\/\/api\.sandbox\.push\.apple\.com\/3\/device\/devtoken$/);
-  assert.equal(captured!.headers["apns-topic"], "com.nucleic.remote");
+  assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote");
   assert.equal(captured!.headers["apns-push-type"], "alert");
   assert.match(captured!.headers["authorization"], /^bearer /);
 });
 
 test("sendApns surfaces an APNS rejection reason", async () => {
   const { pem } = await freshKey();
-  const cfg: ApnsConfig = { keyP8: pem, keyId: "K", teamId: "T", topic: "com.nucleic.remote", env: "production" };
+  const cfg: ApnsConfig = { keyP8: pem, keyId: "K", teamId: "T", topic: "xyz.blakeslee.nucleic.remote", env: "production" };
   const fakeFetch = (async () =>
     new Response(JSON.stringify({ reason: "BadDeviceToken" }), { status: 400 })) as unknown as typeof fetch;
   const r = await sendApns(cfg, "bad", approvalPayload(), T0, fakeFetch);

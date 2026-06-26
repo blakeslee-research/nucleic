@@ -4,8 +4,8 @@ import NucleicProtocol
 import os
 
 /// Filterable scanner diagnostics — in Console.app / Xcode, filter by subsystem
-/// `com.nucleic.remote` (category `scanner`) or search the "📷" marker.
-private let scannerLog = Logger(subsystem: "com.nucleic.remote", category: "scanner")
+/// `xyz.blakeslee.nucleic.remote` (category `scanner`) or search the "📷" marker.
+private let scannerLog = Logger(subsystem: "xyz.blakeslee.nucleic.remote", category: "scanner")
 
 /// Why the live camera feed isn't showing, so the scanner never sits on a silent black screen.
 enum ScannerCameraState: Equatable {

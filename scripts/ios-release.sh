@@ -5,13 +5,13 @@
 #   scripts/ios-release.sh [--archive-only]
 #
 # iOS has no parallel "channels" like the Mac app: betas and RCs are TestFlight builds of the
-# single app (bundle id com.nucleic.remote), distinguished by build number / TestFlight group,
+# single app (bundle id xyz.blakeslee.nucleic.remote), distinguished by build number / TestFlight group,
 # and a store release is a promoted TestFlight build. So this one script covers beta, rc, and
 # release — what differs is which build you promote in App Store Connect.
 #
 # Prerequisites (one-time — see signing/README.md):
-#   • An "Apple Distribution" certificate for the paid team (3XPAYVD6BP) in the keychain.
-#   • The App ID `com.nucleic.remote` registered + an app record created in App Store Connect.
+#   • An "Apple Distribution" certificate for the paid team (L7UDTQ6F5W) in the keychain.
+#   • The App ID `xyz.blakeslee.nucleic.remote` registered + an app record created in App Store Connect.
 #   • An App Store Connect API key (the same one notarization uses), passed by env:
 #       NUCLEIC_ASC_KEY_PATH=/path/AuthKey_XXXX.p8
 #       NUCLEIC_ASC_KEY_ID=<KeyID>
