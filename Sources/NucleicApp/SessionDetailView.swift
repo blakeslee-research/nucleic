@@ -738,7 +738,7 @@ struct SessionDetailView: View {
         return transcriptBottomEdge <= transcriptViewportHeight + bottomFollowThreshold
     }
 
-    private func scrollableTranscript(reserveCardSpace: Bool) -> some View {
+    private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 // Eager VStack (not Lazy): the whole transcript is already in memory,
