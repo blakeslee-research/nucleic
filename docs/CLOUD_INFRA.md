@@ -94,16 +94,53 @@ Implements `docs/SYNC_PROTOCOL.md §3.2`. The relay only ever sees opaque Noise 
   tracks presence. Use the **WebSocket Hibernation API** (`ctx.acceptWebSocket`,
   `webSocketMessage`/`webSocketClose`) so idle rooms evict from memory — important for a relay
   that's mostly idle. DO sees only `roomID`, frame sizes, timing.
-- **Admission — `relayToken`**: short-lived, issued at pairing, rotatable (open question #3 in
-  the protocol doc). Store a hash in KV `RELAY_TOKENS` keyed by room/device; Worker checks it
-  before upgrading. Authorizes routing, not content. The QR pairing payload gains a
-  forward-compat slot so the room is provisionable before the relay exists.
+- **Admission — `relayToken`**: gates *who may occupy a room*, not what they can read (content
+  is Noise-E2EE regardless). Full lifecycle in **§2.1**.
 - **Transport selection (app side):** client tries LAN (Bonjour) first, falls back to relay;
   host registers with the relay whenever reachable. `SecureChannel` + `seq` cursors already make
   mid-stream transport migration seamless.
 
 The relay is where APNS plugs in (§3): when the host posts an `approval.request` for a client
 whose socket is **absent**, the Room triggers a push to wake that phone.
+
+### 2.1 `relayToken` lifecycle
+
+The token is an **admission credential for the routing layer** — it stops strangers from
+squatting a room, exhausting the DO's socket budget, or spoofing presence. It grants *no* ability
+to read traffic: every frame is Noise-encrypted end-to-end and the relay only ever sees
+ciphertext. Two tiers keep leaked-token blast radius small:
+
+| Tier | What it is | TTL | Where it lives |
+|---|---|---|---|
+| **Membership credential** | "this device belongs to room R, with scope S" | long (e.g. 90d, rotatable) | minted by host at pairing; client keeps it in Keychain; **hash** in KV `RELAY_TOKENS` |
+| **Connection token** | a just-in-time ticket to open one WebSocket | short (e.g. 60s–5m, single-use) | derived from the membership credential right before connecting; **hash** in KV with native TTL |
+
+- **Issuance.** The **host is the root of trust** (the phone already pins the host's static key
+  at pairing — `SYNC_PROTOCOL.md §4.1`). The host mints a high-entropy (≥128-bit) random
+  membership credential per paired device, bound to `(roomID, deviceID, scope, exp)`, and stores
+  only its hash in KV. `roomID` is derived from the host identity (e.g. hash of the host static
+  public key), so it's stable and agreed without a server.
+- **Provisioning before the relay exists.** Pairing is LAN-first and the relay ships later, so
+  the QR / pairing payload carries a **forward-compat slot** (`roomID` + the initial membership
+  credential, or a seed to derive it). When the relay later comes online both sides already agree
+  on `roomID` and hold a valid credential — no re-pairing (`SYNC_PROTOCOL.md §10.3`).
+- **Presentation & validation.** To connect, the client exchanges its membership credential for a
+  fresh connection token (host-minted while they're already in contact, or via an authenticated
+  Worker mint endpoint), then opens the WebSocket presenting that token. The Worker looks up the
+  hash in KV and checks: exists, not expired, not revoked, matches the `roomID` being joined, and
+  scope permits the role (host vs client). Pass → route to the DO; fail → `401`/close. Validation
+  failures are rate-limited to blunt brute force.
+- **Rotation.** Membership credentials rotate on a schedule or on demand: the host issues a
+  replacement and the client picks it up over the *encrypted channel* next time they're in
+  contact; the old hash is deleted from KV. Connection tokens are single-use and self-expire, so
+  they never need explicit rotation.
+- **Revocation.** Unpairing (or suspected compromise) deletes the device's membership hash from
+  KV and instructs the `Room` DO to force-close any live socket for that `deviceID`. KV TTLs make
+  expiry automatic; revocation is the explicit early delete.
+
+Net properties: tokens are unguessable, stored only hashed (a KV leak yields nothing usable),
+bound to one room/device/scope (no cross-room replay), and short-lived at the connection tier
+(small replay window) — while secrecy of the payload is provided independently by Noise.
 
 ---
 
