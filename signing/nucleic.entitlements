@@ -5,8 +5,9 @@
     <!--
       Required to create and run Linux VMs in-process via Apple's containerization framework
       (Virtualization.framework). Without it, VZVirtualMachine.start() fails. Ad-hoc signing with
-      this entitlement is honored for local development on Apple silicon; distribution (Developer ID
-      / notarized) requires the entitlement to be provisioned for the signing identity.
+      this entitlement is honored for local development on Apple silicon. It is NOT a restricted
+      entitlement, so distribution needs no special Apple approval and no provisioning profile —
+      a Developer ID certificate + notarization is sufficient.
     -->
     <key>com.apple.security.virtualization</key>
     <true/>
