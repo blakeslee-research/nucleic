@@ -54,6 +54,11 @@ let package = Package(
         // holds only within a minor version); to bump, re-vendor the new commit and re-apply the
         // patch. All framework calls are centralized in `ContainerEngine`/`MemoryBalloon`.
         .package(path: "third_party/containerization"),
+        // Sparkle — in-app auto-update for the directly-distributed (non-App-Store) macOS
+        // builds. macOS-only and used ONLY by the NucleicApp executable target, so the iOS
+        // resolution of the package graph never compiles it. Updates are delivered as signed,
+        // notarized DMGs described by a per-channel appcast (see BUILD.md "Auto-update").
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
     ],
     targets: [
         // Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
