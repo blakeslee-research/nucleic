@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+#
+# Generate (or refresh) the Sparkle appcast for a channel from the DMGs in dist/.
+#
+#   scripts/generate-appcast.sh {beta|rc|stable}
+#
+# Sparkle's `generate_appcast` scans a folder of updates (our signed+notarized DMGs),
+# writes an appcast XML describing them, and EdDSA-signs each entry with the private
+# update key stored in your login keychain (created once by Sparkle's `generate_keys`
+# — see signing/README.md). The enclosure URLs are rewritten to the GitHub release that
+# hosts the binaries, so the emitted appcast can be uploaded as-is.
+#
+# Output: dist/appcast-<channel>.xml  (upload it + the channel's DMG(s) to the GitHub
+# release whose download base is NUCLEIC_FEED_BASE).
+#
+# Env:
+#   NUCLEIC_FEED_BASE   download base for enclosure URLs
+#                       (default: https://github.com/abkslm/nucleic/releases/download/appcast)
+#   GENERATE_APPCAST    path to the generate_appcast tool (default: auto-detect)
+
+set -euo pipefail
+
+CHANNEL="${1:?usage: generate-appcast.sh {beta|rc|stable}}"
+case "$CHANNEL" in
+  beta)   SLUG="Nucleic-Beta" ;;
+  rc)     SLUG="Nucleic-RC" ;;
+  stable) SLUG="Nucleic" ;;
+  *) echo "usage: $0 {beta|rc|stable}" >&2; exit 2 ;;
+esac
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FEED_BASE="${NUCLEIC_FEED_BASE:-https://github.com/abkslm/nucleic/releases/download/appcast}"
+
+# Locate generate_appcast: explicit env, then PATH, then the Sparkle SwiftPM artifact.
+GEN="${GENERATE_APPCAST:-}"
+[ -z "$GEN" ] && GEN="$(command -v generate_appcast || true)"
+if [ -z "$GEN" ]; then
+  GEN="$(find "$ROOT/.build" -type f -name generate_appcast -perm -u+x 2>/dev/null | head -1 || true)"
+fi
+if [ -z "$GEN" ] || [ ! -x "$GEN" ]; then
+  cat >&2 <<EOF
+generate-appcast: 'generate_appcast' tool not found.
+
+It ships with Sparkle. Get it via either:
+  • a normal build that resolves Sparkle, then it's under .build/ (auto-detected), or
+  • the Sparkle release tarball / 'brew install --cask sparkle' (then set GENERATE_APPCAST).
+EOF
+  exit 1
+fi
+
+# Stage just this channel's DMG(s) so generate_appcast doesn't mix channels into one feed.
+STAGE="$ROOT/dist/appcast/$CHANNEL"
+rm -rf "$STAGE"; mkdir -p "$STAGE"
+shopt -s nullglob
+found=0
+for dmg in "$ROOT/dist/${SLUG}-"*.dmg; do
+  cp "$dmg" "$STAGE/"; found=$((found + 1))
+done
+shopt -u nullglob
+[ "$found" -gt 0 ] || { echo "generate-appcast: no ${SLUG}-*.dmg in dist/ — build a release first" >&2; exit 1; }
+
+echo "▸ Generating appcast for $CHANNEL from $found DMG(s)"
+"$GEN" --download-url-prefix "$FEED_BASE/" "$STAGE"
+
+OUT="$ROOT/dist/appcast-$CHANNEL.xml"
+cp "$STAGE/appcast.xml" "$OUT"
+echo "✓ $OUT"
+echo "  Upload to the '$FEED_BASE' release:"
+echo "    • $(basename "$OUT")"
+echo "    • each ${SLUG}-*.dmg referenced by it"
+echo "  (the embedded SUFeedURL points the app at $FEED_BASE/appcast-$CHANNEL.xml)"
