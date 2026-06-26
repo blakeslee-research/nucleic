@@ -200,7 +200,11 @@ struct HomeView: View {
                 }
                 .menuStyle(.button)
                 .fixedSize()
-                branchMenu
+                // nvrsion projects have no per-session base branch — every session runs on the
+                // shared trunk — so there's nothing to pick; hide the branch selector.
+                if selectedProject?.nvrsionActive != true {
+                    branchMenu
+                }
                 Toggle(isOn: $useWorktree) {
                     Label("Worktree", systemImage: "arrow.triangle.branch")
                 }
