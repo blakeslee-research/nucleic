@@ -1,5 +1,8 @@
-import { describe, it, expect } from "vitest";
-import { parseHeartbeat } from "../src/heartbeat";
+// Run with: node --experimental-strip-types --test test/*.test.ts
+// (Node's built-in runner — no localhost/dev-server dependency.)
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parseHeartbeat } from "../src/heartbeat.ts";
 
 const valid = {
   installId: "11111111-2222-3333-4444-555555555555",
@@ -12,47 +15,45 @@ const valid = {
   locale: "en",
 };
 
-describe("parseHeartbeat", () => {
-  it("accepts a well-formed macOS payload", () => {
-    const r = parseHeartbeat(valid);
-    expect(r.ok).toBe(true);
-    if (r.ok) expect(r.value.platform).toBe("macos");
-  });
+test("accepts a well-formed macOS payload", () => {
+  const r = parseHeartbeat(valid);
+  assert.equal(r.ok, true);
+  if (r.ok) assert.equal(r.value.platform, "macos");
+});
 
-  it("accepts an iOS App Store payload", () => {
-    const r = parseHeartbeat({ ...valid, platform: "ios", channel: "appstore", osVersion: "17.4" });
-    expect(r.ok).toBe(true);
-  });
+test("accepts an iOS App Store payload", () => {
+  const r = parseHeartbeat({ ...valid, platform: "ios", channel: "appstore", osVersion: "17.4" });
+  assert.equal(r.ok, true);
+});
 
-  it("rejects a missing installId", () => {
-    expect(parseHeartbeat({ ...valid, installId: "" })).toMatchObject({ ok: false, error: "installId" });
-  });
+test("rejects a missing installId", () => {
+  assert.deepEqual(parseHeartbeat({ ...valid, installId: "" }), { ok: false, error: "installId" });
+});
 
-  it("rejects an over-long installId", () => {
-    expect(parseHeartbeat({ ...valid, installId: "x".repeat(200) })).toMatchObject({ ok: false, error: "installId" });
-  });
+test("rejects an over-long installId", () => {
+  assert.deepEqual(parseHeartbeat({ ...valid, installId: "x".repeat(200) }), { ok: false, error: "installId" });
+});
 
-  it("rejects an unknown platform", () => {
-    expect(parseHeartbeat({ ...valid, platform: "windows" })).toMatchObject({ ok: false, error: "platform" });
-  });
+test("rejects an unknown platform", () => {
+  assert.deepEqual(parseHeartbeat({ ...valid, platform: "windows" }), { ok: false, error: "platform" });
+});
 
-  it("rejects an unknown channel", () => {
-    expect(parseHeartbeat({ ...valid, channel: "nightly" })).toMatchObject({ ok: false, error: "channel" });
-  });
+test("rejects an unknown channel", () => {
+  assert.deepEqual(parseHeartbeat({ ...valid, channel: "nightly" }), { ok: false, error: "channel" });
+});
 
-  it("defaults missing minor fields to unknown", () => {
-    const { osVersion, arch, ...rest } = valid;
-    const r = parseHeartbeat(rest);
-    expect(r.ok).toBe(true);
-    if (r.ok) {
-      expect(r.value.osVersion).toBe("unknown");
-      expect(r.value.arch).toBe("unknown");
-    }
-  });
+test("defaults missing minor fields to unknown", () => {
+  const { osVersion, arch, ...rest } = valid;
+  const r = parseHeartbeat(rest);
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.equal(r.value.osVersion, "unknown");
+    assert.equal(r.value.arch, "unknown");
+  }
+});
 
-  it("rejects non-objects", () => {
-    expect(parseHeartbeat(null).ok).toBe(false);
-    expect(parseHeartbeat("x").ok).toBe(false);
-    expect(parseHeartbeat(42).ok).toBe(false);
-  });
+test("rejects non-objects", () => {
+  assert.equal(parseHeartbeat(null).ok, false);
+  assert.equal(parseHeartbeat("x").ok, false);
+  assert.equal(parseHeartbeat(42).ok, false);
 });
