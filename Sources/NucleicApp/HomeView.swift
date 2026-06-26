@@ -199,6 +199,10 @@ struct HomeView: View {
                     }
                 }
                 .menuStyle(.button)
+                // The button menu style draws its own disclosure chevron; we supply a
+                // custom-styled one in the label above, so hide the built-in to avoid
+                // a double chevron.
+                .menuIndicator(.hidden)
                 .fixedSize()
                 // nvrsion projects have no per-session base branch and no per-session worktree —
                 // every session runs on the one shared workspace — so neither the branch picker
