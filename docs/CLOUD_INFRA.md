@@ -33,6 +33,9 @@ APNS approval-push path, and (3) a privacy-respecting DAU heartbeat — all unde
 | Zone / naming | `blakeslee.xyz` (Cloudflare), pattern `*.nucleic.blakeslee.xyz` |
 | Sparkle hosting | Migrate to **R2** (custom domain, CDN-cached); GitHub release kept as documented fallback origin |
 | DAU posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
+| DAU clients | **Both macOS and iOS**, differentiated by a first-class `platform` dimension |
+| DAU store | **Analytics Engine** to start (privacy-aligned, auto-expiring); D1 only if exact retention/cohorts are later wanted |
+| `relayToken` | Two-tier: long-lived **membership credential** (issued at pairing) + JIT short-lived **connection token**; host-minted, hashed in KV, revoked on unpair (see §2.1) |
 
 ## Topology
 
