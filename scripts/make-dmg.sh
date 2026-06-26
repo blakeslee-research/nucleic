@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: make-dmg.sh {dev|beta|rc|stable}}"
+CHANNEL="${1:?usage: make-dmg.sh (dev|beta|rc|stable)}"
 SIGN_ID="${NUCLEIC_SIGN_ID:--}"
 
 case "$CHANNEL" in
