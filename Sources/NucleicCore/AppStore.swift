@@ -3081,7 +3081,7 @@ public final class AppStore: ConflictArbiter {
             messages += prep.messageCount
             for (day, count) in prep.activityByDay { activity[day, default: 0] += count }
             try? await database.saveActivityCache(id, ActivityCacheEntry(
-                lastSeq: prep.events.last?.seq ?? lastSeqByID[id] ?? 0,
+                lastSeq: lastSeqByID[id] ?? 0,
                 messageCount: prep.messageCount, activityByDay: prep.activityByDay))
         }
         publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
