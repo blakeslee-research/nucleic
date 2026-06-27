@@ -244,17 +244,37 @@ Trunk accumulates per-edit, session-attributed commits. The project's **real bas
 by promotion**, which keeps the user in command (NUCLEIC_CONCEPT) and the real history clean despite
 per-edit churn.
 
-- **Explicit promotion** *(implemented)* — `AppStore.promoteNvrsionTrunk` / `NvrsionTrunk.promote`,
-  surfaced as the **"Promote trunk → `<base>`"** button in the project's nvrsion settings.
-  `git merge --squash nucleic/trunk` in the project's root checkout (which is on `base` and untouched
-  by nvrsion agents) → **one clean commit** on the real branch (trailer `Nucleic-Promote: 1`), then a
-  best-effort merge of `base` back into the trunk so the *next* promotion squashes only new work.
-  Conflicts (e.g. `base` edited outside the trunk) reset cleanly and are reported; an unchanged trunk
-  returns *nothing-to-promote*.
-- **Autoship-on-completion** *(deferred — see §15)*: squashing a *single session's* attributed commits
-  out of an interleaved shared history is ill-defined when sessions edit overlapping files over time
-  (which commit is "theirs" after a later session touched the same file?). v0 ships the well-defined
-  **whole-trunk** promotion; per-session autoship is left as future work.
+- **Whole-trunk promotion** *(implemented)* — `AppStore.promoteNvrsionTrunk` / `NvrsionTrunk.promote`,
+  surfaced as the **"Integrate trunk → `<base>`"** button. `git merge --squash nucleic/trunk` in the
+  project's root checkout (which is on `base` and untouched by nvrsion agents) → **one clean commit**
+  on the real branch (trailer `Nucleic-Promote: 1`), then a best-effort merge of `base` back into the
+  trunk so the *next* promotion squashes only new work. Conflicts (e.g. `base` edited outside the
+  trunk) reset cleanly and are reported; an unchanged trunk returns *nothing-to-promote*. It waits for
+  the project to fall quiet (no chat mid-turn), and an auto-integrate countdown ships it on its own
+  once it does.
+- **Per-session promotion** *(implemented)* — `AppStore.promoteNvrsionSession` / `NvrsionTrunk.promoteSession`,
+  surfaced as the **"Integrate this chat → `<base>`"** button in a chat's menu. Ships **one finished
+  chat's work without waiting** for a long-running sibling — the slowness the whole-trunk gate imposes
+  when several chats are done but one is mid-marathon. Because the trunk is always conflict-free
+  composed content (§0.3), this is *not* a fragile replay of a session's interleaved commits; it
+  **lifts the current trunk content of the files the chat is the latest author of** onto base as one
+  commit (trailers `Nucleic-Promote: 1` + `Nucleic-Session: <S>`). Concretely, in the root checkout:
+  of the files where trunk differs from base, take those whose most-recent trunk commit carries this
+  session's trailer, and `git checkout nucleic/trunk -- <those>` (a direct content overwrite — no
+  3-way merge, so **no conflict and idempotent**: a re-promote finds them already in base and ships
+  nothing). A file a *later* sibling re-touched is that sibling's to ship, not this chat's; a file
+  composed of this chat's edit over an earlier sibling's already-landed edit ships whole (safe — the
+  lock invariant means every earlier edit to it was complete before this chat took the file). The lone
+  refusal (`.conflicted`) is a file whose `base` side was edited **outside** the trunk since the fork,
+  which an overwrite would clobber — the same guard the whole-trunk promote has. Crucially it runs
+  **only against `base` and the trunk branch ref — it never touches the trunk working copy**, so every
+  other session's locks, warm files, and re-ground state are left completely intact (§4, §7): siblings
+  stay aware of each other's work exactly as before. Gated on *this* chat (not the project) being past
+  its turn, so a half-written change is never shipped.
+- **Autoship-on-completion** *(deferred — see §15)*: the per-session action above is user-initiated;
+  *automatically* firing it the instant a chat completes its turn is the remaining refinement. The
+  hard part — separating a session's net contribution from interleaved shared history — is resolved by
+  the latest-author model above, so the deferral is now just about the auto-trigger policy.
 - Promotion is the *only* place a real-branch mutation happens, so it stays the single audit gate.
 
 ---
