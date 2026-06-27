@@ -224,40 +224,65 @@ struct NvrsionTrunkTests {
         #expect(repo.read("b.txt", in: repo.root) == "b1\nb2\n")
     }
 
-    @Test func promoteSessionConflictsWhenChatBuildsOnASibling() async throws {
+    @Test func promoteSessionShipsAFileTheChatMostRecentlyAuthored() async throws {
         let (repo, trunk, trunkPath) = try await makeTrunk()
         defer { repo.cleanup() }
         let a = SessionID.generate()
         let b = SessionID.generate()
 
-        // B edits shared.txt, then A appends to the SAME file (grounded on B's content) — so A's
-        // commit depends on B's. Promoting A alone can't replay onto a base that lacks B's change.
+        // B edits shared.txt (a completed, lock-released edit), then A edits the SAME file on top of
+        // it — so A is the file's latest author. Promoting A ships the file *whole* (B's already-landed
+        // line included): under the lock invariant every earlier edit to it was complete before A took
+        // it, so there's no half-written content — and there's no coherent way to ship A's line without
+        // the lines it was written against. This is the nvrsion-native behavior, NOT a conflict.
         try repo.write("shared.txt", "L1\nfrom B\n", in: trunkPath)
         _ = await trunk.land(trunkPath: trunkPath, session: b, paths: ["shared.txt"], message: "B")
         try repo.write("shared.txt", "L1\nfrom B\nfrom A\n", in: trunkPath)
         _ = await trunk.land(trunkPath: trunkPath, session: a, paths: ["shared.txt"], message: "A")
 
+        guard case .promoted = await trunk.promoteSession(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: a, message: "promote A") else {
+            Issue.record("expected A (latest author) to promote shared.txt"); return
+        }
+        #expect(repo.read("shared.txt", in: repo.root) == "L1\nfrom B\nfrom A\n")
+        // The file is now shipped, so B — which A superseded as latest author — has nothing left of
+        // its own to promote (its contribution went out as part of the file's current content).
+        #expect(await trunk.promoteSession(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: b, message: "promote B") == .nothingToPromote)
+    }
+
+    @Test func promoteSessionDeclinesWhenBaseDivergedOutsideTheTrunk() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+
+        // A lands an edit to f.txt on the trunk.
+        try repo.write("f.txt", "L1\nfrom A\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: a, paths: ["f.txt"], message: "A")
+
+        // Meanwhile the real branch grows a *different* f.txt — a hand commit made outside the trunk.
+        // Overwriting it with the trunk's content would silently clobber that edit, so per-session
+        // promote must decline, exactly like the whole-trunk promote's conflict guard.
+        try repo.write("f.txt", "L1\nhand edit on base\n")
+        try await repo.run(["add", "f.txt"])
+        try await repo.run(["-c", "commit.gpgsign=false", "commit", "-m", "hand edit"])
         let baseBefore = try await repo.revParse("refs/heads/main")
+
         let result = await trunk.promoteSession(
             root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
             session: a, message: "promote A")
         guard case .conflicted(let files) = result else {
             Issue.record("expected .conflicted, got \(result)"); return
         }
-        #expect(files.contains("shared.txt"))
-        // Base is left pristine (the conflicted replay rolled back), and the working tree is clean
-        // so the next op isn't wedged — exactly the whole-trunk promote's conflict contract.
+        #expect(files == ["f.txt"])
+        // Base is left exactly as it was (the hand edit survives) and nothing is staged or dirty.
         #expect(try await repo.revParse("refs/heads/main") == baseBefore)
-        let dirty = try await repo.run(["status", "--porcelain"]).stdout
+        #expect(repo.read("f.txt", in: repo.root) == "L1\nhand edit on base\n")
+        let dirty = try await repo.run(["status", "--porcelain", "--untracked-files=no"]).stdout
             .trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(dirty.isEmpty)
-        // The whole-trunk promote (which carries BOTH chats' work) is the way through.
-        guard case .promoted = await trunk.promote(
-            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
-            message: "promote all") else {
-            Issue.record("whole-trunk promote should succeed"); return
-        }
-        #expect(repo.read("shared.txt", in: repo.root) == "L1\nfrom B\nfrom A\n")
     }
 
     @Test func promoteSessionIsNothingWhenChatHasNoTrunkWork() async throws {
