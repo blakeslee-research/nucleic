@@ -177,10 +177,18 @@ struct SessionDetailView: View {
                 }
                 Menu {
                     if nvrsionActive {
-                        // Block promotion while any chat in this project is mid-turn — integrating
-                        // a half-written trunk out from under a running agent would land partial work.
+                        // Whole-trunk promote blocks while any chat in this project is mid-turn —
+                        // squashing a half-written trunk out from under a running agent would land
+                        // partial work. The per-chat promote below only waits on *this* chat.
                         let chatsRunning = session.map { store.isAnySessionRunning(in: $0.projectID) } ?? false
+                        let thisChatRunning = session?.status.hasTurnInFlight ?? true
                         Section("nvrsion") {
+                            // Ship just this chat's landed work — no need to wait for a long-running
+                            // sibling to finish (NVRSION §6, per-session promotion).
+                            Button("Integrate this chat → \(nvrsionPromoteTarget)") {
+                                Task { await promoteSession() }
+                            }
+                            .disabled(promoting || thisChatRunning)
                             Button("Integrate trunk → \(nvrsionPromoteTarget)") {
                                 Task { await promoteTrunk() }
                             }
