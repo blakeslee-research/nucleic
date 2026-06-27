@@ -199,11 +199,11 @@ struct NvrsionTrunkTests {
             session: a, message: "promote A")
         guard case .promoted = result else { Issue.record("expected .promoted, got \(result)"); return }
 
-        // Base advanced and carries A's *cumulative* work (both of its edits squashed) and NOT B's.
+        // Base advanced and carries A's *cumulative* work (its latest trunk content) and NOT B's.
         #expect(try await repo.revParse("refs/heads/main") != baseBefore)
         #expect(repo.read("a.txt", in: repo.root) == "a1\na2\n")
         #expect(repo.read("b.txt", in: repo.root) == nil)  // B's file never reached base
-        // One squashed commit, attributed to A and tagged as a promote (with the co-author trailer).
+        // One commit, attributed to A and tagged as a promote (with the co-author trailer).
         let body = try await repo.run(["log", "-1", "--format=%B", "main"]).stdout
         #expect(body.contains("Nucleic-Promote: 1"))
         #expect(body.contains("Nucleic-Session: \(a.rawValue)"))
@@ -211,7 +211,7 @@ struct NvrsionTrunkTests {
 
         // B's work is untouched — still on the trunk, ready to ship later.
         #expect(repo.read("b.txt", in: trunkPath) == "b1\nb2\n")
-        // Re-promoting A is now a no-op (its files match base after the resync), so it can't double-ship.
+        // Re-promoting A is now a no-op (its files already match base), so it can't double-ship.
         #expect(await trunk.promoteSession(
             root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
             session: a, message: "promote A again") == .nothingToPromote)
