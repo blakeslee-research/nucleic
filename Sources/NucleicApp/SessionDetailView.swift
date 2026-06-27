@@ -94,6 +94,12 @@ struct SessionDetailView: View {
         session.flatMap { store.project($0.projectID) }?.nvrsionActive == true
     }
 
+    /// Effective Auto state for the composer. Under Nucleic Control every chat runs
+    /// autonomously — Auto is forced on and its toggle is locked (nvrsion in particular
+    /// can't function without it) — so this reads on regardless of the stored flag.
+    /// Off-control it's just the session's own toggle.
+    private var autoOn: Bool { isControlProject || (session?.auto ?? false) }
+
     /// An archived chat is read-only: the composer is dimmed and inert, its messages
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
