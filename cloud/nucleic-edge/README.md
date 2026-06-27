@@ -66,6 +66,28 @@ The relay is **E2EE-opaque**: binary WebSocket frames are forwarded byte-for-byt
 inspected (Noise runs end-to-end through it). A separate *text* control plane carries non-secret
 relay metadata. See `docs/CLOUD_INFRA.md` §2–§3 and §2.1 for the token lifecycle.
 
+### Relay DAU
+
+Every admitted `/relay` connection writes one data point to the `nucleic_relay_dau` Analytics
+Engine dataset, **indexed by `roomId`**. Because `roomId` is derived from the host's static public
+key (`docs/CLOUD_INFRA.md` §2.1), one room ≈ one user/account — so `count(DISTINCT index1)` is a
+true daily-active-**user** count, unlike `nucleic_dai` which counts installs. Same-day reconnects
+collapse under the `DISTINCT`.
+
+| Field | Slot | |
+|-------|------|---|
+| `roomId` | `index1` | user/account identity (host static-key hash) |
+| `role` | `blob1` | `host` \| `client` |
+| `deviceId` | `blob2` | for "distinct devices per user" slices |
+
+```sql
+SELECT toStartOfDay(timestamp) AS d, count(DISTINCT index1) AS dau
+FROM nucleic_relay_dau
+WHERE timestamp > now() - INTERVAL '30' DAY
+GROUP BY d
+ORDER BY d
+```
+
 ### Endpoints
 
 | Method & path | Auth | Purpose |
