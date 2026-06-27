@@ -168,6 +168,17 @@ enum ModelCatalog {
     static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
 
+    /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
+    /// default the user can actually run. The first provider the user has connected wins: Claude
+    /// → Opus 4.8 (1M) at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
+    /// "auto" (its only reasoning mode). Consulted by `resolvedDefault` when the stored default's
+    /// backend isn't connected — so the default is never a model on a provider the user lacks.
+    static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
+        (.claudeCode, "claude-opus-4-8[1m]", "high"),
+        (.codex, "gpt-5.5", "medium"),
+        (.grok, "grok-build", "auto"),
+    ]
+
     /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
     /// with its nearest-tier counterpart across the Claude ↔ GPT line, so when one provider
     /// reports an incident the app can offer a like-for-like default on the other (Opus ↔
