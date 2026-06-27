@@ -879,6 +879,16 @@ private struct ChatSettingsTab: View {
                     .settingsCaption()
             }
 
+            Section("Sounds") {
+                Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
+                Text("Plays the “Funk” system sound the moment a chat's work is done.")
+                    .settingsCaption()
+
+                Toggle("Play a sound when a chat needs you", isOn: $playBlockedSound)
+                Text("Plays the “Pop” system sound when a chat is waiting on you — for a reply or an approval.")
+                    .settingsCaption()
+            }
+
             Section("Composer") {
                 Picker("Send with", selection: $submitKeyRaw) {
                     ForEach(SubmitKeyMode.allCases) { Text($0.label).tag($0.rawValue) }
