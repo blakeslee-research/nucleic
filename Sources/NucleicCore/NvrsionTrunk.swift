@@ -358,7 +358,8 @@ public actor NvrsionTrunk {
             }
             let commit = try? await git.run(
                 ["-c", "commit.gpgsign=false", "commit", "-m", message,
-                 "--trailer", "Nucleic-Promote: 1", "--trailer", "Nucleic-Session: \(session.rawValue)"],
+                 "--trailer", "Nucleic-Promote: 1", "--trailer", "Nucleic-Session: \(session.rawValue)",
+                 "--trailer", Self.coauthorTrailer],
                 in: root)
             guard let commit, commit.ok else {
                 _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
