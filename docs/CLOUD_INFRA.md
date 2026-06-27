@@ -38,9 +38,10 @@ daily-active-**user** count (§2.2), since it carries a per-account identity the
 |---|---|
 | Zone / naming | `blakeslee.xyz` (Cloudflare), pattern `*.nucleic.blakeslee.xyz` |
 | Sparkle hosting | Migrate to **R2** (custom domain, CDN-cached); GitHub release kept as documented fallback origin |
-| DAU posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
-| DAU clients | **Both macOS and iOS**, differentiated by a first-class `platform` dimension |
-| DAU store | **Analytics Engine** to start (privacy-aligned, auto-expiring); D1 only if exact retention/cohorts are later wanted |
+| Headline metric | **DAI — daily active installs** (anonymous, keyed by a random per-install ID). It counts installs, not users: one person on a Mac + an iPhone is two. A true daily-active-*user* count comes from the relay, which carries a per-account identity (§2.2) |
+| DAI posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
+| DAI clients | **Both macOS and iOS**, differentiated by a first-class `platform` dimension |
+| DAI store | **Analytics Engine** to start (privacy-aligned, auto-expiring); D1 only if exact retention/cohorts are later wanted |
 | `relayToken` | Two-tier: long-lived **membership credential** (issued at pairing) + JIT short-lived **connection token**; host-minted, hashed in KV, revoked on unpair (see §2.1) |
 
 ## Topology
