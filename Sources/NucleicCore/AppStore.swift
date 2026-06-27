@@ -2058,11 +2058,42 @@ public final class AppStore: ConflictArbiter {
         return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
+    /// A status the Autoship row can safely retire after a while: the work shipped (`.merged`) or
+    /// there was nothing to ship (`.skipped`). Conflicts/failures are NOT benign — they stay until
+    /// the user acts. `nil` (plain "Armed") never retires.
+    private func isBenignTerminal(_ status: ShipStatus?) -> Bool {
+        switch status {
+        case .merged, .skipped: return true
+        default: return false
+        }
+    }
+
+    /// The single write path for `shipStatuses`, keeping the `shippedAt` retire clock in sync:
+    /// stamp the moment a benign terminal is reached, drop the stamp otherwise. Passing `nil`
+    /// forgets the status entirely (e.g. when new work supersedes a settled ship).
+    private func setShipStatus(_ id: SessionID, _ status: ShipStatus?) {
+        guard let status else {
+            shipStatuses[id] = nil
+            shippedAt[id] = nil
+            return
+        }
+        shipStatuses[id] = status
+        shippedAt[id] = isBenignTerminal(status) ? Date() : nil
+    }
+
+    /// Drop all autoship bookkeeping for a session that's going away (deleted/stopped/unloaded),
+    /// so these dictionaries don't accumulate entries for sessions that no longer exist.
+    private func forgetShipState(_ id: SessionID) {
+        shipStatuses[id] = nil
+        shippedAt[id] = nil
+        agentMergeShippedSessions.remove(id)
+    }
+
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
     /// so the chat shows what autoship did, and on a terminal outcome update the session
     /// (disable ship + surface error on conflict/failure).
     private func handleShipUpdate(_ update: ShipUpdate) async {
-        shipStatuses[update.sessionID] = update.status
+        setShipStatus(update.sessionID, update.status)
         lockLog.notice("LOCKTRACE ship session=\(update.sessionID.rawValue, privacy: .public) status=\(String(describing: update.status), privacy: .public)")
         let controller = controllers[update.sessionID]
         switch update.status {
