@@ -266,7 +266,7 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
   privacy posture. (AE adaptively samples at high volume; fine at this scale.)
 - **Alternative if you later want exact counts + retention/cohorts (WAU/MAU):** a D1 table
   `heartbeat(day, install_id, platform, channel, version, PRIMARY KEY(day, install_id))` with
-  `INSERT OR IGNORE`; `DAU = COUNT(*) GROUP BY day, platform`. Add a Cron trigger to prune raw
+  `INSERT OR IGNORE`; `DAI = COUNT(*) GROUP BY day, platform`. Add a Cron trigger to prune raw
   rows >90d. This stores the ID longer-term, so the default is AE unless exact cohorts are needed
   (trade-offs detailed in §4.1).
 - **Abuse:** add a light Cloudflare Rate Limiting rule on `/v1/heartbeat` (metrics-only, not
