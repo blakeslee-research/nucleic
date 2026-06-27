@@ -418,6 +418,105 @@ struct AppStoreTests {
         })
     }
 
+    /// A store whose scripted agent writes a file named after the chat's title (so two chats land
+    /// *disjoint* files on the shared trunk), and — for any title in `slowTitles` — stays mid-turn
+    /// (lands its file, then blocks without finishing) so a sibling can be promoted while it "works".
+    private func makeStorePerSessionFileStore(
+        repo: GitTestRepo, slowTitles: Set<String> = []
+    ) -> AppStore {
+        let database = try! GRDBMetadataStore(path: nil)
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let worktrees = GitWorktreeManager(now: now)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        return AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir, now: now
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            let title = session.title
+            let isSlow = slowTitles.contains(title)
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-\(title)", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                let rel = "\(title).txt"
+                try? "by \(title)\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent(rel),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: rel, kind: .add)))
+                if isSlow {
+                    // Stay mid-turn: never emit turnCompleted/runFinished. Cancellation-aware sleep
+                    // so shutdown unblocks it cleanly at teardown.
+                    try? await Task.sleep(for: .seconds(3600))
+                    return
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+    }
+
+    @Test func nvrsionPromotesOneChatWithoutWaitingOnALongRunningSibling() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        // bravo never finishes its turn — it stands in for the "very long session" the user shouldn't
+        // have to wait on before integrating alpha's finished work.
+        let store = makeStorePerSessionFileStore(repo: repo, slowTitles: ["bravo"])
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+        let trunkPath = project.resolvedTrunkPath
+
+        // alpha lands alpha.txt and finishes its turn.
+        let alpha = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        store.openSessionID = alpha
+        await store.awaitOpenSessionSettled()
+
+        // bravo lands bravo.txt but keeps working (mid-turn) — wait until its file is on the trunk.
+        let bravo = try await store.createSession(in: project, title: "bravo", prompt: "go")
+        await waitForAsync {
+            ((try? await repo.run(["cat-file", "-e", "HEAD:bravo.txt"], in: trunkPath))?.status ?? 1) == 0
+        }
+        // A long-running sibling means the *whole-trunk* integrate is unavailable (it would squash
+        // bravo's half-written work) — this is exactly the wait the per-chat promote removes.
+        #expect(store.isAnySessionRunning(in: project.id) == true)
+        #expect(store.nvrsionIntegrationAvailable(project.id) == false)
+
+        let mainBefore = try await repo.revParse("refs/heads/main")
+        // Promote ONLY alpha — it ships even though bravo is still working.
+        #expect(await store.promoteNvrsionSession(alpha) == true)
+        #expect(try await repo.revParse("refs/heads/main") != mainBefore)
+        #expect(repo.read("alpha.txt", in: repo.root) == "by alpha\n")
+        #expect(repo.read("bravo.txt", in: repo.root) == nil)   // bravo's work did NOT ship
+        // bravo's landed work is untouched on the trunk, and its lock/keep-warm state is intact —
+        // the per-chat promote never reset or rewrote the trunk branch.
+        #expect(repo.read("bravo.txt", in: trunkPath) == "by bravo\n")
+        #expect(store.isAnySessionRunning(in: project.id) == true)
+        #expect(store.nvrsionHasPendingIntegration(project.id) == true)  // bravo still pending
+
+        // Trying to promote bravo while it's mid-turn is refused (don't ship a half-written change),
+        // without disturbing anything — the gate is on *this* chat's turn, not the project's.
+        #expect(await store.promoteNvrsionSession(bravo) == false)
+        #expect(store.lastError?.contains("still working") == true)
+    }
+
+    @Test func nvrsionPerChatPromoteReportsNothingWhenTheChatHasNoTrunkWork() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStorePerSessionFileStore(repo: repo)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        // alpha lands work; a second, never-prompted chat lands nothing.
+        let alpha = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        store.openSessionID = alpha
+        await store.awaitOpenSessionSettled()
+        let idle = try await store.createSession(in: project, title: "idle", prompt: "")
+
+        // Promoting the idle chat ships nothing and says so; alpha's work stays pending.
+        #expect(await store.promoteNvrsionSession(idle) == false)
+        #expect(store.lastError?.contains("nothing on the nvrsion trunk") == true)
+        #expect(store.nvrsionHasPendingIntegration(project.id) == true)
+    }
+
     /// Regression: a session that writes a file *outside* the trunk worktree — e.g. a plan or
     /// memory file under the app-support `claude-home` dir — must NOT be landed. Agents report
     /// absolute paths, and one outside the trunk can't reduce to a repo-relative pathspec; handing
