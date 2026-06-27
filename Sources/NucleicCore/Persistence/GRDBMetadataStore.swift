@@ -228,10 +228,31 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         }
     }
 
+    public func loadAllSessions() async throws -> [Session] {
+        try await writer.read { db in
+            try SessionRow.order(Column("updated_at").desc).fetchAll(db).map { $0.toSession() }
+        }
+    }
+
     public func deleteSession(id: SessionID) async throws {
         _ = try await writer.write { db in
             try SessionRow.deleteOne(db, key: id.rawValue)
         }
+    }
+
+    // MARK: - Activity cache (derived dashboard rollup)
+
+    public func loadActivityCache() async throws -> [SessionID: ActivityCacheEntry] {
+        try await writer.read { db in
+            try ActivityRow.fetchAll(db).reduce(into: [:]) { acc, row in
+                acc[SessionID(rawValue: row.session_id)] = row.toEntry()
+            }
+        }
+    }
+
+    public func saveActivityCache(_ sessionID: SessionID, _ entry: ActivityCacheEntry) async throws {
+        let row = ActivityRow(sessionID: sessionID, entry: entry)
+        try await writer.write { db in try row.upsert(db) }
     }
 
     // MARK: - Approvals
