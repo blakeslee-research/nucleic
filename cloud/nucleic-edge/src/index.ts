@@ -1,7 +1,7 @@
 // Nucleic edge Worker.
 //
-//   Phase A — DAU heartbeat → Workers Analytics Engine.
-//   Phase B — WebSocket relay (Durable Object `Room`) + relay-token admission.
+//   Phase A — DAI heartbeat (daily active installs) → Workers Analytics Engine.
+//   Phase B — WebSocket relay (Durable Object `Room`) + relay-token admission + relay DAU.
 //   Phase C — APNS approval push (relay-triggered, content-free).
 //
 // See docs/CLOUD_INFRA.md and cloud/nucleic-edge/README.md.
@@ -14,6 +14,7 @@ import {
   MEMBERSHIP_TTL,
   mintClaims,
   signToken,
+  type TokenClaims,
   verifyToken,
 } from "./relayToken";
 
