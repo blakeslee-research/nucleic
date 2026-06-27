@@ -42,6 +42,18 @@ public struct MoveProgress: Sendable, Equatable {
     }
 }
 
+/// A chat reached a state worth an audible cue: it finished its work (`.done`) or it
+/// now needs the user (`.blocked` — awaiting an approval, or a reply). NucleicApp
+/// installs a handler on `AppStore.chatStatusSoundHook` that plays the matching macOS
+/// system sound; NucleicCore itself stays free of AppKit. Fired only on live
+/// transitions — `subscribe()` replays no history, so launch/resume stay silent.
+public enum ChatStatusSound: Sendable {
+    /// The chat's work is done (a turn classified `.completed`, or a finished run).
+    case done
+    /// The chat is blocked on the user — awaiting an approval, or a reply.
+    case blocked
+}
+
 /// A compact, `Sendable` view of a session for the sidebar / dashboard list.
 public struct SessionSummary: Sendable, Identifiable, Equatable {
     public let id: SessionID
