@@ -2342,9 +2342,19 @@ public final class AppStore: ConflictArbiter {
     public func refreshNvrsionPending(_ projectID: ProjectID) async {
         guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
         else { return }
-        nvrsionPendingByID[projectID] = await nvrsionTrunk.hasPendingWork(
+        let pending = await nvrsionTrunk.hasPendingWork(
             root: project.rootPath, trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+        nvrsionPendingByID[projectID] = pending
+        // A trunk that's recomputed to nothing-pending can't be wedged — drop any stale failure so
+        // the sidebar settles back to its checkmark rather than a lingering red ✗.
+        if !pending { nvrsionIntegrateFailureByID[projectID] = nil }
         reconsiderNvrsionAutoIntegration(projectID)
+    }
+
+    /// The reason `projectID`'s last integration attempt couldn't complete — a conflict or hard
+    /// failure — or nil when it's clean. Drives the sidebar's red-✗ Integrate state and its tooltip.
+    public func nvrsionIntegrationFailure(_ projectID: ProjectID) -> String? {
+        nvrsionIntegrateFailureByID[projectID]
     }
 
     /// Whether `projectID`'s nvrsion trunk can be integrated *right now*: it's an nvrsion project with
