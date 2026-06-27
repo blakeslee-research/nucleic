@@ -1213,6 +1213,22 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Promote just this chat's landed work into the real default branch (NVRSION §6, per-session
+    /// promotion) and note the outcome — the per-chat counterpart of `promoteTrunk()`, so a finished
+    /// chat can ship without waiting on a long-running sibling to complete its turn.
+    private func promoteSession() async {
+        guard let session, let project = store.project(session.projectID) else { return }
+        promoting = true
+        defer { promoting = false }
+        let base = project.defaultBranch.value
+        if await store.promoteNvrsionSession(session.id) {
+            await store.noteToOpenSession("Integrated this chat → \(base)", icon: "checkmark.seal")
+        } else {
+            await store.noteToOpenSession(
+                store.lastError ?? "Integrate this chat → \(base): failed", icon: "exclamationmark.triangle")
+        }
+    }
+
     private func openInTerminal() {
         guard let path = session?.worktreePath else { return }
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
