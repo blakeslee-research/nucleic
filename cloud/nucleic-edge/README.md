@@ -83,9 +83,9 @@ Control-plane frames (text JSON over the room socket):
    `wrangler.jsonc`.
 2. **Relay secrets:** `wrangler secret put RELAY_TOKEN_SECRET` (random 32+ bytes), `RELAY_ADMIN_SECRET`.
 3. **APNS:** create a `.p8` auth key (Apple Developer → Keys, Push enabled), then
-   `wrangler secret put APNS_KEY_P8` (paste the PEM), `APNS_KEY_ID`, `APNS_TEAM_ID` (`3XPAYVD6BP`),
-   `APNS_TOPIC` (`com.nucleic.remote`), `APNS_ENV` (`sandbox` for TestFlight/dev, `production` for App Store).
-4. Enable **Push Notifications** on the `com.nucleic.remote` App ID; ship the iOS app with `aps-environment`.
+   `wrangler secret put APNS_KEY_P8` (paste the PEM), `APNS_KEY_ID`, `APNS_TEAM_ID` (`L7UDTQ6F5W`),
+   `APNS_TOPIC` (`xyz.blakeslee.nucleic.remote`), `APNS_ENV` (`sandbox` for TestFlight/dev, `production` for App Store).
+4. Enable **Push Notifications** on the `xyz.blakeslee.nucleic.remote` App ID; ship the iOS app with `aps-environment`.
 5. `npm run deploy` (creates the `Room` DO on first deploy).
 
 ### Smoke test (after deploy)

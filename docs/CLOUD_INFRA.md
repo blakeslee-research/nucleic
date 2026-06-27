@@ -13,7 +13,7 @@
 ## Context
 
 Nucleic is a local-first macOS host app (orchestrates Claude Code / Codex / Grok agents in
-git worktrees) with an iOS companion (`NucleicRemote`, `com.nucleic.remote`, Team `3XPAYVD6BP`)
+git worktrees) with an iOS companion (`NucleicRemote`, `xyz.blakeslee.nucleic.remote`, Team `L7UDTQ6F5W`)
 that answers approval prompts. Today there is **no cloud infrastructure**:
 
 - **Sparkle** auto-update (v2.9.3, channels dev/beta/rc/stable) is wired to host appcasts on
@@ -157,16 +157,16 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
 
 **Apple-side provisioning**
 - Apple Developer → Keys → create an **APNS Auth Key (.p8)** (token-based auth — preferred over
-  certs; one key serves sandbox + production). Record **Key ID**; Team ID is `3XPAYVD6BP`.
-- Enable the **Push Notifications** capability on App ID `com.nucleic.remote`; regenerate the
-  provisioning profile with `aps-environment`. APNS **topic = `com.nucleic.remote`**.
+  certs; one key serves sandbox + production). Record **Key ID**; Team ID is `L7UDTQ6F5W`.
+- Enable the **Push Notifications** capability on App ID `xyz.blakeslee.nucleic.remote`; regenerate the
+  provisioning profile with `aps-environment`. APNS **topic = `xyz.blakeslee.nucleic.remote`**.
 
 **Worker-side sender (module in `nucleic-edge`)**
 - Sign an ES256 JWT with **WebCrypto** (`crypto.subtle`, import the PKCS#8 EC P-256 key, sign
   P-256/SHA-256). Header `{alg:"ES256", kid:<KeyID>}`, claims `{iss:<TeamID>, iat:<now>}`. Cache
   the JWT ~30–40 min (Apple requires refresh < 60 min).
 - `POST https://api.push.apple.com/3/device/<token>` with `authorization: bearer <jwt>`,
-  `apns-topic: com.nucleic.remote`, `apns-push-type`, `apns-priority`. **HTTP/2 works on
+  `apns-topic: xyz.blakeslee.nucleic.remote`, `apns-push-type`, `apns-priority`. **HTTP/2 works on
   *deployed* Workers**; local `wrangler dev` may fail the HTTP/2 handshake to APNS
   ([workerd #4841](https://github.com/cloudflare/workerd/issues/4841)) — test via a deployed
   Worker or `wrangler dev --remote`. Reference: [paje](https://github.com/jonesphillip/paje),
@@ -208,7 +208,7 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
   - macOS: mirror `Sources/NucleicCore/Sync/HostIdentityStore.swift`, account
     `com.nucleic.host.installid`, `kSecAttrAccessibleAfterFirstUnlock`.
   - iOS: mirror `ios/NucleicRemote/NucleicRemote/Models/IdentityStore.swift`, account
-    `com.nucleic.remote.installid`.
+    `xyz.blakeslee.nucleic.remote.installid`.
 - **Opt-out setting:** `UserDefaults` `shareAnonymousUsage` (default `true`) with a one-line
   privacy note; toggle in `Sources/NucleicApp/SettingsView.swift` (macOS) and
   `ios/NucleicRemote/NucleicRemote/Views/SettingsView.swift` (iOS). When off, never send.

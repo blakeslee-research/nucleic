@@ -1,42 +1,64 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "nucleic-edge",
-  "main": "src/index.ts",
-  "compatibility_date": "2026-06-01",
-  "observability": { "enabled": true },
-
-  // Phase A — DAU heartbeat sink. Query unique installs via the AE SQL API:
-  //   SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau
-  //   FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform
-  "analytics_engine_datasets": [
-    { "binding": "NUCLEIC_DAU", "dataset": "nucleic_dau" }
-  ],
-
-  // Phase B — one Durable Object per relay room (WebSocket hibernation; SQLite-backed class).
-  "durable_objects": {
-    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
-  },
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["Room"] }
-  ],
-
-  // RELAY_TOKENS = revocation denylist; PUSH_TOKENS = deviceId → APNS token.
-  // Create each with `wrangler kv namespace create <BINDING>` and paste the returned id.
-  "kv_namespaces": [
-    { "binding": "RELAY_TOKENS", "id": "REPLACE_RELAY_TOKENS_KV_ID" },
-    { "binding": "PUSH_TOKENS", "id": "REPLACE_PUSH_TOKENS_KV_ID" }
-  ],
-
-  // Both custom domains hit this one Worker (path-based: /v1/* on api, /relay on relay).
-  // Requires the blakeslee.xyz zone on this account.
-  "routes": [
-    { "pattern": "api.nucleic.blakeslee.xyz", "custom_domain": true },
-    { "pattern": "relay.nucleic.blakeslee.xyz", "custom_domain": true }
-  ]
-
-  // Secrets (wrangler secret put):
-  //   RELAY_TOKEN_SECRET   HMAC key for relay tokens
-  //   RELAY_ADMIN_SECRET   bearer the host presents to mint/revoke/push
-  //   APNS_KEY_P8          PKCS#8 PEM of the APNS .p8 auth key
-  //   APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC (com.nucleic.remote), APNS_ENV (sandbox|production)
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "nucleic-edge",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-06-01",
+	"observability": {
+		"enabled": true
+	},
+	// Phase A — DAU heartbeat sink. Query unique installs via the AE SQL API:
+	//   SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau
+	//   FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform
+	"analytics_engine_datasets": [
+		{
+			"binding": "NUCLEIC_DAU",
+			"dataset": "nucleic_dau"
+		}
+	],
+	// Phase B — one Durable Object per relay room (WebSocket hibernation; SQLite-backed class).
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "ROOMS",
+				"class_name": "Room"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"Room"
+			]
+		}
+	],
+	// RELAY_TOKENS = revocation denylist; PUSH_TOKENS = deviceId → APNS token.
+	// Create each with `wrangler kv namespace create <BINDING>` and paste the returned id.
+	"kv_namespaces": [
+		{
+			"binding": "RELAY_TOKENS",
+			"id": "21bdc123f69d4215b09c251d585bc49d"
+		},
+		{
+			"binding": "PUSH_TOKENS",
+			"id": "5cc442cba64c4cc8a3dbe660928edb47"
+		}
+	],
+	// Both custom domains hit this one Worker (path-based: /v1/* on api, /relay on relay).
+	// Requires the blakeslee.xyz zone on this account.
+	"routes": [
+		{
+			"pattern": "api.nucleic.blakeslee.xyz",
+			"custom_domain": true
+		},
+		{
+			"pattern": "relay.nucleic.blakeslee.xyz",
+			"custom_domain": true
+		}
+	]
+	// Secrets (wrangler secret put):
+	//   RELAY_TOKEN_SECRET   HMAC key for relay tokens
+	//   RELAY_ADMIN_SECRET   bearer the host presents to mint/revoke/push
+	//   APNS_KEY_P8          PKCS#8 PEM of the APNS .p8 auth key
+	//   APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC (xyz.blakeslee.nucleic.remote), APNS_ENV (sandbox|production)
 }

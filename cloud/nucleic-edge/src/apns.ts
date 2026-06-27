@@ -9,7 +9,7 @@ export interface ApnsConfig {
   keyP8: string; // PKCS#8 PEM of the .p8 auth key
   keyId: string;
   teamId: string;
-  topic: string; // com.nucleic.remote
+  topic: string; // xyz.blakeslee.nucleic.remote
   env: "sandbox" | "production";
 }
 

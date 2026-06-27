@@ -63,7 +63,18 @@ echo "▸ Generating appcast for $CHANNEL from $found DMG(s)"
 "$GEN" --download-url-prefix "$FEED_BASE/" "$STAGE"
 
 OUT="$ROOT/dist/appcast-$CHANNEL.xml"
-cp "$STAGE/appcast.xml" "$OUT"
+# generate_appcast names its output after the app's embedded SUFeedURL basename — here
+# appcast-<channel>.xml (SUFeedURL = .../appcast-<channel>.xml), NOT the bare appcast.xml it
+# defaults to when no feed URL is embedded. Prefer that exact name, else take whichever single
+# appcast XML it wrote, so this keeps working regardless of the feed-URL naming.
+if [ -f "$STAGE/appcast-$CHANNEL.xml" ]; then
+  GENERATED="$STAGE/appcast-$CHANNEL.xml"
+else
+  GENERATED="$(find "$STAGE" -maxdepth 1 -name 'appcast*.xml' | head -1)"
+fi
+[ -n "${GENERATED:-}" ] && [ -f "$GENERATED" ] || {
+  echo "generate-appcast: generate_appcast produced no appcast XML in $STAGE" >&2; exit 1; }
+cp "$GENERATED" "$OUT"
 echo "✓ $OUT"
 echo "  Upload to the R2 host '$FEED_BASE' (scripts/upload-r2.sh $CHANNEL):"
 echo "    • $(basename "$OUT")"

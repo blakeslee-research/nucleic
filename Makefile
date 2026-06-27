@@ -70,17 +70,23 @@ dmg-rc:
 dmg-stable:
 	./scripts/make-dmg.sh stable
 
-## release-beta: full signed + notarized + stapled DMG release (beta channel)
+# Releases bump ./VERSION: build number always +1, plus a semver bump via BUMP (default minor).
+#   make release-beta                 # 0.1.0 (827) -> 0.2.0 (828): minor (the default)
+#   make release-beta BUMP=major      # -> 1.0.0 (828)
+#   make release-beta BUMP=patch      # -> 0.1.1 (828)
+#   make release-beta BUMP=build      # -> 0.1.0 (828): build number only
+
+## release-beta: signed + notarized + stapled DMG release (beta channel). BUMP=major|minor|patch
 release-beta:
-	./scripts/release-macos.sh beta
+	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh beta
 
-## release-rc: full signed + notarized + stapled DMG release (rc channel)
+## release-rc: signed + notarized + stapled DMG release (rc channel). BUMP=major|minor|patch
 release-rc:
-	./scripts/release-macos.sh rc
+	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh rc
 
-## release-stable: full signed + notarized + stapled DMG release (stable channel)
+## release-stable: signed + notarized + stapled DMG release (stable channel). BUMP=major|minor|patch
 release-stable:
-	./scripts/release-macos.sh stable
+	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh stable
 
 ## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight)
 ios-release:

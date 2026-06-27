@@ -10,14 +10,21 @@
 # app names + bundle IDs, so they coexist:
 #
 #   channel  product (process)  app bundle               bundle id
-#   dev      nucleic-local      Nucleic Dev.app          com.abkslm.nucleic.dev
-#   beta     nucleic-beta       Nucleic Beta.app         com.abkslm.nucleic.beta
-#   rc       nucleic-rc         Nucleic RC.app           com.abkslm.nucleic.rc
-#   stable   nucleic            Nucleic.app              com.abkslm.nucleic
+#   dev      nucleic-local      Nucleic Dev.app          xyz.blakeslee.nucleic.desktop.dev
+#   beta     nucleic-beta       Nucleic Beta.app         xyz.blakeslee.nucleic.desktop.beta
+#   rc       nucleic-rc         Nucleic RC.app           xyz.blakeslee.nucleic.desktop.rc
+#   stable   nucleic            Nucleic.app              xyz.blakeslee.nucleic.desktop.release
+#
+# (The production channel keyword stays "stable" everywhere in the build system; only its
+# bundle-id suffix is "release", per the requested xyz.blakeslee.nucleic.desktop.* scheme.)
+#
+# Version comes from ./VERSION (NUCLEIC_MARKETING_VERSION + NUCLEIC_BUILD_NUMBER), maintained by
+# scripts/release-macos.sh. This script only reads it; see the Version section below.
 #
 # Env overrides:
 #   NUCLEIC_CONFIG   build configuration (default: release)
-#   NUCLEIC_VERSION  marketing version / CFBundleShortVersionString (default: 0.1.0)
+#   NUCLEIC_VERSION  marketing version / CFBundleShortVersionString (default: ./VERSION, else 0.1.0)
+#   NUCLEIC_BUILD    build number / CFBundleVersion (default: ./VERSION, else git commit count)
 #   NUCLEIC_SIGN_ID  codesign identity (default: "-", ad-hoc). Set to a Developer ID
 #                    to sign for distribution (notarization/TestFlight is separate).
 #
@@ -31,19 +38,29 @@ set -euo pipefail
 
 CHANNEL="${1:-dev}"
 CONFIG="${NUCLEIC_CONFIG:-release}"
-MARKETING_VERSION="${NUCLEIC_VERSION:-0.1.0}"
 SIGN_ID="${NUCLEIC_SIGN_ID:--}"
+# MARKETING_VERSION / BUILD_NUMBER are resolved below, after ROOT, from ./VERSION.
 
 case "$CHANNEL" in
-  dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="com.abkslm.nucleic.dev" ;;
-  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="com.abkslm.nucleic.beta" ;;
-  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="com.abkslm.nucleic.rc" ;;
-  stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="com.abkslm.nucleic" ;;
+  dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
+  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
+  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
+  stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
   *) echo "usage: $0 {dev|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+# ── Version ──────────────────────────────────────────────────────────────────────
+# Single source of truth is ./VERSION (KEY=value, bumped per release by scripts/release-macos.sh).
+# A direct env override still wins for one-off builds (NUCLEIC_VERSION / NUCLEIC_BUILD), and a
+# checkout with no VERSION file falls back to 0.1.0 and the git commit count — so `make app-beta`
+# and old trees never break. This script only READS the version; only release-macos.sh bumps it.
+NUCLEIC_MARKETING_VERSION=""; NUCLEIC_BUILD_NUMBER=""
+# shellcheck source=/dev/null
+[ -f "$ROOT/VERSION" ] && . "$ROOT/VERSION"
+MARKETING_VERSION="${NUCLEIC_VERSION:-${NUCLEIC_MARKETING_VERSION:-0.1.0}}"
 
 # iCloud sync drops "conflict copies" beside source files — "Foo 2.swift", "Foo 3.swift"
 # — that are byte-identical to the original. SwiftPM globs the whole Sources/Tests tree,
@@ -69,7 +86,8 @@ echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
 NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT"
 BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT" --show-bin-path)"
 
-BUILD_NUMBER="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+# Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
+BUILD_NUMBER="${NUCLEIC_BUILD:-${NUCLEIC_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 APP="$ROOT/dist/$APP_NAME.app"
@@ -247,6 +265,16 @@ xattr -cr "$APP"
 # TIMESTAMP (also required by notarization). An ad-hoc/local build ("-") can't get a
 # secure timestamp, so it's only requested for a real identity.
 #
+# Hardened runtime is ALSO conditional, and this is load-bearing: the hardened runtime
+# forces library validation (CS_REQUIRE_LV), which demands every loaded Mach-O share the
+# main executable's Team ID. For a real identity that's fine — the inner Sparkle helpers
+# are re-signed with the same team below, so they match. But an AD-HOC binary has no team
+# identity, and the app and Sparkle.framework are signed in separate ad-hoc operations, so
+# the loader rejects Sparkle at launch with "mapping process and mapped file have different
+# Team IDs" (EXC_CRASH / DYLD, even though `codesign --verify` — a static check — passes).
+# Ad-hoc local builds don't need (and can't notarize with) the hardened runtime, so we omit
+# it for them; that drops the library-validation requirement and the embedded Sparkle loads.
+#
 # The virtualization entitlement is applied to the main executable so the app can
 # boot Linux VMs in-process (ContainerEngine). `com.apple.security.virtualization`
 # is NOT a restricted/managed entitlement: it needs no special Apple approval and no
@@ -254,18 +282,24 @@ xattr -cr "$APP"
 # restricted entitlement we deliberately avoid is com.apple.vm.networking; see BUILD.md.)
 if [ "$SIGN_ID" = "-" ]; then
   TS_FLAG=(--timestamp=none)          # ad-hoc: no secure timestamp available
-  echo "▸ Code-signing ad-hoc (local only — not distributable, not notarizable)"
+  RT_FLAG=()                          # ad-hoc: NO hardened runtime (would force library validation
+                                      #         and reject the separately-ad-hoc-signed Sparkle)
+  echo "▸ Code-signing ad-hoc (local only — not distributable, not notarizable; no hardened runtime)"
 else
   TS_FLAG=(--timestamp)               # Developer ID: secure timestamp for notarization
+  RT_FLAG=(--options runtime)         # Developer ID: hardened runtime, required by notarization
   echo "▸ Code-signing for distribution (identity: $SIGN_ID)"
 fi
 
-# Sign inside-out: every nested Mach-O MUST be signed with the hardened runtime BEFORE the
-# enclosing bundle, or notarization rejects the unsigned inner code. Sparkle.framework carries
-# its own helper executables (the Autoupdate tool, the Updater app, and the Installer/Downloader
-# XPC services) which codesign does NOT sign transitively when it seals the framework, so each is
+# Sign inside-out: every nested Mach-O MUST be signed BEFORE the enclosing bundle, or (for a
+# real identity) notarization rejects the unsigned inner code. Sparkle.framework carries its own
+# helper executables (the Autoupdate tool, the Updater app, and the Installer/Downloader XPC
+# services) which codesign does NOT sign transitively when it seals the framework, so each is
 # signed explicitly here, deepest-first, exactly as Sparkle's "sign outside Xcode" guidance says.
-sign_one() { [ -e "$1" ] && codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$1"; }
+# (RT_FLAG carries the hardened runtime only for a real identity — see the note above.)
+# (${RT_FLAG[@]+...} guard: RT_FLAG is empty for ad-hoc, and bash 3.2 — macOS's /bin/bash —
+# errors on "${empty[@]}" under `set -u`; the guard expands to nothing when unset/empty.)
+sign_one() { [ -e "$1" ] && codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" --sign "$SIGN_ID" "$1"; }
 SPK="$CONTENTS/Frameworks/Sparkle.framework"
 if [ -d "$SPK" ]; then
   V="$SPK/Versions/B"
@@ -279,13 +313,13 @@ fi
 shopt -s nullglob
 for nested in "$CONTENTS/Frameworks"/*.framework; do
   [ "$nested" = "$SPK" ] && continue
-  codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
+  codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
 done
 shopt -u nullglob
 
 # Finally the app bundle itself — signs the main executable with the virtualization
 # entitlement and seals the bundle.
-codesign --force --options runtime "${TS_FLAG[@]}" \
+codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" \
   --entitlements "$ROOT/signing/nucleic.entitlements" \
   --sign "$SIGN_ID" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"

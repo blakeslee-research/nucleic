@@ -67,12 +67,12 @@ a proper macOS `.app` (Info.plist, the SwiftPM resource bundles inside
 `Contents/Resources`, ad-hoc code-signed so it launches locally). Output lands in
 `dist/` (gitignored). The channels produce distinct, coexisting apps:
 
-| Channel | Make target      | App bundle         | Bundle ID                 |
-| ------- | ---------------- | ------------------ | ------------------------- |
-| dev     | `make app-dev`   | `Nucleic Dev.app`  | `com.abkslm.nucleic.dev`  |
-| beta    | `make app-beta`  | `Nucleic Beta.app` | `com.abkslm.nucleic.beta` |
-| rc      | `make app-rc`    | `Nucleic RC.app`   | `com.abkslm.nucleic.rc`   |
-| stable  | `make app-stable`| `Nucleic.app`      | `com.abkslm.nucleic`      |
+| Channel | Make target      | App bundle         | Bundle ID                             |
+| ------- | ---------------- | ------------------ | ------------------------------------- |
+| dev     | `make app-dev`   | `Nucleic Dev.app`  | `xyz.blakeslee.nucleic.desktop.dev`     |
+| beta    | `make app-beta`  | `Nucleic Beta.app` | `xyz.blakeslee.nucleic.desktop.beta`    |
+| rc      | `make app-rc`    | `Nucleic RC.app`   | `xyz.blakeslee.nucleic.desktop.rc`      |
+| stable  | `make app-stable`| `Nucleic.app`      | `xyz.blakeslee.nucleic.desktop.release` |
 
 `make apps` builds all four. The executable inside `Contents/MacOS` keeps the channel's
 product name, so the process name (`nucleic` / `nucleic-rc` / `nucleic-beta` /
