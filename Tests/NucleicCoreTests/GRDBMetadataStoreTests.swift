@@ -294,4 +294,35 @@ struct GRDBMetadataStoreTests {
         #expect(persisted?.backendSessionID == "be-9")
         #expect((persisted?.lastSeq ?? 0) >= 3)
     }
+
+    @Test func loadAllSessionsSpansEveryProject() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let p1 = makeProject()
+        let p2 = Project(name: "other", rootPath: "/repos/other", defaultBranch: "main", createdAt: now)
+        try await store.saveProject(p1)
+        try await store.saveProject(p2)
+        let s1 = makeSession(projectID: p1.id)
+        let s2 = makeSession(projectID: p2.id)
+        try await store.saveSession(s1)
+        try await store.saveSession(s2)
+
+        // One query across both projects — the launch/dashboard fast path.
+        #expect(Set(try await store.loadAllSessions().map(\.id)) == [s1.id, s2.id])
+    }
+
+    @Test func activityCacheRoundTripsAndUpserts() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let session = makeSession(projectID: .generate())
+        let day = Calendar.current.startOfDay(for: now)
+        let entry = ActivityCacheEntry(lastSeq: 12, messageCount: 3, activityByDay: [day: 3])
+        try await store.saveActivityCache(session.id, entry)
+        #expect(try await store.loadActivityCache()[session.id] == entry)  // v21 round-trip
+
+        // Upsert by session id: the cursor + rollup are replaced, not duplicated.
+        let grown = ActivityCacheEntry(lastSeq: 20, messageCount: 5, activityByDay: [day: 5])
+        try await store.saveActivityCache(session.id, grown)
+        let reloaded = try await store.loadActivityCache()
+        #expect(reloaded.count == 1)
+        #expect(reloaded[session.id] == grown)
+    }
 }
