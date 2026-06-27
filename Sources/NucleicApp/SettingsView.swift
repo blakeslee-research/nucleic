@@ -112,6 +112,16 @@ private struct GeneralSettingsTab: View {
                     .settingsCaption()
             }
 
+            Section("Sounds") {
+                Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
+                Text("Plays the “Funk” system sound the moment a chat's work is done.")
+                    .settingsCaption()
+
+                Toggle("Play a sound when a chat needs you", isOn: $playBlockedSound)
+                Text("Plays the “Pop” system sound when a chat becomes blocked on you — waiting for a reply or an approval.")
+                    .settingsCaption()
+            }
+
             Section("To-dos") {
                 Toggle("Encouraging to-do labels", isOn: $encouragingTriageLabels)
                 Text(encouragingTriageLabels
