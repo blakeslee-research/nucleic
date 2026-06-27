@@ -2999,9 +2999,7 @@ public final class AppStore: ConflictArbiter {
 
         // Walk the live controllers once: count Control sessions and build their autoship entries.
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
-        // Sessions holding at least one file lock — `autoshipDisplayStatus` keeps a just-shipped
-        // session reading "Armed" until its follow-up work has fully landed (released its locks).
-        let lockHolders = Set(await lockManager.sessionsHoldingLocks())
+        let now = Date()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
         for (id, controller) in controllers {
@@ -3010,11 +3008,18 @@ public final class AppStore: ConflictArbiter {
             activeSessions += 1
             // Show a session when autoship is armed or the queue has acted on it (so the section
             // spans armed → queued → merging → landed/failed).
-            if session.autoShip || shipStatuses[id] != nil {
-                autoship.append(AutoshipEntry(
-                    id: id, title: session.title, target: await shipTargetLabel(id),
-                    status: autoshipDisplayStatus(id, session, lockHolders: lockHolders)))
+            guard session.autoShip || shipStatuses[id] != nil else { continue }
+            let status = shipStatuses[id]
+            // Retire a settled "Shipped"/"Nothing to ship" row once it has lingered past the TTL so
+            // the section doesn't grow without bound. The status stays recorded (bounded by live
+            // sessions, cleared on teardown), so the row reappears as "Armed" the moment the agent
+            // starts new work (`arbitrate` clears the stale status). Conflicts/failures never retire.
+            if isBenignTerminal(status), let at = shippedAt[id],
+               now.timeIntervalSince(at) >= autoshipShippedTTL {
+                continue
             }
+            autoship.append(AutoshipEntry(
+                id: id, title: session.title, target: await shipTargetLabel(id), status: status))
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
 
