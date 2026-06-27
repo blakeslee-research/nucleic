@@ -416,6 +416,11 @@ public final class AppStore: ConflictArbiter {
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
+    /// Installed by NucleicApp to play a macOS system sound the moment a chat's
+    /// displayed status settles to "Done" (`.done`) or "needs you" (`.blocked`).
+    /// Called on the main actor; the per-cue on/off switches live in the app layer.
+    /// Left `nil` in tests/headless, where firing is a no-op.
+    public var chatStatusSoundHook: (@MainActor (ChatStatusSound) -> Void)?
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
     /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
