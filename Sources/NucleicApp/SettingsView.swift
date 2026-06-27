@@ -166,7 +166,6 @@ private struct SandboxSettingsTab: View {
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
     private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
-    @AppStorage(ContainerServiceSettings.registryUsernameKey) private var registryUsername = ""
 
     /// A specific reason the in-process container runtime is unavailable on this machine, or `nil`
     /// when supported. `nil` until checked on first appearance; drives the "unsupported" hint.
