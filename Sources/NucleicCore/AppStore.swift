@@ -4169,6 +4169,23 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// The audible cue a settled chat state warrants, or `nil` for none. Mirrors the
+    /// sidebar's own done/needs-you reading (`SessionSummary.isCompleted` /
+    /// `.needsAttention`): a finished run or a turn classified `.completed` is "done";
+    /// a turn awaiting approval or the user's reply is "blocked". Evaluated only where
+    /// the state has settled, so an unclassified `.awaitingInput` (disposition `nil`)
+    /// reads as "needs you".
+    private func chatStatusSound(
+        status: SessionStatus, disposition: TurnDisposition?
+    ) -> ChatStatusSound? {
+        switch status {
+        case .finished: return .done
+        case .awaitingInput: return disposition == .completed ? .done : .blocked
+        case .awaitingApproval: return .blocked
+        default: return nil
+        }
+    }
+
     /// Classify the just-finished turn (asking vs. done) from the agent's last reply
     /// and stamp it on the session, so the sidebar can distinguish "the agent needs
     /// you" from "the agent finished" and the open session's summary card can switch to
