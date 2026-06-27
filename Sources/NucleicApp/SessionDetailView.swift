@@ -415,7 +415,7 @@ struct SessionDetailView: View {
                 Task { await store.setOpenSessionAutoShip(!on) }
             } label: {
                 Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
-                    .foregroundStyle(on ? palette.accent : Color.secondary)
+                    .foregroundStyle(on ? composerAccent : Color.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
