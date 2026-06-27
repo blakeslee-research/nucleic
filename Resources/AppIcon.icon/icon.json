@@ -39,8 +39,8 @@
               "value" : false
             }
           ],
-          "image-name" : "logo-v1-dark 2.png",
-          "name" : "logo-v1-dark 2",
+          "image-name" : "logo-v1-dark.png",
+          "name" : "logo-v1-dark",
           "position" : {
             "scale" : 0.25,
             "translation-in-points" : [
