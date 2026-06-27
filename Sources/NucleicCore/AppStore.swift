@@ -2320,6 +2320,55 @@ public final class AppStore: ConflictArbiter {
         else { return }
         nvrsionPendingByID[projectID] = await nvrsionTrunk.hasPendingWork(
             root: project.rootPath, trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+        reconsiderNvrsionAutoIntegration(projectID)
+    }
+
+    /// Whether `projectID`'s nvrsion trunk can be integrated *right now*: it's an nvrsion project with
+    /// work waiting on the trunk, no chat in it is mid-turn, and it isn't being relocated. This is the
+    /// same gate the sidebar's Integrate button enforces (minus the view-local promoting spinner), and
+    /// the precondition the auto-integrate countdown watches.
+    public func nvrsionIntegrationAvailable(_ projectID: ProjectID) -> Bool {
+        guard let project = projectsByID[projectID], project.nvrsionActive else { return false }
+        guard moveProgress(of: projectID) == nil else { return false }     // not mid-relocation
+        guard nvrsionHasPendingIntegration(projectID) else { return false }  // there's work to ship
+        return !isAnySessionRunning(in: projectID)                          // and no chat is working
+    }
+
+    /// Re-evaluate `projectID`'s auto-integrate countdown after anything that could change its
+    /// availability (work landed, a turn ended, a move began, a promote finished). If it's now
+    /// integratable and no countdown is already running, arm one; if it's no longer integratable,
+    /// cancel any in-flight countdown. Idempotent and cheap — safe to call on every UI event.
+    private func reconsiderNvrsionAutoIntegration(_ projectID: ProjectID) {
+        guard nvrsionIntegrationAvailable(projectID) else {
+            // Availability lapsed — drop any pending countdown so it can't fire against a project
+            // that's gone busy (or has already been promoted).
+            nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
+            return
+        }
+        // Already counting down → let the in-flight timer run rather than restarting it, so a burst
+        // of events while the project stays quiet doesn't keep pushing the deadline out.
+        guard nvrsionAutoIntegrateTasks[projectID] == nil else { return }
+        nvrsionAutoIntegrateTasks[projectID] = Task { [weak self] in
+            let delay = self?.nvrsionAutoIntegrateDelay ?? .seconds(3)
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            await self.fireNvrsionAutoIntegration(projectID)
+        }
+    }
+
+    /// The auto-integrate countdown elapsed: promote the trunk if it's *still* integratable. Re-checks
+    /// on the MainActor at the firing instant because the window may have closed during the wait (a
+    /// chat picked up a turn, a move started, or a manual promote already shipped the trunk). Internal
+    /// so tests can drive it without waiting out the real delay.
+    func fireNvrsionAutoIntegration(_ projectID: ProjectID) async {
+        nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)
+        guard nvrsionIntegrationAvailable(projectID) else { return }
+        await promoteNvrsionTrunk(projectID)
+    }
+
+    /// Whether an auto-integrate countdown is currently armed for `projectID` (test hook).
+    func nvrsionAutoIntegrationArmed(_ projectID: ProjectID) -> Bool {
+        nvrsionAutoIntegrateTasks[projectID] != nil
     }
 
     private func reconcileLocks() async {
