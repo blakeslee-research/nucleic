@@ -2080,7 +2080,7 @@ public final class AppStore: ConflictArbiter {
             return
         }
         shipStatuses[id] = status
-        shippedAt[id] = isBenignTerminal(status) ? Date() : nil
+        shippedAt[id] = isBenignTerminal(status) ? now() : nil
     }
 
     /// Drop all autoship bookkeeping for a session that's going away (deleted/stopped/unloaded),
