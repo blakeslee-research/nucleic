@@ -314,10 +314,10 @@ liability on day one.
 ## Suggested build phasing
 
 - **Phase A — ship independently of the relay:**
-  (a) Sparkle → R2 migration (§1); (b) DAU heartbeat Worker + Swift client (§4). Neither needs
+  (a) Sparkle → R2 migration (§1); (b) DAI heartbeat Worker + Swift client (§4). Neither needs
   E2EE or the relay. This is the natural "do it now" slice when implementation starts.
 - **Phase B — relay (M5):** Worker + `Room` DO + `relayToken` issuance at pairing + app-side
-  transport selection (§2).
+  transport selection (§2); relay DAU falls out of admission for free (§2.2).
 - **Phase C — APNS (M5, interlocks with B):** iOS push registration/entitlements + relay-triggered
   content-free push (§3).
 
