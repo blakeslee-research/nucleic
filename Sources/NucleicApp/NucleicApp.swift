@@ -124,6 +124,7 @@ struct NucleicApp: App {
                     await store.loadProjects()
                     await store.loadSessions()
                     await store.loadTodos()
+                    await reconcileDefaultModel()
                     store.startQuotaPolling()
                     store.startStatusPolling()
                     store.startAutoArchivePolling()
