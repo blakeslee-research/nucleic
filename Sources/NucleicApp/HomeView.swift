@@ -395,12 +395,17 @@ struct HomeView: View {
         }
     }
 
-    /// Auto-approve mode for the chat about to be started; defaults to the app-wide
-    /// setting until the user explicitly toggles it. Mirrors the in-session button.
-    private var effectiveAuto: Bool { autoOverride ?? store.defaultAuto }
+    /// Auto-approve mode for the chat about to be started; defaults to the app-wide setting
+    /// until the user toggles it, but is forced on for a Nucleic Control project — those chats
+    /// run autonomously and Auto is locked on there. Mirrors the in-session button.
+    private var effectiveAuto: Bool { isControlProject || (autoOverride ?? store.defaultAuto) }
 
     private var autoToggle: some View {
-        Button {
+        // Auto is locked on for Nucleic Control projects (nvrsion can't function without it), so
+        // disable the toggle there. Off-control it stays a normal toggle.
+        let locked = isControlProject
+        let lockedHelp = "Auto-approve is always on for Nucleic Control chats — they run autonomously."
+        return Button {
             autoOverride = !effectiveAuto
         } label: {
             Label("Auto", systemImage: effectiveAuto ? "bolt.fill" : "bolt.slash")
@@ -408,9 +413,21 @@ struct HomeView: View {
         }
         .buttonStyle(.bordered)
         .fixedSize()
-        .help(effectiveAuto
-            ? "Auto-approve mode on: the new chat auto-approves safe actions; destructive ones still ask."
-            : "Manual approvals: every gated tool in the new chat asks first.")
+        .disabled(locked)
+        .help(locked
+            ? lockedHelp
+            : (effectiveAuto
+                ? "Auto-approve mode on: the new chat auto-approves safe actions; destructive ones still ask."
+                : "Manual approvals: every gated tool in the new chat asks first."))
+        // macOS suppresses .help on disabled controls, so overlay a transparent hit area to
+        // carry the explanation when Auto is locked on under Nucleic Control.
+        .overlay {
+            if locked {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .help(lockedHelp)
+            }
+        }
     }
 
     /// Whether autoship can be enabled for the new chat: only Nucleic Control projects may
