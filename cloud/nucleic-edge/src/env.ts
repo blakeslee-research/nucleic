@@ -8,9 +8,9 @@ export interface Env {
   // --- Phase B: relay ---
   ROOMS: DurableObjectNamespace;
   /** Revocation list: key `revoked:<deviceId>` present ⇒ that device's tokens are dead. */
-  RELAY_TOKENS: KVNamespace;
+  NUCLEIC_RELAY_TOKENS: KVNamespace;
   /** `<deviceId>` → JSON `{ token, env }` — the phone's APNS token, for relay-triggered wakes. */
-  PUSH_TOKENS: KVNamespace;
+  NUCLEIC_PUSH_TOKENS: KVNamespace;
 
   // Secrets (wrangler secret put)
   /** HMAC key the Worker signs/verifies relay tokens with. */
