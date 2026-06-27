@@ -2869,7 +2869,7 @@ public final class AppStore: ConflictArbiter {
         //    conjuring a spurious "Shipped" entry in the autoship panel. Never clobbers `.merged`.
         if session.autoShip || shipStatuses[sessionID] != nil {
             if case .merged = shipStatuses[sessionID] {} else {
-                shipStatuses[sessionID] = .merged(commit: "")
+                setShipStatus(sessionID, .merged(commit: ""))
             }
         }
         if session.autoShipConflict {
