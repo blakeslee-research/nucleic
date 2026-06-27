@@ -2298,6 +2298,7 @@ public final class AppStore: ConflictArbiter {
         case .nothingToPromote:
             // Already in sync — settle the icon to its checkmark state in case it was stale.
             nvrsionPendingByID[projectID] = false
+            reconsiderNvrsionAutoIntegration(projectID)
             lastError = "Nothing on the nvrsion trunk to promote to \(base)."
             return false
         case .conflicted(let files):
