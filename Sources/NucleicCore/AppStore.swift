@@ -3017,7 +3017,7 @@ public final class AppStore: ConflictArbiter {
             // sessions, cleared on teardown), so the row reappears as "Armed" the moment the agent
             // starts new work (`arbitrate` clears the stale status). Conflicts/failures never retire.
             if isBenignTerminal(status), let at = shippedAt[id],
-               now.timeIntervalSince(at) >= autoshipShippedTTL {
+               nowDate.timeIntervalSince(at) >= autoshipShippedTTL {
                 continue
             }
             autoship.append(AutoshipEntry(
