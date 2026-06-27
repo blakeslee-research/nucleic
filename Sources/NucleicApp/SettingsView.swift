@@ -203,11 +203,11 @@ private struct SandboxSettingsTab: View {
                     .settingsCaption()
             }
 
-            Section("Per-Session sandbox") {
+            // Per-session sandbox resource controls aren't wired up yet; show them disabled and
+            // grayed out so the capability is visible but clearly not yet available.
+            Section("Per-Session sandbox (coming soon)") {
                 Stepper("CPUs: \(sessionCPUs)", value: $sessionCPUs, in: 1...32)
-                    .disabled(!containerServiceEnabled)
                 Stepper("Memory: \(sessionMemoryGiB) GB", value: $sessionMemoryGiB, in: 1...128)
-                    .disabled(!containerServiceEnabled)
                 Text("Resources for a container dedicated to one session (non-control sandboxed "
                      + "projects). Resource changes take effect for containers created after the "
                      + "change; a running container keeps its resources until recreated. Containers "
@@ -215,17 +215,8 @@ private struct SandboxSettingsTab: View {
                      + "the container service.")
                     .settingsCaption()
             }
-
-            Section("Private sandbox registry") {
-                TextField("Registry username (optional)", text: $registryUsername)
-                    .disabled(!containerServiceEnabled)
-                Text("Only needed if the sandbox image lives in a private registry. It's pulled with "
-                     + "this username and your GitHub token (Git tab → Managed Git — needs the "
-                     + "`read:packages` scope for GHCR). Leave blank to pull public images "
-                     + "anonymously. Per-launch override: NUCLEIC_REGISTRY_USER / "
-                     + "NUCLEIC_REGISTRY_TOKEN.")
-                    .settingsCaption()
-            }
+            .disabled(true)
+            .opacity(0.5)
         }
         .formStyle(.grouped)
     }
