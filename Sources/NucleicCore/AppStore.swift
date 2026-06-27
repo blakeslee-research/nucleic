@@ -482,6 +482,13 @@ public final class AppStore: ConflictArbiter {
     /// everything's integrated. Updated optimistically when work lands and after a promote, and
     /// recomputed from git on launch (`reconcileNvrsionTrunks`). Absent/`false` ⇒ nothing to integrate.
     public private(set) var nvrsionPendingByID: [ProjectID: Bool] = [:]
+    /// Per-project: the reason a promote couldn't complete — a conflict or a hard failure — or nil
+    /// when the last attempt was clean. Drives the sidebar's red-✗ Integrate state: when set, the
+    /// trunk has work that *could not be integrated automatically* and needs a hand (resolve on the
+    /// base branch, then retry the button). Set on a conflicted/failed promote; cleared on a clean
+    /// one (`.promoted`/`.nothingToPromote`) or once the trunk recomputes to nothing-pending. While
+    /// set, the auto-integrate countdown stands down — it won't keep retrying a wedged promote.
+    public private(set) var nvrsionIntegrateFailureByID: [ProjectID: String] = [:]
     /// Per-project armed countdown to auto-integrate (NVRSION §6): once a project's trunk has been
     /// continuously *integratable* — pending work, no chat mid-turn, not relocating — for
     /// `nvrsionAutoIntegrateDelay`, this fires `promoteNvrsionTrunk` on its own, so a finished batch
