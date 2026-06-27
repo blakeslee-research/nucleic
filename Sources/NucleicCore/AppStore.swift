@@ -2294,6 +2294,11 @@ public final class AppStore: ConflictArbiter {
         // agent-merge ship note so a later landing of this fresh work is reported (a no-op
         // sync-merge with no new edits stays deduped).
         agentMergeShippedSessions.remove(sessionID)
+        // New, not-yet-landed edits supersede the last ship: drop a settled "Shipped"/"Nothing to
+        // ship" status so the Control panel + header revert to "Armed" for this fresh work. It
+        // re-records `.merged` when the new work ships (handleShipUpdate / markShippedIfLanded).
+        // This is what reverts a shipped row to armed — replacing the old poll-derived demotion.
+        if isBenignTerminal(shipStatuses[sessionID]) { setShipStatus(sessionID, nil) }
         let candidateFiles = files
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
