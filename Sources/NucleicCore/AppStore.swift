@@ -128,6 +128,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         return questions.count
     }
 
+    /// Whether this chat runs in orchestra (orchestration) mode — drives the sidebar row's
+    /// gold "music.note.list" marker. Reads the raw per-session effort, so a chat only counts
+    /// as orchestra once the user has explicitly selected it (which requires Nucleic Control).
+    public var isOrchestra: Bool { OrchestrationMode.isOrchestra(effort) }
+
     /// The sidebar's status line. Refines the raw `SessionStatus` label two ways: a
     /// completed interactive turn reads "Done" rather than "Awaiting input", and a chat
     /// blocked on an `AskUserQuestion` names that block "Question Asked" / "Questions
