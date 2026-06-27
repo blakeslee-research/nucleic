@@ -39,7 +39,7 @@ struct HomeView: View {
     /// inset to line up with the text field's trailing edge.
     private let sendButtonWidth: CGFloat = 28
 
-    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
     /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
     /// consecutive days with at least one message, where a banked freeze (one earned per five
