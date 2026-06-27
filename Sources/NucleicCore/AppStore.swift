@@ -1119,6 +1119,7 @@ public final class AppStore: ConflictArbiter {
                 observers[session.id] = nil
                 controllers[session.id] = nil
             }
+            forgetShipState(session.id)
             if let name = await containerManager?.teardown(session.id, waitForActive: false) {
                 failedContainers.append(name)
             }
