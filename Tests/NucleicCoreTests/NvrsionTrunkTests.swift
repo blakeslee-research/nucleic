@@ -57,6 +57,8 @@ struct NvrsionTrunkTests {
         // ...with the session attribution trailer (NVRSION §3).
         let body = try await repo.run(["log", "-1", "--format=%B", "HEAD"], in: trunkPath).stdout
         #expect(body.contains("Nucleic-Session: \(session.rawValue)"))
+        // ...and Nucleic recorded as co-author (author/committer stay the human's git identity).
+        #expect(body.contains(NvrsionTrunk.coauthorTrailer))
     }
 
     @Test func landIsPathScopedAndDoesNotSweepOtherSessionsFiles() async throws {
