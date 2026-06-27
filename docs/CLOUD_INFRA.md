@@ -257,11 +257,11 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
 **Endpoint + storage**
 - Worker route `POST /v1/heartbeat` on `nucleic-edge`. Validate shape, ignore malformed, **do
   not log/store the client IP**.
-- **Primary store: Workers Analytics Engine** dataset `nucleic_dau`. Write with the install ID
+- **Primary store: Workers Analytics Engine** dataset `nucleic_dai`. Write with the install ID
   as the **index** so unique counts are accurate:
-  `env.NUCLEIC_DAU.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
-  Query via the SQL API (DAU split by platform):
-  `SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform`.
+  `env.NUCLEIC_DAI.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
+  Query via the SQL API (DAI split by platform):
+  `SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dai FROM nucleic_dai WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform`.
   AE auto-timestamps, retains ~90 days, requires no schema, and stores no IP — aligns with the
   privacy posture. (AE adaptively samples at high volume; fine at this scale.)
 - **Alternative if you later want exact counts + retention/cohorts (WAU/MAU):** a D1 table
