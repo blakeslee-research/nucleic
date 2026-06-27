@@ -960,7 +960,7 @@ struct SessionRow: View {
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         Text("·").font(.caption2).foregroundStyle(.tertiary)
                     }
-                    Text(summary.status.label(disposition: summary.disposition))
+                    Text(summary.statusLabel)
                         .font(.caption2).foregroundStyle(.secondary)
                     if summary.auto {
                         // Against the mid-gray selection highlight the saturated teal
