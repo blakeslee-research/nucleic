@@ -96,6 +96,10 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
+            // Play a macOS system sound when a chat finishes (Funk) or starts needing the
+            // user (Pop). The handler honors the per-cue toggles in Settings ▸ Chats; the
+            // store fires only on live transitions, so launch/resume stay silent.
+            store.chatStatusSoundHook = { ChatStatusSounds.play($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
             store.defaultAuto = ModelCatalog.storedDefaultAuto
