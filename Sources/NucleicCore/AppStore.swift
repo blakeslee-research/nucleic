@@ -104,6 +104,37 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.lastUserMessageAt = session.lastUserMessageAt
     }
 
+    /// Builds a summary from the session's pending approvals, deriving both the
+    /// approval count and — when the active block is an `AskUserQuestion` — its
+    /// question count, so the sidebar can name that block "Question(s) Asked".
+    public init(_ session: Session, pendingApprovals: [ApprovalRequest]) {
+        self.init(
+            session,
+            pendingApprovalCount: pendingApprovals.count,
+            pendingQuestionCount: SessionSummary.questionCount(of: pendingApprovals.first))
+    }
+
+    /// The number of questions an `AskUserQuestion` approval is asking, or `nil` if the
+    /// active block isn't one (a plain approval, or none).
+    private static func questionCount(of approval: ApprovalRequest?) -> Int? {
+        guard let approval, approval.toolName == AskUserQuestion.toolName,
+            let questions = AskUserQuestion.questions(from: approval.input)
+        else { return nil }
+        return questions.count
+    }
+
+    /// The sidebar's status line. Refines the raw `SessionStatus` label two ways: a
+    /// completed interactive turn reads "Done" rather than "Awaiting input", and a chat
+    /// blocked on an `AskUserQuestion` names that block "Question Asked" / "Questions
+    /// Asked" (plural for a multi-question call) instead of the generic "Awaiting approval".
+    public var statusLabel: String {
+        if let pendingQuestionCount {
+            return pendingQuestionCount > 1 ? "Questions Asked" : "Question Asked"
+        }
+        if status == .awaitingInput, disposition == .completed { return "Done" }
+        return status.displayName
+    }
+
     /// Whether the chat's work is *done* and nothing is required from the user — a
     /// finished run, or an interactive chat whose last turn was classified
     /// `.completed`. A chat that ended asking a question, has a pending approval, or
