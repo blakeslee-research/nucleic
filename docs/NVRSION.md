@@ -474,6 +474,10 @@ New: `NvrsionTrunkTests`, `NvrsionReleaseGovernorTests`.
 | 10 | Gate off-paths | Non-control / per-session-container / disabled → classic worktree path; no trunk created. |
 | 11 | Flip is always safe | Toggling nvrsion is allowed even with idle chats present; existing chats keep their mode (worktree vs trunk), new chats follow the new setting. |
 | 12 | No conflict possible | Concurrent disjoint edits + serialized commits never produce a git conflict on trunk. |
+| 13 | Per-chat promote, disjoint | Promote chat A while sibling B works: A's files reach base; B's stay on the trunk, pending; re-promoting A ships nothing (idempotent); B promotes independently after. |
+| 14 | Per-chat promote, shared file | A edits a file after B: A (latest author) ships the file whole; B then has nothing left to promote. |
+| 15 | Per-chat promote, base diverged | A file edited on `base` outside the trunk → `.conflicted`; base's edit survives untouched. |
+| 16 | Per-chat promote doesn't wait | With a long-running sibling, whole-trunk integrate is unavailable, yet a finished chat promotes; a mid-turn chat's own promote is refused. |
 
 ---
 
