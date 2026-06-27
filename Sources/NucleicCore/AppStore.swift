@@ -97,6 +97,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.pendingApprovalCount = pendingApprovalCount
         self.pendingQuestionCount = pendingQuestionCount
         self.auto = session.auto
+        self.effort = session.effort
         self.favorite = session.favorite
         self.archived = session.archived
         self.unseenCompletion = session.unseenCompletion
