@@ -4452,6 +4452,7 @@ public final class AppStore: ConflictArbiter {
         } else {
             summaries.append(summary)
         }
+        announceChatCue(summary)
     }
 
     /// Upsert many summaries in a single observable update (one re-render), so a batch
