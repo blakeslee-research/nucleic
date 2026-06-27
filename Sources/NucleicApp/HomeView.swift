@@ -258,8 +258,10 @@ struct HomeView: View {
                 autoToggle
                 // Shipping implies Auto, so the Ship toggle is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
-                // and tucks back under it when Auto is turned off.
-                if effectiveAuto {
+                // and tucks back under it when Auto is turned off. Under nvrsion the trunk is
+                // promoted at the project level, so a per-chat Merge toggle is meaningless
+                // and hidden entirely.
+                if effectiveAuto && !nvrsionActive {
                     shipToggle
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
