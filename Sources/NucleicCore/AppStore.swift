@@ -3057,11 +3057,14 @@ public final class AppStore: ConflictArbiter {
         let calendar = Calendar.current
         var activity: [Date: Int] = [:]
         var messages = 0
-        // A cache entry is usable while its cursor still covers the session's live lastSeq;
-        // a missing or stale (transcript-grew) entry is recomputed off-main below.
+        // A cache entry is fresh only when its cursor exactly matches the session's live
+        // lastSeq — so a grown OR truncated/reverted transcript both invalidate it. A missing
+        // or stale entry is recomputed off-main below.
         var stale: [(id: SessionID, path: String)] = []
+        var lastSeqByID: [SessionID: UInt64] = [:]
         for session in sessions {
-            if let entry = cache[session.id], entry.lastSeq >= session.lastSeq {
+            lastSeqByID[session.id] = session.lastSeq
+            if let entry = cache[session.id], entry.lastSeq == session.lastSeq {
                 messages += entry.messageCount
                 for (day, count) in entry.activityByDay { activity[day, default: 0] += count }
             } else {
@@ -3078,7 +3081,7 @@ public final class AppStore: ConflictArbiter {
             messages += prep.messageCount
             for (day, count) in prep.activityByDay { activity[day, default: 0] += count }
             try? await database.saveActivityCache(id, ActivityCacheEntry(
-                lastSeq: prep.events.last?.seq ?? 0,
+                lastSeq: prep.events.last?.seq ?? lastSeqByID[id] ?? 0,
                 messageCount: prep.messageCount, activityByDay: prep.activityByDay))
         }
         publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
