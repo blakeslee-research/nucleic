@@ -3001,7 +3001,7 @@ public final class AppStore: ConflictArbiter {
 
         // Walk the live controllers once: count Control sessions and build their autoship entries.
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
-        let now = Date()
+        let nowDate = now()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
         for (id, controller) in controllers {
