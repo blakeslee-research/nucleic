@@ -105,7 +105,10 @@ struct SessionDetailView: View {
                        // No explicit model yet → use the session backend's default, so the menu
                        // shows that backend's effort range rather than collapsing to one level.
                        modelSKU: summary.model ?? store.modelCatalog.models(for: summary.backend).first?.sku,
-                       controlled: controlled)
+                       controlled: controlled,
+                       // Orchestra is a one-way latch for an existing chat — the host won't turn it
+                       // off, so disable the other levels here to match.
+                       lockWhenOrchestra: true)
             Spacer(minLength: 4)
             if let percent = contextPercent {
                 Label("\(percent)%", systemImage: "gauge.with.dots.needle.33percent")
