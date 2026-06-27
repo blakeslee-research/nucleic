@@ -482,6 +482,23 @@ public final class AppStore: ConflictArbiter {
     /// everything's integrated. Updated optimistically when work lands and after a promote, and
     /// recomputed from git on launch (`reconcileNvrsionTrunks`). Absent/`false` ⇒ nothing to integrate.
     public private(set) var nvrsionPendingByID: [ProjectID: Bool] = [:]
+    /// Per-project: the reason a promote couldn't complete — a conflict or a hard failure — or nil
+    /// when the last attempt was clean. Drives the sidebar's red-✗ Integrate state: when set, the
+    /// trunk has work that *could not be integrated automatically* and needs a hand (resolve on the
+    /// base branch, then retry the button). Set on a conflicted/failed promote; cleared on a clean
+    /// one (`.promoted`/`.nothingToPromote`) or once the trunk recomputes to nothing-pending. While
+    /// set, the auto-integrate countdown stands down — it won't keep retrying a wedged promote.
+    public private(set) var nvrsionIntegrateFailureByID: [ProjectID: String] = [:]
+    /// Per-project armed countdown to auto-integrate (NVRSION §6): once a project's trunk has been
+    /// continuously *integratable* — pending work, no chat mid-turn, not relocating — for
+    /// `nvrsionAutoIntegrateDelay`, this fires `promoteNvrsionTrunk` on its own, so a finished batch
+    /// of agents ships itself without a manual press. The task is cancelled the instant availability
+    /// lapses (a chat picks up a turn, a move starts, a manual promote lands), so it only ever fires
+    /// against a genuinely-quiet, still-pending project. Absent ⇒ no countdown in flight.
+    private var nvrsionAutoIntegrateTasks: [ProjectID: Task<Void, Never>] = [:]
+    /// How long a project's trunk must stay continuously integratable before it auto-promotes.
+    /// Internal so tests can shorten it (or drive `fireNvrsionAutoIntegration` directly).
+    var nvrsionAutoIntegrateDelay: Duration = .seconds(3)
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -2187,6 +2204,9 @@ public final class AppStore: ConflictArbiter {
                 // so it can't have added anything). Optimistic: avoids a git diff on every edit.
                 if case .landed(let sha) = result {
                     nvrsionPendingByID[session.projectID] = true
+                    // Newly-pending: arm the auto-integrate countdown (a no-op until this project's
+                    // chats fall quiet, since the landing session is itself mid-turn right now).
+                    reconsiderNvrsionAutoIntegration(session.projectID)
                     // Surface the land as a transcript note — nvrsion's in-chat ops log. A worktree
                     // session sees autoship's commit/merge lines in its chat; an nvrsion session
                     // commits per edit straight to the trunk, so this is the equivalent record of
@@ -2277,21 +2297,35 @@ public final class AppStore: ConflictArbiter {
         {
         case .promoted(let sha):
             lastError = nil
-            // The trunk is now squashed into base and resynced onto it — nothing left to integrate.
+            // The trunk is now squashed into base and resynced onto it — nothing left to integrate,
+            // and a clean run clears any prior conflict/failure (the sidebar drops its red ✗).
             nvrsionPendingByID[projectID] = false
+            nvrsionIntegrateFailureByID[projectID] = nil
+            reconsiderNvrsionAutoIntegration(projectID)  // nothing pending now → stand the timer down
             lockLog.notice("nvrsion promoted project=\(projectID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
             return true
         case .nothingToPromote:
-            // Already in sync — settle the icon to its checkmark state in case it was stale.
+            // Already in sync — settle the icon to its checkmark state in case it was stale, and
+            // clear any stale failure (there's nothing left that could be wedged).
             nvrsionPendingByID[projectID] = false
+            nvrsionIntegrateFailureByID[projectID] = nil
+            reconsiderNvrsionAutoIntegration(projectID)
             lastError = "Nothing on the nvrsion trunk to promote to \(base)."
             return false
         case .conflicted(let files):
-            lastError = "Promoting the nvrsion trunk conflicted in \(Self.lockPathList(files)). "
+            // Can't integrate automatically — flag the project so the sidebar shows a red ✗ and the
+            // auto-integrate countdown stands down until a manual retry resolves it.
+            let reason = "Promoting the nvrsion trunk conflicted in \(Self.lockPathList(files)). "
                 + "Resolve on \(base) and retry."
+            lastError = reason
+            nvrsionIntegrateFailureByID[projectID] = reason
+            reconsiderNvrsionAutoIntegration(projectID)
             return false
         case .failed(let why):
-            lastError = "nvrsion promote failed: \(why)"
+            let reason = "nvrsion promote failed: \(why)"
+            lastError = reason
+            nvrsionIntegrateFailureByID[projectID] = reason
+            reconsiderNvrsionAutoIntegration(projectID)
             return false
         }
     }
@@ -2308,8 +2342,73 @@ public final class AppStore: ConflictArbiter {
     public func refreshNvrsionPending(_ projectID: ProjectID) async {
         guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
         else { return }
-        nvrsionPendingByID[projectID] = await nvrsionTrunk.hasPendingWork(
+        let pending = await nvrsionTrunk.hasPendingWork(
             root: project.rootPath, trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
+        nvrsionPendingByID[projectID] = pending
+        // A trunk that's recomputed to nothing-pending can't be wedged — drop any stale failure so
+        // the sidebar settles back to its checkmark rather than a lingering red ✗.
+        if !pending { nvrsionIntegrateFailureByID[projectID] = nil }
+        reconsiderNvrsionAutoIntegration(projectID)
+    }
+
+    /// The reason `projectID`'s last integration attempt couldn't complete — a conflict or hard
+    /// failure — or nil when it's clean. Drives the sidebar's red-✗ Integrate state and its tooltip.
+    public func nvrsionIntegrationFailure(_ projectID: ProjectID) -> String? {
+        nvrsionIntegrateFailureByID[projectID]
+    }
+
+    /// Whether `projectID`'s nvrsion trunk can be integrated *right now*: it's an nvrsion project with
+    /// work waiting on the trunk, no chat in it is mid-turn, and it isn't being relocated. This is the
+    /// same gate the sidebar's Integrate button enforces (minus the view-local promoting spinner), and
+    /// the precondition the auto-integrate countdown watches.
+    public func nvrsionIntegrationAvailable(_ projectID: ProjectID) -> Bool {
+        guard let project = projectsByID[projectID], project.nvrsionActive else { return false }
+        guard moveProgress(of: projectID) == nil else { return false }     // not mid-relocation
+        guard nvrsionHasPendingIntegration(projectID) else { return false }  // there's work to ship
+        return !isAnySessionRunning(in: projectID)                          // and no chat is working
+    }
+
+    /// Re-evaluate `projectID`'s auto-integrate countdown after anything that could change its
+    /// availability (work landed, a turn ended, a move began, a promote finished). If it's now
+    /// integratable and no countdown is already running, arm one; if it's no longer integratable,
+    /// cancel any in-flight countdown. Idempotent and cheap — safe to call on every UI event.
+    private func reconsiderNvrsionAutoIntegration(_ projectID: ProjectID) {
+        guard nvrsionIntegrationAvailable(projectID) else {
+            // Availability lapsed — drop any pending countdown so it can't fire against a project
+            // that's gone busy (or has already been promoted).
+            nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
+            return
+        }
+        // A flagged conflict/failure needs a human: stand the countdown down rather than auto-retry a
+        // promote that just failed. A manual press (which clears the flag on success) is the way out.
+        guard nvrsionIntegrateFailureByID[projectID] == nil else {
+            nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
+            return
+        }
+        // Already counting down → let the in-flight timer run rather than restarting it, so a burst
+        // of events while the project stays quiet doesn't keep pushing the deadline out.
+        guard nvrsionAutoIntegrateTasks[projectID] == nil else { return }
+        nvrsionAutoIntegrateTasks[projectID] = Task { [weak self] in
+            let delay = self?.nvrsionAutoIntegrateDelay ?? .seconds(3)
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            await self.fireNvrsionAutoIntegration(projectID)
+        }
+    }
+
+    /// The auto-integrate countdown elapsed: promote the trunk if it's *still* integratable. Re-checks
+    /// on the MainActor at the firing instant because the window may have closed during the wait (a
+    /// chat picked up a turn, a move started, or a manual promote already shipped the trunk). Internal
+    /// so tests can drive it without waiting out the real delay.
+    func fireNvrsionAutoIntegration(_ projectID: ProjectID) async {
+        nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
+        guard nvrsionIntegrationAvailable(projectID) else { return }
+        await promoteNvrsionTrunk(projectID)
+    }
+
+    /// Whether an auto-integrate countdown is currently armed for `projectID` (test hook).
+    func nvrsionAutoIntegrationArmed(_ projectID: ProjectID) -> Bool {
+        nvrsionAutoIntegrateTasks[projectID] != nil
     }
 
     private func reconcileLocks() async {
@@ -3492,6 +3591,10 @@ public final class AppStore: ConflictArbiter {
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        // This event may have flipped whether any chat in the project is mid-turn — the gate the
+        // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
+        // arms the countdown; a turn starting cancels it.
+        reconsiderNvrsionAutoIntegration(snapshot.session.projectID)
         // A finished run (or a fresh turn) flips whether the chat is completed; refresh the
         // unread dot now. Disposition-classified completion is handled in classifyDisposition.
         await reconcileUnseenCompletion(sessionID, snapshot)

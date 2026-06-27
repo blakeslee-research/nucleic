@@ -32,7 +32,7 @@
 			]
 		}
 	],
-	// RELAY_TOKENS = revocation denylist; PUSH_TOKENS = deviceId → APNS token.
+	// NUCLEIC_RELAY_TOKENS = revocation denylist; NUCLEIC_PUSH_TOKENS = deviceId → APNS token.
 	// Create each with `wrangler kv namespace create <BINDING>` and paste the returned id.
 	"kv_namespaces": [
 		{

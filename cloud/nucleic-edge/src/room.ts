@@ -85,7 +85,7 @@ export class Room implements DurableObject {
         // The phone hands the relay its APNS token (not secret) so the relay can wake it later.
         if (me?.deviceId && typeof msg.pushToken === "string") {
           const env = msg.env === "production" ? "production" : "sandbox";
-          await this.env.PUSH_TOKENS.put(me.deviceId, JSON.stringify({ token: msg.pushToken, env }), {
+          await this.env.NUCLEIC_PUSH_TOKENS.put(me.deviceId, JSON.stringify({ token: msg.pushToken, env }), {
             expirationTtl: 90 * 24 * 60 * 60,
           });
         }
@@ -110,7 +110,7 @@ export class Room implements DurableObject {
 
     const cfg = apnsConfig(this.env);
     if (!cfg) return;
-    const rec = await this.env.PUSH_TOKENS.get(deviceId);
+    const rec = await this.env.NUCLEIC_PUSH_TOKENS.get(deviceId);
     if (!rec) return;
     const { token } = JSON.parse(rec) as { token: string };
     await sendApns(cfg, token, approvalPayload());

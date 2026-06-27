@@ -79,7 +79,7 @@ Control-plane frames (text JSON over the room socket):
 
 ### Provision (one-time)
 
-1. **KV:** `wrangler kv namespace create RELAY_TOKENS` and `... PUSH_TOKENS`; paste the ids into
+1. **KV:** `wrangler kv namespace create NUCLEIC_RELAY_TOKENS` and `... NUCLEIC_PUSH_TOKENS`; paste the ids into
    `wrangler.jsonc`.
 2. **Relay secrets:** `wrangler secret put RELAY_TOKEN_SECRET` (random 32+ bytes), `RELAY_ADMIN_SECRET`.
 3. **APNS:** create a `.p8` auth key (Apple Developer → Keys, Push enabled), then

@@ -70,6 +70,7 @@ struct ProjectDetailView: View {
                         TextField("Start a chat in \(project.name)…", text: $draft, axis: .vertical)
                             .textFieldStyle(.roundedBorder).lineLimit(1...4)
                             .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && project.isNucleicControlled)
+                            .keyboardDismissable()
                         Button {
                             store.startChat(in: project.id, message: draft, model: model, effort: effort)
                             draft = ""
@@ -91,6 +92,7 @@ struct ProjectDetailView: View {
         }
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .onChange(of: model) { _, newModel in
             let levels = store.modelCatalog.offeredEfforts(forModel: newModel)
             let sentinel = store.modelCatalog.orchestraSentinelOrFallback

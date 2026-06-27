@@ -599,13 +599,18 @@ struct RootView: View {
                     // it settles into a dimmed checkmark — nothing to integrate, so there's nothing
                     // to press.
                     let pending = store.nvrsionHasPendingIntegration(project.id)
+                    // When the trunk has work but the last (auto or manual) integration couldn't
+                    // complete — a conflict or a hard failure — the button turns into a red ✗ that
+                    // stays clickable for a manual retry once the conflict's resolved on the base branch.
+                    let failure = pending ? store.nvrsionIntegrationFailure(project.id) : nil
                     let integrateHelp = !pending
                         ? "\(project.name)'s nvrsion trunk is fully integrated into "
                             + "\(project.defaultBranch.value) — nothing to promote."
-                        : chatsRunning
-                            ? "Finish or stop \(project.name)'s running chats before integrating."
-                            : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
-                                + "squash the trunk into your real branch as one commit."
+                        : failure.map { "\($0) (Couldn't integrate automatically.)" }
+                            ?? (chatsRunning
+                                ? "Finish or stop \(project.name)'s running chats before integrating."
+                                : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
+                                    + "squash the trunk into your real branch as one commit.")
                     Button {
                         Task {
                             promotingProjects.insert(project.id)
@@ -615,6 +620,10 @@ struct RootView: View {
                     } label: {
                         if promoting {
                             ProgressView().controlSize(.small)
+                        } else if failure != nil {
+                            Image(systemName: "xmark.circle")
+                                .font(.title3)
+                                .foregroundStyle(.red)
                         } else if pending {
                             Image(systemName: "arrow.up.to.line")
                                 .font(.title3)
@@ -626,7 +635,9 @@ struct RootView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(move != nil || promoting || chatsRunning || !pending)
+                    // A flagged failure keeps the button live (so the user can retry after resolving),
+                    // even though it isn't auto-eligible while a chat runs.
+                    .disabled(move != nil || promoting || (chatsRunning && failure == nil) || !pending)
                     .padding(.trailing, 6)
                     .help(integrateHelp)
                 }

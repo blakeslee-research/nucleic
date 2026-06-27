@@ -117,7 +117,7 @@ ciphertext. Two tiers keep leaked-token blast radius small:
 
 | Tier | What it is | TTL | Where it lives |
 |---|---|---|---|
-| **Membership credential** | "this device belongs to room R, with scope S" | long (e.g. 90d, rotatable) | minted by host at pairing; client keeps it in Keychain; **hash** in KV `RELAY_TOKENS` |
+| **Membership credential** | "this device belongs to room R, with scope S" | long (e.g. 90d, rotatable) | minted by host at pairing; client keeps it in Keychain; **hash** in KV `NUCLEIC_RELAY_TOKENS` |
 | **Connection token** | a just-in-time ticket to open one WebSocket | short (e.g. 60s–5m, single-use) | derived from the membership credential right before connecting; **hash** in KV with native TTL |
 
 - **Issuance.** The **host is the root of trust** (the phone already pins the host's static key
@@ -181,7 +181,7 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
 - The phone already carries its token in `Hello.pushToken`
   (`Sources/NucleicProtocol/Sync/WireMessages.swift:49`). For relay push, the host forwards the
   `deviceID → pushToken` map to the relay at registration (the token isn't sensitive content).
-  Store in KV `PUSH_TOKENS` keyed by `roomID + deviceID`, tagged with APNS env (sandbox vs
+  Store in KV `NUCLEIC_PUSH_TOKENS` keyed by `roomID + deviceID`, tagged with APNS env (sandbox vs
   production tokens differ).
 
 **iOS app work**
@@ -229,7 +229,7 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
   not log/store the client IP**.
 - **Primary store: Workers Analytics Engine** dataset `nucleic_dau`. Write with the install ID
   as the **index** so unique counts are accurate:
-  `env.DAU.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
+  `env.NUCLEIC_DAU.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
   Query via the SQL API (DAU split by platform):
   `SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform`.
   AE auto-timestamps, retains ~90 days, requires no schema, and stores no IP — aligns with the
@@ -275,7 +275,7 @@ liability on day one.
 | Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, APNS, relay |
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
 | Analytics Engine | dataset `nucleic_dau` (binding `DAU`) | DAU |
-| KV | `RELAY_TOKENS`, `PUSH_TOKENS` | relay admission, device tokens |
+| KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS` | relay admission, device tokens |
 | Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV` | APNS sender |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
 | DNS | `updates.` (R2), `api.` + `relay.` (Worker custom domains) | all |

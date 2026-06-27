@@ -25,6 +25,7 @@ struct TodosView: View {
                         TextField("Capture an idea…", text: $draft)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit(capture)
+                            .keyboardDismissable()
                         Button(action: capture) { Image(systemName: "plus.circle.fill").font(.title3) }
                             .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.canControl)
                     }
@@ -40,6 +41,7 @@ struct TodosView: View {
                 }
             }
             .navigationTitle("To-dos")
+            .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
         }
     }

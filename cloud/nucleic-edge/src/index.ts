@@ -58,7 +58,7 @@ async function handleHeartbeat(request: Request, env: Env): Promise<Response> {
 }
 
 function writeHeartbeat(env: Env, hb: Heartbeat): void {
-  env.DAU.writeDataPoint({
+  env.NUCLEIC_DAU.writeDataPoint({
     indexes: [hb.installId],
     blobs: [hb.platform, hb.osVersion, hb.channel, hb.appVersion, hb.build, hb.arch, hb.locale],
     doubles: [1],
@@ -79,7 +79,7 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   const v = await verifyToken(env.RELAY_TOKEN_SECRET, token);
   if (!v.ok) return new Response(`token ${v.error}`, { status: 401 });
   if (v.claims.typ !== "c") return new Response("connection token required", { status: 401 });
-  if (await env.RELAY_TOKENS.get(`revoked:${v.claims.deviceId}`)) {
+  if (await env.NUCLEIC_RELAY_TOKENS.get(`revoked:${v.claims.deviceId}`)) {
     return new Response("revoked", { status: 403 });
   }
 
@@ -117,7 +117,7 @@ async function mintConnection(request: Request, env: Env): Promise<Response> {
   const m = bearer(request);
   const v = m ? await verifyToken(env.RELAY_TOKEN_SECRET, m) : null;
   if (!v || !v.ok || v.claims.typ !== "m") return unauthorized();
-  if (await env.RELAY_TOKENS.get(`revoked:${v.claims.deviceId}`)) return new Response("revoked", { status: 403 });
+  if (await env.NUCLEIC_RELAY_TOKENS.get(`revoked:${v.claims.deviceId}`)) return new Response("revoked", { status: 403 });
 
   const claims = mintClaims({
     roomId: v.claims.roomId,
@@ -134,7 +134,7 @@ async function revoke(request: Request, env: Env): Promise<Response> {
   if (!adminOk(request, env)) return unauthorized();
   const body = (await safeJson(request)) as { deviceId?: string } | null;
   if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
-  await env.RELAY_TOKENS.put(`revoked:${body.deviceId}`, "1", { expirationTtl: MEMBERSHIP_TTL });
+  await env.NUCLEIC_RELAY_TOKENS.put(`revoked:${body.deviceId}`, "1", { expirationTtl: MEMBERSHIP_TTL });
   return json({ revoked: body.deviceId });
 }
 
@@ -147,7 +147,7 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
 
   const body = (await safeJson(request)) as { deviceId?: string } | null;
   if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
-  const rec = await env.PUSH_TOKENS.get(body.deviceId);
+  const rec = await env.NUCLEIC_PUSH_TOKENS.get(body.deviceId);
   if (!rec) return new Response("no push token for device", { status: 404 });
 
   const { token } = JSON.parse(rec) as { token: string };
