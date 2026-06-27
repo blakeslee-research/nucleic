@@ -640,13 +640,16 @@ struct ActivityGrid: View {
         let weekday = calendar.component(.weekday, from: today)  // 1 = Sun … 7 = Sat
         let startOfThisWeek = calendar.date(byAdding: .day, value: -(weekday - 1), to: today)!
         let gridStart = calendar.date(byAdding: .day, value: -7 * (weeks - 1), to: startOfThisWeek)!
+        // Brightness is relative to *this user's* activity, with outliers excluded so a few
+        // marathon days don't crush the everyday range. Computed once for the whole grid.
+        let scale = ActivityScale(activityByDay: activityByDay)
 
         return HStack(alignment: .top, spacing: gap) {
             ForEach(0..<weeks, id: \.self) { column in
                 VStack(spacing: gap) {
                     ForEach(0..<7, id: \.self) { row in
                         let date = calendar.date(byAdding: .day, value: column * 7 + row, to: gridStart)!
-                        cellView(date: date, today: today)
+                        cellView(date: date, today: today, scale: scale)
                     }
                 }
             }
@@ -654,36 +657,18 @@ struct ActivityGrid: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func cellView(date: Date, today: Date) -> some View {
+    private func cellView(date: Date, today: Date, scale: ActivityScale) -> some View {
         let isFuture = date > today
         let isFrozen = !isFuture && frozenDays.contains(date)
         let count = activityByDay[date] ?? 0
         let fill = isFuture ? Color.clear
-            : (isFrozen ? palette.frozen : palette.activity(level: Self.level(count)))
+            : (isFrozen ? palette.frozen : palette.activity(intensity: scale.intensity(for: count)))
         return RoundedRectangle(cornerRadius: 2)
             .fill(fill)
             .frame(width: cell, height: cell)
             .help(isFuture ? ""
                 : isFrozen ? "Streak freeze · \(Self.dayLabel(date))"
                 : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
-    }
-
-    static func level(_ count: Int) -> Int {
-        switch count {
-        case 0: return 0
-        case 1...2: return 1
-        case 3...5: return 2
-        default: return 3
-        }
-    }
-
-    static func color(level: Int) -> Color {
-        switch level {
-        case 0: return Color.secondary.opacity(0.15)
-        case 1: return Color.green.opacity(0.4)
-        case 2: return Color.green.opacity(0.7)
-        default: return Color.green
-        }
     }
 
     private static let formatter: DateFormatter = {
