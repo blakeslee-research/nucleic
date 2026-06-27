@@ -224,7 +224,12 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
 
 ---
 
-## 4. DAU heartbeat  *(independent — buildable now; opt-out + anonymous)*
+## 4. DAI heartbeat — daily active installs  *(independent — buildable now; opt-out + anonymous)*
+
+This is the **install** metric: keyed by a random per-install UUID, it deliberately knows nothing
+about *who* is behind an install, so it counts installs, not users. For a true user count see the
+relay DAU (§2.2). "DAU" was the original name here; it was renamed to **DAI** to stop implying it
+de-duplicates a person across their Mac and iPhone (it doesn't).
 
 **Client (Swift — both macOS host and iOS).** Both platforms hit the same endpoint and share the
 same payload shape; a `platform` dimension distinguishes them everywhere downstream.
