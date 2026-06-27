@@ -304,7 +304,8 @@ liability on day one.
 | R2 bucket | `nucleic-updates` (+ custom domain) | Sparkle host |
 | Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, APNS, relay |
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
-| Analytics Engine | dataset `nucleic_dau` (binding `DAU`) | DAU |
+| Analytics Engine | dataset `nucleic_dai` (binding `NUCLEIC_DAI`) | DAI — daily active installs |
+| Analytics Engine | dataset `nucleic_relay_dau` (binding `NUCLEIC_RELAY_DAU`) | relay DAU — daily active users (§2.2) |
 | KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS` | relay admission, device tokens |
 | Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV` | APNS sender |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
