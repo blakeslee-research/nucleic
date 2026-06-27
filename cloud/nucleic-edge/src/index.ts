@@ -86,6 +86,9 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
     return new Response("revoked", { status: 403 });
   }
 
+  // Admission succeeded — count this connection toward the relay DAU (indexed by roomId ≈ user).
+  writeRelayDau(env, v.claims);
+
   // Route to the room's DO, carrying the verified identity (the DO trusts these headers because
   // only this Worker can reach it).
   const stub = env.ROOMS.get(env.ROOMS.idFromName(v.claims.roomId));
