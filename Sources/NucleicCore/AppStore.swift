@@ -2292,6 +2292,7 @@ public final class AppStore: ConflictArbiter {
             lastError = nil
             // The trunk is now squashed into base and resynced onto it — nothing left to integrate.
             nvrsionPendingByID[projectID] = false
+            reconsiderNvrsionAutoIntegration(projectID)  // nothing pending now → stand the timer down
             lockLog.notice("nvrsion promoted project=\(projectID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
             return true
         case .nothingToPromote:
