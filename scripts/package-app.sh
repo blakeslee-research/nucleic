@@ -208,6 +208,16 @@ xattr -cr "$APP"
 # TIMESTAMP (also required by notarization). An ad-hoc/local build ("-") can't get a
 # secure timestamp, so it's only requested for a real identity.
 #
+# Hardened runtime is ALSO conditional, and this is load-bearing: the hardened runtime
+# forces library validation (CS_REQUIRE_LV), which demands every loaded Mach-O share the
+# main executable's Team ID. For a real identity that's fine — the inner Sparkle helpers
+# are re-signed with the same team below, so they match. But an AD-HOC binary has no team
+# identity, and the app and Sparkle.framework are signed in separate ad-hoc operations, so
+# the loader rejects Sparkle at launch with "mapping process and mapped file have different
+# Team IDs" (EXC_CRASH / DYLD, even though `codesign --verify` — a static check — passes).
+# Ad-hoc local builds don't need (and can't notarize with) the hardened runtime, so we omit
+# it for them; that drops the library-validation requirement and the embedded Sparkle loads.
+#
 # The virtualization entitlement is applied to the main executable so the app can
 # boot Linux VMs in-process (ContainerEngine). `com.apple.security.virtualization`
 # is NOT a restricted/managed entitlement: it needs no special Apple approval and no
@@ -215,18 +225,24 @@ xattr -cr "$APP"
 # restricted entitlement we deliberately avoid is com.apple.vm.networking; see BUILD.md.)
 if [ "$SIGN_ID" = "-" ]; then
   TS_FLAG=(--timestamp=none)          # ad-hoc: no secure timestamp available
-  echo "▸ Code-signing ad-hoc (local only — not distributable, not notarizable)"
+  RT_FLAG=()                          # ad-hoc: NO hardened runtime (would force library validation
+                                      #         and reject the separately-ad-hoc-signed Sparkle)
+  echo "▸ Code-signing ad-hoc (local only — not distributable, not notarizable; no hardened runtime)"
 else
   TS_FLAG=(--timestamp)               # Developer ID: secure timestamp for notarization
+  RT_FLAG=(--options runtime)         # Developer ID: hardened runtime, required by notarization
   echo "▸ Code-signing for distribution (identity: $SIGN_ID)"
 fi
 
-# Sign inside-out: every nested Mach-O MUST be signed with the hardened runtime BEFORE the
-# enclosing bundle, or notarization rejects the unsigned inner code. Sparkle.framework carries
-# its own helper executables (the Autoupdate tool, the Updater app, and the Installer/Downloader
-# XPC services) which codesign does NOT sign transitively when it seals the framework, so each is
+# Sign inside-out: every nested Mach-O MUST be signed BEFORE the enclosing bundle, or (for a
+# real identity) notarization rejects the unsigned inner code. Sparkle.framework carries its own
+# helper executables (the Autoupdate tool, the Updater app, and the Installer/Downloader XPC
+# services) which codesign does NOT sign transitively when it seals the framework, so each is
 # signed explicitly here, deepest-first, exactly as Sparkle's "sign outside Xcode" guidance says.
-sign_one() { [ -e "$1" ] && codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$1"; }
+# (RT_FLAG carries the hardened runtime only for a real identity — see the note above.)
+# (${RT_FLAG[@]+...} guard: RT_FLAG is empty for ad-hoc, and bash 3.2 — macOS's /bin/bash —
+# errors on "${empty[@]}" under `set -u`; the guard expands to nothing when unset/empty.)
+sign_one() { [ -e "$1" ] && codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" --sign "$SIGN_ID" "$1"; }
 SPK="$CONTENTS/Frameworks/Sparkle.framework"
 if [ -d "$SPK" ]; then
   V="$SPK/Versions/B"
@@ -240,13 +256,13 @@ fi
 shopt -s nullglob
 for nested in "$CONTENTS/Frameworks"/*.framework; do
   [ "$nested" = "$SPK" ] && continue
-  codesign --force --options runtime "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
+  codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
 done
 shopt -u nullglob
 
 # Finally the app bundle itself — signs the main executable with the virtualization
 # entitlement and seals the bundle.
-codesign --force --options runtime "${TS_FLAG[@]}" \
+codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" \
   --entitlements "$ROOT/signing/nucleic.entitlements" \
   --sign "$SIGN_ID" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
