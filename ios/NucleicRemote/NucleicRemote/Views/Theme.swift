@@ -103,6 +103,26 @@ extension Risk {
     }
 }
 
+/// Adds a "Done" button to the keyboard's accessory toolbar so any focused composer can always
+/// dismiss the keyboard. The multiline composers (`axis: .vertical`) turn Return into a newline,
+/// so without this there's no way to release the keyboard once it opens. The modifier carries its
+/// own `@FocusState` and binds it to the field, keeping callers to a single `.keyboardDismissable()`.
+struct KeyboardDismissable: ViewModifier {
+    @FocusState private var focused: Bool
+    func body(content: Content) -> some View {
+        content
+            .focused($focused)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button { focused = false } label: {
+                        Label("Done", systemImage: "keyboard.chevron.compact.down")
+                    }
+                }
+            }
+    }
+}
+
 /// A lifted card surface with a hairline border — the mobile echo of `AppTheme.surface`.
 struct CardBackground: ViewModifier {
     var padding: CGFloat = 14
@@ -120,6 +140,10 @@ extension View {
     func card(padding: CGFloat = 14) -> some View { modifier(CardBackground(padding: padding)) }
     /// Apply the teal accent app-wide.
     func nucleicTint() -> some View { tint(Palette.accent) }
+    /// Give a text field a way to release the keyboard. Without this, iOS leaves a focused
+    /// composer no dismiss affordance (no Return key on a vertical/multiline field, nothing to
+    /// tap) and the keyboard stays up. See `KeyboardDismissable`.
+    func keyboardDismissable() -> some View { modifier(KeyboardDismissable()) }
     /// Wrap a composer field in the orchestra purple ring while `active` (mirrors the Mac's
     /// animated composer glow, lighter touch).
     func orchestraGlow(active: Bool, cornerRadius: CGFloat = 8) -> some View {

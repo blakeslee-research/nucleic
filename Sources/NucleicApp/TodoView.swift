@@ -29,6 +29,7 @@ struct QuickTodoSheet: View {
                     }
                 }
                 .menuStyle(.button)
+                .menuIndicator(.hidden)  // we draw our own chevron in the label
                 .fixedSize()
                 Spacer()
                 Text("⌘↵ to add").font(.caption2).foregroundStyle(.tertiary)
@@ -94,6 +95,7 @@ struct EditTodoSheet: View {
                     }
                 }
                 .menuStyle(.button)
+                .menuIndicator(.hidden)  // we draw our own chevron in the label
                 .fixedSize()
                 Spacer()
                 Text("⌘↵ to save").font(.caption2).foregroundStyle(.tertiary)

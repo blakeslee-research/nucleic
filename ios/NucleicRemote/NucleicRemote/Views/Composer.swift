@@ -48,6 +48,7 @@ struct StartChatComposer: View {
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...5)
                     .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
+                    .keyboardDismissable()
                 Button {
                     if let project = selected {
                         store.startChat(in: project.id, message: draft, model: model, effort: effort, auto: auto)
@@ -92,6 +93,7 @@ struct QuickTodos: View {
                 TextField("Capture an idea…", text: $draft)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(capture)
+                    .keyboardDismissable()
                 Button(action: capture) { Image(systemName: "plus.circle.fill").font(.title3) }
                     .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.canControl)
             }

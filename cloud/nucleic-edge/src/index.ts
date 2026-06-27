@@ -58,7 +58,7 @@ async function handleHeartbeat(request: Request, env: Env): Promise<Response> {
 }
 
 function writeHeartbeat(env: Env, hb: Heartbeat): void {
-  env.DAU.writeDataPoint({
+  env.NUCLEIC_DAU.writeDataPoint({
     indexes: [hb.installId],
     blobs: [hb.platform, hb.osVersion, hb.channel, hb.appVersion, hb.build, hb.arch, hb.locale],
     doubles: [1],
