@@ -444,7 +444,9 @@ Each phase builds + `swift test --build-system native` green before the next.
 as a path-scoped commit (optionally gated by a pre-land hook), holds a file warm until idle past
 `keepWarmIdle` or turn-end, recovers cleanly from a crash, can be toggled on/off freely (existing
 chats keep their mode), and
-the user promotes the trunk's accumulated work into the real branch as one squashed commit on demand.
+the user promotes the trunk's accumulated work into the real branch as one squashed commit on demand —
+either the **whole trunk** at once, or **a single finished chat** (`promoteNvrsionSession`) without
+waiting for a long-running sibling to complete (§6 per-session promotion).
 Everything is behind the per-project Beta opt-in (default off, Control-only).
 
 > **Keep-warm has two tiers now:** a landed file is held until it goes idle past the project's
