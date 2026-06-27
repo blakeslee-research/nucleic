@@ -32,24 +32,24 @@ ARTIFACT="${1:?usage: notarize.sh <path-to-.app-or-.dmg>}"
 
 PROFILE="${NUCLEIC_NOTARY_PROFILE:-nucleic-notary}"
 
-# Build the notarytool auth arguments from whichever credential is available.
-auth_args() {
-  if [ -n "${NUCLEIC_ASC_KEY_PATH:-}" ] && [ -n "${NUCLEIC_ASC_KEY_ID:-}" ] && [ -n "${NUCLEIC_ASC_ISSUER_ID:-}" ]; then
-    printf '%s\0' --key "$NUCLEIC_ASC_KEY_PATH" --key-id "$NUCLEIC_ASC_KEY_ID" --issuer "$NUCLEIC_ASC_ISSUER_ID"
-  elif xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; then
-    printf '%s\0' --keychain-profile "$PROFILE"
-  else
-    cat >&2 <<EOF
+# Build the notarytool auth arguments from whichever credential is available. Built straight into
+# an array (no `mapfile` — that's a bash 4 builtin and macOS ships bash 3.2; and no function +
+# process substitution, so the `exit 1` below actually aborts the script rather than a subshell).
+AUTH=()
+if [ -n "${NUCLEIC_ASC_KEY_PATH:-}" ] && [ -n "${NUCLEIC_ASC_KEY_ID:-}" ] && [ -n "${NUCLEIC_ASC_ISSUER_ID:-}" ]; then
+  AUTH=(--key "$NUCLEIC_ASC_KEY_PATH" --key-id "$NUCLEIC_ASC_KEY_ID" --issuer "$NUCLEIC_ASC_ISSUER_ID")
+elif xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; then
+  AUTH=(--keychain-profile "$PROFILE")
+else
+  cat >&2 <<EOF
 notarize: no notary credentials found.
 
   • Local: create a stored profile once, then set NUCLEIC_NOTARY_PROFILE (default 'nucleic-notary'):
       xcrun notarytool store-credentials nucleic-notary --key AuthKey_XXXX.p8 --key-id <KeyID> --issuer <IssuerID>
   • CI:    export NUCLEIC_ASC_KEY_PATH / NUCLEIC_ASC_KEY_ID / NUCLEIC_ASC_ISSUER_ID
 EOF
-    exit 1
-  fi
-}
-mapfile -d '' AUTH < <(auth_args)
+  exit 1
+fi
 
 submit() {  # submit <container> — submits and waits for Apple's verdict
   echo "▸ Submitting $(basename "$1") to Apple notary service (this can take a few minutes)…"
