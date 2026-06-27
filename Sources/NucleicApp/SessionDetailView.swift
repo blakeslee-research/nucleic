@@ -333,6 +333,10 @@ struct SessionDetailView: View {
                     choiceLabel(ModelCatalog.effortDisplayName(level),
                                 isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
+                // Orchestra is a one-way latch: once it's on for a chat it can't be turned off, so
+                // the ordinary levels are disabled (the host ignores the switch anyway — see
+                // `SessionController.setEffort`). Keeps the menu honest rather than a silent no-op.
+                .disabled(isOrchestra)
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
             // canonical efforts (xhigh + standing consent to fan out to parallel subagents). It's
@@ -343,7 +347,9 @@ struct SessionDetailView: View {
                 orchestraMenuItem(available: isControlProject)
             }
             .disabled(!isControlProject)
-            .help(isControlProject ? ModelCatalog.orchestraBlurb : ModelCatalog.orchestraRequiresControlHelp)
+            .help(isControlProject
+                ? (isOrchestra ? ModelCatalog.orchestraLockedHelp : ModelCatalog.orchestraBlurb)
+                : ModelCatalog.orchestraRequiresControlHelp)
         } label: {
             Group {
                 if isOrchestra {
