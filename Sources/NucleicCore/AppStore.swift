@@ -59,6 +59,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// isn't a question (a plain approval) or there's none.
     public var pendingQuestionCount: Int?
     public var auto: Bool
+    /// The session's selected reasoning effort, or the orchestra sentinel when orchestration
+    /// mode is on — raw per-session state (not default-resolved), so `nil` means the chat
+    /// inherits the app default. Drives the sidebar's orchestra marker via `isOrchestra`.
+    public var effort: String?
     public var favorite: Bool
     public var archived: Bool
     /// The chat finished its work but the user hasn't opened it since — drives the
