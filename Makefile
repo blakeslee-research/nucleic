@@ -70,11 +70,11 @@ dmg-rc:
 dmg-stable:
 	./scripts/make-dmg.sh stable
 
-# Releases bump ./VERSION: build number always +1, plus an optional semver bump via BUMP.
-#   make release-beta                 # 0.1.0 (827) -> 0.1.0 (828): build only
-#   make release-beta BUMP=patch      # -> 0.1.1 (828)
-#   make release-beta BUMP=minor      # -> 0.2.0 (828)
+# Releases bump ./VERSION: build number always +1, plus a semver bump via BUMP (default minor).
+#   make release-beta                 # 0.1.0 (827) -> 0.2.0 (828): minor (the default)
 #   make release-beta BUMP=major      # -> 1.0.0 (828)
+#   make release-beta BUMP=patch      # -> 0.1.1 (828)
+#   make release-beta BUMP=build      # -> 0.1.0 (828): build number only
 
 ## release-beta: signed + notarized + stapled DMG release (beta channel). BUMP=major|minor|patch
 release-beta:
