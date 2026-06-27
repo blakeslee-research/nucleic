@@ -289,7 +289,7 @@ Both can store the heartbeat; they answer different questions.
 | Ops & cost | schema-less, fire-and-forget, very cheap/generous free tier | schema + migrations + storage growth; still cheap, more to run |
 | Best at | "how many DAI per day, split by platform/channel/version" — the headline metric | exact retention/cohort/funnel analysis |
 
-**Decision: start with AE.** It nails the headline DAU metric, auto-expires, stores no IP, and
+**Decision: start with AE.** It nails the headline DAI metric, auto-expires, stores no IP, and
 keeps the smallest identifier footprint — the right fit for a local-first, privacy-respecting app.
 Reach for D1 (or add it alongside) only when you specifically want exact retention/cohort
 analysis; the two aren't mutually exclusive, but there's no reason to carry D1's retention
