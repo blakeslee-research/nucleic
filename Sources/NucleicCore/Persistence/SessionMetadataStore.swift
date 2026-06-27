@@ -1,8 +1,28 @@
 import Foundation
 
+/// A persisted, derived rollup of one session's transcript activity — the home
+/// dashboard's message count and per-day histogram, cached so the dashboard never
+/// has to re-scan transcripts (RUNTIME §4). Keyed by session; rebuildable at any time
+/// from the transcript, so it's a pure cache. `lastSeq` is the transcript cursor the
+/// rollup was computed at: when a session's live `lastSeq` advances past it the entry
+/// is stale and gets recomputed.
+public struct ActivityCacheEntry: Sendable, Equatable {
+    public let lastSeq: UInt64
+    /// Total user messages in the transcript.
+    public let messageCount: Int
+    /// User-message counts bucketed by start-of-day.
+    public let activityByDay: [Date: Int]
+
+    public init(lastSeq: UInt64, messageCount: Int, activityByDay: [Date: Int]) {
+        self.lastSeq = lastSeq
+        self.messageCount = messageCount
+        self.activityByDay = activityByDay
+    }
+}
+
 /// The metadata persistence surface (RUNTIME §4). Event bodies stay in the JSONL
 /// transcript; this stores only what must be *queried* — session lists, status,
-/// resume pointers, and the live approval queue.
+/// resume pointers, the live approval queue, and the derived dashboard activity cache.
 ///
 /// SessionController depends on this protocol, not on GRDB directly, so the event
 /// pipeline stays storage-agnostic and tests can use an in-memory fake.
@@ -16,7 +36,15 @@ public protocol SessionMetadataStore: Sendable {
     func saveSession(_ session: Session) async throws
     func loadSession(id: SessionID) async throws -> Session?
     func loadSessions(projectID: ProjectID) async throws -> [Session]
+    /// Every session across all projects in one query — the launch/dashboard fast path,
+    /// so the sidebar and dashboard load without a per-project round-trip.
+    func loadAllSessions() async throws -> [Session]
     func deleteSession(id: SessionID) async throws
+
+    /// The full dashboard activity cache, keyed by session id.
+    func loadActivityCache() async throws -> [SessionID: ActivityCacheEntry]
+    /// Insert-or-update one session's cached activity rollup.
+    func saveActivityCache(_ sessionID: SessionID, _ entry: ActivityCacheEntry) async throws
 
     /// Record an approval as pending (resolved_at IS NULL).
     func saveApproval(_ request: ApprovalRequest) async throws
