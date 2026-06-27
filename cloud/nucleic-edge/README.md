@@ -2,10 +2,12 @@
 
 Cloudflare Worker for Nucleic's cloud edge. See `docs/CLOUD_INFRA.md` for the full design.
 
-- **Phase A (now):** `POST /v1/heartbeat` — anonymous DAU heartbeat → Workers Analytics Engine
-  (`nucleic_dau`). `GET /health` for a liveness check.
-- **Phase B/C (later):** WebSocket relay (Durable Object `Room`) + APNS approval push. Bindings
-  for those are stubbed as comments in `wrangler.jsonc`.
+- **Phase A (now):** `POST /v1/heartbeat` — anonymous **DAI** (daily active installs) heartbeat →
+  Workers Analytics Engine (`nucleic_dai`). Indexed by a random install UUID, so it counts
+  installs, not users. `GET /health` for a liveness check.
+- **Phase B/C (later):** WebSocket relay (Durable Object `Room`) + APNS approval push. The relay
+  also writes a true daily-active-**user** metric (`nucleic_relay_dau`), indexed by `roomId` ≈
+  account — see [Relay DAU](#relay-dau) below.
 
 ## Develop
 
