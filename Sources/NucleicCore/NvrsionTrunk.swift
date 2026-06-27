@@ -142,7 +142,8 @@ public actor NvrsionTrunk {
                 let add = try? await git.run(["add", "-A", "--"] + specs, in: trunkPath)
                 let commit = try? await git.run(
                     ["-c", "commit.gpgsign=false", "commit", "-m", message,
-                     "--trailer", "Nucleic-Session: \(session.rawValue)", "--"] + specs,
+                     "--trailer", "Nucleic-Session: \(session.rawValue)",
+                     "--trailer", Self.coauthorTrailer, "--"] + specs,
                     in: trunkPath)
                 guard let commit else {
                     if attempt < 2 { try? await Task.sleep(nanoseconds: 60_000_000); continue }
