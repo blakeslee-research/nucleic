@@ -229,6 +229,9 @@ struct TranscriptList: View {
                 }
                 .padding()
             }
+            // A drag on the transcript dismisses the keyboard, so a tall multiline composer can
+            // be put away without leaving the session.
+            .scrollDismissesKeyboard(.interactively)
             // Coalescing means item count lags event count; key the autoscroll on the raw stream
             // so every streamed delta keeps the view pinned to the bottom.
             .onChange(of: events.count) {
