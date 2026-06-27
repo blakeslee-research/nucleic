@@ -3049,26 +3049,47 @@ public final class AppStore: ConflictArbiter {
     /// session's transcript to tally user turns by day (small JSONL files).
     public func loadDashboard() async {
         let projects = (try? await database.loadProjects()) ?? []
-        var sessions: [Session] = []
-        for project in projects {
-            sessions += (try? await database.loadSessions(projectID: project.id)) ?? []
-        }
+        let sessions = (try? await database.loadAllSessions()) ?? []
+        // Serve the message count + activity grid from the persisted per-session cache so
+        // opening Home never re-scans every transcript on the main thread (the old beachball).
+        let cache = (try? await database.loadActivityCache()) ?? [:]
 
         let calendar = Calendar.current
         var activity: [Date: Int] = [:]
         var messages = 0
+        // A cache entry is usable while its cursor still covers the session's live lastSeq;
+        // a missing or stale (transcript-grew) entry is recomputed off-main below.
+        var stale: [(id: SessionID, path: String)] = []
         for session in sessions {
-            guard let (_, events) = try? TranscriptReader(
-                url: URL(fileURLWithPath: session.transcriptPath)).read()
-            else { continue }
-            for event in events {
-                if case .userText = event.kind {
-                    messages += 1
-                    activity[calendar.startOfDay(for: event.at), default: 0] += 1
-                }
+            if let entry = cache[session.id], entry.lastSeq >= session.lastSeq {
+                messages += entry.messageCount
+                for (day, count) in entry.activityByDay { activity[day, default: 0] += count }
+            } else {
+                stale.append((id: session.id, path: session.transcriptPath))
             }
         }
+        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
 
+        // Refresh any cold/stale sessions off the main actor, persist them, and republish so
+        // the grid fills in without ever blocking the UI.
+        guard !stale.isEmpty else { return }
+        let prepared = await Self.prepareSessions(stale, calendar: calendar)
+        for (id, prep) in prepared {
+            messages += prep.messageCount
+            for (day, count) in prep.activityByDay { activity[day, default: 0] += count }
+            try? await database.saveActivityCache(id, ActivityCacheEntry(
+                lastSeq: prep.events.last?.seq ?? 0,
+                messageCount: prep.messageCount, activityByDay: prep.activityByDay))
+        }
+        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
+    }
+
+    /// Publish the dashboard rollup to the observable state. The status-derived counts
+    /// (chats/active) come straight from the cheap session list; the message count and
+    /// activity grid are supplied by the caller (cache-served, refined as stale entries land).
+    private func publishDashboard(
+        projects: [Project], sessions: [Session], activity: [Date: Int], messages: Int
+    ) {
         let visible = sessions.filter { !$0.archived }
         let active = visible.filter { !$0.status.isTerminal }.count
         dashboard = DashboardStats(
