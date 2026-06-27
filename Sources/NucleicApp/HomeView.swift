@@ -336,6 +336,11 @@ struct HomeView: View {
     /// cue for the composer's lavender accent.
     private var isControlProject: Bool { selectedProject?.isNucleicControlled == true }
 
+    /// Whether the selected project is governed by nvrsion (shared trunk). When it is, the new
+    /// chat lands on the shared trunk and merges by project-level promotion, so a per-chat Merge
+    /// toggle is meaningless and hidden — mirrors the in-session composer.
+    private var nvrsionActive: Bool { selectedProject?.nvrsionActive == true }
+
     /// The accent palette for the chat bar: lavender when the selected project is Nucleic
     /// Control (matching how that project's own session is themed), the app default (teal)
     /// otherwise. Recomputed as the project picker changes, so the accent tracks the selection.
