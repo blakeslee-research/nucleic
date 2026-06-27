@@ -244,17 +244,37 @@ Trunk accumulates per-edit, session-attributed commits. The project's **real bas
 by promotion**, which keeps the user in command (NUCLEIC_CONCEPT) and the real history clean despite
 per-edit churn.
 
-- **Explicit promotion** *(implemented)* — `AppStore.promoteNvrsionTrunk` / `NvrsionTrunk.promote`,
-  surfaced as the **"Promote trunk → `<base>`"** button in the project's nvrsion settings.
-  `git merge --squash nucleic/trunk` in the project's root checkout (which is on `base` and untouched
-  by nvrsion agents) → **one clean commit** on the real branch (trailer `Nucleic-Promote: 1`), then a
-  best-effort merge of `base` back into the trunk so the *next* promotion squashes only new work.
-  Conflicts (e.g. `base` edited outside the trunk) reset cleanly and are reported; an unchanged trunk
-  returns *nothing-to-promote*.
-- **Autoship-on-completion** *(deferred — see §15)*: squashing a *single session's* attributed commits
-  out of an interleaved shared history is ill-defined when sessions edit overlapping files over time
-  (which commit is "theirs" after a later session touched the same file?). v0 ships the well-defined
-  **whole-trunk** promotion; per-session autoship is left as future work.
+- **Whole-trunk promotion** *(implemented)* — `AppStore.promoteNvrsionTrunk` / `NvrsionTrunk.promote`,
+  surfaced as the **"Integrate trunk → `<base>`"** button. `git merge --squash nucleic/trunk` in the
+  project's root checkout (which is on `base` and untouched by nvrsion agents) → **one clean commit**
+  on the real branch (trailer `Nucleic-Promote: 1`), then a best-effort merge of `base` back into the
+  trunk so the *next* promotion squashes only new work. Conflicts (e.g. `base` edited outside the
+  trunk) reset cleanly and are reported; an unchanged trunk returns *nothing-to-promote*. It waits for
+  the project to fall quiet (no chat mid-turn), and an auto-integrate countdown ships it on its own
+  once it does.
+- **Per-session promotion** *(implemented)* — `AppStore.promoteNvrsionSession` / `NvrsionTrunk.promoteSession`,
+  surfaced as the **"Integrate this chat → `<base>`"** button in a chat's menu. Ships **one finished
+  chat's work without waiting** for a long-running sibling — the slowness the whole-trunk gate imposes
+  when several chats are done but one is mid-marathon. Because the trunk is always conflict-free
+  composed content (§0.3), this is *not* a fragile replay of a session's interleaved commits; it
+  **lifts the current trunk content of the files the chat is the latest author of** onto base as one
+  commit (trailers `Nucleic-Promote: 1` + `Nucleic-Session: <S>`). Concretely, in the root checkout:
+  of the files where trunk differs from base, take those whose most-recent trunk commit carries this
+  session's trailer, and `git checkout nucleic/trunk -- <those>` (a direct content overwrite — no
+  3-way merge, so **no conflict and idempotent**: a re-promote finds them already in base and ships
+  nothing). A file a *later* sibling re-touched is that sibling's to ship, not this chat's; a file
+  composed of this chat's edit over an earlier sibling's already-landed edit ships whole (safe — the
+  lock invariant means every earlier edit to it was complete before this chat took the file). The lone
+  refusal (`.conflicted`) is a file whose `base` side was edited **outside** the trunk since the fork,
+  which an overwrite would clobber — the same guard the whole-trunk promote has. Crucially it runs
+  **only against `base` and the trunk branch ref — it never touches the trunk working copy**, so every
+  other session's locks, warm files, and re-ground state are left completely intact (§4, §7): siblings
+  stay aware of each other's work exactly as before. Gated on *this* chat (not the project) being past
+  its turn, so a half-written change is never shipped.
+- **Autoship-on-completion** *(deferred — see §15)*: the per-session action above is user-initiated;
+  *automatically* firing it the instant a chat completes its turn is the remaining refinement. The
+  hard part — separating a session's net contribution from interleaved shared history — is resolved by
+  the latest-author model above, so the deferral is now just about the auto-trigger policy.
 - Promotion is the *only* place a real-branch mutation happens, so it stays the single audit gate.
 
 ---
@@ -390,9 +410,16 @@ public actor NvrsionTrunk {
     /// Land exactly `paths` for `session` as one path-scoped commit (serialized). Runs the
     /// pre-land hook first; returns .rejected(stderr) if it fails (lock kept warm by the caller).
     public func land(_ session: SessionID, paths: [String]) async -> NvrLandResult
-    /// Promote trunk → base (squash; §6), optionally scoped to one session's attributed commits.
-    public func promote(_ project: Project, session: SessionID?) async -> NvrPromoteResult
+    /// Promote the whole trunk → base (squash; §6).
+    public func promote(...) async -> NvrPromoteResult
+    /// Promote one chat → base (§6): lift the current trunk content of the files `session` is the
+    /// latest author of onto base as one commit. Idempotent; never touches the trunk working copy.
+    public func promoteSession(..., session: SessionID, message: String) async -> NvrPromoteResult
 }
+
+// AppStore surfaces both as user actions:
+//   promoteNvrsionTrunk(_ projectID:)   — whole trunk; gated on the whole project being quiet.
+//   promoteNvrsionSession(_ sessionID:) — one chat; gated only on *that* chat being past its turn.
 
 public enum NvrLandResult: Sendable, Equatable { case landed(sha: String); case rejected(String); case failed(String) }
 ```
@@ -417,7 +444,9 @@ Each phase builds + `swift test --build-system native` green before the next.
 as a path-scoped commit (optionally gated by a pre-land hook), holds a file warm until idle past
 `keepWarmIdle` or turn-end, recovers cleanly from a crash, can be toggled on/off freely (existing
 chats keep their mode), and
-the user promotes the trunk's accumulated work into the real branch as one squashed commit on demand.
+the user promotes the trunk's accumulated work into the real branch as one squashed commit on demand —
+either the **whole trunk** at once, or **a single finished chat** (`promoteNvrsionSession`) without
+waiting for a long-running sibling to complete (§6 per-session promotion).
 Everything is behind the per-project Beta opt-in (default off, Control-only).
 
 > **Keep-warm has two tiers now:** a landed file is held until it goes idle past the project's
@@ -447,6 +476,10 @@ New: `NvrsionTrunkTests`, `NvrsionReleaseGovernorTests`.
 | 10 | Gate off-paths | Non-control / per-session-container / disabled → classic worktree path; no trunk created. |
 | 11 | Flip is always safe | Toggling nvrsion is allowed even with idle chats present; existing chats keep their mode (worktree vs trunk), new chats follow the new setting. |
 | 12 | No conflict possible | Concurrent disjoint edits + serialized commits never produce a git conflict on trunk. |
+| 13 | Per-chat promote, disjoint | Promote chat A while sibling B works: A's files reach base; B's stay on the trunk, pending; re-promoting A ships nothing (idempotent); B promotes independently after. |
+| 14 | Per-chat promote, shared file | A edits a file after B: A (latest author) ships the file whole; B then has nothing left to promote. |
+| 15 | Per-chat promote, base diverged | A file edited on `base` outside the trunk → `.conflicted`; base's edit survives untouched. |
+| 16 | Per-chat promote doesn't wait | With a long-running sibling, whole-trunk integrate is unavailable, yet a finished chat promotes; a mid-turn chat's own promote is refused. |
 
 ---
 
@@ -467,3 +500,7 @@ New: `NvrsionTrunkTests`, `NvrsionReleaseGovernorTests`.
    trunk per project. Domain keying (§10) already allows generalizing later.
 6. **iOS parity.** Surface trunk state + per-file warm-locks read-only over the sync protocol
    (additive wire fields), as the lock viewer does today.
+7. **Auto per-session promotion.** Per-session promotion is now implemented as a user action (§6);
+   *automatically* firing it the moment a chat finishes its turn (so finished chats ship hands-free
+   while siblings keep working) is the remaining policy question — when to trigger, and how it
+   interacts with the whole-trunk auto-integrate countdown.

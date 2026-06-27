@@ -1,6 +1,6 @@
 # Nucleic Cloud Infrastructure Plan (Cloudflare)
 
-> **Status (2026-06-26):** Phase A shipped (DAU heartbeat both platforms + Sparkle→R2). Phase
+> **Status (2026-06-26):** Phase A shipped (DAI heartbeat both platforms + Sparkle→R2). Phase
 > B/C **cloud infrastructure is built and tested** in `cloud/nucleic-edge/` (relay Worker +
 > `Room` Durable Object + APNS sender + two-tier relay tokens; typecheck + unit tests + dry-run
 > green), and the iOS push-registration client is in place (`PushRegistrar`, entitlements, token
@@ -28,8 +28,9 @@ that answers approval prompts. Today there is **no cloud infrastructure**:
 - **Telemetry**: none. No install ID, no analytics. Positioned as privacy-respecting.
 
 **Goal:** stand up Cloudflare infrastructure for (1) Sparkle update hosting, (2) the relay +
-APNS approval-push path, and (3) a privacy-respecting DAU heartbeat — all under
-`*.nucleic.blakeslee.xyz`, Workers-first.
+APNS approval-push path, and (3) a privacy-respecting **DAI** (daily active installs) heartbeat —
+all under `*.nucleic.blakeslee.xyz`, Workers-first. The relay additionally yields a true
+daily-active-**user** count (§2.2), since it carries a per-account identity the heartbeat doesn't.
 
 ## Decisions
 
@@ -37,9 +38,10 @@ APNS approval-push path, and (3) a privacy-respecting DAU heartbeat — all unde
 |---|---|
 | Zone / naming | `blakeslee.xyz` (Cloudflare), pattern `*.nucleic.blakeslee.xyz` |
 | Sparkle hosting | Migrate to **R2** (custom domain, CDN-cached); GitHub release kept as documented fallback origin |
-| DAU posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
-| DAU clients | **Both macOS and iOS**, differentiated by a first-class `platform` dimension |
-| DAU store | **Analytics Engine** to start (privacy-aligned, auto-expiring); D1 only if exact retention/cohorts are later wanted |
+| Headline metric | **DAI — daily active installs** (anonymous, keyed by a random per-install ID). It counts installs, not users: one person on a Mac + an iPhone is two. A true daily-active-*user* count comes from the relay, which carries a per-account identity (§2.2) |
+| DAI posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
+| DAI clients | **Both macOS and iOS**, differentiated by a first-class `platform` dimension |
+| DAI store | **Analytics Engine** to start (privacy-aligned, auto-expiring); D1 only if exact retention/cohorts are later wanted |
 | `relayToken` | Two-tier: long-lived **membership credential** (issued at pairing) + JIT short-lived **connection token**; host-minted, hashed in KV, revoked on unpair (see §2.1) |
 
 ## Topology
@@ -47,8 +49,8 @@ APNS approval-push path, and (3) a privacy-respecting DAU heartbeat — all unde
 | Hostname | Backed by | Purpose |
 |---|---|---|
 | `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain, no Worker in path) | Sparkle appcast XML + DMGs, CDN-cached |
-| `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAU); internal APNS sender module |
-| `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger |
+| `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAI); internal APNS sender module |
+| `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger, relay DAU (§2.2) |
 
 One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signing code shared
 between the heartbeat path and the relay's push trigger, and keeps ops to a single deploy. It
@@ -147,6 +149,29 @@ Net properties: tokens are unguessable, stored only hashed (a KV leak yields not
 bound to one room/device/scope (no cross-room replay), and short-lived at the connection tier
 (small replay window) — while secrecy of the payload is provided independently by Noise.
 
+### 2.2 Relay DAU — daily active *users*
+
+The headline heartbeat (§4) is **DAI** — keyed by a random per-install UUID, it counts installs,
+not users (a Mac + an iPhone in one person's hands are two installs). The relay can do better: a
+verified connection token carries `roomId`, which is **derived from the host's static public key**
+(§2.1), so **one room ≈ one user/account** no matter how many devices that user connects. That
+makes the relay the right place to measure a true daily-active-*user* number.
+
+- **Where:** the Worker writes one Analytics Engine data point on every **admitted** `/relay`
+  connection (after token verify + revocation check pass, in `handleRelay`). No new client work —
+  the identity already rides in the token.
+- **Store:** AE dataset **`nucleic_relay_dau`** (binding `NUCLEIC_RELAY_DAU`), **indexed by
+  `roomId`** so `count(DISTINCT index1)` is a per-user count. `role` (`host`/`client`) and
+  `deviceId` ride along as blobs for slicing (e.g. distinct devices per user). Same-day reconnects
+  collapse under the `DISTINCT`; AE auto-timestamps, retains ~90 days, and stores no IP — same
+  privacy posture as DAI.
+- **Query (last 30 days):**
+  `SELECT toStartOfDay(timestamp) d, count(DISTINCT index1) dau FROM nucleic_relay_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d`.
+
+Note `roomId` is pseudonymous (a public-key hash, not an email/name), so this is still
+privacy-respecting — it identifies an *account*, not a person. It only exists once the relay is
+live (M5); until then DAI is the only metric.
+
 ---
 
 ## 3. APNS approval push  *(M5 — interlocks with the relay)*
@@ -199,7 +224,12 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
 
 ---
 
-## 4. DAU heartbeat  *(independent — buildable now; opt-out + anonymous)*
+## 4. DAI heartbeat — daily active installs  *(independent — buildable now; opt-out + anonymous)*
+
+This is the **install** metric: keyed by a random per-install UUID, it deliberately knows nothing
+about *who* is behind an install, so it counts installs, not users. For a true user count see the
+relay DAU (§2.2). "DAU" was the original name here; it was renamed to **DAI** to stop implying it
+de-duplicates a person across their Mac and iPhone (it doesn't).
 
 **Client (Swift — both macOS host and iOS).** Both platforms hit the same endpoint and share the
 same payload shape; a `platform` dimension distinguishes them everywhere downstream.
@@ -227,16 +257,16 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
 **Endpoint + storage**
 - Worker route `POST /v1/heartbeat` on `nucleic-edge`. Validate shape, ignore malformed, **do
   not log/store the client IP**.
-- **Primary store: Workers Analytics Engine** dataset `nucleic_dau`. Write with the install ID
+- **Primary store: Workers Analytics Engine** dataset `nucleic_dai`. Write with the install ID
   as the **index** so unique counts are accurate:
-  `env.NUCLEIC_DAU.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
-  Query via the SQL API (DAU split by platform):
-  `SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform`.
+  `env.NUCLEIC_DAI.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
+  Query via the SQL API (DAI split by platform):
+  `SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dai FROM nucleic_dai WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform`.
   AE auto-timestamps, retains ~90 days, requires no schema, and stores no IP — aligns with the
   privacy posture. (AE adaptively samples at high volume; fine at this scale.)
 - **Alternative if you later want exact counts + retention/cohorts (WAU/MAU):** a D1 table
   `heartbeat(day, install_id, platform, channel, version, PRIMARY KEY(day, install_id))` with
-  `INSERT OR IGNORE`; `DAU = COUNT(*) GROUP BY day, platform`. Add a Cron trigger to prune raw
+  `INSERT OR IGNORE`; `DAI = COUNT(*) GROUP BY day, platform`. Add a Cron trigger to prune raw
   rows >90d. This stores the ID longer-term, so the default is AE unless exact cohorts are needed
   (trade-offs detailed in §4.1).
 - **Abuse:** add a light Cloudflare Rate Limiting rule on `/v1/heartbeat` (metrics-only, not
@@ -253,13 +283,13 @@ Both can store the heartbeat; they answer different questions.
 | | **Workers Analytics Engine (chosen)** | **D1 (SQLite)** |
 |---|---|---|
 | Model | write-only time-series events; query with a ClickHouse-style SQL API | relational table you own; full SQL |
-| DAU accuracy | `count(DISTINCT index1)` on the install-ID index is accurate at this scale; AE adaptively **samples** event volume at high write rates (estimates, weighted by `_sample_interval`) | **exact** counts, no sampling |
+| DAI accuracy | `count(DISTINCT index1)` on the install-ID index is accurate at this scale; AE adaptively **samples** event volume at high write rates (estimates, weighted by `_sample_interval`) | **exact** counts, no sampling |
 | Retention | auto-expires (**~90 days**); no rows to manage | **you own it** — rows persist until you prune; enables cohort/retention (WAU/MAU, "week-N still active in week-N+4") |
 | Identifier footprint | install ID lives only in a short-lived, aggregate-oriented store | install ID kept in a growing table → larger "tracking surface"; needs a prune Cron |
 | Ops & cost | schema-less, fire-and-forget, very cheap/generous free tier | schema + migrations + storage growth; still cheap, more to run |
-| Best at | "how many DAU per day, split by platform/channel/version" — the headline metric | exact retention/cohort/funnel analysis |
+| Best at | "how many DAI per day, split by platform/channel/version" — the headline metric | exact retention/cohort/funnel analysis |
 
-**Decision: start with AE.** It nails the headline DAU metric, auto-expires, stores no IP, and
+**Decision: start with AE.** It nails the headline DAI metric, auto-expires, stores no IP, and
 keeps the smallest identifier footprint — the right fit for a local-first, privacy-respecting app.
 Reach for D1 (or add it alongside) only when you specifically want exact retention/cohort
 analysis; the two aren't mutually exclusive, but there's no reason to carry D1's retention
@@ -274,7 +304,8 @@ liability on day one.
 | R2 bucket | `nucleic-updates` (+ custom domain) | Sparkle host |
 | Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, APNS, relay |
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
-| Analytics Engine | dataset `nucleic_dau` (binding `DAU`) | DAU |
+| Analytics Engine | dataset `nucleic_dai` (binding `NUCLEIC_DAI`) | DAI — daily active installs |
+| Analytics Engine | dataset `nucleic_relay_dau` (binding `NUCLEIC_RELAY_DAU`) | relay DAU — daily active users (§2.2) |
 | KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS` | relay admission, device tokens |
 | Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV` | APNS sender |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
@@ -283,10 +314,10 @@ liability on day one.
 ## Suggested build phasing
 
 - **Phase A — ship independently of the relay:**
-  (a) Sparkle → R2 migration (§1); (b) DAU heartbeat Worker + Swift client (§4). Neither needs
+  (a) Sparkle → R2 migration (§1); (b) DAI heartbeat Worker + Swift client (§4). Neither needs
   E2EE or the relay. This is the natural "do it now" slice when implementation starts.
 - **Phase B — relay (M5):** Worker + `Room` DO + `relayToken` issuance at pairing + app-side
-  transport selection (§2).
+  transport selection (§2); relay DAU falls out of admission for free (§2.2).
 - **Phase C — APNS (M5, interlocks with B):** iOS push registration/entitlements + relay-triggered
   content-free push (§3).
 
@@ -296,13 +327,15 @@ liability on day one.
   `generate-appcast.sh` with `NUCLEIC_FEED_BASE=https://updates.nucleic.blakeslee.xyz`, upload to
   R2, `curl` the appcast, install an older build, confirm Sparkle finds + EdDSA-validates the
   update.
-- **Heartbeat:** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query the
-  AE SQL API for DAU; flip the Settings toggle and confirm no request is sent; confirm dev
-  channel never sends.
+- **Heartbeat (DAI):** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query
+  the AE SQL API (`nucleic_dai`) for DAI; flip the Settings toggle and confirm no request is sent;
+  confirm dev channel never sends.
 - **APNS:** deploy the Worker, send a test push to a sandbox device token (`wrangler dev --remote`
   or deployed), confirm delivery and that the content-free payload wakes the app to pull detail.
 - **Relay:** connect two test clients with a `relayToken` to one `roomID`, confirm frames are
-  forwarded and opaque; drop the phone socket, post an approval, confirm APNS fires.
+  forwarded and opaque; drop the phone socket, post an approval, confirm APNS fires. Then query
+  `nucleic_relay_dau` and confirm the two clients collapse to one DAU (both share the room's
+  `roomId`).
 
 ## Critical files (for the implementation passes)
 

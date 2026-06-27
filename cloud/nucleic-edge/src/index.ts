@@ -1,7 +1,7 @@
 // Nucleic edge Worker.
 //
-//   Phase A — DAU heartbeat → Workers Analytics Engine.
-//   Phase B — WebSocket relay (Durable Object `Room`) + relay-token admission.
+//   Phase A — DAI heartbeat (daily active installs) → Workers Analytics Engine.
+//   Phase B — WebSocket relay (Durable Object `Room`) + relay-token admission + relay DAU.
 //   Phase C — APNS approval push (relay-triggered, content-free).
 //
 // See docs/CLOUD_INFRA.md and cloud/nucleic-edge/README.md.
@@ -14,6 +14,7 @@ import {
   MEMBERSHIP_TTL,
   mintClaims,
   signToken,
+  type TokenClaims,
   verifyToken,
 } from "./relayToken";
 
@@ -41,7 +42,7 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-// MARK: - DAU (Phase A)
+// MARK: - DAI — daily active installs (Phase A)
 
 async function handleHeartbeat(request: Request, env: Env): Promise<Response> {
   let body: unknown;
@@ -57,8 +58,10 @@ async function handleHeartbeat(request: Request, env: Env): Promise<Response> {
   return new Response(null, { status: 204 });
 }
 
+// Indexed by the anonymous install UUID → `count(DISTINCT index1)` is a daily-active-*install*
+// count (one user across two devices counts twice). For a per-user count, see writeRelayDau.
 function writeHeartbeat(env: Env, hb: Heartbeat): void {
-  env.NUCLEIC_DAU.writeDataPoint({
+  env.NUCLEIC_DAI.writeDataPoint({
     indexes: [hb.installId],
     blobs: [hb.platform, hb.osVersion, hb.channel, hb.appVersion, hb.build, hb.arch, hb.locale],
     doubles: [1],
@@ -83,6 +86,9 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
     return new Response("revoked", { status: 403 });
   }
 
+  // Admission succeeded — count this connection toward the relay DAU (indexed by roomId ≈ user).
+  writeRelayDau(env, v.claims);
+
   // Route to the room's DO, carrying the verified identity (the DO trusts these headers because
   // only this Worker can reach it).
   const stub = env.ROOMS.get(env.ROOMS.idFromName(v.claims.roomId));
@@ -90,6 +96,20 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   headers.set("x-nucleic-role", v.claims.role);
   headers.set("x-nucleic-device", v.claims.deviceId);
   return stub.fetch(new Request(url.toString(), { method: request.method, headers, body: request.body }));
+}
+
+// Relay DAU — a true daily-active-*user* metric. Unlike the anonymous DAI heartbeat (indexed by a
+// random install UUID), the relay carries a real identity: `roomId` is derived from the host's
+// static public key (docs/CLOUD_INFRA.md §2.1), so one room ≈ one user/account. Indexing on it
+// makes `count(DISTINCT index1)` count users, not installs. `role`/`deviceId` ride along as blobs
+// for slicing (e.g. host vs client, distinct devices per user). Emitted on every admitted
+// connection; same-day reconnects collapse under the DISTINCT.
+function writeRelayDau(env: Env, claims: TokenClaims): void {
+  env.NUCLEIC_RELAY_DAU.writeDataPoint({
+    indexes: [claims.roomId],
+    blobs: [claims.role, claims.deviceId],
+    doubles: [1],
+  });
 }
 
 /** Host mints a long-lived membership token for a paired device (admin-authenticated). */

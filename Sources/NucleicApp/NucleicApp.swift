@@ -96,6 +96,10 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
+            // Play a macOS system sound when a chat finishes (Funk) or starts needing the
+            // user (Pop). The handler honors the per-cue toggles in Settings ▸ Chats; the
+            // store fires only on live transitions, so launch/resume stay silent.
+            store.chatStatusSoundHook = { ChatStatusSounds.play($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
             store.defaultAuto = ModelCatalog.storedDefaultAuto
@@ -114,6 +118,26 @@ struct NucleicApp: App {
         }
     }
 
+    /// Settle the new-chat default on a model the user can actually run. `init` seeds the stored
+    /// choice (else Opus) synchronously so the picker shows instantly; once the async provider
+    /// probes resolve, if that seed's backend isn't connected (installed + authenticated) we swap
+    /// to the highest-priority *connected* provider's default — Claude → Codex → Grok — and persist
+    /// it so Settings and new chats stay in step. (Status-driven failover still layers on top later.)
+    @MainActor
+    private func reconcileDefaultModel() async {
+        let connected = Set(
+            await ProviderAvailability.probeAll()
+                .filter(\.isConnected)
+                .map(\.backend))
+        let resolved = ModelCatalog.resolvedDefault(connected: connected)
+        guard resolved.model != store.defaultModel || resolved.effort != store.defaultEffort
+        else { return }
+        store.defaultModel = resolved.model
+        store.defaultEffort = resolved.effort
+        UserDefaults.standard.set(resolved.model, forKey: ModelCatalog.defaultModelKey)
+        UserDefaults.standard.set(resolved.effort, forKey: ModelCatalog.defaultEffortKey)
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -124,10 +148,11 @@ struct NucleicApp: App {
                     await store.loadProjects()
                     await store.loadSessions()
                     await store.loadTodos()
+                    await reconcileDefaultModel()
                     store.startQuotaPolling()
                     store.startStatusPolling()
                     store.startAutoArchivePolling()
-                    // Anonymous, opt-out, once-a-day DAU heartbeat (docs/CLOUD_INFRA.md §4).
+                    // Anonymous, opt-out, once-a-day DAI heartbeat (docs/CLOUD_INFRA.md §4).
                     Task { await HeartbeatReporter.reportIfDue() }
                 }
         }

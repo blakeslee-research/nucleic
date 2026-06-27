@@ -855,11 +855,13 @@ private struct ChatSettingsTab: View {
 
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
-    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
+    @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
 
-    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
     private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
     private var worktreeCleanupPolicy: ArchivedWorktreeCleanupPolicy {
         ArchivedWorktreeCleanupPolicy(rawValue: worktreeCleanupRaw) ?? .fallback
@@ -874,6 +876,16 @@ private struct ChatSettingsTab: View {
 
                 Toggle("Show lock events", isOn: $showLockEvents)
                 Text("Logs file-lock activity in the chat — waiting for a lock, acquiring it, and releasing it — when chats coordinate edits to the same files.")
+                    .settingsCaption()
+            }
+
+            Section("Sounds") {
+                Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
+                Text("Plays the “Funk” system sound the moment a chat's work is done.")
+                    .settingsCaption()
+
+                Toggle("Play a sound when a chat needs you", isOn: $playBlockedSound)
+                Text("Plays the “Pop” system sound when a chat is waiting on you — for a reply or an approval.")
                     .settingsCaption()
             }
 

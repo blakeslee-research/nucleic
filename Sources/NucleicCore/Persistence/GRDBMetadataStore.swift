@@ -167,6 +167,21 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // (NVRSION §8, §10). New fields are additive within the JSON, no further migration.
             try db.execute(sql: "ALTER TABLE project ADD COLUMN nvrsion_config TEXT;")
         }
+        migrator.registerMigration("v21-activity-cache") { db in
+            // Derived per-session rollup powering the home dashboard (message count + per-day
+            // histogram), so it renders from a query instead of re-scanning every transcript on
+            // the main thread. Pure cache — rebuildable from the transcript; `last_seq` is the
+            // cursor it was computed at (recompute when the session's live lastSeq advances).
+            // CASCADE so a deleted session drops its cache row.
+            try db.execute(sql: """
+                CREATE TABLE session_activity (
+                  session_id TEXT PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
+                  last_seq INTEGER NOT NULL,
+                  message_count INTEGER NOT NULL,
+                  activity_json TEXT NOT NULL
+                );
+                """)
+        }
         return migrator
     }
 
@@ -213,10 +228,31 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         }
     }
 
+    public func loadAllSessions() async throws -> [Session] {
+        try await writer.read { db in
+            try SessionRow.order(Column("updated_at").desc).fetchAll(db).map { $0.toSession() }
+        }
+    }
+
     public func deleteSession(id: SessionID) async throws {
         _ = try await writer.write { db in
             try SessionRow.deleteOne(db, key: id.rawValue)
         }
+    }
+
+    // MARK: - Activity cache (derived dashboard rollup)
+
+    public func loadActivityCache() async throws -> [SessionID: ActivityCacheEntry] {
+        try await writer.read { db in
+            try ActivityRow.fetchAll(db).reduce(into: [:]) { acc, row in
+                acc[SessionID(rawValue: row.session_id)] = row.toEntry()
+            }
+        }
+    }
+
+    public func saveActivityCache(_ sessionID: SessionID, _ entry: ActivityCacheEntry) async throws {
+        let row = ActivityRow(sessionID: sessionID, entry: entry)
+        try await writer.write { db in try row.upsert(db) }
     }
 
     // MARK: - Approvals
@@ -506,6 +542,35 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
             triageReason: triage_reason,
             createdAt: created_at,
             updatedAt: updated_at)
+    }
+}
+
+private struct ActivityRow: Codable, FetchableRecord, PersistableRecord {
+    static let databaseTableName = "session_activity"
+    var session_id: String
+    var last_seq: Int64
+    var message_count: Int
+    var activity_json: String  // JSON map of day-epoch-seconds (string) → count
+
+    init(sessionID: SessionID, entry: ActivityCacheEntry) {
+        session_id = sessionID.rawValue
+        last_seq = Int64(entry.lastSeq)
+        message_count = entry.messageCount
+        let map = Dictionary(uniqueKeysWithValues: entry.activityByDay.map {
+            (String(Int($0.key.timeIntervalSince1970)), $0.value)
+        })
+        activity_json = (try? JSONEncoder().encode(map))
+            .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    func toEntry() -> ActivityCacheEntry {
+        let map = (try? JSONDecoder().decode([String: Int].self, from: Data(activity_json.utf8))) ?? [:]
+        let byDay = Dictionary(uniqueKeysWithValues: map.compactMap { key, value -> (Date, Int)? in
+            guard let secs = TimeInterval(key) else { return nil }
+            return (Date(timeIntervalSince1970: secs), value)
+        })
+        return ActivityCacheEntry(
+            lastSeq: UInt64(max(0, last_seq)), messageCount: message_count, activityByDay: byDay)
     }
 }
 

@@ -168,6 +168,17 @@ enum ModelCatalog {
     static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
 
+    /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
+    /// default the user can actually run. The first provider the user has connected wins: Claude
+    /// → Opus 4.8 (1M) at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
+    /// "auto" (its only reasoning mode). Consulted by `resolvedDefault` when the stored default's
+    /// backend isn't connected — so the default is never a model on a provider the user lacks.
+    static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
+        (.claudeCode, "claude-opus-4-8[1m]", "high"),
+        (.codex, "gpt-5.5", "medium"),
+        (.grok, "grok-build", "auto"),
+    ]
+
     /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
     /// with its nearest-tier counterpart across the Claude ↔ GPT line, so when one provider
     /// reports an incident the app can offer a like-for-like default on the other (Opus ↔
@@ -223,6 +234,23 @@ enum ModelCatalog {
     }
     static var storedDefaultAutoShip: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoShipKey)
+    }
+
+    /// The default `(model, effort)` a new chat should use given which provider backends are
+    /// **connected** (installed *and* authenticated — see `ProviderAvailability`). Honors the
+    /// stored default when its backend is connected, so an explicit choice still wins; otherwise
+    /// falls through `providerDefaults` (Claude → Codex → Grok) to the highest-priority connected
+    /// provider, so the default is never a model whose backend the user can't reach. With nothing
+    /// connected, keeps the stored/`fallback` default so the picker always has *a* selection.
+    static func resolvedDefault(connected: Set<BackendID>) -> (model: String, effort: String) {
+        let storedModel = storedDefaultModel
+        if let backend = BackendID.forModel(storedModel), connected.contains(backend) {
+            return (storedModel, clampedEffort(storedDefaultEffort, for: storedModel))
+        }
+        if let pick = providerDefaults.first(where: { connected.contains($0.backend) }) {
+            return (pick.model, pick.effort)
+        }
+        return (storedModel, storedDefaultEffort)
     }
 
     /// The wire projection sent to paired phones (SYNC §5.2) so their composer/header pickers

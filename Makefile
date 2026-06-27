@@ -17,7 +17,8 @@
 BUILDSYS := --build-system native
 
 .PHONY: dev run beta rc stable test clean app-dev app-beta app-rc app-stable apps \
-        dmg-beta dmg-rc dmg-stable release-beta release-rc release-stable ios-release
+        dmg-beta dmg-rc dmg-stable release-beta release-rc release-stable ios-release \
+        edge-deps edge-build edge-test edge-deploy
 
 ## dev: build the dev channel (process: nucleic-local)
 dev:
@@ -99,3 +100,29 @@ test:
 ## clean: remove build products
 clean:
 	swift package clean
+
+# --- nucleic-edge cloud service (Cloudflare Worker; cloud/nucleic-edge) -------
+# Build = typecheck + bundle via wrangler's dry-run (no upload, no auth).
+# Deploy = `wrangler deploy` (needs Cloudflare auth; see cloud/nucleic-edge/README.md).
+# The Worker's npm deps install on demand whenever package*.json changes.
+
+EDGE_DIR := cloud/nucleic-edge
+
+$(EDGE_DIR)/node_modules: $(EDGE_DIR)/package.json $(EDGE_DIR)/package-lock.json
+	cd $(EDGE_DIR) && npm install
+	@touch $@
+
+## edge-deps: install the nucleic-edge Worker's npm dependencies
+edge-deps: $(EDGE_DIR)/node_modules
+
+## edge-build: typecheck + bundle the Worker without uploading (wrangler dry-run)
+edge-build: $(EDGE_DIR)/node_modules
+	cd $(EDGE_DIR) && npm run typecheck && npm run check
+
+## edge-test: run the nucleic-edge Worker unit tests
+edge-test: $(EDGE_DIR)/node_modules
+	cd $(EDGE_DIR) && npm test
+
+## edge-deploy: build, then deploy the Worker to Cloudflare (wrangler deploy)
+edge-deploy: edge-build
+	cd $(EDGE_DIR) && npm run deploy
