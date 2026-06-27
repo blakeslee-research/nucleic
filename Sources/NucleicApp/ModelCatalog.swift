@@ -236,6 +236,23 @@ enum ModelCatalog {
         UserDefaults.standard.bool(forKey: defaultAutoShipKey)
     }
 
+    /// The default `(model, effort)` a new chat should use given which provider backends are
+    /// **connected** (installed *and* authenticated — see `ProviderAvailability`). Honors the
+    /// stored default when its backend is connected, so an explicit choice still wins; otherwise
+    /// falls through `providerDefaults` (Claude → Codex → Grok) to the highest-priority connected
+    /// provider, so the default is never a model whose backend the user can't reach. With nothing
+    /// connected, keeps the stored/`fallback` default so the picker always has *a* selection.
+    static func resolvedDefault(connected: Set<BackendID>) -> (model: String, effort: String) {
+        let storedModel = storedDefaultModel
+        if let backend = BackendID.forModel(storedModel), connected.contains(backend) {
+            return (storedModel, clampedEffort(storedDefaultEffort, for: storedModel))
+        }
+        if let pick = providerDefaults.first(where: { connected.contains($0.backend) }) {
+            return (pick.model, pick.effort)
+        }
+        return (storedModel, storedDefaultEffort)
+    }
+
     /// The wire projection sent to paired phones (SYNC §5.2) so their composer/header pickers
     /// mirror this catalog — same per-backend effort caps, context windows, and grouping —
     /// without re-deriving any backend rules on-device. Built from this single source of truth.
