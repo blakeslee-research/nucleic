@@ -969,6 +969,15 @@ struct SessionRow: View {
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
+                    if summary.isOrchestra {
+                        // Orchestration mode marker, sat beside the Auto bolt. Always the
+                        // signature orchestra gold (not switched on selection like the bolt):
+                        // the gold *is* the "orchestra is on" signal, and it stays legible
+                        // against the mid-gray highlight where the teal accent would wash out.
+                        Image(systemName: "music.note.list").font(.system(size: 8))
+                            .foregroundStyle(AppTheme.orchestra)
+                            .accessibilityLabel("Orchestra")
+                    }
                     if !summary.autoShipFailed && !summary.autoShipConflict
                         && summary.lastEventWasAutoship {
                         // The most recent autoship here *succeeded* (the branch shipped)
