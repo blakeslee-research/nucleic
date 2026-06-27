@@ -327,13 +327,15 @@ liability on day one.
   `generate-appcast.sh` with `NUCLEIC_FEED_BASE=https://updates.nucleic.blakeslee.xyz`, upload to
   R2, `curl` the appcast, install an older build, confirm Sparkle finds + EdDSA-validates the
   update.
-- **Heartbeat:** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query the
-  AE SQL API for DAU; flip the Settings toggle and confirm no request is sent; confirm dev
-  channel never sends.
+- **Heartbeat (DAI):** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query
+  the AE SQL API (`nucleic_dai`) for DAI; flip the Settings toggle and confirm no request is sent;
+  confirm dev channel never sends.
 - **APNS:** deploy the Worker, send a test push to a sandbox device token (`wrangler dev --remote`
   or deployed), confirm delivery and that the content-free payload wakes the app to pull detail.
 - **Relay:** connect two test clients with a `relayToken` to one `roomID`, confirm frames are
-  forwarded and opaque; drop the phone socket, post an approval, confirm APNS fires.
+  forwarded and opaque; drop the phone socket, post an approval, confirm APNS fires. Then query
+  `nucleic_relay_dau` and confirm the two clients collapse to one DAU (both share the room's
+  `roomId`).
 
 ## Critical files (for the implementation passes)
 
