@@ -2366,7 +2366,7 @@ public final class AppStore: ConflictArbiter {
     /// chat picked up a turn, a move started, or a manual promote already shipped the trunk). Internal
     /// so tests can drive it without waiting out the real delay.
     func fireNvrsionAutoIntegration(_ projectID: ProjectID) async {
-        nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)
+        nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
         guard nvrsionIntegrationAvailable(projectID) else { return }
         await promoteNvrsionTrunk(projectID)
     }
