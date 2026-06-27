@@ -569,7 +569,16 @@ public final class AppStore: ConflictArbiter {
     /// (a mediated merge releases immediately). Internal so tests can shorten it.
     var lockReconcileInterval: Duration = .seconds(3)
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
+    /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
+    /// When a session's status last became a benign terminal (`.merged`/`.skipped`), so the
+    /// Control panel can retire the row after `autoshipShippedTTL` and the list doesn't grow
+    /// without bound. Cleared when the status leaves that state (new work) or the session is torn
+    /// down. Only benign terminals are stamped — conflicts/failures stay until the user acts.
+    private var shippedAt: [SessionID: Date] = [:]
+    /// How long a settled "Shipped"/"Nothing to ship" row lingers in the Control panel's Autoship
+    /// section before it retires. Internal so tests can shorten it.
+    var autoshipShippedTTL: TimeInterval = 300
 
     /// The most recent rate-limit telemetry seen from any session (`rate_limit_event`).
     /// The Claude usage quota is per-account, not per-session, so the latest event from
