@@ -273,7 +273,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         let haveName = try await git.run(["config", "user.name"], in: root).ok
         let haveEmail = try await git.run(["config", "user.email"], in: root).ok
         if !haveName || !haveEmail {
-            commit = ["-c", "user.name=Nucleic", "-c", "user.email=nucleic@localhost"] + commit
+            commit = ["-c", "user.name=Nucleic", "-c", "user.email=nucleic@blakeslee.xyz"] + commit
         }
         let commitResult = try await git.run(commit, in: root)
         guard commitResult.ok else {
