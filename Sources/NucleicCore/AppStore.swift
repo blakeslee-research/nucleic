@@ -741,11 +741,11 @@ public final class AppStore: ConflictArbiter {
                 upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
             }
             // Warm the dashboard activity cache from the events we already read, so opening
-            // Home is instant (no transcript re-scan). Keyed by lastSeq so it's reused until
-            // the session grows.
+            // Home is instant (no transcript re-scan). Keyed by the session's lastSeq so it's
+            // reused until the next turn (or a revert) moves it.
             if let prep {
                 try? await database.saveActivityCache(session.id, ActivityCacheEntry(
-                    lastSeq: events.last?.seq ?? session.lastSeq,
+                    lastSeq: session.lastSeq,
                     messageCount: prep.messageCount, activityByDay: prep.activityByDay))
             }
         }
