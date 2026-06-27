@@ -167,6 +167,21 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // (NVRSION §8, §10). New fields are additive within the JSON, no further migration.
             try db.execute(sql: "ALTER TABLE project ADD COLUMN nvrsion_config TEXT;")
         }
+        migrator.registerMigration("v21-activity-cache") { db in
+            // Derived per-session rollup powering the home dashboard (message count + per-day
+            // histogram), so it renders from a query instead of re-scanning every transcript on
+            // the main thread. Pure cache — rebuildable from the transcript; `last_seq` is the
+            // cursor it was computed at (recompute when the session's live lastSeq advances).
+            // CASCADE so a deleted session drops its cache row.
+            try db.execute(sql: """
+                CREATE TABLE session_activity (
+                  session_id TEXT PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
+                  last_seq INTEGER NOT NULL,
+                  message_count INTEGER NOT NULL,
+                  activity_json TEXT NOT NULL
+                );
+                """)
+        }
         return migrator
     }
 
