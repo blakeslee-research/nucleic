@@ -395,7 +395,11 @@ struct SessionDetailView: View {
     }
 
     private var autoToggle: some View {
-        let on = session?.auto ?? false
+        // Nucleic Control chats always run autonomously, so Auto is forced on and the toggle
+        // is locked there (nvrsion can't function without it). Off-control it's a normal toggle.
+        let locked = isControlProject
+        let on = autoOn
+        let lockedHelp = "Auto-approve is always on for Nucleic Control chats — they run autonomously."
         return Button {
             Task { await store.setOpenSessionAuto(!on) }
         } label: {
@@ -406,12 +410,24 @@ struct SessionDetailView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(locked)
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
-        .help(on
-            ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
-            : "Manual approvals: every gated tool asks first.")
+        .help(locked
+            ? lockedHelp
+            : (on
+                ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
+                : "Manual approvals: every gated tool asks first."))
+        // macOS suppresses .help on disabled controls, so overlay a transparent hit area to
+        // carry the explanation when Auto is locked on under Nucleic Control.
+        .overlay {
+            if locked {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .help(lockedHelp)
+            }
+        }
     }
 
     /// Combined Merge toggle + destination picker, rendered as one bordered unit so the
