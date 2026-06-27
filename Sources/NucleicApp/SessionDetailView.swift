@@ -1122,8 +1122,10 @@ struct SessionDetailView: View {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
-                // and tucks back under it when Auto is turned off.
-                if session?.auto ?? false {
+                // and tucks back under it when Auto is turned off. Under nvrsion the trunk is
+                // promoted at the project level, so a per-chat Merge toggle is meaningless and
+                // hidden entirely.
+                if autoOn && !nvrsionActive {
                     shipControl
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
@@ -1131,9 +1133,17 @@ struct SessionDetailView: View {
                 modelMenu
                 effortMenu
             }
-            .animation(.easeInOut(duration: 0.25), value: session?.auto)
+            .animation(.easeInOut(duration: 0.25), value: autoOn)
             .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
             .task(id: session?.projectID) { await loadShipBranches() }
+            // Auto is locked on under Nucleic Control; reconcile any legacy chat that predates
+            // that rule so the agent actually runs autonomously, matching the locked-on toggle.
+            // (New chats are already created auto-on.)
+            .task(id: session?.id) {
+                if isControlProject, session?.auto == false {
+                    await store.setOpenSessionAuto(true)
+                }
+            }
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
             // The mode/model controls go inert (and dim) alongside the field in an
