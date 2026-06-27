@@ -287,7 +287,7 @@ Both can store the heartbeat; they answer different questions.
 | Retention | auto-expires (**~90 days**); no rows to manage | **you own it** — rows persist until you prune; enables cohort/retention (WAU/MAU, "week-N still active in week-N+4") |
 | Identifier footprint | install ID lives only in a short-lived, aggregate-oriented store | install ID kept in a growing table → larger "tracking surface"; needs a prune Cron |
 | Ops & cost | schema-less, fire-and-forget, very cheap/generous free tier | schema + migrations + storage growth; still cheap, more to run |
-| Best at | "how many DAU per day, split by platform/channel/version" — the headline metric | exact retention/cohort/funnel analysis |
+| Best at | "how many DAI per day, split by platform/channel/version" — the headline metric | exact retention/cohort/funnel analysis |
 
 **Decision: start with AE.** It nails the headline DAU metric, auto-expires, stores no IP, and
 keeps the smallest identifier footprint — the right fit for a local-first, privacy-respecting app.
