@@ -2476,6 +2476,58 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Promote a **single chat's** landed work from the nvrsion trunk into the real base branch
+    /// (NVRSION §6, per-session promotion) — ship one finished chat without waiting for the whole
+    /// project to fall quiet. Squashes only that session's attributed trunk commits into the base as
+    /// one commit; sibling chats' in-flight work stays on the trunk and the trunk's lock domain and
+    /// re-ground state are untouched, so every session stays aware of the others' work (NVRSION §4, §7).
+    /// Returns true on success; reports nothing-to-promote / conflict / failure via `lastError`.
+    @discardableResult
+    public func promoteNvrsionSession(_ sessionID: SessionID) async -> Bool {
+        guard let summary = summaries.first(where: { $0.id == sessionID }),
+              let project = projectsByID[summary.projectID], project.nvrsionActive,
+              let nvrsion = project.nvrsion
+        else { lastError = "nvrsion is not active for this chat."; return false }
+        // Only ship a chat that has returned — promoting mid-turn would squash a half-written change.
+        // Crucially we do NOT require the project's *other* chats to be idle (unlike the whole-trunk
+        // promote): shipping a finished chat while a long-running sibling keeps working is the point.
+        guard !summary.status.hasTurnInFlight else {
+            lastError = "This chat is still working — let its turn finish before integrating its work."
+            return false
+        }
+        let base = project.defaultBranch.value
+        let label = summary.title.isEmpty ? sessionID.rawValue : summary.title
+        switch await nvrsionTrunk.promoteSession(
+            root: project.rootPath, trunkPath: project.resolvedTrunkPath,
+            trunkBranch: nvrsion.trunkBranch, base: base, session: sessionID,
+            message: "nvrsion: promote chat \"\(label)\" to \(base)")
+        {
+        case .promoted(let sha):
+            lastError = nil
+            // Sibling chats may still hold work on the trunk, so recompute pending from git rather
+            // than assuming it drained. A clean per-chat ship also clears any stale whole-trunk
+            // failure flag (the trunk just moved, so the prior conflict may no longer apply).
+            nvrsionIntegrateFailureByID[summary.projectID] = nil
+            await refreshNvrsionPending(summary.projectID)
+            lockLog.notice("nvrsion promoted session=\(sessionID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
+            return true
+        case .nothingToPromote:
+            lastError = "This chat has nothing on the nvrsion trunk to promote to \(base)."
+            return false
+        case .conflicted(let files):
+            // A per-chat conflict means this chat's edit built on a sibling's change to the same
+            // file, so it can't ship alone. Surface it without flagging the whole project (that flag
+            // governs the whole-trunk auto-integrate, a separate concern); promoting the whole trunk
+            // — which carries both chats' work — is the clean way through.
+            lastError = "Integrating this chat conflicted in \(Self.lockPathList(files)) — it builds on "
+                + "another chat's change to the same file. Integrate the whole trunk instead, or resolve on \(base)."
+            return false
+        case .failed(let why):
+            lastError = "nvrsion chat promote failed: \(why)"
+            return false
+        }
+    }
+
     /// Whether `projectID`'s nvrsion trunk has work waiting to be integrated into its base branch.
     /// Drives the sidebar Integrate button's icon (up-arrow when there's work, checkmark when the
     /// trunk is in sync). Defaults to `false` (nothing to integrate) until the first check resolves.
