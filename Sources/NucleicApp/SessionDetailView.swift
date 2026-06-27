@@ -380,7 +380,7 @@ struct SessionDetailView: View {
             Task { await store.setOpenSessionAuto(!on) }
         } label: {
             Label("Auto", systemImage: on ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(on ? palette.accent : Color.secondary)
+                .foregroundStyle(on ? composerAccent : Color.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
