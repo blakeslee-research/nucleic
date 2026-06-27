@@ -190,7 +190,10 @@ struct TodoSection: View {
                 Text("No ideas yet — press ⌘T to jot one down.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 16) {
+                // Lazy so the home page doesn't build every group's rows (each carrying
+                // NSMenu-backed controls) up front — the render cost no longer scales with
+                // the total to-do count.
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(groups) { group in
                         TodoGroupView(group: group)
                     }
@@ -243,7 +246,7 @@ struct ProjectTodoSection: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(todos) { todo in
                         TodoRow(todo: todo)
                         if todo.id != todos.last?.id { Divider() }
@@ -283,7 +286,7 @@ private struct TodoGroupView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(group.todos) { todo in
                     TodoRow(todo: todo)
                     if todo.id != group.todos.last?.id { Divider() }

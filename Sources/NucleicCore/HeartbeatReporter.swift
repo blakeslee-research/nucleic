@@ -2,7 +2,8 @@ import Foundation
 import Security
 import NucleicProtocol
 
-/// Sends the macOS host's anonymous DAU heartbeat at most once per day (`docs/CLOUD_INFRA.md` §4).
+/// Sends the macOS host's anonymous DAI (daily active installs) heartbeat at most once per day
+/// (`docs/CLOUD_INFRA.md` §4).
 /// Opt-out (default on) via `HeartbeatSettings`; local development builds never report.
 ///
 /// The install ID is a random UUID kept only in the Keychain, deliberately **separate** from the

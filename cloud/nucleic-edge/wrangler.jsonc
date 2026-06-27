@@ -6,13 +6,22 @@
 	"observability": {
 		"enabled": true
 	},
-	// Phase A — DAU heartbeat sink. Query unique installs via the AE SQL API:
-	//   SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau
-	//   FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform
+	// Phase A — DAI (daily active installs) heartbeat sink, indexed by the anonymous install UUID.
+	// Counts installs, not users (one person on Mac + iPhone = two). Query via the AE SQL API:
+	//   SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dai
+	//   FROM nucleic_dai WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform
+	//
+	// Relay DAU — a true daily-active-*user* count, indexed by roomId (≈ host identity / account):
+	//   SELECT toStartOfDay(timestamp) d, count(DISTINCT index1) dau
+	//   FROM nucleic_relay_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d
 	"analytics_engine_datasets": [
 		{
-			"binding": "NUCLEIC_DAU",
-			"dataset": "nucleic_dau"
+			"binding": "NUCLEIC_DAI",
+			"dataset": "nucleic_dai"
+		},
+		{
+			"binding": "NUCLEIC_RELAY_DAU",
+			"dataset": "nucleic_relay_dau"
 		}
 	],
 	// Phase B — one Durable Object per relay room (WebSocket hibernation; SQLite-backed class).

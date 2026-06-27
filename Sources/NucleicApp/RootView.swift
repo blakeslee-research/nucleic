@@ -960,7 +960,7 @@ struct SessionRow: View {
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         Text("·").font(.caption2).foregroundStyle(.tertiary)
                     }
-                    Text(summary.status.label(disposition: summary.disposition))
+                    Text(summary.statusLabel)
                         .font(.caption2).foregroundStyle(.secondary)
                     if summary.auto {
                         // Against the mid-gray selection highlight the saturated teal
@@ -968,6 +968,15 @@ struct SessionRow: View {
                         // the row is selected so the bolt stays legible.
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
+                    }
+                    if summary.isOrchestra {
+                        // Orchestration mode marker, sat beside the Auto bolt. Always the
+                        // signature orchestra gold (not switched on selection like the bolt):
+                        // the gold *is* the "orchestra is on" signal, and it stays legible
+                        // against the mid-gray highlight where the teal accent would wash out.
+                        Image(systemName: "music.note.list").font(.system(size: 8))
+                            .foregroundStyle(AppTheme.orchestra)
+                            .accessibilityLabel("Orchestra")
                     }
                     if !summary.autoShipFailed && !summary.autoShipConflict
                         && summary.lastEventWasAutoship {

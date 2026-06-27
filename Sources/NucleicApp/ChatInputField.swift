@@ -188,7 +188,7 @@ final class HeightTrackingScrollView: NSScrollView {
 /// active `SubmitKeyMode`, and paints a placeholder when empty.
 final class ComposerTextView: NSTextView {
     var placeholderString: String = "" { didSet { needsDisplay = true } }
-    var submitMode: SubmitKeyMode = .returnSends
+    var submitMode: SubmitKeyMode = .modifierSends
     var onSend: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {

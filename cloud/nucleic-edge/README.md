@@ -2,10 +2,12 @@
 
 Cloudflare Worker for Nucleic's cloud edge. See `docs/CLOUD_INFRA.md` for the full design.
 
-- **Phase A (now):** `POST /v1/heartbeat` — anonymous DAU heartbeat → Workers Analytics Engine
-  (`nucleic_dau`). `GET /health` for a liveness check.
-- **Phase B/C (later):** WebSocket relay (Durable Object `Room`) + APNS approval push. Bindings
-  for those are stubbed as comments in `wrangler.jsonc`.
+- **Phase A (now):** `POST /v1/heartbeat` — anonymous **DAI** (daily active installs) heartbeat →
+  Workers Analytics Engine (`nucleic_dai`). Indexed by a random install UUID, so it counts
+  installs, not users. `GET /health` for a liveness check.
+- **Phase B/C (later):** WebSocket relay (Durable Object `Room`) + APNS approval push. The relay
+  also writes a true daily-active-**user** metric (`nucleic_relay_dau`), indexed by `roomId` ≈
+  account — see [Relay DAU](#relay-dau) below.
 
 ## Develop
 
@@ -32,18 +34,20 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 
 1. Ensure the **`blakeslee.xyz` zone** is on this account (the `routes` custom domain needs it).
 2. Deploy: `npm run deploy` — provisions `api.nucleic.blakeslee.xyz` + cert and creates the
-   `nucleic_dau` dataset on first write.
-3. Query DAU (AE SQL API), e.g. last 30 days split by platform:
+   `nucleic_dai` (and, once the relay is live, `nucleic_relay_dau`) dataset on first write.
+3. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
 
    ```sql
-   SELECT toStartOfDay(timestamp) AS d, blob1 AS platform, count(DISTINCT index1) AS dau
-   FROM nucleic_dau
+   SELECT toStartOfDay(timestamp) AS d, blob1 AS platform, count(DISTINCT index1) AS dai
+   FROM nucleic_dai
    WHERE timestamp > now() - INTERVAL '30' DAY
    GROUP BY d, platform
    ORDER BY d
    ```
 
 ## Blob/index layout (keep in sync with the client + the SQL above)
+
+`nucleic_dai` — indexed by the anonymous install UUID (counts installs, not users):
 
 | Field | Slot |
 |-------|------|
@@ -61,6 +65,28 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 The relay is **E2EE-opaque**: binary WebSocket frames are forwarded byte-for-byte and never
 inspected (Noise runs end-to-end through it). A separate *text* control plane carries non-secret
 relay metadata. See `docs/CLOUD_INFRA.md` §2–§3 and §2.1 for the token lifecycle.
+
+### Relay DAU
+
+Every admitted `/relay` connection writes one data point to the `nucleic_relay_dau` Analytics
+Engine dataset, **indexed by `roomId`**. Because `roomId` is derived from the host's static public
+key (`docs/CLOUD_INFRA.md` §2.1), one room ≈ one user/account — so `count(DISTINCT index1)` is a
+true daily-active-**user** count, unlike `nucleic_dai` which counts installs. Same-day reconnects
+collapse under the `DISTINCT`.
+
+| Field | Slot | |
+|-------|------|---|
+| `roomId` | `index1` | user/account identity (host static-key hash) |
+| `role` | `blob1` | `host` \| `client` |
+| `deviceId` | `blob2` | for "distinct devices per user" slices |
+
+```sql
+SELECT toStartOfDay(timestamp) AS d, count(DISTINCT index1) AS dau
+FROM nucleic_relay_dau
+WHERE timestamp > now() - INTERVAL '30' DAY
+GROUP BY d
+ORDER BY d
+```
 
 ### Endpoints
 

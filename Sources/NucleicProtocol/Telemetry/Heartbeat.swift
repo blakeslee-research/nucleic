@@ -1,7 +1,9 @@
 import Foundation
 
-/// Anonymous daily-active-user heartbeat (see `docs/CLOUD_INFRA.md` §4). No PII, no account,
-/// no IP — just enough to count active installs and slice them by platform / channel / version.
+/// Anonymous daily-active-installs (DAI) heartbeat (see `docs/CLOUD_INFRA.md` §4). No PII, no
+/// account, no IP — just enough to count active installs and slice them by platform / channel /
+/// version. The install ID is per-install, so this counts installs, not users (the relay counts
+/// users; §2).
 /// Lives in NucleicProtocol so the macOS host and the iOS client share one wire shape; the
 /// `platform` field is the primary split between the two.
 public struct Heartbeat: Codable, Sendable, Equatable {

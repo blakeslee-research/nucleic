@@ -1,6 +1,7 @@
-// Anonymous DAU heartbeat — validation + normalization.
+// Anonymous DAI (daily active installs) heartbeat — validation + normalization.
 // See docs/CLOUD_INFRA.md §4. No PII, no IP, no account; the install ID is a
-// random UUID minted client-side and kept only in the device Keychain.
+// random UUID minted client-side and kept only in the device Keychain. Because the ID is
+// per-install, this counts installs, not users (the relay DAU counts users — §2).
 
 export interface Heartbeat {
   installId: string;
@@ -46,7 +47,7 @@ export function parseHeartbeat(body: unknown): ParseResult {
   if (!channel || !CHANNELS.has(channel)) return { ok: false, error: "channel" };
 
   // Remaining dimensions are best-effort: default to "unknown" rather than reject,
-  // so a valid DAU is never dropped over a missing minor field.
+  // so a valid DAI is never dropped over a missing minor field.
   const osVersion = str(b.osVersion) ?? "unknown";
   const appVersion = str(b.appVersion) ?? "unknown";
   const build = str(b.build) ?? "unknown";

@@ -37,7 +37,7 @@ struct SessionDetailView: View {
     @State private var scrollToBottomRequest = 0
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
-    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     /// Whether the service-status pill shows here (it always shows on home); "Only on home
     /// view" hides it from the chat composer.
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
@@ -45,7 +45,7 @@ struct SessionDetailView: View {
     /// provider has an active incident (see `showsStatusIndicator`).
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
 
-    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -177,10 +177,18 @@ struct SessionDetailView: View {
                 }
                 Menu {
                     if nvrsionActive {
-                        // Block promotion while any chat in this project is mid-turn — integrating
-                        // a half-written trunk out from under a running agent would land partial work.
+                        // Whole-trunk promote blocks while any chat in this project is mid-turn —
+                        // squashing a half-written trunk out from under a running agent would land
+                        // partial work. The per-chat promote below only waits on *this* chat.
                         let chatsRunning = session.map { store.isAnySessionRunning(in: $0.projectID) } ?? false
+                        let thisChatRunning = session?.status.hasTurnInFlight ?? true
                         Section("nvrsion") {
+                            // Ship just this chat's landed work — no need to wait for a long-running
+                            // sibling to finish (NVRSION §6, per-session promotion).
+                            Button("Integrate this chat → \(nvrsionPromoteTarget)") {
+                                Task { await promoteSession() }
+                            }
+                            .disabled(promoting || thisChatRunning)
                             Button("Integrate trunk → \(nvrsionPromoteTarget)") {
                                 Task { await promoteTrunk() }
                             }
@@ -304,6 +312,15 @@ struct SessionDetailView: View {
     /// Whether the next turn runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
+    /// The accent for the composer's controls: the project-type accent normally (teal, or the
+    /// Nucleic Control lavender), swapped to the orchestra gold while orchestra is the active
+    /// effort — so the Auto/Merge toggles and the mode badge read as "orchestra is on" together
+    /// with the composer's glow and effort pill. An archived chat is inert (no glow), so it
+    /// keeps the plain project accent.
+    private var composerAccent: Color {
+        isOrchestra && !isArchived ? AppTheme.orchestra : palette.accent
+    }
+
     /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
     private var isControlProject: Bool {
         session.flatMap { store.project($0.projectID) }?.isNucleicControlled == true
@@ -371,7 +388,7 @@ struct SessionDetailView: View {
             Task { await store.setOpenSessionAuto(!on) }
         } label: {
             Label("Auto", systemImage: on ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(on ? palette.accent : Color.secondary)
+                .foregroundStyle(on ? composerAccent : Color.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
@@ -406,7 +423,7 @@ struct SessionDetailView: View {
                 Task { await store.setOpenSessionAutoShip(!on) }
             } label: {
                 Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
-                    .foregroundStyle(on ? palette.accent : Color.secondary)
+                    .foregroundStyle(on ? composerAccent : Color.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
@@ -978,7 +995,7 @@ struct SessionDetailView: View {
             Text("nvrsion")
         }
         .font(.callout)
-        .foregroundStyle(palette.accent)
+        .foregroundStyle(composerAccent)
         .help("nvrsion is on for this project — edits version continuously in a shared workspace.")
     }
 
@@ -1193,6 +1210,22 @@ struct SessionDetailView: View {
         } else {
             await store.noteToOpenSession(
                 store.lastError ?? "Integrate → \(base): failed", icon: "exclamationmark.triangle")
+        }
+    }
+
+    /// Promote just this chat's landed work into the real default branch (NVRSION §6, per-session
+    /// promotion) and note the outcome — the per-chat counterpart of `promoteTrunk()`, so a finished
+    /// chat can ship without waiting on a long-running sibling to complete its turn.
+    private func promoteSession() async {
+        guard let session, let project = store.project(session.projectID) else { return }
+        promoting = true
+        defer { promoting = false }
+        let base = project.defaultBranch.value
+        if await store.promoteNvrsionSession(session.id) {
+            await store.noteToOpenSession("Integrated this chat → \(base)", icon: "checkmark.seal")
+        } else {
+            await store.noteToOpenSession(
+                store.lastError ?? "Integrate this chat → \(base): failed", icon: "exclamationmark.triangle")
         }
     }
 

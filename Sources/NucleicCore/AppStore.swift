@@ -42,6 +42,18 @@ public struct MoveProgress: Sendable, Equatable {
     }
 }
 
+/// A chat reached a state worth an audible cue: it finished its work (`.done`) or it
+/// now needs the user (`.blocked` — awaiting an approval, or a reply). NucleicApp
+/// installs a handler on `AppStore.chatStatusSoundHook` that plays the matching macOS
+/// system sound; NucleicCore itself stays free of AppKit. Fired only on live
+/// transitions — `subscribe()` replays no history, so launch/resume stay silent.
+public enum ChatStatusSound: Sendable {
+    /// The chat's work is done (a turn classified `.completed`, or a finished run).
+    case done
+    /// The chat is blocked on the user — awaiting an approval, or a reply.
+    case blocked
+}
+
 /// A compact, `Sendable` view of a session for the sidebar / dashboard list.
 public struct SessionSummary: Sendable, Identifiable, Equatable {
     public let id: SessionID
@@ -53,7 +65,16 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var disposition: TurnDisposition?
     public var diffStat: DiffStat?
     public var pendingApprovalCount: Int
+    /// When the chat is blocked on an `AskUserQuestion` approval, the number of
+    /// questions it's asking — drives the sidebar's "Question Asked" / "Questions
+    /// Asked" label (plural for a multi-question call). `nil` when the pending block
+    /// isn't a question (a plain approval) or there's none.
+    public var pendingQuestionCount: Int?
     public var auto: Bool
+    /// The session's selected reasoning effort, or the orchestra sentinel when orchestration
+    /// mode is on — raw per-session state (not default-resolved), so `nil` means the chat
+    /// inherits the app default. Drives the sidebar's orchestra marker via `isOrchestra`.
+    public var effort: String?
     public var favorite: Bool
     public var archived: Bool
     /// The chat finished its work but the user hasn't opened it since — drives the
@@ -78,7 +99,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// the tracking). See `Session.lastUserMessageAt`.
     public var lastUserMessageAt: Date?
 
-    public init(_ session: Session, pendingApprovalCount: Int) {
+    public init(_ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil) {
         self.id = session.id
         self.projectID = session.projectID
         self.title = session.title
@@ -86,7 +107,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.disposition = session.lastTurnDisposition
         self.diffStat = session.diffStat
         self.pendingApprovalCount = pendingApprovalCount
+        self.pendingQuestionCount = pendingQuestionCount
         self.auto = session.auto
+        self.effort = session.effort
         self.favorite = session.favorite
         self.archived = session.archived
         self.unseenCompletion = session.unseenCompletion
@@ -96,6 +119,42 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
         self.lastUserMessageAt = session.lastUserMessageAt
+    }
+
+    /// Builds a summary from the session's pending approvals, deriving both the
+    /// approval count and — when the active block is an `AskUserQuestion` — its
+    /// question count, so the sidebar can name that block "Question(s) Asked".
+    public init(_ session: Session, pendingApprovals: [ApprovalRequest]) {
+        self.init(
+            session,
+            pendingApprovalCount: pendingApprovals.count,
+            pendingQuestionCount: SessionSummary.questionCount(of: pendingApprovals.first))
+    }
+
+    /// The number of questions an `AskUserQuestion` approval is asking, or `nil` if the
+    /// active block isn't one (a plain approval, or none).
+    private static func questionCount(of approval: ApprovalRequest?) -> Int? {
+        guard let approval, approval.toolName == AskUserQuestion.toolName,
+            let questions = AskUserQuestion.questions(from: approval.input)
+        else { return nil }
+        return questions.count
+    }
+
+    /// Whether this chat runs in orchestra (orchestration) mode — drives the sidebar row's
+    /// gold "music.note.list" marker. Reads the raw per-session effort, so a chat only counts
+    /// as orchestra once the user has explicitly selected it (which requires Nucleic Control).
+    public var isOrchestra: Bool { OrchestrationMode.isOrchestra(effort) }
+
+    /// The sidebar's status line. Refines the raw `SessionStatus` label two ways: a
+    /// completed interactive turn reads "Done" rather than "Awaiting input", and a chat
+    /// blocked on an `AskUserQuestion` names that block "Question Asked" / "Questions
+    /// Asked" (plural for a multi-question call) instead of the generic "Awaiting approval".
+    public var statusLabel: String {
+        if let pendingQuestionCount {
+            return pendingQuestionCount > 1 ? "Questions Asked" : "Question Asked"
+        }
+        if status == .awaitingInput, disposition == .completed { return "Done" }
+        return status.displayName
     }
 
     /// Whether the chat's work is *done* and nothing is required from the user — a
@@ -357,6 +416,11 @@ public final class AppStore: ConflictArbiter {
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
+    /// Installed by NucleicApp to play a macOS system sound the moment a chat's
+    /// displayed status settles to "Done" (`.done`) or "needs you" (`.blocked`).
+    /// Called on the main actor; the per-cue on/off switches live in the app layer.
+    /// Left `nil` in tests/headless, where firing is a no-op.
+    public var chatStatusSoundHook: (@MainActor (ChatStatusSound) -> Void)?
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
     /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
@@ -639,35 +703,84 @@ public final class AppStore: ConflictArbiter {
     /// Reload persisted sessions into the sidebar on launch and rebuild a resumable
     /// (idle) controller for each — without this, chats vanish from the sidebar after
     /// a relaunch even though they're still in the database.
+    ///
+    /// Two phases so the sidebar appears instantly and the main thread never blocks on
+    /// transcript I/O (the old launch freeze + row-by-row fill-in):
+    ///   • Phase 1 publishes a `SessionSummary` for every persisted session from its row
+    ///     alone — no transcript reads — in one batch, so the whole sidebar paints at once.
+    ///   • Phase 2 reads each transcript ONCE off the main actor, then rebuilds the
+    ///     `SessionController` (resumable), backfills disposition, and warms the dashboard
+    ///     activity cache from those same events.
     public func loadSessions() async {
-        for project in projects {
-            let stored = (try? await database.loadSessions(projectID: project.id)) ?? []
-            for var session in stored where controllers[session.id] == nil {
-                // A session that was mid-run when the app last quit has no live
-                // process now; make it resumable rather than stuck "running". The
-                // interrupted turn's outcome is unknown, so drop any stale disposition
-                // — but a session already idle at awaitingInput keeps its classification.
-                if !session.status.isTerminal && session.status != .awaitingInput {
-                    session.status = .awaitingInput
-                    session.lastTurnDisposition = nil
-                }
-                // Backfill: a session idle at awaitingInput with no disposition (e.g. it
-                // finished before classification existed) gets a cheap heuristic verdict
-                // from its last reply now, so the sidebar shows "Done" vs "Awaiting input"
-                // immediately rather than waiting for a fresh turn. Live turns still use
-                // the full Intelligence provider via classifyDisposition.
-                if session.status == .awaitingInput, session.lastTurnDisposition == nil,
-                   let reply = lastReply(ofTranscriptAt: session.transcriptPath) {
-                    session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
-                }
-                guard let controller = reconstructController(for: session, in: project) else { continue }
-                controllers[session.id] = controller
-                namedSessions.insert(session.id)  // already named; don't rename on resume
-                try? await database.saveSession(session)  // persist the normalized status
-                observe(controller, session.id)
+        // Match the original scope: only sessions of *active* (non-archived) projects feed
+        // the sidebar and get a reconstructed controller.
+        let activeProjectIDs = Set(projects.map(\.id))
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+
+        // --- Phase 1: instant sidebar, no transcripts ---
+        var pending: [Session] = []
+        var normalized: Set<SessionID> = []  // status was reset → needs a persist in Phase 2
+        for var session in allSessions
+        where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID) {
+            // A session that was mid-run when the app last quit has no live process now;
+            // make it resumable rather than stuck "running". The interrupted turn's outcome
+            // is unknown, so drop any stale disposition — but a session already idle at
+            // awaitingInput keeps its classification.
+            if !session.status.isTerminal && session.status != .awaitingInput {
+                session.status = .awaitingInput
+                session.lastTurnDisposition = nil
+                normalized.insert(session.id)
+            }
+            pending.append(session)
+        }
+        // One assignment → one observable update → the sidebar fills in all at once.
+        upsertSummaries(pending.map { SessionSummary($0, pendingApprovalCount: 0) })
+
+        // --- Phase 2: transcript-backed work, file reads off the main actor ---
+        let calendar = Calendar.current
+        let prepared = await Self.prepareSessions(
+            pending.map { (id: $0.id, path: $0.transcriptPath) }, calendar: calendar)
+
+        var failed: [SessionID] = []  // transcript gone → can't reconstruct → drop from sidebar
+        for var session in pending {
+            guard let project = projectsByID[session.projectID] else { continue }
+            let prep = prepared[session.id]
+            let events = prep?.events ?? []
+            var changed = normalized.contains(session.id)
+            // Backfill: an idle, unclassified session gets a cheap heuristic verdict from its
+            // last reply (computed off-main in prepareSessions), so the sidebar shows "Done"
+            // vs "Awaiting input" without waiting for a fresh turn. Live turns still use the
+            // full Intelligence provider via classifyDisposition.
+            if session.status == .awaitingInput, session.lastTurnDisposition == nil,
+               let reply = prep?.lastReply {
+                session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
+                changed = true
+            }
+            guard let controller = reconstructController(for: session, in: project, events: events)
+            else { failed.append(session.id); continue }  // transcript gone (reconcile cleans up)
+            controllers[session.id] = controller
+            namedSessions.insert(session.id)  // already named; don't rename on resume
+            observe(controller, session.id)
+            // Re-publish only when Phase 1's summary is now stale (normalized/backfilled),
+            // and persist the normalized row then too.
+            if changed {
+                try? await database.saveSession(session)
                 upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
             }
+            // Warm the dashboard activity cache from the events we already read, so opening
+            // Home is instant (no transcript re-scan). Keyed by the session's lastSeq so it's
+            // reused until the next turn (or a revert) moves it.
+            if let prep {
+                try? await database.saveActivityCache(session.id, ActivityCacheEntry(
+                    lastSeq: session.lastSeq,
+                    messageCount: prep.messageCount, activityByDay: prep.activityByDay))
+            }
         }
+        if !failed.isEmpty {
+            let gone = Set(failed)
+            summaries.removeAll { gone.contains($0.id) }
+        }
+
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
         // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
@@ -676,19 +789,69 @@ public final class AppStore: ConflictArbiter {
         await reconcileNvrsionTrunks()
     }
 
-    /// The last complete assistant reply in a transcript, or nil if unreadable/empty —
-    /// the input the turn classifier reasons over.
-    private func lastReply(ofTranscriptAt path: String) -> String? {
-        let events = (try? TranscriptReader(url: URL(fileURLWithPath: path)).read().events) ?? []
+    /// Per-session work derived off the main actor from a single transcript read: the
+    /// event history (for the controller), the last reply (for disposition backfill), and
+    /// the activity rollup (for the dashboard cache).
+    private struct PreparedSession: Sendable {
+        let id: SessionID
+        let events: [AgentEvent]
+        let lastReply: String?
+        let messageCount: Int
+        let activityByDay: [Date: Int]
+    }
+
+    /// Read every session's transcript concurrently OFF the main actor (this is the work
+    /// that used to freeze launch), decoding once and computing all three derived pieces.
+    nonisolated private static func prepareSessions(
+        _ items: [(id: SessionID, path: String)], calendar: Calendar
+    ) async -> [SessionID: PreparedSession] {
+        await withTaskGroup(of: PreparedSession.self) { group in
+            for item in items {
+                group.addTask {
+                    let events = (try? TranscriptReader(
+                        url: URL(fileURLWithPath: item.path)).read().events) ?? []
+                    let contribution = activityContribution(events: events, calendar: calendar)
+                    return PreparedSession(
+                        id: item.id, events: events, lastReply: lastReply(in: events),
+                        messageCount: contribution.messages, activityByDay: contribution.byDay)
+                }
+            }
+            var result: [SessionID: PreparedSession] = [:]
+            for await prep in group { result[prep.id] = prep }
+            return result
+        }
+    }
+
+    /// The last complete assistant reply in an already-read transcript, or nil if
+    /// empty — the input the turn classifier reasons over.
+    nonisolated static func lastReply(in events: [AgentEvent]) -> String? {
         guard let reply = HeuristicSummary.lastTurn(events).reply,
               !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
         return reply
     }
 
-    private func reconstructController(for session: Session, in project: Project) -> SessionController? {
+    /// One session's contribution to the home dashboard: total user messages and their
+    /// per-day (start-of-day) histogram. Pure over an already-read event list, so it runs
+    /// off the main actor (Phase 2 warm-up and the dashboard's stale-entry recompute).
+    nonisolated static func activityContribution(
+        events: [AgentEvent], calendar: Calendar
+    ) -> (messages: Int, byDay: [Date: Int]) {
+        var byDay: [Date: Int] = [:]
+        var messages = 0
+        for event in events {
+            if case .userText = event.kind {
+                messages += 1
+                byDay[calendar.startOfDay(for: event.at), default: 0] += 1
+            }
+        }
+        return (messages, byDay)
+    }
+
+    private func reconstructController(
+        for session: Session, in project: Project, events: [AgentEvent]
+    ) -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
-        let events = (try? TranscriptReader(url: url).read().events) ?? []
         guard let writer = try? TranscriptWriter(
             appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq)
         else { return nil }  // transcript file gone — skip (reconcile would clean it up)
@@ -2330,6 +2493,58 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Promote a **single chat's** landed work from the nvrsion trunk into the real base branch
+    /// (NVRSION §6, per-session promotion) — ship one finished chat without waiting for the whole
+    /// project to fall quiet. Squashes only that session's attributed trunk commits into the base as
+    /// one commit; sibling chats' in-flight work stays on the trunk and the trunk's lock domain and
+    /// re-ground state are untouched, so every session stays aware of the others' work (NVRSION §4, §7).
+    /// Returns true on success; reports nothing-to-promote / conflict / failure via `lastError`.
+    @discardableResult
+    public func promoteNvrsionSession(_ sessionID: SessionID) async -> Bool {
+        guard let summary = summaries.first(where: { $0.id == sessionID }),
+              let project = projectsByID[summary.projectID], project.nvrsionActive,
+              let nvrsion = project.nvrsion
+        else { lastError = "nvrsion is not active for this chat."; return false }
+        // Only ship a chat that has returned — promoting mid-turn would squash a half-written change.
+        // Crucially we do NOT require the project's *other* chats to be idle (unlike the whole-trunk
+        // promote): shipping a finished chat while a long-running sibling keeps working is the point.
+        guard !summary.status.hasTurnInFlight else {
+            lastError = "This chat is still working — let its turn finish before integrating its work."
+            return false
+        }
+        let base = project.defaultBranch.value
+        let label = summary.title.isEmpty ? sessionID.rawValue : summary.title
+        switch await nvrsionTrunk.promoteSession(
+            root: project.rootPath, trunkPath: project.resolvedTrunkPath,
+            trunkBranch: nvrsion.trunkBranch, base: base, session: sessionID,
+            message: "nvrsion: promote chat \"\(label)\" to \(base)")
+        {
+        case .promoted(let sha):
+            lastError = nil
+            // Sibling chats may still hold work on the trunk, so recompute pending from git rather
+            // than assuming it drained. A clean per-chat ship also clears any stale whole-trunk
+            // failure flag (the trunk just moved, so the prior conflict may no longer apply).
+            nvrsionIntegrateFailureByID[summary.projectID] = nil
+            await refreshNvrsionPending(summary.projectID)
+            lockLog.notice("nvrsion promoted session=\(sessionID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
+            return true
+        case .nothingToPromote:
+            lastError = "This chat has nothing on the nvrsion trunk to promote to \(base)."
+            return false
+        case .conflicted(let files):
+            // A per-chat conflict means this chat's edit built on a sibling's change to the same
+            // file, so it can't ship alone. Surface it without flagging the whole project (that flag
+            // governs the whole-trunk auto-integrate, a separate concern); promoting the whole trunk
+            // — which carries both chats' work — is the clean way through.
+            lastError = "Integrating this chat conflicted in \(Self.lockPathList(files)) — it builds on "
+                + "another chat's change to the same file. Integrate the whole trunk instead, or resolve on \(base)."
+            return false
+        case .failed(let why):
+            lastError = "nvrsion chat promote failed: \(why)"
+            return false
+        }
+    }
+
     /// Whether `projectID`'s nvrsion trunk has work waiting to be integrated into its base branch.
     /// Drives the sidebar Integrate button's icon (up-arrow when there's work, checkmark when the
     /// trunk is in sync). Defaults to `false` (nothing to integrate) until the first check resolves.
@@ -2913,26 +3128,50 @@ public final class AppStore: ConflictArbiter {
     /// session's transcript to tally user turns by day (small JSONL files).
     public func loadDashboard() async {
         let projects = (try? await database.loadProjects()) ?? []
-        var sessions: [Session] = []
-        for project in projects {
-            sessions += (try? await database.loadSessions(projectID: project.id)) ?? []
-        }
+        let sessions = (try? await database.loadAllSessions()) ?? []
+        // Serve the message count + activity grid from the persisted per-session cache so
+        // opening Home never re-scans every transcript on the main thread (the old beachball).
+        let cache = (try? await database.loadActivityCache()) ?? [:]
 
         let calendar = Calendar.current
         var activity: [Date: Int] = [:]
         var messages = 0
+        // A cache entry is fresh only when its cursor exactly matches the session's live
+        // lastSeq — so a grown OR truncated/reverted transcript both invalidate it. A missing
+        // or stale entry is recomputed off-main below.
+        var stale: [(id: SessionID, path: String)] = []
+        var lastSeqByID: [SessionID: UInt64] = [:]
         for session in sessions {
-            guard let (_, events) = try? TranscriptReader(
-                url: URL(fileURLWithPath: session.transcriptPath)).read()
-            else { continue }
-            for event in events {
-                if case .userText = event.kind {
-                    messages += 1
-                    activity[calendar.startOfDay(for: event.at), default: 0] += 1
-                }
+            lastSeqByID[session.id] = session.lastSeq
+            if let entry = cache[session.id], entry.lastSeq == session.lastSeq {
+                messages += entry.messageCount
+                for (day, count) in entry.activityByDay { activity[day, default: 0] += count }
+            } else {
+                stale.append((id: session.id, path: session.transcriptPath))
             }
         }
+        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
 
+        // Refresh any cold/stale sessions off the main actor, persist them, and republish so
+        // the grid fills in without ever blocking the UI.
+        guard !stale.isEmpty else { return }
+        let prepared = await Self.prepareSessions(stale, calendar: calendar)
+        for (id, prep) in prepared {
+            messages += prep.messageCount
+            for (day, count) in prep.activityByDay { activity[day, default: 0] += count }
+            try? await database.saveActivityCache(id, ActivityCacheEntry(
+                lastSeq: lastSeqByID[id] ?? 0,
+                messageCount: prep.messageCount, activityByDay: prep.activityByDay))
+        }
+        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
+    }
+
+    /// Publish the dashboard rollup to the observable state. The status-derived counts
+    /// (chats/active) come straight from the cheap session list; the message count and
+    /// activity grid are supplied by the caller (cache-served, refined as stale entries land).
+    private func publishDashboard(
+        projects: [Project], sessions: [Session], activity: [Date: Int], messages: Int
+    ) {
         let visible = sessions.filter { !$0.archived }
         let active = visible.filter { !$0.status.isTerminal }.count
         dashboard = DashboardStats(
@@ -3159,7 +3398,7 @@ public final class AppStore: ConflictArbiter {
         openSession = snapshot.session
         openApprovals = snapshot.pendingApprovals
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
-        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         return text
     }
 
@@ -3169,7 +3408,7 @@ public final class AppStore: ConflictArbiter {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         guard (try? await controller.refreshStatus()) != nil else { return }
         let snapshot = await controller.snapshot
-        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
     }
 
     public func interruptOpenSession() async {
@@ -3307,7 +3546,7 @@ public final class AppStore: ConflictArbiter {
         await body(controller)
         let snapshot = await controller.snapshot
         if id == openSessionID { openSession = snapshot.session }
-        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
     }
 
     /// Append a system log line to the open session's chat (e.g. header git actions).
@@ -3590,7 +3829,7 @@ public final class AppStore: ConflictArbiter {
         // weak first-message title; attempt the one-time post-run rename.
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
         let snapshot = await controller.snapshot
-        upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // This event may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
         // arms the countdown; a turn starting cancels it.
@@ -3603,7 +3842,10 @@ public final class AppStore: ConflictArbiter {
         // approval push for approval kinds, and the updated session summary.
         broadcast(.events(sessionID, [event]))
         switch event.kind {
-        case .approvalRequested(let req): broadcast(.approvalRequested(req))
+        case .approvalRequested(let req):
+            broadcast(.approvalRequested(req))
+            // The chat just blocked on the user's decision — sound the "needs you" cue.
+            chatStatusSoundHook?(.blocked)
         case .approvalResolved(let res): broadcast(.approvalResolved(res))
         default: break
         }
@@ -3927,6 +4169,23 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// The audible cue a settled chat state warrants, or `nil` for none. Mirrors the
+    /// sidebar's own done/needs-you reading (`SessionSummary.isCompleted` /
+    /// `.needsAttention`): a finished run or a turn classified `.completed` is "done";
+    /// a turn awaiting approval or the user's reply is "blocked". Evaluated only where
+    /// the state has settled, so an unclassified `.awaitingInput` (disposition `nil`)
+    /// reads as "needs you".
+    private func chatStatusSound(
+        status: SessionStatus, disposition: TurnDisposition?
+    ) -> ChatStatusSound? {
+        switch status {
+        case .finished: return .done
+        case .awaitingInput: return disposition == .completed ? .done : .blocked
+        case .awaitingApproval: return .blocked
+        default: return nil
+        }
+    }
+
     /// Classify the just-finished turn (asking vs. done) from the agent's last reply
     /// and stamp it on the session, so the sidebar can distinguish "the agent needs
     /// you" from "the agent finished" and the open session's summary card can switch to
@@ -3947,8 +4206,16 @@ public final class AppStore: ConflictArbiter {
             await controller.setDisposition(disposition)
             let snapshot = await controller.snapshot
             self.upsertSummary(SessionSummary(
-                snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+                snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
+            // The turn's disposition just settled — sound the matching cue (Done vs
+            // needs-you). This runs only from a live `runFinished`, so it never fires
+            // on launch/resume; manual "Mark Done" bypasses classification and stays silent.
+            if let sound = self.chatStatusSound(
+                status: snapshot.session.status,
+                disposition: snapshot.session.lastTurnDisposition) {
+                self.chatStatusSoundHook?(sound)
+            }
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
@@ -4041,7 +4308,7 @@ public final class AppStore: ConflictArbiter {
             // from one the user has since edited.
             self.autoTitles[id] = name
             let snapshot = await controller.snapshot
-            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if id == self.openSessionID { self.openSession = snapshot.session }
         }
     }
@@ -4073,7 +4340,7 @@ public final class AppStore: ConflictArbiter {
             await controller.rename(better)
             self.autoTitles[id] = better
             let snapshot = await controller.snapshot
-            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if id == self.openSessionID { self.openSession = snapshot.session }
         }
     }
@@ -4093,12 +4360,12 @@ public final class AppStore: ConflictArbiter {
     /// A no-op when nothing changed, so it's cheap to call on every ingested event.
     private func reconcileUnseenCompletion(_ sessionID: SessionID, _ snapshot: SessionController.Snapshot) async {
         guard let controller = controllers[sessionID] else { return }
-        let summary = SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count)
+        let summary = SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals)
         let unseen = summary.isCompleted && sessionID != openSessionID
         guard snapshot.session.unseenCompletion != unseen else { return }
         await controller.setUnseenCompletion(unseen)
         let updated = await controller.snapshot
-        upsertSummary(SessionSummary(updated.session, pendingApprovalCount: updated.pendingApprovals.count))
+        upsertSummary(SessionSummary(updated.session, pendingApprovals: updated.pendingApprovals))
         if sessionID == openSessionID { openSession = updated.session }
     }
 
@@ -4114,7 +4381,7 @@ public final class AppStore: ConflictArbiter {
         else { return }
         await controller.clearAutoShipFailed()
         let updated = await controller.snapshot
-        upsertSummary(SessionSummary(updated.session, pendingApprovalCount: updated.pendingApprovals.count))
+        upsertSummary(SessionSummary(updated.session, pendingApprovals: updated.pendingApprovals))
         if sessionID == openSessionID { openSession = updated.session }
     }
 
@@ -4124,6 +4391,25 @@ public final class AppStore: ConflictArbiter {
         } else {
             summaries.append(summary)
         }
+    }
+
+    /// Upsert many summaries in a single observable update (one re-render), so a batch
+    /// publish — e.g. the whole sidebar at launch — paints all at once rather than
+    /// row-by-row, and merges in O(n) instead of O(n²) per-call `firstIndex` scans.
+    private func upsertSummaries(_ incoming: [SessionSummary]) {
+        guard !incoming.isEmpty else { return }
+        var merged = summaries
+        var indexByID = Dictionary(
+            merged.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
+        for summary in incoming {
+            if let index = indexByID[summary.id] {
+                merged[index] = summary
+            } else {
+                indexByID[summary.id] = merged.count
+                merged.append(summary)
+            }
+        }
+        summaries = merged
     }
 
     // MARK: - Sync server lifecycle (iPhone remote access)

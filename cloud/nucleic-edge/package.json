@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Nucleic edge Worker: DAU heartbeat (Phase A); relay + APNS land later.",
+  "description": "Nucleic edge Worker: DAI (daily active installs) heartbeat (Phase A); relay + APNS land later.",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
