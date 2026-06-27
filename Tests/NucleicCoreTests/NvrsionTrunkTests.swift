@@ -166,6 +166,7 @@ struct NvrsionTrunkTests {
         #expect(repo.read("b.txt", in: repo.root) == "from B\n")
         let body = try await repo.run(["log", "-1", "--format=%B", "main"]).stdout
         #expect(body.contains("Nucleic-Promote: 1"))
+        #expect(body.contains(NvrsionTrunk.coauthorTrailer))
 
         // Re-promoting with no new trunk work is a no-op (trunk was resynced onto the new base).
         #expect(await trunk.promote(
