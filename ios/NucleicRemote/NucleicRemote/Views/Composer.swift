@@ -48,6 +48,7 @@ struct StartChatComposer: View {
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...5)
                     .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
+                    .keyboardDismissable()
                 Button {
                     if let project = selected {
                         store.startChat(in: project.id, message: draft, model: model, effort: effort, auto: auto)
