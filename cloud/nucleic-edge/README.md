@@ -34,18 +34,20 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 
 1. Ensure the **`blakeslee.xyz` zone** is on this account (the `routes` custom domain needs it).
 2. Deploy: `npm run deploy` — provisions `api.nucleic.blakeslee.xyz` + cert and creates the
-   `nucleic_dau` dataset on first write.
-3. Query DAU (AE SQL API), e.g. last 30 days split by platform:
+   `nucleic_dai` (and, once the relay is live, `nucleic_relay_dau`) dataset on first write.
+3. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
 
    ```sql
-   SELECT toStartOfDay(timestamp) AS d, blob1 AS platform, count(DISTINCT index1) AS dau
-   FROM nucleic_dau
+   SELECT toStartOfDay(timestamp) AS d, blob1 AS platform, count(DISTINCT index1) AS dai
+   FROM nucleic_dai
    WHERE timestamp > now() - INTERVAL '30' DAY
    GROUP BY d, platform
    ORDER BY d
    ```
 
 ## Blob/index layout (keep in sync with the client + the SQL above)
+
+`nucleic_dai` — indexed by the anonymous install UUID (counts installs, not users):
 
 | Field | Slot |
 |-------|------|
