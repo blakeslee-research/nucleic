@@ -2197,6 +2197,9 @@ public final class AppStore: ConflictArbiter {
                 // so it can't have added anything). Optimistic: avoids a git diff on every edit.
                 if case .landed(let sha) = result {
                     nvrsionPendingByID[session.projectID] = true
+                    // Newly-pending: arm the auto-integrate countdown (a no-op until this project's
+                    // chats fall quiet, since the landing session is itself mid-turn right now).
+                    reconsiderNvrsionAutoIntegration(session.projectID)
                     // Surface the land as a transcript note — nvrsion's in-chat ops log. A worktree
                     // session sees autoship's commit/merge lines in its chat; an nvrsion session
                     // commits per edit straight to the trunk, so this is the equivalent record of
