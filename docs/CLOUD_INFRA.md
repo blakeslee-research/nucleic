@@ -229,7 +229,7 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
   not log/store the client IP**.
 - **Primary store: Workers Analytics Engine** dataset `nucleic_dau`. Write with the install ID
   as the **index** so unique counts are accurate:
-  `env.DAU.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
+  `env.NUCLEIC_DAU.writeDataPoint({ indexes:[installId], blobs:[platform,osVersion,channel,appVersion,arch,locale], doubles:[1] })`.
   Query via the SQL API (DAU split by platform):
   `SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform`.
   AE auto-timestamps, retains ~90 days, requires no schema, and stores no IP — aligns with the
