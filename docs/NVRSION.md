@@ -410,9 +410,16 @@ public actor NvrsionTrunk {
     /// Land exactly `paths` for `session` as one path-scoped commit (serialized). Runs the
     /// pre-land hook first; returns .rejected(stderr) if it fails (lock kept warm by the caller).
     public func land(_ session: SessionID, paths: [String]) async -> NvrLandResult
-    /// Promote trunk → base (squash; §6), optionally scoped to one session's attributed commits.
-    public func promote(_ project: Project, session: SessionID?) async -> NvrPromoteResult
+    /// Promote the whole trunk → base (squash; §6).
+    public func promote(...) async -> NvrPromoteResult
+    /// Promote one chat → base (§6): lift the current trunk content of the files `session` is the
+    /// latest author of onto base as one commit. Idempotent; never touches the trunk working copy.
+    public func promoteSession(..., session: SessionID, message: String) async -> NvrPromoteResult
 }
+
+// AppStore surfaces both as user actions:
+//   promoteNvrsionTrunk(_ projectID:)   — whole trunk; gated on the whole project being quiet.
+//   promoteNvrsionSession(_ sessionID:) — one chat; gated only on *that* chat being past its turn.
 
 public enum NvrLandResult: Sendable, Equatable { case landed(sha: String); case rejected(String); case failed(String) }
 ```
