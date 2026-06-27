@@ -49,8 +49,8 @@ daily-active-**user** count (§2.2), since it carries a per-account identity the
 | Hostname | Backed by | Purpose |
 |---|---|---|
 | `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain, no Worker in path) | Sparkle appcast XML + DMGs, CDN-cached |
-| `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAU); internal APNS sender module |
-| `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger |
+| `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAI); internal APNS sender module |
+| `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger, relay DAU (§2.2) |
 
 One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signing code shared
 between the heartbeat path and the relay's push trigger, and keeps ops to a single deploy. It
