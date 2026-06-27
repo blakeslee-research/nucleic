@@ -3,7 +3,7 @@
 
 export interface Env {
   // --- Phase A: DAU ---
-  DAU: AnalyticsEngineDataset;
+  NUCLEIC_DAU: AnalyticsEngineDataset;
 
   // --- Phase B: relay ---
   ROOMS: DurableObjectNamespace;
