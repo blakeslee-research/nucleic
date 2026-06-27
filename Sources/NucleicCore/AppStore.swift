@@ -4245,14 +4245,6 @@ public final class AppStore: ConflictArbiter {
             self.upsertSummary(SessionSummary(
                 snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
-            // The turn's disposition just settled — sound the matching cue (Done vs
-            // needs-you). This runs only from a live `runFinished`, so it never fires
-            // on launch/resume; manual "Mark Done" bypasses classification and stays silent.
-            if let sound = self.chatStatusSound(
-                status: snapshot.session.status,
-                disposition: snapshot.session.lastTurnDisposition) {
-                self.chatStatusSoundHook?(sound)
-            }
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
