@@ -304,6 +304,15 @@ struct SessionDetailView: View {
     /// Whether the next turn runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
+    /// The accent for the composer's controls: the project-type accent normally (teal, or the
+    /// Nucleic Control lavender), swapped to the orchestra gold while orchestra is the active
+    /// effort — so the Auto/Merge toggles and the mode badge read as "orchestra is on" together
+    /// with the composer's glow and effort pill. An archived chat is inert (no glow), so it
+    /// keeps the plain project accent.
+    private var composerAccent: Color {
+        isOrchestra && !isArchived ? AppTheme.orchestra : palette.accent
+    }
+
     /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
     private var isControlProject: Bool {
         session.flatMap { store.project($0.projectID) }?.isNucleicControlled == true
