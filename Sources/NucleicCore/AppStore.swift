@@ -3556,6 +3556,10 @@ public final class AppStore: ConflictArbiter {
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovalCount: snapshot.pendingApprovals.count))
+        // This event may have flipped whether any chat in the project is mid-turn — the gate the
+        // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
+        // arms the countdown; a turn starting cancels it.
+        reconsiderNvrsionAutoIntegration(snapshot.session.projectID)
         // A finished run (or a fresh turn) flips whether the chat is completed; refresh the
         // unread dot now. Disposition-classified completion is handled in classifyDisposition.
         await reconcileUnseenCompletion(sessionID, snapshot)
