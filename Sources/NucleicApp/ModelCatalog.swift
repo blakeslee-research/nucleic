@@ -122,6 +122,12 @@ enum ModelCatalog {
         "Orchestra: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
         + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
 
+    /// Tooltip shown once Orchestra is on for a chat: it's a one-way latch and can't be turned off,
+    /// so the other effort levels are disabled (the host enforces this in `SessionController`).
+    static let orchestraLockedHelp =
+        "Orchestra is on for this chat and can't be turned off — start a new chat to use a "
+        + "different effort level."
+
     /// Why Orchestra may be unavailable: it's a Nucleic Control capability (the hardened,
     /// sandboxed path), so it's only offered for projects under Nucleic Control. Shown as the
     /// grayed annotation on the disabled menu item and as its tooltip.
