@@ -45,6 +45,12 @@ public actor NvrsionTrunk {
 
     public init(git: GitRunner = GitRunner()) { self.git = git }
 
+    /// Trailer crediting Nucleic as a co-author on every trunk commit. The commit's **author and
+    /// committer stay the human's own git identity** (inherited from the repo's `user.name`/`.email`,
+    /// NOT forced to "Nucleic") — autoship work is attributed to the person, with Nucleic recorded
+    /// alongside. GitHub recognizes `Co-authored-by:` and shows Nucleic as a co-author of the commit.
+    static let coauthorTrailer = "Co-authored-by: Nucleic <nucleic@blakeslee.xyz>"
+
     // MARK: Serial gate (reentrancy-safe actor mutex)
 
     private var busy = false
