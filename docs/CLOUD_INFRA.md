@@ -149,6 +149,29 @@ Net properties: tokens are unguessable, stored only hashed (a KV leak yields not
 bound to one room/device/scope (no cross-room replay), and short-lived at the connection tier
 (small replay window) — while secrecy of the payload is provided independently by Noise.
 
+### 2.2 Relay DAU — daily active *users*
+
+The headline heartbeat (§4) is **DAI** — keyed by a random per-install UUID, it counts installs,
+not users (a Mac + an iPhone in one person's hands are two installs). The relay can do better: a
+verified connection token carries `roomId`, which is **derived from the host's static public key**
+(§2.1), so **one room ≈ one user/account** no matter how many devices that user connects. That
+makes the relay the right place to measure a true daily-active-*user* number.
+
+- **Where:** the Worker writes one Analytics Engine data point on every **admitted** `/relay`
+  connection (after token verify + revocation check pass, in `handleRelay`). No new client work —
+  the identity already rides in the token.
+- **Store:** AE dataset **`nucleic_relay_dau`** (binding `NUCLEIC_RELAY_DAU`), **indexed by
+  `roomId`** so `count(DISTINCT index1)` is a per-user count. `role` (`host`/`client`) and
+  `deviceId` ride along as blobs for slicing (e.g. distinct devices per user). Same-day reconnects
+  collapse under the `DISTINCT`; AE auto-timestamps, retains ~90 days, and stores no IP — same
+  privacy posture as DAI.
+- **Query (last 30 days):**
+  `SELECT toStartOfDay(timestamp) d, count(DISTINCT index1) dau FROM nucleic_relay_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d`.
+
+Note `roomId` is pseudonymous (a public-key hash, not an email/name), so this is still
+privacy-respecting — it identifies an *account*, not a person. It only exists once the relay is
+live (M5); until then DAI is the only metric.
+
 ---
 
 ## 3. APNS approval push  *(M5 — interlocks with the relay)*
