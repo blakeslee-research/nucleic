@@ -42,7 +42,7 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-// MARK: - DAU (Phase A)
+// MARK: - DAI — daily active installs (Phase A)
 
 async function handleHeartbeat(request: Request, env: Env): Promise<Response> {
   let body: unknown;
@@ -58,8 +58,10 @@ async function handleHeartbeat(request: Request, env: Env): Promise<Response> {
   return new Response(null, { status: 204 });
 }
 
+// Indexed by the anonymous install UUID → `count(DISTINCT index1)` is a daily-active-*install*
+// count (one user across two devices counts twice). For a per-user count, see writeRelayDau.
 function writeHeartbeat(env: Env, hb: Heartbeat): void {
-  env.NUCLEIC_DAU.writeDataPoint({
+  env.NUCLEIC_DAI.writeDataPoint({
     indexes: [hb.installId],
     blobs: [hb.platform, hb.osVersion, hb.channel, hb.appVersion, hb.build, hb.arch, hb.locale],
     doubles: [1],
