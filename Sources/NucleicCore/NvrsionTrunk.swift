@@ -193,7 +193,8 @@ public actor NvrsionTrunk {
             _ = try? await git.run(
                 ["-c", "commit.gpgsign=false", "commit",
                  "-m", "nvrsion: recovered uncommitted work after restart",
-                 "--trailer", "Nucleic-Recovery: 1"],
+                 "--trailer", "Nucleic-Recovery: 1",
+                 "--trailer", Self.coauthorTrailer],
                 in: trunkPath)
             nvrsionLog.notice("nvrsion recovered dirty trunk path=\(trunkPath, privacy: .public)")
         }
