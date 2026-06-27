@@ -1,6 +1,6 @@
 # Nucleic Cloud Infrastructure Plan (Cloudflare)
 
-> **Status (2026-06-26):** Phase A shipped (DAU heartbeat both platforms + Sparkle→R2). Phase
+> **Status (2026-06-26):** Phase A shipped (DAI heartbeat both platforms + Sparkle→R2). Phase
 > B/C **cloud infrastructure is built and tested** in `cloud/nucleic-edge/` (relay Worker +
 > `Room` Durable Object + APNS sender + two-tier relay tokens; typecheck + unit tests + dry-run
 > green), and the iOS push-registration client is in place (`PushRegistrar`, entitlements, token
