@@ -236,6 +236,7 @@ struct NvrsionTrunkTests {
         let body = try await repo.run(["log", "-1", "--format=%B", "HEAD"], in: trunkPath).stdout
         #expect(body.contains("recovered uncommitted work"))
         #expect(body.contains("Nucleic-Recovery: 1"))
+        #expect(body.contains(NvrsionTrunk.coauthorTrailer))
 
         // Idempotent: a second recovery on a clean trunk commits nothing.
         await trunk.recover(root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main")
