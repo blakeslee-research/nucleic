@@ -53,6 +53,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var disposition: TurnDisposition?
     public var diffStat: DiffStat?
     public var pendingApprovalCount: Int
+    /// When the chat is blocked on an `AskUserQuestion` approval, the number of
+    /// questions it's asking — drives the sidebar's "Question Asked" / "Questions
+    /// Asked" label (plural for a multi-question call). `nil` when the pending block
+    /// isn't a question (a plain approval) or there's none.
+    public var pendingQuestionCount: Int?
     public var auto: Bool
     public var favorite: Bool
     public var archived: Bool
