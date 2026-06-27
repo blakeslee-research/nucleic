@@ -21,8 +21,11 @@
 #   NUCLEIC_SIGN_ID  codesign identity (default: "-", ad-hoc). Set to a Developer ID
 #                    to sign for distribution (notarization/TestFlight is separate).
 #
-# An app icon is picked up automatically if present at Resources/AppIcon.icns
-# (or per-channel Resources/AppIcon-<channel>.icns).
+# An app icon is picked up automatically. Two formats, in priority order:
+#   • Resources/AppIcon.icon  — Icon Composer package (macOS 26 Liquid Glass). Carries the
+#     themed appearances (default/dark/clear/tinted); actool compiles it to Assets.car.
+#   • Resources/AppIcon.icns  — legacy flat icon, no themed variants.
+# Per-channel overrides (AppIcon-<channel>.{icon,icns}) take precedence over the generic names.
 
 set -euo pipefail
 
