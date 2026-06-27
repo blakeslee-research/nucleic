@@ -4203,20 +4203,55 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The audible cue a settled chat state warrants, or `nil` for none. Mirrors the
-    /// sidebar's own done/needs-you reading (`SessionSummary.isCompleted` /
-    /// `.needsAttention`): a finished run or a turn classified `.completed` is "done";
-    /// a turn awaiting approval or the user's reply is "blocked". Evaluated only where
-    /// the state has settled, so an unclassified `.awaitingInput` (disposition `nil`)
-    /// reads as "needs you".
-    private func chatStatusSound(
-        status: SessionStatus, disposition: TurnDisposition?
-    ) -> ChatStatusSound? {
-        switch status {
-        case .finished: return .done
-        case .awaitingInput: return disposition == .completed ? .done : .blocked
-        case .awaitingApproval: return .blocked
-        default: return nil
+    /// The cue-state the sidebar would show a chat in, for sound edge-detection. Mirrors
+    /// `SessionSummary.isCompleted` / `.needsAttention` exactly, so the audible cue always
+    /// matches the visible status — across *every* blocked state (approval, AskUserQuestion,
+    /// the agent awaiting a reply, an autoship failure/conflict), not just a hand-picked few.
+    private enum ChatCueState: Equatable {
+        /// The chat's work is done (a finished run, or a turn classified `.completed`).
+        case done
+        /// The chat is blocked on the user (approval, a question, or an awaited reply).
+        case blocked
+        /// Nothing to announce (idle, provisioning, running, errored).
+        case quiet
+        /// A turn just ended awaiting input but isn't classified yet — defer until the
+        /// classifier settles it into done/blocked, so a turn that turns out *done* never
+        /// first rings "blocked" in the gap between turn-end and classification.
+        case pending
+    }
+
+    private func chatCueState(_ s: SessionSummary) -> ChatCueState {
+        if s.isCompleted { return .done }
+        guard s.needsAttention else { return .quiet }
+        // Awaiting input with no classification yet is the one unsettled "needs you": the
+        // run just finished and `classifyDisposition` will resolve it momentarily. Any other
+        // needs-attention reason (approval/question/autoship) is settled now → blocked.
+        if s.status == .awaitingInput, s.disposition == nil,
+           s.pendingApprovalCount == 0, !s.autoShipFailed, !s.autoShipConflict {
+            return .pending
+        }
+        return .blocked
+    }
+
+    /// Last announced cue-state per session — the edge-detection baseline so a cue fires
+    /// only when a chat *transitions* into done/blocked, never repeatedly while it sits there.
+    private var lastChatCueState: [SessionID: ChatCueState] = [:]
+
+    /// Ring the matching system sound when a chat's displayed status transitions into "Done"
+    /// (Funk) or "needs you" (Pop). Called for every summary the sidebar shows, so it covers
+    /// all blocked states uniformly. The first time a session is seen its state is seeded
+    /// silently — launch/resume restore already-done/blocked chats without a fanfare; only
+    /// live transitions ring. `pending` never fires and never overwrites the baseline.
+    private func announceChatCue(_ s: SessionSummary) {
+        guard chatStatusSoundHook != nil else { return }
+        let new = chatCueState(s)
+        if new == .pending { return }
+        let old = lastChatCueState.updateValue(new, forKey: s.id)
+        guard let old, old != new else { return }  // unseen-before → seed silently; unchanged → ignore
+        switch new {
+        case .done: chatStatusSoundHook?(.done)
+        case .blocked: chatStatusSoundHook?(.blocked)
+        case .quiet, .pending: break
         }
     }
 
