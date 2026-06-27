@@ -9,7 +9,7 @@
   //   SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dau
   //   FROM nucleic_dau WHERE timestamp > now() - INTERVAL '30' DAY GROUP BY d, platform
   "analytics_engine_datasets": [
-    { "binding": "DAU", "dataset": "nucleic_dau" }
+    { "binding": "NUCLEIC_DAU", "dataset": "nucleic_dau" }
   ],
 
   // Phase B — one Durable Object per relay room (WebSocket hibernation; SQLite-backed class).
