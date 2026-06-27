@@ -10,7 +10,7 @@ struct HomeView: View {
     /// Persisted so the home chat bar reopens on the last project you picked.
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
     @AppStorage(StreakBadge.showKey) private var showStreak = true
-    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.returnSends.rawValue
+    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     /// Drives the composer's accent: the chat bar themes lavender for a Nucleic Control project,
     /// matching how that project's own session is themed (read straight from the same setting
     /// `RootView` uses to build palettes).
