@@ -4470,6 +4470,7 @@ public final class AppStore: ConflictArbiter {
                 indexByID[summary.id] = merged.count
                 merged.append(summary)
             }
+            announceChatCue(summary)
         }
         summaries = merged
     }
