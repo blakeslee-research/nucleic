@@ -274,6 +274,98 @@ public actor NvrsionTrunk {
         }
     }
 
+    // MARK: Per-session promotion — ship one chat's work (NVRSION §6)
+
+    /// Promote a **single session's** landed work from the trunk into the real `base` branch, so a
+    /// finished chat can ship without waiting for the rest of the project's chats to fall quiet
+    /// (NVRSION §6 per-session promotion; the deferred autoship-on-completion, now implemented).
+    ///
+    /// Run in the project's root checkout (on `base`). Collects exactly `session`'s trunk commits
+    /// (`base..trunkBranch`) by the `Nucleic-Session` trailer each `land` stamped, oldest-first, and
+    /// replays them onto `base` with `cherry-pick -n` so they **squash into one commit** — skipping
+    /// every interleaved sibling's commit. Siblings' in-flight work stays on the trunk, and the trunk
+    /// branch is never reset or rewritten, so the lock domain and re-ground state other sessions rely
+    /// on are untouched (NVRSION §4, §7).
+    ///
+    /// Because nvrsion re-grounds every edit on the latest trunk content (NVRSION §0.3), a session's
+    /// commits to a file it *alone* touched replay cleanly. The one case that can't is a session whose
+    /// edit *depended on* an interleaved sibling's change to the **same** file: replaying it without
+    /// the sibling's commit conflicts. That's reported as `.conflicted` (base left untouched, mirroring
+    /// `promote`); the remedy is a whole-trunk `promote` (which carries both) or resolving on `base`.
+    public func promoteSession(
+        root: String, trunkPath: String, trunkBranch: String, base: String,
+        session: SessionID, message: String
+    ) async -> NvrPromoteResult {
+        await withGate {
+            // The cherry-picks land on whatever `root` has checked out — require that to be `base`,
+            // so a session's work never lands on the wrong branch (mirrors `promote`).
+            let onBranch = (try? await git.run(["rev-parse", "--abbrev-ref", "HEAD"], in: root))?
+                .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard onBranch == base else {
+                return .failed("root checkout is on \(onBranch ?? "?"), not \(base) — can't promote")
+            }
+            // No trunk branch yet (no session has landed) ⇒ nothing this chat could have shipped.
+            let exists = (try? await git.run(
+                ["rev-parse", "--verify", "--quiet", "\(trunkBranch)^{commit}"], in: root))?.ok == true
+            guard exists else { return .nothingToPromote }
+
+            // This session's commits ahead of base, oldest-first, by attribution trailer. The format
+            // is `<sha>\t<comma-joined session trailers>`; a commit with no trailer (e.g. recovery)
+            // yields an empty field and is skipped.
+            let log = try? await git.run(
+                ["log", "--reverse",
+                 "--format=%H%x09%(trailers:key=Nucleic-Session,valueonly,separator=%x2C)",
+                 "\(base)..\(trunkBranch)"], in: root)
+            guard let log else { return .failed("git did not run") }
+            let shas: [String] = log.stdout.split(separator: "\n").compactMap { line in
+                let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                guard parts.count == 2 else { return nil }
+                let owners = parts[1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                return owners.contains(session.rawValue) ? String(parts[0]) : nil
+            }
+            guard !shas.isEmpty else { return .nothingToPromote }
+
+            // Replay the session's commits onto base, accumulating without committing so they squash.
+            // A conflict means this edit depended on an interleaved sibling's change to the same file
+            // — roll back to a pristine base and report it (heavier flow, like a promote conflict).
+            for sha in shas {
+                let pick = try? await git.run(["cherry-pick", "-n", sha], in: root)
+                if pick?.ok != true {
+                    let conflicts = (try? await git.run(
+                        ["diff", "--name-only", "--diff-filter=U"], in: root))?
+                        .stdout.split(separator: "\n").map(String.init) ?? []
+                    _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+                    _ = try? await git.run(["cherry-pick", "--quit"], in: root)  // clear any sequencer state
+                    nvrsionLog.error("nvrsion promoteSession CONFLICT session=\(session.rawValue, privacy: .public) files=\(conflicts.joined(separator: ","), privacy: .public)")
+                    return .conflicted(conflicts.isEmpty ? ["<unknown>"] : conflicts)
+                }
+            }
+            // The replay can net to nothing (e.g. the session added then deleted a file, or only
+            // touched content already at base) — clean up and report nothing-to-promote.
+            if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: root), staged.status == 0 {
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+                return .nothingToPromote
+            }
+            let commit = try? await git.run(
+                ["-c", "commit.gpgsign=false", "commit", "-m", message,
+                 "--trailer", "Nucleic-Promote: 1", "--trailer", "Nucleic-Session: \(session.rawValue)"],
+                in: root)
+            guard let commit, commit.ok else {
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+                return .failed(commit?.stderr ?? "commit failed")
+            }
+            let head = (try? await git.run(["rev-parse", "HEAD"], in: root))?
+                .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // Resync the trunk onto the new base so the session's now-shipped files stop reading as
+            // pending and no later promote double-ships them. Best-effort and merge-based: skipped
+            // harmlessly if the trunk has an in-flight (uncommitted) edit, so it never disturbs a
+            // sibling session's work — the locking/notification path is left fully intact.
+            _ = try? await git.run(["merge", base], in: trunkPath)
+            nvrsionLog.notice("nvrsion promoteSession session=\(session.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(head, privacy: .public)")
+            return .promoted(sha: head)
+        }
+    }
+
     // MARK: Integration status — does the trunk hold work to promote? (NVRSION §6)
 
     /// Whether the trunk carries work not yet in `base` — i.e. the explicit Integrate action would
