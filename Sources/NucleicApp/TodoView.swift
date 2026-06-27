@@ -246,7 +246,7 @@ struct ProjectTodoSection: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(todos) { todo in
                         TodoRow(todo: todo)
                         if todo.id != todos.last?.id { Divider() }
