@@ -312,7 +312,11 @@ struct GRDBMetadataStoreTests {
 
     @Test func activityCacheRoundTripsAndUpserts() async throws {
         let store = try GRDBMetadataStore(path: nil)
-        let session = makeSession(projectID: .generate())
+        let project = makeProject()
+        let session = makeSession(projectID: project.id)
+        try await store.saveProject(project)
+        try await store.saveSession(session)  // cache rows reference a real session (FK)
+
         let day = Calendar.current.startOfDay(for: now)
         let entry = ActivityCacheEntry(lastSeq: 12, messageCount: 3, activityByDay: [day: 3])
         try await store.saveActivityCache(session.id, entry)
@@ -324,5 +328,9 @@ struct GRDBMetadataStoreTests {
         let reloaded = try await store.loadActivityCache()
         #expect(reloaded.count == 1)
         #expect(reloaded[session.id] == grown)
+
+        // The cache row cascades away with its session (ON DELETE CASCADE).
+        try await store.deleteSession(id: session.id)
+        #expect(try await store.loadActivityCache().isEmpty)
     }
 }
