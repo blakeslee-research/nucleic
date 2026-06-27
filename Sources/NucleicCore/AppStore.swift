@@ -482,6 +482,16 @@ public final class AppStore: ConflictArbiter {
     /// everything's integrated. Updated optimistically when work lands and after a promote, and
     /// recomputed from git on launch (`reconcileNvrsionTrunks`). Absent/`false` ⇒ nothing to integrate.
     public private(set) var nvrsionPendingByID: [ProjectID: Bool] = [:]
+    /// Per-project armed countdown to auto-integrate (NVRSION §6): once a project's trunk has been
+    /// continuously *integratable* — pending work, no chat mid-turn, not relocating — for
+    /// `nvrsionAutoIntegrateDelay`, this fires `promoteNvrsionTrunk` on its own, so a finished batch
+    /// of agents ships itself without a manual press. The task is cancelled the instant availability
+    /// lapses (a chat picks up a turn, a move starts, a manual promote lands), so it only ever fires
+    /// against a genuinely-quiet, still-pending project. Absent ⇒ no countdown in flight.
+    private var nvrsionAutoIntegrateTasks: [ProjectID: Task<Void, Never>] = [:]
+    /// How long a project's trunk must stay continuously integratable before it auto-promotes.
+    /// Internal so tests can shorten it (or drive `fireNvrsionAutoIntegration` directly).
+    var nvrsionAutoIntegrateDelay: Duration = .seconds(3)
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
