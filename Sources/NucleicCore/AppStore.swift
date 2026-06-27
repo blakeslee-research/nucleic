@@ -3566,6 +3566,7 @@ public final class AppStore: ConflictArbiter {
         observers[id]?.cancel()
         observers[id] = nil
         controllers[id] = nil
+        forgetShipState(id)
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }
         if openSessionID == id { openSessionID = nil }
