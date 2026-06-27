@@ -98,6 +98,20 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   return stub.fetch(new Request(url.toString(), { method: request.method, headers, body: request.body }));
 }
 
+// Relay DAU — a true daily-active-*user* metric. Unlike the anonymous DAI heartbeat (indexed by a
+// random install UUID), the relay carries a real identity: `roomId` is derived from the host's
+// static public key (docs/CLOUD_INFRA.md §2.1), so one room ≈ one user/account. Indexing on it
+// makes `count(DISTINCT index1)` count users, not installs. `role`/`deviceId` ride along as blobs
+// for slicing (e.g. host vs client, distinct devices per user). Emitted on every admitted
+// connection; same-day reconnects collapse under the DISTINCT.
+function writeRelayDau(env: Env, claims: TokenClaims): void {
+  env.NUCLEIC_RELAY_DAU.writeDataPoint({
+    indexes: [claims.roomId],
+    blobs: [claims.role, claims.deviceId],
+    doubles: [1],
+  });
+}
+
 /** Host mints a long-lived membership token for a paired device (admin-authenticated). */
 async function mintMembership(request: Request, env: Env): Promise<Response> {
   if (!env.RELAY_TOKEN_SECRET) return new Response("relay not configured", { status: 503 });
