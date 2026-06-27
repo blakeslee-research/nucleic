@@ -190,7 +190,10 @@ struct TodoSection: View {
                 Text("No ideas yet — press ⌘T to jot one down.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 16) {
+                // Lazy so the home page doesn't build every group's rows (each carrying
+                // NSMenu-backed controls) up front — the render cost no longer scales with
+                // the total to-do count.
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(groups) { group in
                         TodoGroupView(group: group)
                     }
