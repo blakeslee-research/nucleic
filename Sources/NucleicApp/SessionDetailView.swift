@@ -987,7 +987,7 @@ struct SessionDetailView: View {
             Text("nvrsion")
         }
         .font(.callout)
-        .foregroundStyle(palette.accent)
+        .foregroundStyle(composerAccent)
         .help("nvrsion is on for this project — edits version continuously in a shared workspace.")
     }
 
