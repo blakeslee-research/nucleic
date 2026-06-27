@@ -1,6 +1,7 @@
-// Anonymous DAU heartbeat — validation + normalization.
+// Anonymous DAI (daily active installs) heartbeat — validation + normalization.
 // See docs/CLOUD_INFRA.md §4. No PII, no IP, no account; the install ID is a
-// random UUID minted client-side and kept only in the device Keychain.
+// random UUID minted client-side and kept only in the device Keychain. Because the ID is
+// per-install, this counts installs, not users (the relay DAU counts users — §2).
 
 export interface Heartbeat {
   installId: string;
