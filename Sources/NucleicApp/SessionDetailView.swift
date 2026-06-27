@@ -45,7 +45,7 @@ struct SessionDetailView: View {
     /// provider has an active incident (see `showsStatusIndicator`).
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
 
-    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .returnSends }
+    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
