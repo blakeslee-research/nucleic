@@ -286,7 +286,7 @@ private struct TodoGroupView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(group.todos) { todo in
                     TodoRow(todo: todo)
                     if todo.id != group.todos.last?.id { Divider() }
