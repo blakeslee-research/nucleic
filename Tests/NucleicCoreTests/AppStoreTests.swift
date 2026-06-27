@@ -304,6 +304,64 @@ struct AppStoreTests {
         #expect(store.lastError?.contains("Nothing on the nvrsion trunk") == true)
     }
 
+    @Test func nvrsionTrunkAutoIntegratesOnceTheProjectFallsQuiet() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        // A scripted session lands made.txt on the trunk and then finishes its turn.
+        let session = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        store.openSessionID = session
+        await store.awaitOpenSessionSettled()
+
+        // There's work to integrate and no chat is mid-turn → integration is available, so the
+        // auto-integrate countdown is armed (we don't wait out the real 3 s — we fire it directly).
+        #expect(store.nvrsionHasPendingIntegration(project.id) == true)
+        #expect(store.nvrsionIntegrationAvailable(project.id) == true)
+        #expect(store.nvrsionAutoIntegrationArmed(project.id) == true)
+
+        // The countdown elapses → it promotes on its own, exactly as the manual button would.
+        let mainBefore = try await repo.revParse("refs/heads/main")
+        await store.fireNvrsionAutoIntegration(project.id)
+        #expect(try await repo.revParse("refs/heads/main") != mainBefore)
+        #expect(repo.read("made.txt", in: repo.root) == "by agent\n")
+        // Promoted → nothing left to integrate and the countdown is stood down.
+        #expect(store.nvrsionHasPendingIntegration(project.id) == false)
+        #expect(store.nvrsionIntegrationAvailable(project.id) == false)
+        #expect(store.nvrsionAutoIntegrationArmed(project.id) == false)
+    }
+
+    @Test func nvrsionAutoIntegrateHoldsWhileAChatIsWorking() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        // Land some work so the trunk has something to integrate.
+        let lander = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        store.openSessionID = lander
+        await store.awaitOpenSessionSettled()
+        #expect(store.nvrsionHasPendingIntegration(project.id) == true)
+
+        // A second chat that never finishes keeps the project "working", so integration stays
+        // unavailable and the countdown must not be armed.
+        let busy = try await store.createSession(in: project, title: "beta", prompt: "")
+        #expect(await store.arbitrate(sessionID: busy, task: "edit", files: ["other.txt"]).resolution == .proceed)
+        await store.markSessionRunningForTest(busy)
+        store.reconsiderNvrsionAutoIntegrationForTest(project.id)
+        #expect(store.nvrsionIntegrationAvailable(project.id) == false)
+        #expect(store.nvrsionAutoIntegrationArmed(project.id) == false)
+
+        // Firing while a chat works is a no-op — nothing is promoted.
+        let mainBefore = try await repo.revParse("refs/heads/main")
+        await store.fireNvrsionAutoIntegration(project.id)
+        #expect(try await repo.revParse("refs/heads/main") == mainBefore)
+        #expect(store.nvrsionHasPendingIntegration(project.id) == true)
+    }
+
     @Test func nvrsionPrelandHookRejectsAnEditFromLanding() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
