@@ -83,7 +83,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// the tracking). See `Session.lastUserMessageAt`.
     public var lastUserMessageAt: Date?
 
-    public init(_ session: Session, pendingApprovalCount: Int) {
+    public init(_ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil) {
         self.id = session.id
         self.projectID = session.projectID
         self.title = session.title
@@ -91,6 +91,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.disposition = session.lastTurnDisposition
         self.diffStat = session.diffStat
         self.pendingApprovalCount = pendingApprovalCount
+        self.pendingQuestionCount = pendingQuestionCount
         self.auto = session.auto
         self.favorite = session.favorite
         self.archived = session.archived
