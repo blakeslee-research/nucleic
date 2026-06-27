@@ -193,6 +193,7 @@ struct SessionDetailView: View {
                                   text: $draft, axis: .vertical)
                             .textFieldStyle(.roundedBorder)
                             .lineLimit(1...4)
+                            .keyboardDismissable()
                         Button {
                             store.sendInput(draft, to: sessionID)
                             draft = ""
