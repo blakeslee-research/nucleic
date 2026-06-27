@@ -2379,6 +2379,12 @@ public final class AppStore: ConflictArbiter {
             nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
             return
         }
+        // A flagged conflict/failure needs a human: stand the countdown down rather than auto-retry a
+        // promote that just failed. A manual press (which clears the flag on success) is the way out.
+        guard nvrsionIntegrateFailureByID[projectID] == nil else {
+            nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
+            return
+        }
         // Already counting down → let the in-flight timer run rather than restarting it, so a burst
         // of events while the project stays quiet doesn't keep pushing the deadline out.
         guard nvrsionAutoIntegrateTasks[projectID] == nil else { return }
