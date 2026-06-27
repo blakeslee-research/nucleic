@@ -545,6 +545,35 @@ private struct TodoRow: Codable, FetchableRecord, PersistableRecord {
     }
 }
 
+private struct ActivityRow: Codable, FetchableRecord, PersistableRecord {
+    static let databaseTableName = "session_activity"
+    var session_id: String
+    var last_seq: Int64
+    var message_count: Int
+    var activity_json: String  // JSON map of day-epoch-seconds (string) → count
+
+    init(sessionID: SessionID, entry: ActivityCacheEntry) {
+        session_id = sessionID.rawValue
+        last_seq = Int64(entry.lastSeq)
+        message_count = entry.messageCount
+        let map = Dictionary(uniqueKeysWithValues: entry.activityByDay.map {
+            (String(Int($0.key.timeIntervalSince1970)), $0.value)
+        })
+        activity_json = (try? JSONEncoder().encode(map))
+            .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    func toEntry() -> ActivityCacheEntry {
+        let map = (try? JSONDecoder().decode([String: Int].self, from: Data(activity_json.utf8))) ?? [:]
+        let byDay = Dictionary(uniqueKeysWithValues: map.compactMap { key, value -> (Date, Int)? in
+            guard let secs = TimeInterval(key) else { return nil }
+            return (Date(timeIntervalSince1970: secs), value)
+        })
+        return ActivityCacheEntry(
+            lastSeq: UInt64(max(0, last_seq)), messageCount: message_count, activityByDay: byDay)
+    }
+}
+
 private struct ApprovalRow: Codable, FetchableRecord, PersistableRecord {
     static let databaseTableName = "approval"
     var id: String
