@@ -4262,6 +4262,25 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Upsert many summaries in a single observable update (one re-render), so a batch
+    /// publish — e.g. the whole sidebar at launch — paints all at once rather than
+    /// row-by-row, and merges in O(n) instead of O(n²) per-call `firstIndex` scans.
+    private func upsertSummaries(_ incoming: [SessionSummary]) {
+        guard !incoming.isEmpty else { return }
+        var merged = summaries
+        var indexByID = Dictionary(
+            merged.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
+        for summary in incoming {
+            if let index = indexByID[summary.id] {
+                merged[index] = summary
+            } else {
+                indexByID[summary.id] = merged.count
+                merged.append(summary)
+            }
+        }
+        summaries = merged
+    }
+
     // MARK: - Sync server lifecycle (iPhone remote access)
 
     /// Start advertising + listening for iPhone clients (SYNC §3.1). Idempotent.
