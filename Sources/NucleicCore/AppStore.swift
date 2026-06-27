@@ -3306,7 +3306,10 @@ public final class AppStore: ConflictArbiter {
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
         // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
         let resolvedAutoShip = (autoShip ?? defaultAutoShip) && project.isNucleicControlled
-        let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip
+        // Auto is locked on for every Nucleic Control chat — they run autonomously by design and
+        // nvrsion can't function without it — so force it on there regardless of the app default.
+        // Off-control it follows the per-call value / app default, or rides along with autoship.
+        let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip || project.isNucleicControlled
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
         // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
