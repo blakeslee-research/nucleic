@@ -18,9 +18,13 @@
 # (The production channel keyword stays "stable" everywhere in the build system; only its
 # bundle-id suffix is "release", per the requested xyz.blakeslee.nucleic.desktop.* scheme.)
 #
+# Version comes from ./VERSION (NUCLEIC_MARKETING_VERSION + NUCLEIC_BUILD_NUMBER), maintained by
+# scripts/release-macos.sh. This script only reads it; see the Version section below.
+#
 # Env overrides:
 #   NUCLEIC_CONFIG   build configuration (default: release)
-#   NUCLEIC_VERSION  marketing version / CFBundleShortVersionString (default: 0.1.0)
+#   NUCLEIC_VERSION  marketing version / CFBundleShortVersionString (default: ./VERSION, else 0.1.0)
+#   NUCLEIC_BUILD    build number / CFBundleVersion (default: ./VERSION, else git commit count)
 #   NUCLEIC_SIGN_ID  codesign identity (default: "-", ad-hoc). Set to a Developer ID
 #                    to sign for distribution (notarization/TestFlight is separate).
 #
@@ -31,8 +35,8 @@ set -euo pipefail
 
 CHANNEL="${1:-dev}"
 CONFIG="${NUCLEIC_CONFIG:-release}"
-MARKETING_VERSION="${NUCLEIC_VERSION:-0.1.0}"
 SIGN_ID="${NUCLEIC_SIGN_ID:--}"
+# MARKETING_VERSION / BUILD_NUMBER are resolved below, after ROOT, from ./VERSION.
 
 case "$CHANNEL" in
   dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
@@ -44,6 +48,16 @@ esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+# ── Version ──────────────────────────────────────────────────────────────────────
+# Single source of truth is ./VERSION (KEY=value, bumped per release by scripts/release-macos.sh).
+# A direct env override still wins for one-off builds (NUCLEIC_VERSION / NUCLEIC_BUILD), and a
+# checkout with no VERSION file falls back to 0.1.0 and the git commit count — so `make app-beta`
+# and old trees never break. This script only READS the version; only release-macos.sh bumps it.
+NUCLEIC_MARKETING_VERSION=""; NUCLEIC_BUILD_NUMBER=""
+# shellcheck source=/dev/null
+[ -f "$ROOT/VERSION" ] && . "$ROOT/VERSION"
+MARKETING_VERSION="${NUCLEIC_VERSION:-${NUCLEIC_MARKETING_VERSION:-0.1.0}}"
 
 # iCloud sync drops "conflict copies" beside source files — "Foo 2.swift", "Foo 3.swift"
 # — that are byte-identical to the original. SwiftPM globs the whole Sources/Tests tree,
@@ -69,7 +83,8 @@ echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
 NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT"
 BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT" --show-bin-path)"
 
-BUILD_NUMBER="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+# Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
+BUILD_NUMBER="${NUCLEIC_BUILD:-${NUCLEIC_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 APP="$ROOT/dist/$APP_NAME.app"
