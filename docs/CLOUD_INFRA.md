@@ -28,8 +28,9 @@ that answers approval prompts. Today there is **no cloud infrastructure**:
 - **Telemetry**: none. No install ID, no analytics. Positioned as privacy-respecting.
 
 **Goal:** stand up Cloudflare infrastructure for (1) Sparkle update hosting, (2) the relay +
-APNS approval-push path, and (3) a privacy-respecting DAU heartbeat — all under
-`*.nucleic.blakeslee.xyz`, Workers-first.
+APNS approval-push path, and (3) a privacy-respecting **DAI** (daily active installs) heartbeat —
+all under `*.nucleic.blakeslee.xyz`, Workers-first. The relay additionally yields a true
+daily-active-**user** count (§2.2), since it carries a per-account identity the heartbeat doesn't.
 
 ## Decisions
 
