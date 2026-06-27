@@ -2297,23 +2297,35 @@ public final class AppStore: ConflictArbiter {
         {
         case .promoted(let sha):
             lastError = nil
-            // The trunk is now squashed into base and resynced onto it — nothing left to integrate.
+            // The trunk is now squashed into base and resynced onto it — nothing left to integrate,
+            // and a clean run clears any prior conflict/failure (the sidebar drops its red ✗).
             nvrsionPendingByID[projectID] = false
+            nvrsionIntegrateFailureByID[projectID] = nil
             reconsiderNvrsionAutoIntegration(projectID)  // nothing pending now → stand the timer down
             lockLog.notice("nvrsion promoted project=\(projectID.rawValue, privacy: .public) base=\(base, privacy: .public) sha=\(sha, privacy: .public)")
             return true
         case .nothingToPromote:
-            // Already in sync — settle the icon to its checkmark state in case it was stale.
+            // Already in sync — settle the icon to its checkmark state in case it was stale, and
+            // clear any stale failure (there's nothing left that could be wedged).
             nvrsionPendingByID[projectID] = false
+            nvrsionIntegrateFailureByID[projectID] = nil
             reconsiderNvrsionAutoIntegration(projectID)
             lastError = "Nothing on the nvrsion trunk to promote to \(base)."
             return false
         case .conflicted(let files):
-            lastError = "Promoting the nvrsion trunk conflicted in \(Self.lockPathList(files)). "
+            // Can't integrate automatically — flag the project so the sidebar shows a red ✗ and the
+            // auto-integrate countdown stands down until a manual retry resolves it.
+            let reason = "Promoting the nvrsion trunk conflicted in \(Self.lockPathList(files)). "
                 + "Resolve on \(base) and retry."
+            lastError = reason
+            nvrsionIntegrateFailureByID[projectID] = reason
+            reconsiderNvrsionAutoIntegration(projectID)
             return false
         case .failed(let why):
-            lastError = "nvrsion promote failed: \(why)"
+            let reason = "nvrsion promote failed: \(why)"
+            lastError = reason
+            nvrsionIntegrateFailureByID[projectID] = reason
+            reconsiderNvrsionAutoIntegration(projectID)
             return false
         }
     }
