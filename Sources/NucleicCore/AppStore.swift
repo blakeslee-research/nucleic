@@ -4412,11 +4412,21 @@ public final class AppStore: ConflictArbiter {
     /// silently — launch/resume restore already-done/blocked chats without a fanfare; only
     /// live transitions ring. `pending` never fires and never overwrites the baseline.
     private func announceChatCue(_ s: SessionSummary) {
-        guard chatStatusSoundHook != nil else { return }
         let new = chatCueState(s)
-        if new == .pending { return }
+        if new == .pending { return }  // unsettled — leave the baseline (and the alarm) untouched
         let old = lastChatCueState.updateValue(new, forKey: s.id)
         guard let old, old != new else { return }  // unseen-before → seed silently; unchanged → ignore
+
+        // Escalating alarm: a live transition *into* blocked starts it — unless the user is
+        // already looking at that chat, in which case there's nothing to call them back to.
+        // Any transition *out* of blocked clears it; opening the chat clears it separately
+        // (`openSessionID`'s `didSet`).
+        if new == .blocked {
+            if s.id != openSessionID { updateAlarm(adding: s.id) }
+        } else if old == .blocked {
+            updateAlarm(clearing: s.id)
+        }
+
         switch new {
         case .done: chatStatusSoundHook?(.done)
         case .blocked: chatStatusSoundHook?(.blocked)
