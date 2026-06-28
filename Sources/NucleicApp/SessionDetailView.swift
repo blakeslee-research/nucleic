@@ -1066,6 +1066,14 @@ struct SessionDetailView: View {
                 : "Waiting for approval…"
         }
         for event in store.openTranscript.reversed() {
+            // Extended-thinking progress pings (`system/thinking_tokens`) arrive as raw events
+            // during the model's reasoning pause — often the long gap right after an
+            // AskUserQuestion answer or a tool result, before any visible output. They mean the
+            // model is actively thinking, so surface that. Without this the walk skips every raw
+            // ping (and the tool result) and lands back on the last tool call, freezing the
+            // indicator on e.g. "Running AskUserQuestion…" for the whole (often many-second)
+            // thinking pause — which reads as a stall even though the model is working.
+            if TranscriptProjection.parseThinkingTokens(event) != nil { return "Thinking…" }
             switch event.kind {
             case .toolCallStarted(let call), .toolCallCompleted(let call):
                 return Self.gerund(for: call.name)
@@ -1073,6 +1081,11 @@ struct SessionDetailView: View {
                 return "Thinking…"
             case .assistantText(let chunk) where chunk.isPartial:
                 return "Writing…"
+            case .toolResult:
+                // The tool has finished (its result landed); the model is now working on what
+                // comes next. Stop here rather than walking back to the call behind it and
+                // reporting a completed tool as still "Running <tool>…".
+                return "Working…"
             case .userText:
                 // The agent hasn't produced anything since the user's message. If the shared sandbox
                 // container is still downloading, that — not a stuck agent — is the delay; name it.
