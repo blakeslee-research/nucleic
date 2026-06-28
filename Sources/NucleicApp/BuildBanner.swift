@@ -112,7 +112,7 @@ struct BuildBanner: View {
                 icon = "hammer.fill"
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
-                label = "Beta"
+                label = "Engineering Beta"
                 icon = "moon.fill"
             case .releaseCandidate:
                 tint = Color(red: 0.83, green: 0.65, blue: 0.12)   // gold
