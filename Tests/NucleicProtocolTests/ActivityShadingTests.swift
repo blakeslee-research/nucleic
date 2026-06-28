@@ -91,4 +91,19 @@ import Testing
         #expect(TokenCount.abbreviated(5_000) == "5K")
         #expect(TokenCount.abbreviated(2_000_000) == "2M")
     }
+
+    @Test func adaptiveCandidatesRunWidestToNarrowest() {
+        // Billions: full → grouped-millions middle rung → compact.
+        #expect(TokenCount.adaptiveCandidates(1_632_451_000) == ["1,632,451,000", "1,632M", "1.6B"])
+        // Millions: full → grouped-thousands middle rung → compact.
+        #expect(TokenCount.adaptiveCandidates(4_532_100) == ["4,532,100", "4,532K", "4.5M"])
+        // Thousands: just full + compact (no meaningful middle rung).
+        #expect(TokenCount.adaptiveCandidates(12_345) == ["12,345", "12.3K"])
+    }
+
+    @Test func adaptiveCandidatesCollapseDuplicates() {
+        // Small values render identically at every rung — collapse to a single candidate.
+        #expect(TokenCount.adaptiveCandidates(942) == ["942"])
+        #expect(TokenCount.adaptiveCandidates(0) == ["0"])
+    }
 }
