@@ -52,6 +52,12 @@ struct SessionDetailView: View {
     /// instead of easing/oscillating into place as the initial measurements settle —
     /// the tiny up-and-down jitter on open. Cleared a few frames after the open.
     @State private var transcriptSettling = true
+    /// Gates the transcript's visibility on open: false from the moment a chat opens until its
+    /// transcript has loaded and its eager layout has pinned to the bottom, then flipped true to
+    /// reveal it in one shot. The bottom anchor settles over a few layout passes; holding the
+    /// view invisible across them means a freshly opened chat *appears* already at the tail with
+    /// no on-screen scroll/jitter, instead of visibly snapping into place over those first frames.
+    @State private var transcriptRevealed = false
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
@@ -873,6 +879,12 @@ struct SessionDetailView: View {
                     }
                 }
             }
+            // Hold the whole transcript (prose + summary card) invisible until its eager layout
+            // has pinned to the bottom, then reveal it in one shot. The settle happens off-screen,
+            // so the chat appears already at the tail — no visible scroll, no prose composited
+            // mid-move (the thin/fuzzy look). The flip is set outside any animation, so it snaps
+            // rather than fading (a fade would re-introduce the compositing blur it's avoiding).
+            .opacity(transcriptRevealed ? 1 : 0)
         }
         // A freshly opened chat must land at the bottom against its OWN geometry, not
         // the previous chat's last-measured position. Reset to the at-bottom default,
@@ -881,9 +893,23 @@ struct SessionDetailView: View {
         // live output animates normally.
         .task(id: store.openSessionID) {
             transcriptSettling = true
+            transcriptRevealed = false
             isScrolledToBottom = true
             try? await Task.sleep(for: .milliseconds(300))
             transcriptSettling = false
+            // Fallback reveal: never leave the transcript hidden past the settle window — covers
+            // an empty chat (no load to key off) or a clear→fill that coalesced without a visible
+            // `transcriptLoaded` toggle. The content-keyed task below usually reveals well before.
+            transcriptRevealed = true
+        }
+        // Reveal as soon as the transcript is actually present and has had a couple of layout
+        // passes to pin to the bottom — snappier than waiting out the full settle window, while
+        // still hiding the settle. Fires on the empty→loaded transition each open; the guard
+        // keeps live appends (which don't toggle `transcriptLoaded`) from re-hiding it.
+        .task(id: transcriptLoaded) {
+            guard transcriptLoaded, !transcriptRevealed else { return }
+            try? await Task.sleep(for: .milliseconds(120))
+            transcriptRevealed = true
         }
     }
 
