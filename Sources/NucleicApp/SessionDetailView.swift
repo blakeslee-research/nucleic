@@ -1050,6 +1050,12 @@ struct SessionDetailView: View {
         return store.statusFeed(for: provider)?.hasActiveIncident == true
     }
 
+    /// Whether there's something to send: typed text, or staged attachments on their own (an
+    /// attachment-only message is allowed — the references become the message body).
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
