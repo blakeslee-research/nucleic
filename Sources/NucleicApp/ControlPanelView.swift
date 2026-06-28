@@ -130,6 +130,12 @@ struct SidebarControlPanel: View {
     private func containerSection(_ c: ControlContainerInfo) -> some View {
         section("Container") {
             VStack(alignment: .leading, spacing: 6) {
+                // First-run acquisition: while the engine is pulling the kernel / runtime / sandbox
+                // image (the usual cause of a slow first session), show a labeled progress bar above
+                // the identity rows. Reads the shared observable the panel poll keeps fresh.
+                if let download = store.containerDownload {
+                    DownloadBar(progress: download)
+                }
                 // Identity: friendly type as the heading, the opaque (randomized) container name as
                 // subtext. One row per live control container; a generic row when none exists yet.
                 if c.entries.isEmpty {
