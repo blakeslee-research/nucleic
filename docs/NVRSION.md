@@ -265,8 +265,10 @@ per-edit churn.
   when several chats are done but one is mid-marathon. Because the trunk is always conflict-free
   composed content (§0.3), this is *not* a fragile replay of a session's interleaved commits; it
   **lifts the current trunk content of the files the chat is the latest author of** onto base as one
-  commit (trailers `Nucleic-Promote: 1` + `Nucleic-Session: <S>`). Concretely, in the root checkout:
-  of the files where trunk differs from base, take those whose most-recent trunk commit carries this
+  commit (trailers `Nucleic-Promote: 1` + `Nucleic-Session: <S>`). Concretely, in the same
+  `PromoteCheckout` of `base` the whole-trunk promote uses (the primary checkout if it's on `base`,
+  else the detached `<repo>/.nucleic/promote` worktree): of the files where trunk differs from base,
+  take those whose most-recent trunk commit carries this
   session's trailer, and `git checkout nucleic/trunk -- <those>` (a direct content overwrite — no
   3-way merge, so **no conflict and idempotent**: a re-promote finds them already in base and ships
   nothing). A file a *later* sibling re-touched is that sibling's to ship, not this chat's; a file
