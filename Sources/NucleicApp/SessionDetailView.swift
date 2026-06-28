@@ -94,6 +94,12 @@ struct SessionDetailView: View {
         session.flatMap { store.project($0.projectID) }?.nvrsionActive == true
     }
 
+    /// Effective Auto state for the composer. Under Nucleic Control every chat runs
+    /// autonomously — Auto is forced on and its toggle is locked (nvrsion in particular
+    /// can't function without it) — so this reads on regardless of the stored flag.
+    /// Off-control it's just the session's own toggle.
+    private var autoOn: Bool { isControlProject || (session?.auto ?? false) }
+
     /// An archived chat is read-only: the composer is dimmed and inert, its messages
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
@@ -333,6 +339,10 @@ struct SessionDetailView: View {
                     choiceLabel(ModelCatalog.effortDisplayName(level),
                                 isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
+                // Orchestra is a one-way latch: once it's on for a chat it can't be turned off, so
+                // the ordinary levels are disabled (the host ignores the switch anyway — see
+                // `SessionController.setEffort`). Keeps the menu honest rather than a silent no-op.
+                .disabled(isOrchestra)
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
             // canonical efforts (xhigh + standing consent to fan out to parallel subagents). It's
@@ -343,7 +353,9 @@ struct SessionDetailView: View {
                 orchestraMenuItem(available: isControlProject)
             }
             .disabled(!isControlProject)
-            .help(isControlProject ? ModelCatalog.orchestraBlurb : ModelCatalog.orchestraRequiresControlHelp)
+            .help(isControlProject
+                ? (isOrchestra ? ModelCatalog.orchestraLockedHelp : ModelCatalog.orchestraBlurb)
+                : ModelCatalog.orchestraRequiresControlHelp)
         } label: {
             Group {
                 if isOrchestra {
@@ -383,7 +395,11 @@ struct SessionDetailView: View {
     }
 
     private var autoToggle: some View {
-        let on = session?.auto ?? false
+        // Nucleic Control chats always run autonomously, so Auto is forced on and the toggle
+        // is locked there (nvrsion can't function without it). Off-control it's a normal toggle.
+        let locked = isControlProject
+        let on = autoOn
+        let lockedHelp = "Auto-approve is always on for Nucleic Control chats — they run autonomously."
         return Button {
             Task { await store.setOpenSessionAuto(!on) }
         } label: {
@@ -394,12 +410,24 @@ struct SessionDetailView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(locked)
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
-        .help(on
-            ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
-            : "Manual approvals: every gated tool asks first.")
+        .help(locked
+            ? lockedHelp
+            : (on
+                ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
+                : "Manual approvals: every gated tool asks first."))
+        // macOS suppresses .help on disabled controls, so overlay a transparent hit area to
+        // carry the explanation when Auto is locked on under Nucleic Control.
+        .overlay {
+            if locked {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .help(lockedHelp)
+            }
+        }
     }
 
     /// Combined Merge toggle + destination picker, rendered as one bordered unit so the
@@ -1094,8 +1122,10 @@ struct SessionDetailView: View {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
-                // and tucks back under it when Auto is turned off.
-                if session?.auto ?? false {
+                // and tucks back under it when Auto is turned off. Under nvrsion the trunk is
+                // promoted at the project level, so a per-chat Merge toggle is meaningless and
+                // hidden entirely.
+                if autoOn && !nvrsionActive {
                     shipControl
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
@@ -1103,9 +1133,17 @@ struct SessionDetailView: View {
                 modelMenu
                 effortMenu
             }
-            .animation(.easeInOut(duration: 0.25), value: session?.auto)
+            .animation(.easeInOut(duration: 0.25), value: autoOn)
             .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
             .task(id: session?.projectID) { await loadShipBranches() }
+            // Auto is locked on under Nucleic Control; reconcile any legacy chat that predates
+            // that rule so the agent actually runs autonomously, matching the locked-on toggle.
+            // (New chats are already created auto-on.)
+            .task(id: session?.id) {
+                if isControlProject, session?.auto == false {
+                    await store.setOpenSessionAuto(true)
+                }
+            }
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
             // The mode/model controls go inert (and dim) alongside the field in an

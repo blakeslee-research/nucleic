@@ -295,7 +295,8 @@ struct AppPalette: Equatable {
         }
     }
 
-    /// Activity-grid shade for a given intensity level (0…3).
+    /// Activity-grid shade for a given intensity level (0…3). Used for the legend's discrete
+    /// "Less → More" key; the grid cells themselves use the continuous ``activity(intensity:)``.
     func activity(level: Int) -> Color {
         switch level {
         case 0: Color.secondary.opacity(0.15)
@@ -303,6 +304,12 @@ struct AppPalette: Equatable {
         case 2: activityBase.opacity(0.7)
         default: activityBase
         }
+    }
+
+    /// Activity-grid shade for a continuous brightness in `0…1` (relative to the user's own
+    /// activity, outliers excluded — see ``ActivityScale``). `0` is an empty day's neutral gray.
+    func activity(intensity: Double) -> Color {
+        intensity <= 0 ? Color.secondary.opacity(0.15) : activityBase.opacity(intensity)
     }
 }
 

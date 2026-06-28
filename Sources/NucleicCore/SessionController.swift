@@ -829,7 +829,15 @@ public actor SessionController {
     }
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
+    ///
+    /// Orchestra is a one-way latch: once orchestration mode is active for a chat (an orchestra
+    /// effort on a Control project — see `orchestraActive`), it can't be turned off. A request to
+    /// switch such a session to any non-orchestra level is ignored, so the standing fan-out consent
+    /// can't be silently dropped mid-chat. Switching *into* Orchestra, or between ordinary levels,
+    /// is unaffected. Enforced here — the one chokepoint both the local UI and the remote funnel
+    /// through — so neither surface can bypass it.
     public func setEffort(_ effort: String?) async {
+        guard !(orchestraActive && !OrchestrationMode.isOrchestra(effort)) else { return }
         session.effort = effort
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)

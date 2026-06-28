@@ -569,7 +569,16 @@ public final class AppStore: ConflictArbiter {
     /// (a mediated merge releases immediately). Internal so tests can shorten it.
     var lockReconcileInterval: Duration = .seconds(3)
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
+    /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
+    /// When a session's status last became a benign terminal (`.merged`/`.skipped`), so the
+    /// Control panel can retire the row after `autoshipShippedTTL` and the list doesn't grow
+    /// without bound. Cleared when the status leaves that state (new work) or the session is torn
+    /// down. Only benign terminals are stamped — conflicts/failures stay until the user acts.
+    private var shippedAt: [SessionID: Date] = [:]
+    /// How long a settled "Shipped"/"Nothing to ship" row lingers in the Control panel's Autoship
+    /// section before it retires. Internal so tests can shorten it.
+    var autoshipShippedTTL: TimeInterval = 300
 
     /// The most recent rate-limit telemetry seen from any session (`rate_limit_event`).
     /// The Claude usage quota is per-account, not per-session, so the latest event from
@@ -1110,6 +1119,7 @@ public final class AppStore: ConflictArbiter {
                 observers[session.id] = nil
                 controllers[session.id] = nil
             }
+            forgetShipState(session.id)
             if let name = await containerManager?.teardown(session.id, waitForActive: false) {
                 failedContainers.append(name)
             }
@@ -1493,6 +1503,7 @@ public final class AppStore: ConflictArbiter {
                 observers[session.id] = nil
                 controllers[session.id] = nil
             }
+            forgetShipState(session.id)
             if let name = await containerManager?.teardown(session.id, waitForActive: false) {
                 failedContainers.append(name)
             }
@@ -2049,11 +2060,42 @@ public final class AppStore: ConflictArbiter {
         return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
+    /// A status the Autoship row can safely retire after a while: the work shipped (`.merged`) or
+    /// there was nothing to ship (`.skipped`). Conflicts/failures are NOT benign — they stay until
+    /// the user acts. `nil` (plain "Armed") never retires.
+    private func isBenignTerminal(_ status: ShipStatus?) -> Bool {
+        switch status {
+        case .merged, .skipped: return true
+        default: return false
+        }
+    }
+
+    /// The single write path for `shipStatuses`, keeping the `shippedAt` retire clock in sync:
+    /// stamp the moment a benign terminal is reached, drop the stamp otherwise. Passing `nil`
+    /// forgets the status entirely (e.g. when new work supersedes a settled ship).
+    private func setShipStatus(_ id: SessionID, _ status: ShipStatus?) {
+        guard let status else {
+            shipStatuses[id] = nil
+            shippedAt[id] = nil
+            return
+        }
+        shipStatuses[id] = status
+        shippedAt[id] = isBenignTerminal(status) ? now() : nil
+    }
+
+    /// Drop all autoship bookkeeping for a session that's going away (deleted/stopped/unloaded),
+    /// so these dictionaries don't accumulate entries for sessions that no longer exist.
+    private func forgetShipState(_ id: SessionID) {
+        shipStatuses[id] = nil
+        shippedAt[id] = nil
+        agentMergeShippedSessions.remove(id)
+    }
+
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
     /// so the chat shows what autoship did, and on a terminal outcome update the session
     /// (disable ship + surface error on conflict/failure).
     private func handleShipUpdate(_ update: ShipUpdate) async {
-        shipStatuses[update.sessionID] = update.status
+        setShipStatus(update.sessionID, update.status)
         lockLog.notice("LOCKTRACE ship session=\(update.sessionID.rawValue, privacy: .public) status=\(String(describing: update.status), privacy: .public)")
         let controller = controllers[update.sessionID]
         switch update.status {
@@ -2254,6 +2296,11 @@ public final class AppStore: ConflictArbiter {
         // agent-merge ship note so a later landing of this fresh work is reported (a no-op
         // sync-merge with no new edits stays deduped).
         agentMergeShippedSessions.remove(sessionID)
+        // New, not-yet-landed edits supersede the last ship: drop a settled "Shipped"/"Nothing to
+        // ship" status so the Control panel + header revert to "Armed" for this fresh work. It
+        // re-records `.merged` when the new work ships (handleShipUpdate / markShippedIfLanded).
+        // This is what reverts a shipped row to armed — replacing the old poll-derived demotion.
+        if isBenignTerminal(shipStatuses[sessionID]) { setShipStatus(sessionID, nil) }
         let candidateFiles = files
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
@@ -2829,7 +2876,7 @@ public final class AppStore: ConflictArbiter {
         //    conjuring a spurious "Shipped" entry in the autoship panel. Never clobbers `.merged`.
         if session.autoShip || shipStatuses[sessionID] != nil {
             if case .merged = shipStatuses[sessionID] {} else {
-                shipStatuses[sessionID] = .merged(commit: "")
+                setShipStatus(sessionID, .merged(commit: ""))
             }
         }
         if session.autoShipConflict {
@@ -2954,9 +3001,7 @@ public final class AppStore: ConflictArbiter {
 
         // Walk the live controllers once: count Control sessions and build their autoship entries.
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
-        // Sessions holding at least one file lock — `autoshipDisplayStatus` keeps a just-shipped
-        // session reading "Armed" until its follow-up work has fully landed (released its locks).
-        let lockHolders = Set(await lockManager.sessionsHoldingLocks())
+        let nowDate = now()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
         for (id, controller) in controllers {
@@ -2965,11 +3010,18 @@ public final class AppStore: ConflictArbiter {
             activeSessions += 1
             // Show a session when autoship is armed or the queue has acted on it (so the section
             // spans armed → queued → merging → landed/failed).
-            if session.autoShip || shipStatuses[id] != nil {
-                autoship.append(AutoshipEntry(
-                    id: id, title: session.title, target: await shipTargetLabel(id),
-                    status: autoshipDisplayStatus(id, session, lockHolders: lockHolders)))
+            guard session.autoShip || shipStatuses[id] != nil else { continue }
+            let status = shipStatuses[id]
+            // Retire a settled "Shipped"/"Nothing to ship" row once it has lingered past the TTL so
+            // the section doesn't grow without bound. The status stays recorded (bounded by live
+            // sessions, cleared on teardown), so the row reappears as "Armed" the moment the agent
+            // starts new work (`arbitrate` clears the stale status). Conflicts/failures never retire.
+            if isBenignTerminal(status), let at = shippedAt[id],
+               nowDate.timeIntervalSince(at) >= autoshipShippedTTL {
+                continue
             }
+            autoship.append(AutoshipEntry(
+                id: id, title: session.title, target: await shipTargetLabel(id), status: status))
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
 
@@ -2987,25 +3039,6 @@ public final class AppStore: ConflictArbiter {
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
             commands: Array(commandInterceptorEvents.prefix(80)))
-    }
-
-    /// The ship status to *display* in the Control panel's Autoship section for `session`: the
-    /// recorded `shipStatuses` value, except the sticky "Shipped" (`.merged`) reverts to "Armed"
-    /// (nil) once the user follows up after a ship. Otherwise a session that shipped stays pinned
-    /// to "Shipped" forever — even while the agent is working a fresh prompt whose changes haven't
-    /// landed. So while the agent works the follow-up (`hasTurnInFlight`), or after it returns but
-    /// still holds locks (its new work is in flight / not yet released), show "Armed"; only once
-    /// the agent is idle *and* holds no locks does the row settle back to "Shipped". Recomputed
-    /// every snapshot poll, so the row flips to "Shipped" on the first poll after the locks
-    /// release. Only the live `.merged` is demoted (other statuses pass through unchanged), and
-    /// only while autoship stays armed — a disarmed session keeps its final "Shipped".
-    private func autoshipDisplayStatus(
-        _ id: SessionID, _ session: Session, lockHolders: Set<SessionID>
-    ) -> ShipStatus? {
-        let status = shipStatuses[id]
-        guard session.autoShip, case .merged = status else { return status }
-        let working = session.status.hasTurnInFlight
-        return (working || lockHolders.contains(id)) ? nil : status
     }
 
     /// Refresh the cached container resource sample off the snapshot's critical path. Single-flight:
@@ -3306,7 +3339,10 @@ public final class AppStore: ConflictArbiter {
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
         // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
         let resolvedAutoShip = (autoShip ?? defaultAutoShip) && project.isNucleicControlled
-        let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip
+        // Auto is locked on for every Nucleic Control chat — they run autonomously by design and
+        // nvrsion can't function without it — so force it on there regardless of the app default.
+        // Off-control it follows the per-call value / app default, or rides along with autoship.
+        let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip || project.isNucleicControlled
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
         // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
@@ -3530,6 +3566,7 @@ public final class AppStore: ConflictArbiter {
         observers[id]?.cancel()
         observers[id] = nil
         controllers[id] = nil
+        forgetShipState(id)
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }
         if openSessionID == id { openSessionID = nil }
@@ -3844,8 +3881,6 @@ public final class AppStore: ConflictArbiter {
         switch event.kind {
         case .approvalRequested(let req):
             broadcast(.approvalRequested(req))
-            // The chat just blocked on the user's decision — sound the "needs you" cue.
-            chatStatusSoundHook?(.blocked)
         case .approvalResolved(let res): broadcast(.approvalResolved(res))
         default: break
         }
@@ -4169,20 +4204,55 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The audible cue a settled chat state warrants, or `nil` for none. Mirrors the
-    /// sidebar's own done/needs-you reading (`SessionSummary.isCompleted` /
-    /// `.needsAttention`): a finished run or a turn classified `.completed` is "done";
-    /// a turn awaiting approval or the user's reply is "blocked". Evaluated only where
-    /// the state has settled, so an unclassified `.awaitingInput` (disposition `nil`)
-    /// reads as "needs you".
-    private func chatStatusSound(
-        status: SessionStatus, disposition: TurnDisposition?
-    ) -> ChatStatusSound? {
-        switch status {
-        case .finished: return .done
-        case .awaitingInput: return disposition == .completed ? .done : .blocked
-        case .awaitingApproval: return .blocked
-        default: return nil
+    /// The cue-state the sidebar would show a chat in, for sound edge-detection. Mirrors
+    /// `SessionSummary.isCompleted` / `.needsAttention` exactly, so the audible cue always
+    /// matches the visible status — across *every* blocked state (approval, AskUserQuestion,
+    /// the agent awaiting a reply, an autoship failure/conflict), not just a hand-picked few.
+    private enum ChatCueState: Equatable {
+        /// The chat's work is done (a finished run, or a turn classified `.completed`).
+        case done
+        /// The chat is blocked on the user (approval, a question, or an awaited reply).
+        case blocked
+        /// Nothing to announce (idle, provisioning, running, errored).
+        case quiet
+        /// A turn just ended awaiting input but isn't classified yet — defer until the
+        /// classifier settles it into done/blocked, so a turn that turns out *done* never
+        /// first rings "blocked" in the gap between turn-end and classification.
+        case pending
+    }
+
+    private func chatCueState(_ s: SessionSummary) -> ChatCueState {
+        if s.isCompleted { return .done }
+        guard s.needsAttention else { return .quiet }
+        // Awaiting input with no classification yet is the one unsettled "needs you": the
+        // run just finished and `classifyDisposition` will resolve it momentarily. Any other
+        // needs-attention reason (approval/question/autoship) is settled now → blocked.
+        if s.status == .awaitingInput, s.disposition == nil,
+           s.pendingApprovalCount == 0, !s.autoShipFailed, !s.autoShipConflict {
+            return .pending
+        }
+        return .blocked
+    }
+
+    /// Last announced cue-state per session — the edge-detection baseline so a cue fires
+    /// only when a chat *transitions* into done/blocked, never repeatedly while it sits there.
+    private var lastChatCueState: [SessionID: ChatCueState] = [:]
+
+    /// Ring the matching system sound when a chat's displayed status transitions into "Done"
+    /// (Funk) or "needs you" (Pop). Called for every summary the sidebar shows, so it covers
+    /// all blocked states uniformly. The first time a session is seen its state is seeded
+    /// silently — launch/resume restore already-done/blocked chats without a fanfare; only
+    /// live transitions ring. `pending` never fires and never overwrites the baseline.
+    private func announceChatCue(_ s: SessionSummary) {
+        guard chatStatusSoundHook != nil else { return }
+        let new = chatCueState(s)
+        if new == .pending { return }
+        let old = lastChatCueState.updateValue(new, forKey: s.id)
+        guard let old, old != new else { return }  // unseen-before → seed silently; unchanged → ignore
+        switch new {
+        case .done: chatStatusSoundHook?(.done)
+        case .blocked: chatStatusSoundHook?(.blocked)
+        case .quiet, .pending: break
         }
     }
 
@@ -4208,14 +4278,6 @@ public final class AppStore: ConflictArbiter {
             self.upsertSummary(SessionSummary(
                 snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
-            // The turn's disposition just settled — sound the matching cue (Done vs
-            // needs-you). This runs only from a live `runFinished`, so it never fires
-            // on launch/resume; manual "Mark Done" bypasses classification and stays silent.
-            if let sound = self.chatStatusSound(
-                status: snapshot.session.status,
-                disposition: snapshot.session.lastTurnDisposition) {
-                self.chatStatusSoundHook?(sound)
-            }
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
@@ -4391,6 +4453,7 @@ public final class AppStore: ConflictArbiter {
         } else {
             summaries.append(summary)
         }
+        announceChatCue(summary)
     }
 
     /// Upsert many summaries in a single observable update (one re-render), so a batch
@@ -4408,6 +4471,7 @@ public final class AppStore: ConflictArbiter {
                 indexByID[summary.id] = merged.count
                 merged.append(summary)
             }
+            announceChatCue(summary)
         }
         summaries = merged
     }

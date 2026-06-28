@@ -1494,52 +1494,41 @@ struct AppStoreTests {
         }
     }
 
-    @Test func autoshipRowRevertsToArmedOnFollowUpUntilSettledAndUnlocked() async throws {
-        // Regression: once autoship shipped a session, the Control panel's Autoship row stuck on
-        // "Shipped" forever — even after the user followed up. The row must instead revert to
-        // "Armed" while the agent works the follow-up, and stay "Armed" whenever the agent has
-        // returned but still holds locks (its new work hasn't landed), settling back to "Shipped"
-        // only once the agent is idle *and* holds no locks.
+    @Test func autoshipRowRevertsToArmedOnNewWorkThenRetiresAfterTTL() async throws {
+        // The Control panel's Autoship row is event-driven: it shows the recorded ship status
+        // directly. After a ship the row reads "Shipped"; it reverts to "Armed" only when the agent
+        // starts genuinely new, not-yet-landed work (an `arbitrate` grant clears the settled
+        // status), then returns to "Shipped" when that work lands. Finally, a settled "Shipped" row
+        // retires from the section once it has lingered past `autoshipShippedTTL`, so the list can't
+        // grow without bound. (This replaces the old poll-derived demotion off hasTurnInFlight/held
+        // locks, whose volatile sampling left rows inconsistently stuck between "Armed" and
+        // "Shipped" — the reported bug.)
         let repo = try await GitTestRepo(controlled: true)  // autoship + locking need Control
         defer { repo.cleanup() }
-        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let clock = LockedBox(Date(timeIntervalSince1970: 1_700_000_000))  // drives the retire TTL
+        let worktrees = GitWorktreeManager(now: { clock.get() })
         let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
             .appendingPathComponent("transcripts"))
-        let gate = TestGate()      // holds turn 2 in flight while the test inspects the row
-        let turns = LockedBox(0)   // counts body invocations (one per turn: start, then resume)
         let store = AppStore(
             database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
-            transcriptsDir: transcriptsDir,
-            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            transcriptsDir: transcriptsDir, now: { clock.get() }
         ) { session in
             let wtPath = session.worktreePath ?? ""
             return ScriptedBackend(multiTurn: { e, _, _ in
-                let n = turns.get(); turns.set(n + 1)
-                if n == 0 {
-                    // Turn 1: write work and let the merge queue ship it → row reads "Shipped".
-                    e.emit(.sessionStarted(SessionStarted(
-                        backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
-                    try? "by agent\n".write(
-                        toFile: (wtPath as NSString).appendingPathComponent("made.txt"),
-                        atomically: true, encoding: .utf8)
-                    e.emit(.fileChange(FileChange(path: "made.txt", kind: .add)))
-                    e.emit(.assistantText(TextChunk(messageID: "a",
-                        text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
-                } else {
-                    // Turn 2 (follow-up): make a fresh, unshipped change, then block on the gate so
-                    // the session stays `.running` while the test inspects the row. No assistant
-                    // prose → the turn isn't classified `.completed`, so this work is NOT
-                    // auto-shipped — it stays unmerged for the held-lock check further down.
-                    try? "more\n".write(
-                        toFile: (wtPath as NSString).appendingPathComponent("made2.txt"),
-                        atomically: true, encoding: .utf8)
-                    e.emit(.fileChange(FileChange(path: "made2.txt", kind: .add)))
-                    await gate.wait()
-                }
+                // One shipping turn: write work and let the merge queue ship it → row "Shipped".
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                try? "by agent\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent("made.txt"),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: "made.txt", kind: .add)))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
                 e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
                 e.emit(.runFinished(RunFinished(outcome: .completed)))
             })
         }
+        store.autoshipShippedTTL = 300  // advance the test clock past this to retire the row
         await store.activateConflictArbitration()  // wires the autoship merge queue
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
         let landed = try await store.createSession(
@@ -1559,37 +1548,31 @@ struct AppStoreTests {
             return r.status == nil
         }
 
-        // Turn 1 ships → the row settles on "Shipped" (the agent is idle and holds no locks).
+        // Turn 1 ships → the row settles on "Shipped".
         await waitForAsync({ await isShipped() }, timeoutMs: 8000)
         #expect(await isShipped())
 
-        // The user follows up. While the agent works the new turn, the row reverts to "Armed".
-        await store.sendToOpenSession("more please")
-        await waitFor({ turns.get() >= 2 })  // turn 2 is in flight (blocked on the gate)
-        await waitForAsync({ await isArmed() }, timeoutMs: 4000)
-        #expect(await isArmed())
-        #expect(await store.lockQueueSnapshot().files.isEmpty)  // armed because working, not locks
-
-        // The agent returns. Holding no locks, the row settles back to "Shipped".
-        await gate.open()
-        await waitForAsync({ await isShipped() }, timeoutMs: 4000)
-        #expect(await isShipped())
-
-        // The agent's follow-up work then takes a lock (still unmerged). Even though the agent is
-        // now idle, the row stays "Armed" until that lock releases.
+        // The agent starts genuinely new work: it declares a file via `arbitrate`, which clears the
+        // settled ship status. The row reverts to "Armed" (and the new file's lock is held).
+        let worktree = try #require(store.openSession?.worktreePath)
+        try "more\n".write(
+            toFile: (worktree as NSString).appendingPathComponent("made2.txt"),
+            atomically: true, encoding: .utf8)
         #expect(await store.arbitrate(
             sessionID: landed, task: "more", files: ["made2.txt"]).resolution == .proceed)
-        await waitForAsync({ await isArmed() }, timeoutMs: 4000)
         #expect(await isArmed())
-        #expect(!(await store.lockQueueSnapshot().files.isEmpty))  // armed because a lock is held
+        #expect(!(await store.lockQueueSnapshot().files.isEmpty))  // armed because new work is locked
 
-        // The work lands and the lock releases → the row returns to "Shipped".
-        let worktree = try #require(store.openSession?.worktreePath)
+        // The new work lands (footprint empties, lock releases) → the row returns to "Shipped".
         try FileManager.default.removeItem(
             atPath: (worktree as NSString).appendingPathComponent("made2.txt"))
         await store.observeGitOp(sessionID: landed, argv: ["merge", "main"], exitCode: 0)
         await waitForAsync({ await isShipped() }, timeoutMs: 4000)
         #expect(await isShipped())
+
+        // Past the TTL, the settled "Shipped" row retires from the section so it can't accumulate.
+        clock.set(clock.get().addingTimeInterval(store.autoshipShippedTTL + 1))
+        #expect(await row() == nil)
     }
 
     @Test func observeGitOpRecordsInterceptorEventForControlSessions() async throws {

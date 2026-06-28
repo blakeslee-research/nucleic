@@ -44,6 +44,13 @@ enum Palette {
         default: success
         }
     }
+
+    /// Activity-grid shade for a continuous brightness in `0…1` (relative to the user's own
+    /// activity, outliers excluded — see `ActivityScale`). `0` is an empty day's neutral gray.
+    /// Mirrors the Mac's `AppPalette.activity(intensity:)`.
+    static func activity(intensity: Double) -> Color {
+        intensity <= 0 ? Color.secondary.opacity(0.15) : success.opacity(intensity)
+    }
 }
 
 /// Status glyph + label, matching the Mac semantics (UX_MACOS §1).
@@ -240,6 +247,10 @@ struct EffortMenu: View {
     var modelSKU: String? = nil
     /// Whether the target project is under Nucleic Control (gates Orchestra).
     var controlled: Bool = false
+    /// Latch Orchestra on once it's active: for an existing chat the host refuses to turn Orchestra
+    /// off (`SessionController.setEffort`), so the other levels are disabled to match. Left off for
+    /// new-chat composition, where the choice isn't committed yet and can still be changed.
+    var lockWhenOrchestra: Bool = false
 
     private var levels: [String] { catalog.offeredEfforts(forModel: modelSKU) }
     private var sentinel: String { catalog.orchestraSentinelOrFallback }
@@ -258,6 +269,9 @@ struct EffortMenu: View {
         return levels.contains(effort) ? effort : (levels.last ?? MobileEfforts.fallback)
     }
 
+    /// Once Orchestra is latched on for an existing chat, the ordinary levels can't be chosen.
+    private var locked: Bool { lockWhenOrchestra && orchestraActive }
+
     var body: some View {
         Menu {
             ForEach(levels, id: \.self) { level in
@@ -265,6 +279,7 @@ struct EffortMenu: View {
                     if effort == level { Label(display(level), systemImage: "checkmark") }
                     else { Text(display(level)) }
                 }
+                .disabled(locked)
             }
             Divider()
             Button { effort = sentinel } label: {

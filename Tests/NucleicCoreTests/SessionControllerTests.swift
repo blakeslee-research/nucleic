@@ -118,6 +118,47 @@ struct SessionControllerTests {
         #expect(offControl.prompt?.lowercased().contains("standing consent") != true)
     }
 
+    @Test func orchestraIsAOneWayLatchOnceActive() async throws {
+        // On a Control project, Orchestra is active once selected — and can't be turned off.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend, project: controlledProject())
+        defer { cleanup() }
+
+        await controller.setEffort(OrchestrationMode.effortSentinel)
+        #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
+
+        // Every attempt to leave Orchestra is ignored — a named level, and clearing to default.
+        for attempt in ["high", "max", "low"] {
+            await controller.setEffort(attempt)
+            #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
+        }
+        await controller.setEffort(nil)
+        #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
+
+        // Re-selecting Orchestra is fine (idempotent); the legacy token normalizes to the current one.
+        await controller.setEffort(OrchestrationMode.legacyEffortSentinel)
+        #expect(OrchestrationMode.isOrchestra(await controller.snapshot.session.effort))
+    }
+
+    @Test func ordinaryEffortStaysFreelyChangeable() async throws {
+        // The latch is Orchestra-only: ordinary levels switch in both directions as before, and a
+        // stray Orchestra selection on a non-Control project (where it never took effect) isn't
+        // latched either.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+
+        let (onCtl, _, cleanCtl) = try makeController(backend: backend, project: controlledProject())
+        defer { cleanCtl() }
+        await onCtl.setEffort("high")
+        await onCtl.setEffort("low")
+        #expect(await onCtl.snapshot.session.effort == "low")
+
+        let (offCtl, _, cleanOff) = try makeController(backend: backend, project: uncontrolledProject())
+        defer { cleanOff() }
+        await offCtl.setEffort(OrchestrationMode.effortSentinel)
+        await offCtl.setEffort("high")  // not active here, so not latched
+        #expect(await offCtl.snapshot.session.effort == "high")
+    }
+
     @Test func persistsCanonicalTranscriptJSONL() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
         let (controller, url, cleanup) = try makeController(backend: backend)

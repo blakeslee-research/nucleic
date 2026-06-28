@@ -82,6 +82,8 @@ private struct GeneralSettingsTab: View {
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(StreakBadge.showKey) private var showStreak = true
+    @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
+    @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
@@ -107,6 +109,16 @@ private struct GeneralSettingsTab: View {
             Section("Home") {
                 Toggle("Show streak counter", isOn: $showStreak)
                 Text("Shows a day-streak badge next to the home greeting, counting consecutive days with activity.")
+                    .settingsCaption()
+            }
+
+            Section("Sounds") {
+                Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
+                Text("Plays the “Funk” system sound the moment a chat's work is done.")
+                    .settingsCaption()
+
+                Toggle("Play a sound when a chat needs you", isOn: $playBlockedSound)
+                Text("Plays the “Pop” system sound when a chat becomes blocked on you — waiting for a reply or an approval.")
                     .settingsCaption()
             }
 
@@ -166,7 +178,6 @@ private struct SandboxSettingsTab: View {
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
     private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
-    @AppStorage(ContainerServiceSettings.registryUsernameKey) private var registryUsername = ""
 
     /// A specific reason the in-process container runtime is unavailable on this machine, or `nil`
     /// when supported. `nil` until checked on first appearance; drives the "unsupported" hint.
@@ -203,11 +214,11 @@ private struct SandboxSettingsTab: View {
                     .settingsCaption()
             }
 
-            Section("Per-Session sandbox") {
+            // Per-session sandbox resource controls aren't wired up yet; show them disabled and
+            // grayed out so the capability is visible but clearly not yet available.
+            Section("Per-Session sandbox (coming soon)") {
                 Stepper("CPUs: \(sessionCPUs)", value: $sessionCPUs, in: 1...32)
-                    .disabled(!containerServiceEnabled)
                 Stepper("Memory: \(sessionMemoryGiB) GB", value: $sessionMemoryGiB, in: 1...128)
-                    .disabled(!containerServiceEnabled)
                 Text("Resources for a container dedicated to one session (non-control sandboxed "
                      + "projects). Resource changes take effect for containers created after the "
                      + "change; a running container keeps its resources until recreated. Containers "
@@ -215,17 +226,8 @@ private struct SandboxSettingsTab: View {
                      + "the container service.")
                     .settingsCaption()
             }
-
-            Section("Private sandbox registry") {
-                TextField("Registry username (optional)", text: $registryUsername)
-                    .disabled(!containerServiceEnabled)
-                Text("Only needed if the sandbox image lives in a private registry. It's pulled with "
-                     + "this username and your GitHub token (Git tab → Managed Git — needs the "
-                     + "`read:packages` scope for GHCR). Leave blank to pull public images "
-                     + "anonymously. Per-launch override: NUCLEIC_REGISTRY_USER / "
-                     + "NUCLEIC_REGISTRY_TOKEN.")
-                    .settingsCaption()
-            }
+            .disabled(true)
+            .opacity(0.5)
         }
         .formStyle(.grouped)
     }
@@ -855,8 +857,6 @@ private struct ChatSettingsTab: View {
 
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
-    @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
-    @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
@@ -876,16 +876,6 @@ private struct ChatSettingsTab: View {
 
                 Toggle("Show lock events", isOn: $showLockEvents)
                 Text("Logs file-lock activity in the chat — waiting for a lock, acquiring it, and releasing it — when chats coordinate edits to the same files.")
-                    .settingsCaption()
-            }
-
-            Section("Sounds") {
-                Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
-                Text("Plays the “Funk” system sound the moment a chat's work is done.")
-                    .settingsCaption()
-
-                Toggle("Play a sound when a chat needs you", isOn: $playBlockedSound)
-                Text("Plays the “Pop” system sound when a chat is waiting on you — for a reply or an approval.")
                     .settingsCaption()
             }
 
