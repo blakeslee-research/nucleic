@@ -16,6 +16,11 @@ struct SessionDetailView: View {
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
     @State private var draft = ""
+    /// Files/images staged in the composer (attach button, paste, or drag) to send with the
+    /// next message; materialized into the worktree on send (see `send()`).
+    @State private var attachments: [ComposerAttachment] = []
+    /// True while a file/image drag hovers the composer, to light up the drop zone.
+    @State private var composerDropTargeted = false
     @State private var composerHeight = ChatInputField.restingHeight
     @State private var renaming = false
     @State private var renameDraft = ""
