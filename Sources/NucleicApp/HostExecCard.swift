@@ -258,6 +258,130 @@ struct HostExecToolCard: View {
     }
 }
 
+// MARK: - Command breakdown
+
+/// The shared, deterministic breakdown of a `host_exec` command — driven entirely by
+/// ``HostCommandSummary`` (parsed from the command string, never from the agent). It lays out
+/// the inferred purpose (optionally), the working directory, and each program invocation as its
+/// program + actions + flags + operands, so the user can verify *exactly* what's about to run.
+/// Used by ``HostExecCard`` (the approval, with the purpose) and ``HostExecToolCard`` (the
+/// in-chat call, where the purpose already heads the row so it's shown without it).
+struct HostCommandBreakdown: View {
+    @Environment(\.appPalette) private var palette
+    let summary: HostCommandSummary.Summary
+    /// The card's accent (the program/action chips and glyphs).
+    let accent: Color
+    /// Whether to render the prominent "Likely purpose" row and any `sudo`/destructive banner.
+    /// The chat card heads its row with the purpose already, so it passes `false`.
+    var showPurpose: Bool = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if showPurpose {
+                purposeRow
+                if summary.isElevated || summary.isDestructive { riskBanner }
+            }
+            if let dir = summary.workingDirectory {
+                detailRow(icon: "folder", lines: ["in \(dir)"])
+            }
+            ForEach(Array(summary.invocations.enumerated()), id: \.element.id) { index, inv in
+                if index > 0 { Divider().overlay(accent.opacity(0.12)) }
+                invocationView(inv)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The deterministic, command-derived purpose — labeled so the user knows it's *Nucleic's*
+    /// reading of the command, not the agent's claim about it.
+    private var purposeRow: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "sparkles")
+                .font(.callout).foregroundStyle(accent).frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Likely purpose · inferred from the command")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Text(TranscriptRow.inlineMarkdown(summary.purpose))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(AppTheme.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+        }
+        .help("Inferred by Nucleic from the command itself — not from anything the agent said.")
+    }
+
+    /// A red banner for the two things a host command most needs flagged before "Allow": running
+    /// as root (`sudo`) and deleting files (`rm`).
+    private var riskBanner: some View {
+        let icon = summary.isElevated ? "lock.shield" : "trash"
+        let text = summary.isElevated
+            ? "Runs with elevated privileges (sudo)."
+            : "Deletes files on the host."
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: icon).font(.caption).foregroundStyle(palette.danger).frame(width: 16)
+            Text(text).font(.caption.weight(.medium)).foregroundStyle(palette.danger)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(palette.danger.opacity(0.08), in: .rect(cornerRadius: 6))
+    }
+
+    /// One program invocation: the program name as a filled badge, its actions as outlined chips,
+    /// and — beneath — its env, flags, and operands each as a labeled, monospaced list so every
+    /// part of the command is individually legible.
+    private func invocationView(_ inv: HostCommandSummary.Invocation) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if inv.elevated { chip("sudo", color: palette.danger, filled: true) }
+                chip(inv.program, color: accent, filled: true)
+                ForEach(inv.actions, id: \.self) { chip($0, color: accent, filled: false) }
+                if inv.destructive { chip("deletes", color: palette.danger, filled: false) }
+                Spacer(minLength: 0)
+            }
+            if !inv.env.isEmpty {
+                detailRow(icon: "leaf", lines: inv.env.map(\.display))
+            }
+            if !inv.flags.isEmpty {
+                detailRow(icon: "slider.horizontal.3", lines: inv.flags.map(\.display))
+            }
+            if !inv.arguments.isEmpty {
+                detailRow(icon: "chevron.right", lines: [inv.arguments.joined(separator: " ")])
+            }
+        }
+    }
+
+    /// A small chip — a filled program badge or an outlined action/marker pill.
+    private func chip(_ text: String, color: Color, filled: Bool) -> some View {
+        Text(text)
+            .font(.system(.caption2, design: .monospaced).weight(.medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(color.opacity(filled ? 0.16 : 0), in: Capsule())
+            .overlay(Capsule().strokeBorder(color.opacity(filled ? 0 : 0.4), lineWidth: 0.75))
+    }
+
+    /// A labeled detail block: a small tertiary glyph and a monospaced list (env vars, one flag
+    /// per line, or the operands) — the granular pieces the user scans to verify the command.
+    private func detailRow(icon: String, lines: [String]) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: icon).font(.caption2).foregroundStyle(.tertiary)
+                .frame(width: 14).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Host-command conflict (HOST_EXEC §concurrency)
 
 /// View-model for the host-command conflict override prompt: the command this session is about to
