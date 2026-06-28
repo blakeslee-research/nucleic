@@ -3463,6 +3463,25 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Write `attachments` into `worktree` (off the main actor — they may be large media) and
+    /// append their reference block to `text`. Best-effort: on any write failure the message is
+    /// sent without the references rather than dropped, with the reason surfaced in `lastError`.
+    /// A no-op (returns `text` unchanged) when there are no attachments or no working tree.
+    private func augmentWithAttachments(
+        _ text: String, _ attachments: [PendingAttachment], worktree: String?
+    ) async -> String {
+        guard !attachments.isEmpty, let worktree else { return text }
+        do {
+            let paths = try await Task.detached(priority: .userInitiated) {
+                try AttachmentMaterializer.materialize(attachments, intoWorktree: worktree)
+            }.value
+            return AttachmentMaterializer.augment(message: text, withReferencePaths: paths)
+        } catch {
+            lastError = "Attaching files failed: \(error.localizedDescription)"
+            return text
+        }
+    }
+
     /// Cancel the open chat's queued (not-yet-sent) follow-up, returning its text so the
     /// composer can refill it for editing. Returns `nil` if nothing was queued.
     @discardableResult
