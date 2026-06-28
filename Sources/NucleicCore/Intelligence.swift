@@ -54,6 +54,16 @@ public protocol IntelligenceProviding: Sendable {
     /// merge). `worktreeRoot`, when given, makes file paths render relative to the project's
     /// working directory. Has a heuristic default; the model-backed provider rewrites it.
     func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String]
+    /// Fold one newly-landed chunk of trunk work into the running summary of everything the
+    /// nvrsion trunk has accumulated since its last promotion (NVRSION §6). `previous` is the
+    /// summary so far ("" on the first chunk); `digest` describes the latest contribution (one
+    /// session's turn — its goal and the files it landed). Returns the updated summary: a short,
+    /// plain-language, imperative-verb description of the trunk's changes, used as the body of the
+    /// promotion commit message. Maintained INCREMENTALLY — each call sees only the newest
+    /// increment laid over the prior summary — so a small on-device model stays accurate where
+    /// summarizing the whole accumulated diff at once would not. Has a heuristic default (accumulate
+    /// short clauses); the model-backed provider rewrites it into a clean summary.
+    func updateTrunkSummary(previous: String, with digest: String) async -> String
 }
 
 /// Which tool-call families the AI rewrites in the collapsed block. Read families are
