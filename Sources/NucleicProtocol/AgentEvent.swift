@@ -217,6 +217,18 @@ public struct Usage: Sendable, Codable, Equatable {
         self.costUSD = costUSD
         self.contextInputTokens = contextInputTokens
     }
+
+    /// Every token this turn moved — new input, cache reads, cache writes, output, and any
+    /// separately-reported reasoning — folded into one "tokens used" figure. The categories are
+    /// disjoint (a provider's `inputTokens` excludes the cached portion, and `reasoningTokens` is
+    /// reported apart from `outputTokens` only when it isn't already folded into it), so summing
+    /// them never double-counts. This is what the home dashboard totals and what shades the
+    /// activity grid by day. Distinct from ``contextInputTokens``, which is a single call's
+    /// window occupancy, not the turn's throughput.
+    public var totalTokens: Int {
+        (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
+            + (outputTokens ?? 0) + (reasoningTokens ?? 0)
+    }
 }
 
 /// Rate-limit telemetry the CLI emits out of band (`rate_limit_event`, claude

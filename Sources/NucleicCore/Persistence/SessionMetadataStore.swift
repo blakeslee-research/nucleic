@@ -12,11 +12,23 @@ public struct ActivityCacheEntry: Sendable, Equatable {
     public let messageCount: Int
     /// User-message counts bucketed by start-of-day.
     public let activityByDay: [Date: Int]
+    /// Total tokens used across the transcript (every turn's input + cache + output + reasoning;
+    /// see `Usage.totalTokens`). Drives the dashboard's total-tokens metric.
+    public let tokenCount: Int
+    /// Tokens-used totals bucketed by start-of-day — the per-day series the activity grid shades
+    /// by (falling back to `activityByDay` for days with no recorded usage) and the backing for a
+    /// token time series. Empty for transcripts that predate usage capture.
+    public let tokensByDay: [Date: Int]
 
-    public init(lastSeq: UInt64, messageCount: Int, activityByDay: [Date: Int]) {
+    public init(
+        lastSeq: UInt64, messageCount: Int, activityByDay: [Date: Int],
+        tokenCount: Int = 0, tokensByDay: [Date: Int] = [:]
+    ) {
         self.lastSeq = lastSeq
         self.messageCount = messageCount
         self.activityByDay = activityByDay
+        self.tokenCount = tokenCount
+        self.tokensByDay = tokensByDay
     }
 }
 

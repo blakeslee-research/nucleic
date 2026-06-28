@@ -182,6 +182,22 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
         }
+        migrator.registerMigration("v22-activity-tokens") { db in
+            // Extend the per-session rollup with token usage: a grand total and a per-day
+            // histogram (same shape as activity_json), so the dashboard can show total tokens and
+            // the activity grid can shade by tokens-per-day.
+            try db.execute(sql: """
+                ALTER TABLE session_activity ADD COLUMN token_count INTEGER NOT NULL DEFAULT 0;
+                """)
+            try db.execute(sql: """
+                ALTER TABLE session_activity ADD COLUMN tokens_json TEXT NOT NULL DEFAULT '{}';
+                """)
+            // Existing rows carry no token data but still match their session's last_seq, so they'd
+            // be served as "fresh" and never rescanned — leaving historical tokens permanently 0
+            // for idle sessions. The rollup is a pure cache, so clear it: the next dashboard load
+            // treats every session as stale and rebuilds it (off-main) with token data folded in.
+            try db.execute(sql: "DELETE FROM session_activity;")
+        }
         return migrator
     }
 
@@ -550,27 +566,42 @@ private struct ActivityRow: Codable, FetchableRecord, PersistableRecord {
     var session_id: String
     var last_seq: Int64
     var message_count: Int
-    var activity_json: String  // JSON map of day-epoch-seconds (string) → count
+    var activity_json: String  // JSON map of day-epoch-seconds (string) → message count
+    var token_count: Int
+    var tokens_json: String    // JSON map of day-epoch-seconds (string) → tokens used
 
     init(sessionID: SessionID, entry: ActivityCacheEntry) {
         session_id = sessionID.rawValue
         last_seq = Int64(entry.lastSeq)
         message_count = entry.messageCount
-        let map = Dictionary(uniqueKeysWithValues: entry.activityByDay.map {
-            (String(Int($0.key.timeIntervalSince1970)), $0.value)
-        })
-        activity_json = (try? JSONEncoder().encode(map))
-            .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        activity_json = Self.encodeByDay(entry.activityByDay)
+        token_count = entry.tokenCount
+        tokens_json = Self.encodeByDay(entry.tokensByDay)
     }
 
     func toEntry() -> ActivityCacheEntry {
-        let map = (try? JSONDecoder().decode([String: Int].self, from: Data(activity_json.utf8))) ?? [:]
-        let byDay = Dictionary(uniqueKeysWithValues: map.compactMap { key, value -> (Date, Int)? in
+        ActivityCacheEntry(
+            lastSeq: UInt64(max(0, last_seq)), messageCount: message_count,
+            activityByDay: Self.decodeByDay(activity_json),
+            tokenCount: token_count, tokensByDay: Self.decodeByDay(tokens_json))
+    }
+
+    /// A `[Date: Int]` day histogram as a JSON object keyed by integer epoch-seconds (as a
+    /// string, since JSON object keys are strings). Shared by the message and token series.
+    private static func encodeByDay(_ byDay: [Date: Int]) -> String {
+        let map = Dictionary(uniqueKeysWithValues: byDay.map {
+            (String(Int($0.key.timeIntervalSince1970)), $0.value)
+        })
+        return (try? JSONEncoder().encode(map))
+            .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    private static func decodeByDay(_ json: String) -> [Date: Int] {
+        let map = (try? JSONDecoder().decode([String: Int].self, from: Data(json.utf8))) ?? [:]
+        return Dictionary(uniqueKeysWithValues: map.compactMap { key, value -> (Date, Int)? in
             guard let secs = TimeInterval(key) else { return nil }
             return (Date(timeIntervalSince1970: secs), value)
         })
-        return ActivityCacheEntry(
-            lastSeq: UInt64(max(0, last_seq)), messageCount: message_count, activityByDay: byDay)
     }
 }
 

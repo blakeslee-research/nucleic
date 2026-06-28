@@ -100,6 +100,10 @@ struct NucleicApp: App {
             // user (Pop). The handler honors the per-cue toggles in Settings ▸ Chats; the
             // store fires only on live transitions, so launch/resume stay silent.
             store.chatStatusSoundHook = { ChatStatusSounds.play($0) }
+            // Drive the escalating alarm: the store flips this true while a chat sits blocked
+            // and unviewed, false once the user opens it (or it resolves). `ChatAlarm` honors
+            // the off-by-default Settings switch and owns the repeating "Submarine" pulse.
+            store.chatAlarmHook = { ChatAlarm.shared.setActive($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
             store.defaultAuto = ModelCatalog.storedDefaultAuto

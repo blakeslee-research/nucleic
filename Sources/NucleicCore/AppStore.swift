@@ -8,13 +8,20 @@ public struct DashboardStats: Sendable, Equatable {
     public var activeChats: Int
     public var messages: Int
     public var activeDays: Int
+    /// Total tokens used across every session (`Usage.totalTokens` summed). Surfaced as its own
+    /// home stat card; the per-day breakdown lives in `AppStore.tokensByDay`.
+    public var tokens: Int
 
-    public init(projects: Int = 0, chats: Int = 0, activeChats: Int = 0, messages: Int = 0, activeDays: Int = 0) {
+    public init(
+        projects: Int = 0, chats: Int = 0, activeChats: Int = 0, messages: Int = 0,
+        activeDays: Int = 0, tokens: Int = 0
+    ) {
         self.projects = projects
         self.chats = chats
         self.activeChats = activeChats
         self.messages = messages
         self.activeDays = activeDays
+        self.tokens = tokens
     }
 
     public static let empty = DashboardStats()
@@ -283,11 +290,17 @@ public final class AppStore: ConflictArbiter {
     private var sessionsCreatedThisRun: Set<SessionID> = []
     /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
     public private(set) var dashboard: DashboardStats = .empty
-    /// User-message counts per calendar day, for the activity grid.
+    /// User-message counts per calendar day, for the activity grid and the streak.
     public private(set) var activityByDay: [Date: Int] = [:]
+    /// Tokens used per calendar day — the activity grid's primary intensity signal (it falls back
+    /// to `activityByDay` for days with no recorded usage), and the per-day series behind the
+    /// dashboard's total-tokens metric.
+    public private(set) var tokensByDay: [Date: Int] = [:]
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
+            // Opening a chat is the user "returning to view it" — silence its escalating alarm.
+            if let opened = openSessionID { updateAlarm(clearing: opened) }
             // Reset synchronously so the (possibly shorter) newly-selected session's
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
@@ -421,6 +434,12 @@ public final class AppStore: ConflictArbiter {
     /// Called on the main actor; the per-cue on/off switches live in the app layer.
     /// Left `nil` in tests/headless, where firing is a no-op.
     public var chatStatusSoundHook: (@MainActor (ChatStatusSound) -> Void)?
+    /// Installed by NucleicApp to drive the *escalating* alarm — a system sound repeated
+    /// every few seconds while a chat needs the user and they aren't looking, until they
+    /// open it. Called with `true` when at least one chat is blocked-and-unviewed and
+    /// `false` once none remain (see `alarmingSessions`). Off by default; the app layer
+    /// owns the repeating timer and the Settings switch. Left `nil` in tests/headless.
+    public var chatAlarmHook: (@MainActor (Bool) -> Void)?
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
     /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
@@ -790,7 +809,8 @@ public final class AppStore: ConflictArbiter {
             if let prep {
                 try? await database.saveActivityCache(session.id, ActivityCacheEntry(
                     lastSeq: session.lastSeq,
-                    messageCount: prep.messageCount, activityByDay: prep.activityByDay))
+                    messageCount: prep.messageCount, activityByDay: prep.activityByDay,
+                    tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
             }
         }
         if !failed.isEmpty {
@@ -815,6 +835,8 @@ public final class AppStore: ConflictArbiter {
         let lastReply: String?
         let messageCount: Int
         let activityByDay: [Date: Int]
+        let tokenCount: Int
+        let tokensByDay: [Date: Int]
     }
 
     /// Read every session's transcript concurrently OFF the main actor (this is the work
@@ -830,7 +852,8 @@ public final class AppStore: ConflictArbiter {
                     let contribution = activityContribution(events: events, calendar: calendar)
                     return PreparedSession(
                         id: item.id, events: events, lastReply: lastReply(in: events),
-                        messageCount: contribution.messages, activityByDay: contribution.byDay)
+                        messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
+                        tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay)
                 }
             }
             var result: [SessionID: PreparedSession] = [:]
@@ -848,21 +871,35 @@ public final class AppStore: ConflictArbiter {
         return reply
     }
 
-    /// One session's contribution to the home dashboard: total user messages and their
-    /// per-day (start-of-day) histogram. Pure over an already-read event list, so it runs
-    /// off the main actor (Phase 2 warm-up and the dashboard's stale-entry recompute).
+    /// One session's contribution to the home dashboard: total user messages and total tokens
+    /// used, each with its per-day (start-of-day) histogram. Pure over an already-read event list,
+    /// so it runs off the main actor (Phase 2 warm-up and the dashboard's stale-entry recompute).
+    ///
+    /// Tokens are summed from `.usage` events — one per turn, carrying that turn's cumulative
+    /// totals (`Usage.totalTokens`). Only `.usage` is counted; `turnCompleted`/`runFinished` carry
+    /// copies of the same numbers, so tallying them too would double-count.
     nonisolated static func activityContribution(
         events: [AgentEvent], calendar: Calendar
-    ) -> (messages: Int, byDay: [Date: Int]) {
-        var byDay: [Date: Int] = [:]
+    ) -> (messages: Int, messagesByDay: [Date: Int], tokens: Int, tokensByDay: [Date: Int]) {
+        var messagesByDay: [Date: Int] = [:]
+        var tokensByDay: [Date: Int] = [:]
         var messages = 0
+        var tokens = 0
         for event in events {
-            if case .userText = event.kind {
+            switch event.kind {
+            case .userText:
                 messages += 1
-                byDay[calendar.startOfDay(for: event.at), default: 0] += 1
+                messagesByDay[calendar.startOfDay(for: event.at), default: 0] += 1
+            case .usage(let usage):
+                let used = usage.totalTokens
+                guard used > 0 else { continue }
+                tokens += used
+                tokensByDay[calendar.startOfDay(for: event.at), default: 0] += used
+            default:
+                break
             }
         }
-        return (messages, byDay)
+        return (messages, messagesByDay, tokens, tokensByDay)
     }
 
     private func reconstructController(
@@ -1139,6 +1176,7 @@ public final class AppStore: ConflictArbiter {
             }
             try? await database.deleteSession(id: session.id)
             summaries.removeAll { $0.id == session.id }
+            updateAlarm(clearing: session.id)  // the chat is gone — stop ringing for it
             if openSessionID == session.id { openSessionID = nil }
         }
         reportSandboxCleanupFailures(failedContainers)
@@ -3224,7 +3262,9 @@ public final class AppStore: ConflictArbiter {
 
         let calendar = Calendar.current
         var activity: [Date: Int] = [:]
+        var tokensByDay: [Date: Int] = [:]
         var messages = 0
+        var tokens = 0
         // A cache entry is fresh only when its cursor exactly matches the session's live
         // lastSeq — so a grown OR truncated/reverted transcript both invalidate it. A missing
         // or stale entry is recomputed off-main below.
@@ -3234,12 +3274,16 @@ public final class AppStore: ConflictArbiter {
             lastSeqByID[session.id] = session.lastSeq
             if let entry = cache[session.id], entry.lastSeq == session.lastSeq {
                 messages += entry.messageCount
+                tokens += entry.tokenCount
                 for (day, count) in entry.activityByDay { activity[day, default: 0] += count }
+                for (day, used) in entry.tokensByDay { tokensByDay[day, default: 0] += used }
             } else {
                 stale.append((id: session.id, path: session.transcriptPath))
             }
         }
-        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
+        publishDashboard(
+            projects: projects, sessions: sessions, activity: activity, messages: messages,
+            tokensByDay: tokensByDay, tokens: tokens)
 
         // Refresh any cold/stale sessions off the main actor, persist them, and republish so
         // the grid fills in without ever blocking the UI.
@@ -3247,19 +3291,25 @@ public final class AppStore: ConflictArbiter {
         let prepared = await Self.prepareSessions(stale, calendar: calendar)
         for (id, prep) in prepared {
             messages += prep.messageCount
+            tokens += prep.tokenCount
             for (day, count) in prep.activityByDay { activity[day, default: 0] += count }
+            for (day, used) in prep.tokensByDay { tokensByDay[day, default: 0] += used }
             try? await database.saveActivityCache(id, ActivityCacheEntry(
                 lastSeq: lastSeqByID[id] ?? 0,
-                messageCount: prep.messageCount, activityByDay: prep.activityByDay))
+                messageCount: prep.messageCount, activityByDay: prep.activityByDay,
+                tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
         }
-        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
+        publishDashboard(
+            projects: projects, sessions: sessions, activity: activity, messages: messages,
+            tokensByDay: tokensByDay, tokens: tokens)
     }
 
     /// Publish the dashboard rollup to the observable state. The status-derived counts
     /// (chats/active) come straight from the cheap session list; the message count and
     /// activity grid are supplied by the caller (cache-served, refined as stale entries land).
     private func publishDashboard(
-        projects: [Project], sessions: [Session], activity: [Date: Int], messages: Int
+        projects: [Project], sessions: [Session], activity: [Date: Int], messages: Int,
+        tokensByDay: [Date: Int], tokens: Int
     ) {
         let visible = sessions.filter { !$0.archived }
         let active = visible.filter { !$0.status.isTerminal }.count
@@ -3268,8 +3318,10 @@ public final class AppStore: ConflictArbiter {
             chats: visible.count,
             activeChats: active,
             messages: messages,
-            activeDays: activity.count)
+            activeDays: activity.count,
+            tokens: tokens)
         activityByDay = activity
+        self.tokensByDay = tokensByDay
     }
 
     /// Non-archived chats for a project, favorites first, then by most recent user
@@ -3671,6 +3723,7 @@ public final class AppStore: ConflictArbiter {
         forgetShipState(id)
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }
+        updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
         await reapSharedControlContainerIfUnused()
     }
@@ -4339,17 +4392,45 @@ public final class AppStore: ConflictArbiter {
     /// only when a chat *transitions* into done/blocked, never repeatedly while it sits there.
     private var lastChatCueState: [SessionID: ChatCueState] = [:]
 
+    /// Sessions that are blocked-and-unviewed — the escalating alarm rings while this set is
+    /// non-empty. A chat joins when it transitions into "needs you" away from the user's view;
+    /// it leaves when the user opens it (`openSessionID`'s `didSet`), when it settles out of
+    /// blocked (`announceChatCue`), or when it's deleted.
+    private var alarmingSessions: Set<SessionID> = []
+
+    /// Add and/or remove a session from the alarm set and, when that flips the set between
+    /// empty and non-empty, tell the app layer to start or stop ringing. The app layer owns
+    /// the repeating sound and the off-by-default switch, so a `true` here is a no-op when the
+    /// user hasn't opted in. Clearing a session that wasn't alarming is a harmless no-op.
+    private func updateAlarm(adding: SessionID? = nil, clearing: SessionID? = nil) {
+        let wasRinging = !alarmingSessions.isEmpty
+        if let adding { alarmingSessions.insert(adding) }
+        if let clearing { alarmingSessions.remove(clearing) }
+        let nowRinging = !alarmingSessions.isEmpty
+        if nowRinging != wasRinging { chatAlarmHook?(nowRinging) }
+    }
+
     /// Ring the matching system sound when a chat's displayed status transitions into "Done"
     /// (Funk) or "needs you" (Pop). Called for every summary the sidebar shows, so it covers
     /// all blocked states uniformly. The first time a session is seen its state is seeded
     /// silently — launch/resume restore already-done/blocked chats without a fanfare; only
     /// live transitions ring. `pending` never fires and never overwrites the baseline.
     private func announceChatCue(_ s: SessionSummary) {
-        guard chatStatusSoundHook != nil else { return }
         let new = chatCueState(s)
-        if new == .pending { return }
+        if new == .pending { return }  // unsettled — leave the baseline (and the alarm) untouched
         let old = lastChatCueState.updateValue(new, forKey: s.id)
         guard let old, old != new else { return }  // unseen-before → seed silently; unchanged → ignore
+
+        // Escalating alarm: a live transition *into* blocked starts it — unless the user is
+        // already looking at that chat, in which case there's nothing to call them back to.
+        // Any transition *out* of blocked clears it; opening the chat clears it separately
+        // (`openSessionID`'s `didSet`).
+        if new == .blocked {
+            if s.id != openSessionID { updateAlarm(adding: s.id) }
+        } else if old == .blocked {
+            updateAlarm(clearing: s.id)
+        }
+
         switch new {
         case .done: chatStatusSoundHook?(.done)
         case .blocked: chatStatusSoundHook?(.blocked)
@@ -4723,9 +4804,11 @@ extension AppStore: SyncHostBridge {
     public func dashboardSnapshot() async -> DashboardSnapshot {
         let counts = DashboardCounts(
             projects: dashboard.projects, chats: dashboard.chats, activeChats: dashboard.activeChats,
-            messages: dashboard.messages, activeDays: dashboard.activeDays)
-        let activity = activityByDay
-            .map { ActivityDay(day: $0.key, count: $0.value) }
+            messages: dashboard.messages, activeDays: dashboard.activeDays, tokens: dashboard.tokens)
+        // Union the message and token day sets so a day that recorded only one of the two still
+        // ships; each `ActivityDay` carries both (tokens 0 ⇒ the grid shades it by message count).
+        let activity = Set(activityByDay.keys).union(tokensByDay.keys)
+            .map { ActivityDay(day: $0, count: activityByDay[$0] ?? 0, tokens: tokensByDay[$0] ?? 0) }
             .sorted { $0.day < $1.day }
         let projects = self.projects.map { project -> WireProject in
             let sessions = summaries.filter { $0.projectID == project.id && !$0.archived }

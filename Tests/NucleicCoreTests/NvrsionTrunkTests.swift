@@ -418,6 +418,93 @@ struct NvrsionTrunkTests {
         #expect(try await repo.revParse("refs/heads/\(trunkBranch)") == after)
     }
 
+    @Test func promoteShipsEvenWhenPrimaryCheckoutIsParkedOffBase() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+
+        // Land work on the trunk.
+        try repo.write("a.txt", "from A\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: .generate(), paths: ["a.txt"], message: "A")
+
+        // Park the PRIMARY checkout on a *different* branch — the situation that used to fail promotion
+        // outright ("root checkout is on feature, not main"). Promotion must no longer depend on it.
+        try await repo.run(["checkout", "-b", "feature"])
+
+        let baseBefore = try await repo.revParse("refs/heads/main")
+        let result = await trunk.promote(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            message: "promote")
+        guard case .promoted = result else { Issue.record("expected .promoted, got \(result)"); return }
+
+        // main advanced and carries the work, even though no checkout was parked on it.
+        #expect(try await repo.revParse("refs/heads/main") != baseBefore)
+        #expect(try await repo.run(["show", "main:a.txt"]).stdout == "from A\n")
+        let body = try await repo.run(["log", "-1", "--format=%B", "main"]).stdout
+        #expect(body.contains("Nucleic-Promote: 1"))
+        #expect(body.contains(NvrsionTrunk.coauthorTrailer))
+
+        // The primary checkout is untouched — still on `feature` — and `main` is NOT held by the
+        // dedicated promote worktree (it's detached), so the user can freely check `main` out in the
+        // primary. This is the property the whole fix turns on.
+        #expect(try await repo.run(["rev-parse", "--abbrev-ref", "HEAD"]).stdout
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "feature")
+        #expect(try await repo.run(["checkout", "main"]).status == 0)
+        #expect(repo.read("a.txt", in: repo.root) == "from A\n")
+
+        // Re-promoting with no new trunk work is a no-op (the trunk was resynced onto the new base),
+        // exercising the reuse path of the detached promote worktree.
+        try await repo.run(["checkout", "feature"])  // park off base again
+        #expect(await trunk.promote(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            message: "promote again") == .nothingToPromote)
+    }
+
+    @Test func promoteSessionShipsEvenWhenPrimaryCheckoutIsParkedOffBase() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+        let b = SessionID.generate()
+
+        // Two chats land disjoint work on the shared trunk.
+        try repo.write("a.txt", "a1\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: a, paths: ["a.txt"], message: "A1")
+        try repo.write("b.txt", "b1\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: b, paths: ["b.txt"], message: "B1")
+
+        // Park the primary checkout off base — per-session promote must work regardless.
+        try await repo.run(["checkout", "-b", "feature"])
+
+        let baseBefore = try await repo.revParse("refs/heads/main")
+        let result = await trunk.promoteSession(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: a, message: "promote A")
+        guard case .promoted = result else { Issue.record("expected .promoted, got \(result)"); return }
+
+        // main carries A's file and NOT B's, and the commit is attributed to A.
+        #expect(try await repo.revParse("refs/heads/main") != baseBefore)
+        #expect(try await repo.run(["show", "main:a.txt"]).stdout == "a1\n")
+        #expect((try? await repo.run(["cat-file", "-e", "main:b.txt"]))?.ok != true)  // B never shipped
+        let body = try await repo.run(["log", "-1", "--format=%B", "main"]).stdout
+        #expect(body.contains("Nucleic-Session: \(a.rawValue)"))
+        #expect(body.contains("Nucleic-Promote: 1"))
+
+        // Primary still on `feature`, untouched; B's work still on the trunk.
+        #expect(try await repo.run(["rev-parse", "--abbrev-ref", "HEAD"]).stdout
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "feature")
+        #expect(repo.read("b.txt", in: trunkPath) == "b1\n")
+
+        // Re-promoting A is a no-op (idempotent); B still ships independently afterwards.
+        #expect(await trunk.promoteSession(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: a, message: "promote A again") == .nothingToPromote)
+        guard case .promoted = await trunk.promoteSession(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: b, message: "promote B") else {
+            Issue.record("expected B to promote"); return
+        }
+        #expect(try await repo.run(["show", "main:b.txt"]).stdout == "b1\n")
+    }
+
     @Test func regroundFiresOnlyAfterAFileMovesUnderASession() async throws {
         let (repo, trunk, trunkPath) = try await makeTrunk()
         defer { repo.cleanup() }

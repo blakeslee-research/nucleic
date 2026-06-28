@@ -93,6 +93,10 @@ struct HomeView: View {
                         StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
                         StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
                         StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
+                        StatCard(
+                            value: TokenCount.abbreviated(store.dashboard.tokens),
+                            label: "Tokens", icon: "number",
+                            help: "\(store.dashboard.tokens.formatted()) tokens used across all chats")
                     }
 
                     TodoSection()
@@ -136,7 +140,9 @@ struct HomeView: View {
     private func activityColumn(frozenDays: Set<Date>) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Activity").font(.headline)
-            ActivityGrid(activityByDay: store.activityByDay, frozenDays: frozenDays)
+            ActivityGrid(
+                activityByDay: store.activityByDay, tokensByDay: store.tokensByDay,
+                frozenDays: frozenDays)
             HStack(spacing: 5) {
                 Text("Less").font(.caption2).foregroundStyle(.secondary)
                 ForEach(0..<4, id: \.self) { level in
@@ -656,14 +662,31 @@ struct StreakBadge: View {
 }
 
 private struct StatCard: View {
-    let value: Int
+    let value: String
     let label: String
     let icon: String
+    /// Help text shown on hover — used to spell out an abbreviated value (e.g. the exact token
+    /// count behind "12.3K"). Nil for the plain integer cards, whose value is already exact.
+    var help: String?
+
+    init(value: Int, label: String, icon: String) {
+        self.value = value.formatted()
+        self.label = label
+        self.icon = icon
+        self.help = nil
+    }
+
+    init(value: String, label: String, icon: String, help: String? = nil) {
+        self.value = value
+        self.label = label
+        self.icon = icon
+        self.help = help
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Image(systemName: icon).foregroundStyle(.secondary)
-            Text("\(value)").font(.system(size: 26, weight: .semibold).monospacedDigit())
+            Text(value).font(.system(size: 26, weight: .semibold).monospacedDigit())
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -671,14 +694,19 @@ private struct StatCard: View {
         .padding(.vertical, 10)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .help(help ?? "")
     }
 }
 
 /// Squares for the last `weeks` weeks, columns = weeks (old → new), rows = Sun…Sat,
-/// shaded by that day's message count.
+/// shaded by that day's token usage — or, for days with no recorded usage, its message count
+/// (see `ActivityShading`).
 struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
+    /// Tokens used per day — the primary intensity signal. Days absent here fall back to their
+    /// `activityByDay` message count, so older transcripts still shade sensibly.
+    var tokensByDay: [Date: Int] = [:]
     /// Missed days a streak freeze kept alive — drawn in the frozen blue instead of the
     /// empty-day gray, so a bridged gap reads as "saved" rather than skipped.
     var frozenDays: Set<Date> = []
@@ -696,6 +724,7 @@ struct ActivityGrid: View {
     private struct HoveredCell: Equatable {
         let date: Date
         let count: Int
+        let tokens: Int
         let isFrozen: Bool
         let column: Int
         let row: Int
@@ -725,15 +754,16 @@ struct ActivityGrid: View {
         let startOfThisWeek = calendar.date(byAdding: .day, value: -(weekday - 1), to: today)!
         let gridStart = calendar.date(byAdding: .day, value: -7 * (weeks - 1), to: startOfThisWeek)!
         // Brightness is relative to *this user's* activity, with outliers excluded so a few
-        // marathon days don't crush the everyday range. Computed once for the whole grid.
-        let scale = ActivityScale(activityByDay: activityByDay)
+        // marathon days don't crush the everyday range. Shades by tokens-per-day, falling back to
+        // message count for days without recorded usage. Computed once for the whole grid.
+        let shading = ActivityShading(tokensByDay: tokensByDay, messagesByDay: activityByDay)
 
         return HStack(alignment: .top, spacing: gap) {
             ForEach(0..<weeks, id: \.self) { column in
                 VStack(spacing: gap) {
                     ForEach(0..<7, id: \.self) { row in
                         let date = calendar.date(byAdding: .day, value: column * 7 + row, to: gridStart)!
-                        cellView(date: date, today: today, scale: scale, column: column, row: row)
+                        cellView(date: date, today: today, shading: shading, column: column, row: row)
                     }
                 }
             }
@@ -741,12 +771,14 @@ struct ActivityGrid: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func cellView(date: Date, today: Date, scale: ActivityScale, column: Int, row: Int) -> some View {
+    private func cellView(date: Date, today: Date, shading: ActivityShading, column: Int, row: Int) -> some View {
         let isFuture = date > today
         let isFrozen = !isFuture && frozenDays.contains(date)
         let count = activityByDay[date] ?? 0
+        let tokens = tokensByDay[date] ?? 0
         let fill = isFuture ? Color.clear
-            : (isFrozen ? palette.frozen : palette.activity(intensity: scale.intensity(for: count)))
+            : (isFrozen ? palette.frozen
+                : palette.activity(intensity: shading.intensity(tokens: tokens, messages: count)))
         let isHovered = hovered?.date == date
         return RoundedRectangle(cornerRadius: 2)
             .fill(fill)
@@ -754,11 +786,11 @@ struct ActivityGrid: View {
             // A faint outline marks the square the tooltip is describing.
             .overlay(RoundedRectangle(cornerRadius: 2)
                 .strokeBorder(Color.primary.opacity(isHovered ? 0.35 : 0), lineWidth: 1))
-            .accessibilityLabel(isFuture ? "" : Self.tooltipText(date: date, count: count, isFrozen: isFrozen))
+            .accessibilityLabel(isFuture ? "" : Self.tooltipText(date: date, count: count, tokens: tokens, isFrozen: isFrozen))
             .onHover { inside in
                 guard !isFuture else { return }
                 if inside {
-                    hovered = HoveredCell(date: date, count: count, isFrozen: isFrozen, column: column, row: row)
+                    hovered = HoveredCell(date: date, count: count, tokens: tokens, isFrozen: isFrozen, column: column, row: row)
                 } else if hovered?.date == date {
                     hovered = nil
                 }
@@ -789,7 +821,7 @@ struct ActivityGrid: View {
     }
 
     private func bubble(_ h: HoveredCell) -> some View {
-        Text(Self.tooltipText(date: h.date, count: h.count, isFrozen: h.isFrozen))
+        Text(Self.tooltipText(date: h.date, count: h.count, tokens: h.tokens, isFrozen: h.isFrozen))
             .font(.caption)
             .foregroundStyle(.primary)
             .padding(.horizontal, 8)
@@ -807,9 +839,13 @@ struct ActivityGrid: View {
     }()
     static func dayLabel(_ date: Date) -> String { formatter.string(from: date) }
 
-    /// "Jun 12, 2026 · 5 messages" — the day and its activity count, or a streak-freeze note.
-    static func tooltipText(date: Date, count: Int, isFrozen: Bool) -> String {
+    /// "Jun 12, 2026 · 12.3K tokens · 5 messages" — the day with its token usage (when recorded)
+    /// and message count, or a streak-freeze note. Tokens lead since they drive the shade; the
+    /// clause is dropped on days with no recorded usage so older days still read cleanly.
+    static func tooltipText(date: Date, count: Int, tokens: Int, isFrozen: Bool) -> String {
         if isFrozen { return "\(dayLabel(date)) · Streak freeze" }
-        return "\(dayLabel(date)) · \(count) message\(count == 1 ? "" : "s")"
+        let messages = "\(count) message\(count == 1 ? "" : "s")"
+        guard tokens > 0 else { return "\(dayLabel(date)) · \(messages)" }
+        return "\(dayLabel(date)) · \(TokenCount.abbreviated(tokens)) tokens · \(messages)"
     }
 }

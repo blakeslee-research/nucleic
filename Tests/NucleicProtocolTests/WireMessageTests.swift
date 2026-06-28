@@ -137,8 +137,8 @@ import Testing
 
     @Test func dashboardRoundTrips() throws {
         let snapshot = DashboardSnapshot(
-            counts: DashboardCounts(projects: 2, chats: 7, activeChats: 3, messages: 140, activeDays: 5),
-            activity: [ActivityDay(day: Date(timeIntervalSince1970: 1_700_000_000), count: 4)],
+            counts: DashboardCounts(projects: 2, chats: 7, activeChats: 3, messages: 140, activeDays: 5, tokens: 98_765),
+            activity: [ActivityDay(day: Date(timeIntervalSince1970: 1_700_000_000), count: 4, tokens: 12_345)],
             projects: [WireProject(id: ProjectID(rawValue: "p1"), name: "ProjA", defaultBranch: "main", sessionCount: 3, activeCount: 1)],
             todos: [WireTodo(
                 id: TodoID(rawValue: "t1"), text: "ship it", summary: "ship",
