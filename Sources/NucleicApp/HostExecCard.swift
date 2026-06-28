@@ -194,14 +194,18 @@ struct HostExecToolCard: View {
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("Host")
-                        .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                    Text("HOST")
+                        .font(.caption2.weight(.bold)).foregroundStyle(accent)
                     if let parsed {
-                        // The command-derived purpose, rendered with its `code` spans, as the line
-                        // the user reads first — what the call looks like it does.
+                        // The command-derived purpose leads as the bold headline — what the call
+                        // looks like it does — rendered with its `code` spans; "HOST" is just a
+                        // quiet tag beside it (the desktop glyph already marks it as a host call).
                         Text(TranscriptRow.inlineMarkdown(parsed.purpose))
-                            .font(.callout).foregroundStyle(AppTheme.primaryText)
+                            .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
                             .lineLimit(1).truncationMode(.tail)
+                    } else {
+                        Text("Host")
+                            .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
                     }
                 }
                 commandLine
