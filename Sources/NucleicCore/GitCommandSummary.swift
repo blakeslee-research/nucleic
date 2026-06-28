@@ -446,9 +446,16 @@ public enum GitCommandSummary {
     // MARK: - Token helpers
 
     /// git's value-taking flags — the ones whose following token is a value, not an operand —
-    /// so `positionals` doesn't mistake a message/branch/remote value for a positional.
+    /// so `positionals` doesn't mistake a message/branch/remote value for a positional. Includes
+    /// the `clone`/`fetch` value options that commonly precede the repo URL (`--depth 1`,
+    /// `--branch x`, `--filter …`), without which their value is read as the first positional —
+    /// e.g. `git clone --depth 1 <url>` would mislabel as "Clone 1" instead of "Clone <repo>".
+    /// `--recurse-submodules` is deliberately omitted: its value is optional, so consuming the
+    /// next token would swallow the URL when it's given bare.
     private static let valueFlags: Set<String> = ["-m", "--message", "-F", "--file", "-b", "-B",
-                                                  "-c", "-C", "-u", "--set-upstream", "-t", "--track"]
+                                                  "-c", "-C", "-u", "--set-upstream", "-t", "--track",
+                                                  "--depth", "--branch", "-j", "--jobs", "--filter",
+                                                  "-o", "--origin", "--reference", "--reference-if-able"]
 
     /// The value of a flag given either as `--flag value` / `-f value` or `--flag=value`.
     private static func flagValue(_ args: [String], short: String, long: String) -> String? {
