@@ -19,7 +19,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .recents: "Recents"
-        case .intelligence: "AI"
+        case .intelligence: "Queue"
         case .control: "Control"
         }
     }
