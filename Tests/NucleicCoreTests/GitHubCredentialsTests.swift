@@ -423,6 +423,9 @@ struct GitHubCredentialsTests {
         #expect(flags.contains("gpg.format=ssh"))
         #expect(flags.contains("commit.gpgsign=true"))
         #expect(flags.contains("tag.gpgsign=true"))
+        // The signer is pinned to OpenSSH, hermetic from a user's 1Password `gpg.ssh.program`
+        // (which would otherwise hijack signing and reject the Managed Git key).
+        #expect(flags.contains("gpg.ssh.program=/usr/bin/ssh-keygen"))
         // A managed key carries no passphrase, so no askpass env is needed.
         #expect(env.isEmpty)
 
