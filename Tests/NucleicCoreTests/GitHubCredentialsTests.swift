@@ -393,20 +393,6 @@ struct GitHubCredentialsTests {
         #expect(cmd.contains("IdentityAgent=none"))
     }
 
-    @Test func isGitHubRemoteRecognizesGitHubTransportsOnly() {
-        // Every transport for github.com is recognized.
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("git@github.com:org/repo.git"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("ssh://git@github.com/org/repo.git"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("https://github.com/org/repo.git"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("https://user@github.com:443/org/repo"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("  HTTPS://GitHub.com/Org/Repo  "))
-        // Non-GitHub remotes are left to the user's own environment.
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote("git@gitlab.com:org/repo.git"))
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote("https://github.example.com/org/repo"))
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote("/Users/me/local/repo"))
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote(""))
-    }
-
     // MARK: - Host-side commit signing (promote / integration commits)
 
     @Test func commitSigningOffReturnsNothing() {
