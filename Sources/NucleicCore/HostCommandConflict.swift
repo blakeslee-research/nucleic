@@ -18,16 +18,19 @@ import Foundation
 // passes around; the registry + prompt live in `AppStore` and `ClaudeCodeBackend`.
 
 /// One session's host command that is **currently running** on the shared host — an entry in
-/// `AppStore.runningHostCommands`. `title` is captured at registration so a conflict can name the
-/// session even if it later changes title or goes away mid-build.
+/// `AppStore.runningHostCommands`. `projectID` scopes contention (collisions are per-project — a
+/// shared trunk's build directory, NVRSION), and `title` is captured at registration so a conflict
+/// can name the session even if it later changes title or goes away mid-build.
 public struct RunningHostCommand: Sendable, Equatable, Identifiable {
     public let sessionID: SessionID
+    public let projectID: ProjectID
     public let title: String
     public let command: String
     public let startedAt: Date
     public var id: String { sessionID.rawValue }
-    public init(sessionID: SessionID, title: String, command: String, startedAt: Date) {
+    public init(sessionID: SessionID, projectID: ProjectID, title: String, command: String, startedAt: Date) {
         self.sessionID = sessionID
+        self.projectID = projectID
         self.title = title
         self.command = command
         self.startedAt = startedAt
