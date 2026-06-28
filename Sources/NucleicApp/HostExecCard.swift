@@ -28,9 +28,21 @@ struct HostExecCard: View {
     private let maxHeight: CGFloat = 220
     @State private var contentHeight: CGFloat = 0
 
+    /// The deterministic, command-derived breakdown (program, actions, flags, inferred purpose),
+    /// parsed from the command string alone — never from anything the agent claimed it would do.
+    private var parsed: HostCommandSummary.Summary? { HostCommandSummary.summary(for: command) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 10) {
             header
+            // What this looks like, laid out so the user can actually check it: the inferred
+            // purpose and the program/actions/flags, then the exact command beneath as the
+            // ground truth the breakdown is derived from.
+            if let parsed {
+                HostCommandBreakdown(summary: parsed, accent: accent, showPurpose: true)
+                Text("Exact command")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
             commandBlock
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
