@@ -1619,6 +1619,15 @@ public final class AppStore: ConflictArbiter {
 
     public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
 
+    /// Whether Orchestra is *actually in effect* for `summary`: selected AND its project is under
+    /// Nucleic Control — the same gate the host applies in `SessionController.orchestraActive`. The
+    /// sidebar's orchestra marker uses this rather than the raw `SessionSummary.isOrchestra` so a
+    /// stray "orchestra" effort on an uncontrolled project (left over after it leaves control, or
+    /// arriving from a remote) doesn't imply an orchestration the host has withheld.
+    public func orchestraActive(_ summary: SessionSummary) -> Bool {
+        summary.isOrchestra && project(summary.projectID)?.isNucleicControlled == true
+    }
+
     /// The project to act on by default: the open chat's project, else the first.
     public var currentProject: Project? {
         if let projectID = openSession?.projectID, let project = projectsByID[projectID] {
