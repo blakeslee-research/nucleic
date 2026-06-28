@@ -476,9 +476,16 @@ private struct TodoRow: View {
                     }
                 }
             } label: {
-                Label("Dispatch", systemImage: "paperplane.fill")
+                // Custom chevron with the built-in indicator hidden, so the disclosure sits
+                // inside the button's trailing inset with breathing room instead of jammed
+                // against the right edge the way the system indicator renders.
+                HStack(spacing: 6) {
+                    Label("Dispatch", systemImage: "paperplane.fill")
+                    Image(systemName: "chevron.down").font(.caption2)
+                }
             }
             .menuStyle(.button)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("Pick a project to start an agent on this idea")
         }
