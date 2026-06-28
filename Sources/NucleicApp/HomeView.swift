@@ -797,7 +797,7 @@ struct ActivityGrid: View {
     }
 
     private func bubble(_ h: HoveredCell) -> some View {
-        Text(Self.tooltipText(date: h.date, count: h.count, isFrozen: h.isFrozen))
+        Text(Self.tooltipText(date: h.date, count: h.count, tokens: h.tokens, isFrozen: h.isFrozen))
             .font(.caption)
             .foregroundStyle(.primary)
             .padding(.horizontal, 8)
