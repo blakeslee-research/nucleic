@@ -257,7 +257,7 @@ public actor GrokACPBackend: AgentBackend {
                     executable: configuration.executable,
                     args: ["agent", "stdio"],
                     cwd: run.worktree,
-                    env: run.extraEnv,
+                    env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }
