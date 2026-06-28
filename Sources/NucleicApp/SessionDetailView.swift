@@ -169,6 +169,17 @@ struct SessionDetailView: View {
             }
         }
         .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
+        // While a turn is in flight, keep the shared-container download indicator fresh so the
+        // working row can attribute a slow first response to the sandbox still downloading. Cheap
+        // (one actor hop, no I/O); polls only while busy and refreshes once on the way out to clear
+        // a stale value. Restarts whenever `isBusy` flips.
+        .task(id: isBusy) {
+            await store.refreshContainerDownload()
+            while isBusy && !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                await store.refreshContainerDownload()
+            }
+        }
         .toolbar {
             ToolbarItemGroup {
                 if isBusy {
