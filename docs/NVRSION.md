@@ -245,13 +245,20 @@ by promotion**, which keeps the user in command (NUCLEIC_CONCEPT) and the real h
 per-edit churn.
 
 - **Whole-trunk promotion** *(implemented)* — `AppStore.promoteNvrsionTrunk` / `NvrsionTrunk.promote`,
-  surfaced as the **"Integrate trunk → `<base>`"** button. `git merge --squash nucleic/trunk` in the
-  project's root checkout (which is on `base` and untouched by nvrsion agents) → **one clean commit**
-  on the real branch (trailer `Nucleic-Promote: 1`), then a best-effort merge of `base` back into the
-  trunk so the *next* promotion squashes only new work. Conflicts (e.g. `base` edited outside the
-  trunk) reset cleanly and are reported; an unchanged trunk returns *nothing-to-promote*. It waits for
-  the project to fall quiet (no chat mid-turn), and an auto-integrate countdown ships it on its own
-  once it does.
+  surfaced as the **"Integrate trunk → `<base>`"** button. `git merge --squash nucleic/trunk` into a
+  checkout of `base` → **one clean commit** on the real branch (trailer `Nucleic-Promote: 1`), then a
+  best-effort merge of `base` back into the trunk so the *next* promotion squashes only new work.
+  Conflicts (e.g. `base` edited outside the trunk) reset cleanly and are reported; an unchanged trunk
+  returns *nothing-to-promote*. It waits for the project to fall quiet (no chat mid-turn), and an
+  auto-integrate countdown ships it on its own once it does. **Where it runs (`PromoteCheckout`):**
+  promotion must commit onto `base`, which once required the user to have parked the project's primary
+  checkout *on `base`* — if it sat on a feature branch (or the trunk, or detached) the squash built on
+  the wrong branch and promotion failed. It now uses the primary checkout **only when it's already on
+  `base`** (the commit advances `base` itself) and otherwise stands up a private worktree
+  `<repo>/.nucleic/promote` **detached at `base`**, squashes there, and advances the real `base` ref
+  with `git update-ref`. Detached so it never *holds* the `base` branch (the user can still
+  `git checkout <base>` in the primary) and so moving the ref can't desync any working tree — promotion
+  is fully independent of where the primary checkout sits.
 - **Per-session promotion** *(implemented)* — `AppStore.promoteNvrsionSession` / `NvrsionTrunk.promoteSession`,
   surfaced as the **"Integrate this chat → `<base>`"** button in a chat's menu. Ships **one finished
   chat's work without waiting** for a long-running sibling — the slowness the whole-trunk gate imposes
