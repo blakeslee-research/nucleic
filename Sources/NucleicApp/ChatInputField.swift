@@ -98,6 +98,13 @@ struct ChatInputField: NSViewRepresentable {
         textView.textContainer?.lineFragmentPadding = 0
         textView.string = text
         textView.placeholderString = placeholder
+        // Accept file/image drags in addition to the text view's own drag types (don't replace
+        // them — that would break dragging text into the field). Whichever type fires, the drop
+        // handler re-reads the pasteboard for files or images.
+        let mediaTypes: [NSPasteboard.PasteboardType] = [
+            .fileURL, .png, .tiff, .pdf, NSPasteboard.PasteboardType("public.jpeg"),
+        ]
+        textView.registerForDraggedTypes(textView.registeredDraggedTypes + mediaTypes)
 
         let scroll = HeightTrackingScrollView()
         scroll.documentView = textView
