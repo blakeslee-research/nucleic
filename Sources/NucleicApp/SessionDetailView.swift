@@ -1434,18 +1434,39 @@ struct ApprovalBar: View {
     /// card (tool identity + pretty command block) instead of the raw `{"command": …}` JSON the
     /// generic detail box would otherwise show. Nil for any other tool. The command escapes the
     /// sandbox onto the host, so naming the tool and showing the command in full both matter.
+    /// Nil for a host-command *conflict* prompt — that has its own card (`hostCommandConflict`).
     private var hostExecCommand: String? {
         guard request.toolName == MCPApprovalServer.qualifiedHostExecToolName,
+              hostCommandConflict == nil,
               let command = request.input["command"]?.stringValue,
               !command.isEmpty
         else { return nil }
         return command
     }
 
+    /// The host-command conflict payload of a `host_exec` override prompt, when this request is one
+    /// (HOST_EXEC §concurrency): another session is already running a *similar* command. Drives the
+    /// dedicated conflict card + "Run anyway" / "Cancel" buttons. Nil for an ordinary host-exec gate.
+    private var hostCommandConflict: HostCommandConflictInfo? {
+        guard request.toolName == MCPApprovalServer.qualifiedHostExecToolName,
+              let entries = request.input["host_command_conflict"]?["with"]?.arrayValue,
+              !entries.isEmpty
+        else { return nil }
+        let others = entries.compactMap { entry -> HostCommandConflictInfo.Other? in
+            guard let session = entry["session"]?.stringValue else { return nil }
+            return .init(
+                session: session,
+                command: entry["command"]?.stringValue ?? "",
+                reason: entry["reason"]?.stringValue ?? "")
+        }
+        guard !others.isEmpty else { return nil }
+        return .init(command: request.input["command"]?.stringValue ?? "", others: others)
+    }
+
     /// Whether a structured card carries the request's detail — when one does, the title row
     /// just states the gate and the card supplies the specifics.
     private var showsCard: Bool {
-        gitBlock != nil || shellBlock != nil || hostExecCommand != nil
+        gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
     }
 
     var body: some View {
