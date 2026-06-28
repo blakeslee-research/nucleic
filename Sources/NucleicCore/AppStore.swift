@@ -2363,15 +2363,16 @@ public final class AppStore: ConflictArbiter {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .clear }  // nothing to coordinate
 
-        // Compare only against slots whose session is still live: a session that vanished mid-command
-        // without releasing (a crash) must not pin a phantom conflict forever. (Teardown also prunes
-        // the registry; this is the belt-and-suspenders read-time guard.)
+        // Self-heal first: drop slots whose session is no longer live (a session that vanished
+        // mid-command without releasing — a crash, an interrupt) so it can't pin a phantom conflict.
+        // Doing it here keeps the observable registry tidy without threading cleanup through every
+        // session-teardown path. No `await`, so the prune→check→claim stays one atomic MainActor turn.
         let liveIDs = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
-        let running = runningHostCommands.values.filter { liveIDs.contains($0.sessionID) }
+        runningHostCommands = runningHostCommands.filter { liveIDs.contains($0.key) }
 
         if !override {
             let conflicts = HostCommandConflictDetector.conflicts(
-                command: trimmed, sessionID: sessionID, against: Array(running))
+                command: trimmed, sessionID: sessionID, against: Array(runningHostCommands.values))
             if !conflicts.isEmpty { return .conflict(conflicts) }  // claim nothing; let the user decide
         }
 
