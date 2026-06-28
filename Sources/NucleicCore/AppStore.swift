@@ -4766,9 +4766,11 @@ extension AppStore: SyncHostBridge {
     public func dashboardSnapshot() async -> DashboardSnapshot {
         let counts = DashboardCounts(
             projects: dashboard.projects, chats: dashboard.chats, activeChats: dashboard.activeChats,
-            messages: dashboard.messages, activeDays: dashboard.activeDays)
-        let activity = activityByDay
-            .map { ActivityDay(day: $0.key, count: $0.value) }
+            messages: dashboard.messages, activeDays: dashboard.activeDays, tokens: dashboard.tokens)
+        // Union the message and token day sets so a day that recorded only one of the two still
+        // ships; each `ActivityDay` carries both (tokens 0 ⇒ the grid shades it by message count).
+        let activity = Set(activityByDay.keys).union(tokensByDay.keys)
+            .map { ActivityDay(day: $0, count: activityByDay[$0] ?? 0, tokens: tokensByDay[$0] ?? 0) }
             .sorted { $0.day < $1.day }
         let projects = self.projects.map { project -> WireProject in
             let sessions = summaries.filter { $0.projectID == project.id && !$0.archived }
