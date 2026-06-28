@@ -21,11 +21,10 @@ public enum TokenCount {
     }
 
     private static func scaled(_ n: Int, by divisor: Int, suffix: String) -> String {
-        let value = Double(n) / Double(divisor)
-        // One decimal, but drop a pointless ".0" so round magnitudes read cleanly.
-        let text = value.rounded() == value
-            ? String(Int(value))
-            : String(format: "%.1f", value)
+        // One decimal, but drop a pointless ".0" so round magnitudes read cleanly (and so a value
+        // that rounds *up* to a whole — 12.95 → "13.0" → "13" — doesn't keep a stray decimal).
+        var text = String(format: "%.1f", Double(n) / Double(divisor))
+        if text.hasSuffix(".0") { text = String(text.dropLast(2)) }
         return text + suffix
     }
 }
