@@ -422,45 +422,23 @@ private struct TodoRow: View {
     @ViewBuilder
     private var dispatchControl: some View {
         if let project = taggedProject {
-            // A hand-built split button: the main face fires the agent and stays put; the
-            // trailing chevron drops a menu whose one action also follows into the new
-            // session. Built by hand rather than Menu(primaryAction:) because the system
-            // split button jams its disclosure chevron flush against the right edge with no
-            // trailing inset — here the chevron carries its own padding inside the fill.
-            HStack(spacing: 0) {
+            // A split button: the main face fires the agent and stays put; the trailing
+            // chevron drops a menu whose one action also follows into the new session.
+            // (.borderedProminent reads gray here because .menuStyle(.button) overrides the
+            // prominent tint — kept intentionally; the alternative teal is harder to read.)
+            Menu {
                 Button {
-                    Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
+                    Task { await store.dispatchTodo(todo.id, in: project, follow: true) }
                 } label: {
-                    Label("Dispatch", systemImage: "paperplane.fill")
-                        .padding(.vertical, 5)
-                        .padding(.leading, 11)
-                        .padding(.trailing, 9)
-                        .contentShape(Rectangle())
+                    Label("Dispatch and Follow", systemImage: "paperplane.fill")
                 }
-                Rectangle()
-                    .fill(Color.white.opacity(0.35))
-                    .frame(width: 1, height: 14)
-                Menu {
-                    Button {
-                        Task { await store.dispatchTodo(todo.id, in: project, follow: true) }
-                    } label: {
-                        Label("Dispatch and Follow", systemImage: "paperplane.fill")
-                    }
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.caption2)
-                        .padding(.vertical, 5)
-                        .padding(.leading, 8)
-                        .padding(.trailing, 10)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+            } label: {
+                Label("Dispatch", systemImage: "paperplane.fill")
+            } primaryAction: {
+                Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.white)
-            .background(palette.accent, in: .rect(cornerRadius: 6))
+            .menuStyle(.button)
+            .buttonStyle(.borderedProminent)
             .fixedSize()
             .help("Start an agent on this in \(project.name)")
         } else if store.projects.isEmpty {
