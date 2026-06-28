@@ -150,6 +150,19 @@ public actor ContainerEngine {
     /// Lazily-built NAT network; `var` because `createInterface` mutates it.
     private var network: VmnetNetwork?
 
+    /// The artifact acquisition currently in flight (kernel / init / image pull + unpack), surfaced
+    /// to the Control panel's progress bar and the chat's delay hint. `nil` whenever everything is
+    /// cached and nothing is downloading — the steady state. Mutated only on the actor; read via
+    /// ``currentDownloadProgress()``.
+    private var downloadProgress: ContainerDownloadProgress?
+    /// Nesting depth of in-flight acquisitions, so the *last* one to finish clears the indicator even
+    /// when two containers provision concurrently against the shared on-disk cache.
+    private var downloadDepth = 0
+    /// Running byte accumulators for the active phase (reset at each ``beginDownload``); the registry
+    /// progress handler reports increments, which we fold into these to drive a determinate bar.
+    private var downloadReceived: Int64 = 0
+    private var downloadTotal: Int64 = 0
+
     public init(storageRoot: URL? = nil) {
         self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
     }
