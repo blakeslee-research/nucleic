@@ -831,6 +831,41 @@ public enum HeuristicSummary {
 
     private static func fileName(_ path: String) -> String { (path as NSString).lastPathComponent }
 
+    /// Model-free fold of one newly-landed turn's `digest` into the running nvrsion trunk summary
+    /// (NVRSION §6). Keeps a short, deduped, "; "-joined list of clauses — one per contributing
+    /// turn — capped so the promotion commit message stays glanceable. The on-device provider
+    /// replaces this with a rewritten summary; this is the fallback and the seed it refines.
+    public static func foldTrunkSummary(previous: String, digest: String) -> String {
+        let clause = trunkClause(digest)
+        let kept = previous
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("+") }  // drop any prior "+N more" tail
+        guard !clause.isEmpty else { return kept.joined(separator: "; ") }
+        var clauses = kept
+        if !clauses.contains(where: { $0.caseInsensitiveCompare(clause) == .orderedSame }) {
+            clauses.append(clause)
+        }
+        let shown = clauses.prefix(6)
+        let more = clauses.count > 6 ? "; +\(clauses.count - 6) more" : ""
+        return shown.joined(separator: "; ") + more
+    }
+
+    /// The short clause a model-free fold derives from a turn `digest` (see `nvrsionTurnDigest`):
+    /// its "Goal:" line (else "Chat:" line, else the first non-empty line), clipped to a handful of
+    /// words with surrounding punctuation removed.
+    private static func trunkClause(_ digest: String) -> String {
+        let lines = digest.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        func value(_ prefix: String) -> String? {
+            lines.first { $0.lowercased().hasPrefix(prefix) }
+                .map { String($0.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let base = value("goal:") ?? value("chat:") ?? lines.first(where: { !$0.isEmpty }) ?? ""
+        let words = base.split(separator: " ").prefix(10).joined(separator: " ")
+        return words.trimmingCharacters(in: CharacterSet(charactersIn: " .?!,:;\"'`"))
+    }
+
     /// A glanceable, model-free gist of a cluster of captured ideas: their count and
     /// the first few clipped to a clause each. The fallback for the to-do groups.
     public static func todoGist(_ items: [String]) -> String {
