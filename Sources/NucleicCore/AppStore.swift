@@ -3253,7 +3253,9 @@ public final class AppStore: ConflictArbiter {
 
         let calendar = Calendar.current
         var activity: [Date: Int] = [:]
+        var tokensByDay: [Date: Int] = [:]
         var messages = 0
+        var tokens = 0
         // A cache entry is fresh only when its cursor exactly matches the session's live
         // lastSeq — so a grown OR truncated/reverted transcript both invalidate it. A missing
         // or stale entry is recomputed off-main below.
@@ -3263,12 +3265,16 @@ public final class AppStore: ConflictArbiter {
             lastSeqByID[session.id] = session.lastSeq
             if let entry = cache[session.id], entry.lastSeq == session.lastSeq {
                 messages += entry.messageCount
+                tokens += entry.tokenCount
                 for (day, count) in entry.activityByDay { activity[day, default: 0] += count }
+                for (day, used) in entry.tokensByDay { tokensByDay[day, default: 0] += used }
             } else {
                 stale.append((id: session.id, path: session.transcriptPath))
             }
         }
-        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
+        publishDashboard(
+            projects: projects, sessions: sessions, activity: activity, messages: messages,
+            tokensByDay: tokensByDay, tokens: tokens)
 
         // Refresh any cold/stale sessions off the main actor, persist them, and republish so
         // the grid fills in without ever blocking the UI.
@@ -3276,12 +3282,17 @@ public final class AppStore: ConflictArbiter {
         let prepared = await Self.prepareSessions(stale, calendar: calendar)
         for (id, prep) in prepared {
             messages += prep.messageCount
+            tokens += prep.tokenCount
             for (day, count) in prep.activityByDay { activity[day, default: 0] += count }
+            for (day, used) in prep.tokensByDay { tokensByDay[day, default: 0] += used }
             try? await database.saveActivityCache(id, ActivityCacheEntry(
                 lastSeq: lastSeqByID[id] ?? 0,
-                messageCount: prep.messageCount, activityByDay: prep.activityByDay))
+                messageCount: prep.messageCount, activityByDay: prep.activityByDay,
+                tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
         }
-        publishDashboard(projects: projects, sessions: sessions, activity: activity, messages: messages)
+        publishDashboard(
+            projects: projects, sessions: sessions, activity: activity, messages: messages,
+            tokensByDay: tokensByDay, tokens: tokens)
     }
 
     /// Publish the dashboard rollup to the observable state. The status-derived counts
