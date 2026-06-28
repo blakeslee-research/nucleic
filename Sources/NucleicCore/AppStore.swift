@@ -1176,6 +1176,7 @@ public final class AppStore: ConflictArbiter {
             }
             try? await database.deleteSession(id: session.id)
             summaries.removeAll { $0.id == session.id }
+            updateAlarm(clearing: session.id)  // the chat is gone — stop ringing for it
             if openSessionID == session.id { openSessionID = nil }
         }
         reportSandboxCleanupFailures(failedContainers)
