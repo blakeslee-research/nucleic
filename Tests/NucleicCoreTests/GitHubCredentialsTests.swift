@@ -87,7 +87,8 @@ struct GitHubCredentialsTests {
         let known = (containerHome as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.knownHostsFile)
         let cmd = try #require(env["GIT_SSH_COMMAND"])
-        #expect(cmd.contains("ssh -i \(containerKey)"))
+        // Paths are single-quoted so a home dir with spaces survives git's shell word-split.
+        #expect(cmd.contains("ssh -i '\(containerKey)'"))
         #expect(cmd.contains("IdentitiesOnly=yes"))
         #expect(cmd.contains("StrictHostKeyChecking=accept-new"))
         #expect(cmd.contains("UserKnownHostsFile=\(known)"))
