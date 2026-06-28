@@ -552,7 +552,9 @@ public actor GitWorktreeManager: WorktreeManaging {
 
             switch strategy {
             case .merge:
-                let merge = try await git.run(["merge", "--no-ff", "-m", commitMessage, worktree.branch], in: mergeDir)
+                let merge = try await git.run(
+                    signFlags + ["merge", "--no-ff", "-m", commitMessage, worktree.branch],
+                    in: mergeDir, env: signEnv)
                 if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
 
             case .squash:
@@ -564,13 +566,17 @@ public actor GitWorktreeManager: WorktreeManaging {
                 // --squash stages without committing; commit unless the branch was a no-op.
                 let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
                 if staged.status != 0 {
-                    try await git.checked(["commit", "-m", commitMessage], in: mergeDir)
+                    try await git.checked(
+                        signFlags + ["commit", "-m", commitMessage], in: mergeDir, env: signEnv)
                 }
 
             case .rebase:
                 // Replay the session branch onto target (linear history), then
-                // fast-forward the (clean, checked-out) target to it.
-                let rebase = try await git.run(["rebase", target.value], in: worktree.path)
+                // fast-forward the (clean, checked-out) target to it. The replayed commits are
+                // re-created here, so the signing flags make them carry the Managed Git signature
+                // (git's default merge-backend rebase honors commit.gpgsign).
+                let rebase = try await git.run(
+                    signFlags + ["rebase", target.value], in: worktree.path, env: signEnv)
                 if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
                 let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: mergeDir)
                 guard ff.ok else {
