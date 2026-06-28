@@ -457,31 +457,11 @@ public enum GitHubCredentialProvisioner {
                 // "Extra OpenSSH config" setting, which takes the `-F <that file>` branch above instead.
                 sshCommand += " -F /dev/null"
             }
-            switch scope {
-            case .allHosts:
-                env["GIT_SSH_COMMAND"] = sshCommand
-            case .gitHubOnly:
-                // Pin only github.com to the Managed Git key; any other host uses plain `ssh` (the
-                // process's own config/agent). A tiny wrapper inspects ssh's args for the github.com
-                // host token and dispatches: the hermetic `sshCommand` for GitHub, bare `ssh "$@"`
-                // otherwise. `GIT_SSH_COMMAND` points at the wrapper (path single-quoted for the same
-                // word-split reason). git passes the remote's host as `git@github.com` / `github.com`
-                // (and `ssh.github.com` for the 443 fallback), so those are the cases matched.
-                let script = """
-                    #!/bin/sh
-                    for a in "$@"; do
-                      case "$a" in
-                        github.com|*@github.com|ssh.github.com|*@ssh.github.com)
-                          exec \(sshCommand) "$@" ;;
-                      esac
-                    done
-                    exec ssh "$@"
-                    """
-                let hostWrapper = (hostHomeDir as NSString).appendingPathComponent(sshWrapperFile)
-                let containerWrapper = (containerHomeDir as NSString).appendingPathComponent(sshWrapperFile)
-                writeScript(script.hasSuffix("\n") ? script : script + "\n", to: hostWrapper)
-                env["GIT_SSH_COMMAND"] = singleQuoted(containerWrapper)
-            }
+            // `GIT_SSH_COMMAND` pins git's ssh to the Managed Git key for **every** remote (GitLab,
+            // Bitbucket, self-hosted, …), not just github.com — Managed Git is the one git identity.
+            // It governs only git's own ssh, so a standalone `ssh somehost` the agent/build runs is
+            // unaffected; a host needing different connectivity uses the "Extra OpenSSH config" setting.
+            env["GIT_SSH_COMMAND"] = sshCommand
             if let passphrase = config.sshPassphrase, !passphrase.isEmpty {
                 // Encrypted key: OpenSSH can read the passphrase from an askpass helper instead of a
                 // terminal. Write the passphrase to a 0600 file and a 0700 script that prints it,
