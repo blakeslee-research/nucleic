@@ -80,8 +80,13 @@ struct OrchestraGlow: ViewModifier {
                         .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.3), value: active)
-            .onAppear { pulsing = active }
+            // Inert until `settled`, so flipping `active` while the window is still settling on
+            // its first restore-time layout can't fade/slide the glow into place (see `settled`).
+            .animation(settled ? .easeInOut(duration: 0.3) : nil, value: active)
+            // Defer to the next runloop so the pulse starts only after the composer has laid out
+            // in its final position — otherwise restoring onto an orchestra session makes the
+            // halo drift in from the centre of the window.
+            .onAppear { DispatchQueue.main.async { settled = true; pulsing = active } }
             .onChange(of: active) { _, now in pulsing = now }
     }
 }
