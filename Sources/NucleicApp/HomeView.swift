@@ -675,10 +675,14 @@ private struct StatCard: View {
 }
 
 /// Squares for the last `weeks` weeks, columns = weeks (old → new), rows = Sun…Sat,
-/// shaded by that day's message count.
+/// shaded by that day's token usage — or, for days with no recorded usage, its message count
+/// (see `ActivityShading`).
 struct ActivityGrid: View {
     @Environment(\.appPalette) private var palette
     let activityByDay: [Date: Int]
+    /// Tokens used per day — the primary intensity signal. Days absent here fall back to their
+    /// `activityByDay` message count, so older transcripts still shade sensibly.
+    var tokensByDay: [Date: Int] = [:]
     /// Missed days a streak freeze kept alive — drawn in the frozen blue instead of the
     /// empty-day gray, so a bridged gap reads as "saved" rather than skipped.
     var frozenDays: Set<Date> = []
