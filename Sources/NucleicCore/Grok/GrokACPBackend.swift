@@ -198,14 +198,14 @@ public actor GrokACPBackend: AgentBackend {
             // when this run carries a vsock control socket, else on the host. The container path is
             // gated on that signal (vsock control plane on + a shared control container), so default
             // behavior is unchanged. (Requires `grok` + its auth in the sandbox image.)
-            // Host-run (unsandboxed) agent: pin its github.com git/gh to the Managed Git key for the
+            // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
             // run's lifetime (shredded when this `do` block exits — after the agent process ends). A
-            // containerized run gets the key via `provision` (cspec.env). `.gitHubOnly`; no-op unset.
+            // containerized run gets the key via `provision` (cspec.env). No-op when unset.
             let isHostRun = !(containerManager != nil && run.container?.controlSocketHostPath != nil)
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
-                let (e, c) = GitHubCredentialProvisioner.provisionHost(scope: .gitHubOnly)
+                let (e, c) = GitHubCredentialProvisioner.provisionHost()
                 hostManagedGitEnv = e
                 hostManagedGitEnv.removeValue(forKey: "GH_CONFIG_DIR")
                 hostManagedGitCleanup = c
