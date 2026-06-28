@@ -354,23 +354,28 @@ struct HostCommandBreakdown: View {
         return "terminal"
     }
 
-    /// The deterministic, command-derived purpose — labeled so the user knows it's *Nucleic's*
-    /// reading of the command, not the agent's claim about it.
+    /// The deterministic, command-derived purpose — the card's focal point, set in a prominent
+    /// accent banner so the user reads *what this does* first, with a quiet caption clarifying
+    /// it's *Nucleic's* reading of the command, not the agent's claim about it.
     private var purposeRow: some View {
-        HStack(alignment: .top, spacing: 9) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: "sparkles")
-                .font(.callout).foregroundStyle(accent).frame(width: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Likely purpose · inferred from the command")
-                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                .font(.title3).foregroundStyle(accent).frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(TranscriptRow.inlineMarkdown(summary.purpose))
-                    .font(.callout.weight(.semibold))
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                Text("Likely purpose · inferred from the command")
+                    .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
+        .padding(.horizontal, 11).padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.12), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.22), lineWidth: 1))
         .help("Inferred by Nucleic from the command itself — not from anything the agent said.")
     }
 
