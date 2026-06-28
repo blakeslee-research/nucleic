@@ -365,6 +365,7 @@ public enum HeuristicSummary {
         case "WebFetch":          ("webfetch", "Fetched")
         case "WebSearch":         ("websearch", "Searched the web for")
         case "Task", "Agent":     ("task", subagentVerb)
+        case MCPApprovalServer.qualifiedHostExecToolName: ("hostexec", "Ran on host")
         default:                  (name, name)
         }
     }
