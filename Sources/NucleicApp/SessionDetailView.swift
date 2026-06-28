@@ -956,7 +956,20 @@ struct SessionDetailView: View {
                 geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y
                     <= bottomFollowThreshold
             } action: { _, atBottom in
-                isScrolledToBottom = atBottom
+                // While the chat is opening, the eager layout grows over a few passes and
+                // the scroll offset lags each growth by a frame — sampling that frame reads
+                // "not at bottom" even though `.defaultScrollAnchor(.bottom)` is about to
+                // re-pin. Honoring it drops the anchor to `nil` mid-re-pin and strands the
+                // chat slightly above its true bottom (recovering only if the gap happens to
+                // fall back under the slack threshold — the "appears higher, then scrolls
+                // down, sometimes sticks" open glitch). So during the open window accept only
+                // "at bottom" readings: stay pinned until the layout is stable. Once it
+                // clears, honor real scroll-ups so history reading and the chevron work.
+                if transcriptSettling {
+                    if atBottom { isScrolledToBottom = true }
+                } else {
+                    isScrolledToBottom = atBottom
+                }
             }
             // Live output appended during an active session follows the bottom only when
             // the user is already parked there — scrolling up to read history is never
