@@ -700,6 +700,7 @@ struct ActivityGrid: View {
     private struct HoveredCell: Equatable {
         let date: Date
         let count: Int
+        let tokens: Int
         let isFrozen: Bool
         let column: Int
         let row: Int
