@@ -360,28 +360,12 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
 /// environment variables that point the container's git/ssh (and `gh`) at it. The only side
 /// effect is writing the secret file(s) under `hostHomeDir`; everything else is a function of
 /// the inputs, so the env construction is unit-testable.
-/// How widely the Managed Git SSH key is pinned for a provisioned process.
-public enum ManagedGitSSHScope: Sendable {
-    /// Pin **every** ssh connection to the Managed Git key (hermetic — never the host's keys/agent).
-    /// For Nucleic's own GitHub-only git (clone/push/PR) and the isolated sandbox, where no other
-    /// ssh destination is expected, so forcing the one key everywhere is correct and simplest.
-    case allHosts
-    /// Pin **only github.com** to the Managed Git key; every other host falls through to the
-    /// process's own ssh (the user's `~/.ssh` config + agent), untouched. For host processes that
-    /// run arbitrary commands (host_exec, builds, pre-land hooks, an unsandboxed agent), so a
-    /// non-GitHub remote / private build dep over ssh keeps working while GitHub never uses a host key.
-    case gitHubOnly
-}
-
 public enum GitHubCredentialProvisioner {
     /// Filenames written into the sandbox home. Dot-prefixed and Nucleic-namespaced so they
     /// never collide with the agent's own dotfiles in the bind-mounted claude-home.
     public static let credentialsFile = ".nucleic-git-credentials"
     public static let sshKeyFile = ".nucleic-github-id"
     public static let knownHostsFile = ".nucleic-known-hosts"
-    /// A tiny `sh` wrapper (0700) that pins github.com to the Managed Git key and passes every other
-    /// host to plain `ssh`. Pointed at via `GIT_SSH_COMMAND` in `.gitHubOnly` scope.
-    public static let sshWrapperFile = ".nucleic-ssh-github"
     /// Subdirectory holding a minimal `gh` config (`config.yml` with `git_protocol: ssh`), pointed
     /// at via `GH_CONFIG_DIR` when `ghForceSSH` is on.
     public static let ghConfigDir = ".nucleic-gh"
