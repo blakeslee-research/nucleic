@@ -701,6 +701,7 @@ public actor SessionController {
                 model: session.model, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
+                orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }
