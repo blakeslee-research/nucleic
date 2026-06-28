@@ -690,6 +690,7 @@ private struct StatCard: View {
         .padding(.vertical, 10)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .help(help ?? "")
     }
 }
 
