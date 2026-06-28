@@ -117,41 +117,6 @@ extension ComposerAttachment {
             forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) { return true }
         return pasteboard.canReadObject(forClasses: [NSImage.self])
     }
-
-    /// Load attachments from drag-and-drop item providers (file URLs, or raw image data dragged
-    /// from an app/browser that offers no file).
-    static func load(from providers: [NSItemProvider]) async -> [ComposerAttachment] {
-        var result: [ComposerAttachment] = []
-        for provider in providers {
-            if let attachment = await loadOne(provider) { result.append(attachment) }
-        }
-        return result
-    }
-
-    private static func loadOne(_ provider: NSItemProvider) async -> ComposerAttachment? {
-        if provider.canLoadObject(ofClass: URL.self) {
-            let url = await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    continuation.resume(returning: url)
-                }
-            }
-            if let url, url.isFileURL { return fromFileURLs([url]).first }
-        }
-        for type in droppableImageTypes
-        where provider.hasItemConformingToTypeIdentifier(type.identifier) {
-            let data = await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
-                provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
-                    continuation.resume(returning: data)
-                }
-            }
-            if let data {
-                let ext = type.preferredFilenameExtension ?? "dat"
-                return ComposerAttachment(
-                    filename: "dropped-image.\(ext)", payload: .data(data), utType: type)
-            }
-        }
-        return nil
-    }
 }
 
 private extension NSImage {
