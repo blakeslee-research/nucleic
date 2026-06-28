@@ -576,6 +576,7 @@ public actor SessionController {
             approvalPolicy: .interactive,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
+            orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -592,6 +593,7 @@ public actor SessionController {
             worktree: worktreePath,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
+            orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
@@ -689,6 +691,7 @@ public actor SessionController {
                 worktree: worktreePath, prompt: input,
                 model: session.model, effort: resolvedEffort, autoApprove: session.auto,
                 container: container, allowHostExec: allowsHostExec,
+                orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
@@ -698,6 +701,7 @@ public actor SessionController {
                 model: session.model, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
+                orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }

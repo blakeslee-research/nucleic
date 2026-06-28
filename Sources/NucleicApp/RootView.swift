@@ -459,7 +459,8 @@ struct RootView: View {
     @ViewBuilder
     private var cardHeightSampler: some View {
         if let sample = store.recentSummaries().first {
-            SessionRow(summary: sample, projectName: store.project(sample.projectID)?.name)
+            SessionRow(summary: sample, projectName: store.project(sample.projectID)?.name,
+                       isOrchestraActive: store.orchestraActive(sample))
                 .fixedSize(horizontal: false, vertical: true)
                 .opacity(0)
                 .allowsHitTesting(false)
@@ -854,7 +855,8 @@ struct RootView: View {
         // while `.swipeActions` slides only the row content.
         SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
                    isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
-                   projectName: projectName)
+                   projectName: projectName,
+                   isOrchestraActive: store.orchestraActive(summary))
             .contentShape(Rectangle())
             .onTapGesture { store.openSessionID = summary.id }
             .listRowInsets(EdgeInsets())
@@ -935,6 +937,11 @@ struct SessionRow: View {
     /// shown as subtext below the title so a session reads in context away from its
     /// project header.
     var projectName: String? = nil
+    /// Whether Orchestra is *actually in effect* for this chat — drives the gold marker. Gated on
+    /// the project being under Nucleic Control by the call site (`store.orchestraActive`), not the
+    /// raw `summary.isOrchestra`, so a stray "orchestra" effort on an uncontrolled project doesn't
+    /// flash an orchestration the host has withheld (mirrors the composer's effort pill).
+    var isOrchestraActive: Bool = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -973,7 +980,7 @@ struct SessionRow: View {
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
-                    if summary.isOrchestra {
+                    if isOrchestraActive {
                         // Orchestration mode marker, sat beside the Auto bolt. Always the
                         // signature orchestra gold (not switched on selection like the bolt):
                         // the gold *is* the "orchestra is on" signal, and it stays legible
