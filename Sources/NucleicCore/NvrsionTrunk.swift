@@ -437,7 +437,7 @@ public actor NvrsionTrunk {
     /// The diffstat of a **single chat's** unshipped trunk work — the files this `session` is the
     /// latest author of (the identical selection `promoteSession` ships), measured `base`→trunk.
     /// Drives the sidebar's change-count badge for nvrsion sessions, which have no worktree to
-    /// `WorktreeManager.status` against (they share the trunk, NVRSION §2). Runs entirely against
+    /// `WorktreeManaging.status` against (they share the trunk, NVRSION §2). Runs entirely against
     /// refs in the project `root` checkout — never the trunk working copy or index — so it's
     /// read-only and needn't take the gate; it can't stall a land. Returns `.empty` when the trunk
     /// branch doesn't exist yet, nothing is unshipped, or this chat owns none of the unshipped files.
