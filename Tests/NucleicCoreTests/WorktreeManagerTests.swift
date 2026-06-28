@@ -542,14 +542,18 @@ struct WorktreeManagerTests {
         try await repo.run(["config", "gpg.format", "ssh"])
         try await repo.run(["config", "user.signingkey", keyPath + ".pub"])
         try await repo.run(["config", "commit.gpgsign", "true"])
+        // Pin the signer to OpenSSH so this runs on a host whose global `gpg.ssh.program` is a
+        // third-party signer (e.g. 1Password's `op-ssh-sign`, which can't sign with this ad-hoc
+        // key) — otherwise the probe below would fail to sign and the test would skip there.
+        try await repo.run(["config", "gpg.ssh.program", "ssh-keygen"])
 
-        // Probe: confirm this host actually produces a signed commit before asserting.
+        // Probe: confirm this host actually produces a signed commit before asserting. Detect the
+        // stored `gpgsig` header rather than `%G?` — verification needs an allowed-signers file the
+        // host needn't have, and would report a genuinely signed commit as "N".
         try repo.write("probe.txt", "p\n")
         try await repo.run(["add", "-A"])
         try await repo.run(["commit", "-m", "probe"])
-        let probe = try await repo.run(["show", "-s", "--format=%G?", "HEAD"])
-            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard probe != "N", !probe.isEmpty else { return }  // signing unsupported here — skip
+        guard await Self.hasSignatureHeader(repo, "HEAD") else { return }  // signing unsupported — skip
 
         let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "signed")
         try repo.write("work.txt", "w\n", in: wt.path)
