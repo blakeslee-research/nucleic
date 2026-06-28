@@ -424,6 +424,9 @@ public actor NvrsionTrunk {
             // Resync the trunk onto the new base so the next promotion squashes only NEW work
             // (advances the merge-base). Best-effort: skipped harmlessly if the trunk is dirty.
             _ = try? await git.run(["merge", base], in: trunkPath)
+            // The trunk's accumulated work just shipped, so its running change summary is consumed —
+            // clear it so the next promotion's message describes only the work landed after this one.
+            recordChangeSummary(trunkPath: trunkPath, "")
             nvrsionLog.notice("nvrsion promote base=\(base, privacy: .public) sha=\(head, privacy: .public)")
             return .promoted(sha: head)
         }
