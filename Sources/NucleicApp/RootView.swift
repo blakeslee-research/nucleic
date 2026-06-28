@@ -935,6 +935,11 @@ struct SessionRow: View {
     /// shown as subtext below the title so a session reads in context away from its
     /// project header.
     var projectName: String? = nil
+    /// Whether Orchestra is *actually in effect* for this chat — drives the gold marker. Gated on
+    /// the project being under Nucleic Control by the call site (`store.orchestraActive`), not the
+    /// raw `summary.isOrchestra`, so a stray "orchestra" effort on an uncontrolled project doesn't
+    /// flash an orchestration the host has withheld (mirrors the composer's effort pill).
+    var isOrchestraActive: Bool = false
 
     var body: some View {
         HStack(spacing: 6) {
