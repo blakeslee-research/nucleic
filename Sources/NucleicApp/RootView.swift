@@ -459,7 +459,8 @@ struct RootView: View {
     @ViewBuilder
     private var cardHeightSampler: some View {
         if let sample = store.recentSummaries().first {
-            SessionRow(summary: sample, projectName: store.project(sample.projectID)?.name)
+            SessionRow(summary: sample, projectName: store.project(sample.projectID)?.name,
+                       isOrchestraActive: store.orchestraActive(sample))
                 .fixedSize(horizontal: false, vertical: true)
                 .opacity(0)
                 .allowsHitTesting(false)
