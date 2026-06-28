@@ -10,12 +10,14 @@
 # via host-exec, not in the sandbox — but agents still get the common build tools (make/gcc from
 # build-essential, python3/pip, plus the base image's node/npm) to build and test most repos
 # in-container. `gh` is installed from GitHub's official apt repository (authenticated in-sandbox via
-# the injected GITHUB_TOKEN) so the agent can open PRs and call the GitHub API.
+# the injected GITHUB_TOKEN) so the agent can open PRs and call the GitHub API. `openssh-client`
+# supplies `ssh-keygen`, which git invokes to sign commits when `gpg.format=ssh` is configured —
+# without it signed commits fail.
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        git ca-certificates curl iproute2 \
+        git openssh-client ca-certificates curl iproute2 \
         build-essential make pkg-config \
         python3 python3-pip python3-venv \
     && mkdir -p -m 755 /etc/apt/keyrings \
