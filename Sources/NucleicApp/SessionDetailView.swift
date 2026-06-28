@@ -985,8 +985,11 @@ struct SessionDetailView: View {
             // the user is already parked there — scrolling up to read history is never
             // yanked back down. (Neither fires on open: this view is created with the
             // transcript already in place, so there's no 0→N change to animate.)
-            .onChange(of: store.openTranscript.count) { _, _ in if isScrolledToBottom { scrollToEnd(proxy) } }
-            .onChange(of: isBusy) { _, busy in if busy && isScrolledToBottom { scrollToEnd(proxy) } }
+            // During the open-settle window these land the bottom instantly (animated:
+            // false) so a chat that's still settling doesn't ease into place; once the
+            // window clears, live output follows the bottom with the usual animation.
+            .onChange(of: store.openTranscript.count) { _, _ in if isScrolledToBottom { scrollToEnd(proxy, animated: !transcriptSettling) } }
+            .onChange(of: isBusy) { _, busy in if busy && isScrolledToBottom { scrollToEnd(proxy, animated: !transcriptSettling) } }
             // An approval / question pane appearing (or swapping) shrinks the transcript
             // viewport from the bottom; without this the last messages stay scrolled up
             // behind the pane. Re-follow the bottom so the content that prompted the gate
