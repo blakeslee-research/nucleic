@@ -4156,7 +4156,23 @@ public final class AppStore: ConflictArbiter {
             broadcast(.dashboard(await dashboardSnapshot()))
         }
 
-        if sessionID == openSessionID {
+        // A `toolCallInputDelta` streams a tool call's argument JSON one fragment at a time.
+        // The transcript projection deliberately ignores these (the tool name shows on start,
+        // the authoritative full input lands on completion — see TranscriptProjection.flatItems),
+        // so a delta changes nothing on screen. But each one still grows `history`, and the open
+        // session block below would, per fragment, re-pull the whole history, re-run the
+        // O(transcript) tool-group summary pass, and bump `openTranscriptVersion` — which forces
+        // the (deliberately eager, non-lazy) transcript VStack to re-lay-out *every* row. A large
+        // or streaming tool input (a big Write/MultiEdit, a long heredoc, a fat Task prompt) emits
+        // hundreds of these fragments in a tight burst on the main actor, so on a long chat that
+        // burst wedges the main thread for seconds — the beach ball, while Core Animation keeps the
+        // status spinner turning. Skip the display work for input deltas; the next event that can
+        // actually change the view pulls the full history (these fragments included) in one pass.
+        let eventChangesDisplay: Bool = {
+            if case .toolCallInputDelta = event.kind { return false }
+            return true
+        }()
+        if sessionID == openSessionID, eventChangesDisplay {
             // Pull the full authoritative history *before* mutating any @Observable
             // state (rather than appending the single event): combined with the
             // monotonic guard below, this is robust against interleaving with
