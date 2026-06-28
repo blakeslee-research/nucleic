@@ -3441,8 +3441,11 @@ public final class AppStore: ConflictArbiter {
         catch { lastError = "Approval failed: \(error)" }
     }
 
-    public func sendToOpenSession(_ text: String) async {
+    public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        // Drop any attached files into the session's working tree and fold their paths into the
+        // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
+        let text = await augmentWithAttachments(text, attachments, worktree: openSession?.worktreePath)
         do {
             try await controller.sendInput(AgentInput(text: text))
             maybeNameSession(sessionID, firstMessage: text)  // first send names the session
