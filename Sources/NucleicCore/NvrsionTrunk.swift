@@ -186,6 +186,13 @@ public actor NvrsionTrunk {
             return
         }
         await withGate {
+            // Clear any stray in-progress merge first. A crash mid-promote (or the pre-fix wedge)
+            // can leave the trunk with MERGE_HEAD + conflict markers; without this, the `add -A` +
+            // full `commit` below would bake those markers into trunk history. `merge --abort`
+            // restores the working tree to HEAD (no commits touched) — the half-merge is recoverable
+            // from {trunk HEAD, base} on the next promote's resync — and is a harmless no-op when no
+            // merge is in progress. Genuine uncommitted residue is then re-landed normally below.
+            _ = try? await git.run(["merge", "--abort"], in: trunkPath)
             let status = (try? await git.run(["status", "--porcelain"], in: trunkPath))?
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !status.isEmpty else { return }
@@ -422,8 +429,22 @@ public actor NvrsionTrunk {
                 return .failed(err)
             }
             // Resync the trunk onto the new base so the next promotion squashes only NEW work
-            // (advances the merge-base). Best-effort: skipped harmlessly if the trunk is dirty.
-            _ = try? await git.run(["merge", base], in: trunkPath)
+            // (advances the merge-base). Transactional: a conflicting resync would leave MERGE_HEAD
+            // + markers in the trunk, and then every later per-edit `land` — a path-scoped (partial)
+            // commit — fails with "cannot do a partial commit during a merge", silently wedging the
+            // trunk (lands keep failing, locks never release). So on any non-clean result, abort back
+            // to the trunk's own HEAD. No data is lost: the trunk keeps all its commits and base is
+            // untouched, the merge state is fully derived from {trunk HEAD, base}, and the only cost
+            // is the merge-base not advancing this round — the next promote re-squashes (idempotent,
+            // content-based), shipping nothing for already-shipped files. The clean-merge path is
+            // unchanged, so base→trunk propagation still happens whenever the resync merges cleanly.
+            let resync = try? await git.run(["merge", "--no-edit", base], in: trunkPath)
+            if resync?.ok != true {
+                // `merge --abort` restores the working tree + index to pre-merge HEAD (no commits
+                // touched); a no-op "no merge to abort" when the merge was merely refused (dirty tree).
+                _ = try? await git.run(["merge", "--abort"], in: trunkPath)
+                nvrsionLog.notice("nvrsion promote resync skipped (trunk left clean at HEAD) base=\(base, privacy: .public)")
+            }
             // The trunk's accumulated work just shipped, so its running change summary is consumed —
             // clear it so the next promotion's message describes only the work landed after this one.
             recordChangeSummary(trunkPath: trunkPath, "")
