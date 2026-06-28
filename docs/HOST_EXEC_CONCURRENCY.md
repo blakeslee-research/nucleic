@@ -125,9 +125,10 @@ near-identical / reads / empties / own-session exclusion / multi-session naming)
 
 ## 8. Considerations / open questions
 
-1. **Scope of "contended."** Today: same build tool, or near-identical text. Could grow to cover
-   test runners (`pytest`/`jest`) or long-lived servers if they prove to collide in practice. 🟡
-2. **Different toolchains.** Intentionally not flagged (§3 #2). Revisit if CPU thrash across
-   toolchains becomes a real complaint. 🟡
+1. **Scope of "contended."** Today: any two builds (same project), or near-identical text. Could grow
+   to cover test runners (`pytest`/`jest`) or long-lived servers if they prove to collide. 🟡
+2. **Project scope.** Contention is per-project (§3); two projects' builds running at once aren't
+   flagged, since they have independent build dirs and only share host CPU. Revisit if cross-project
+   CPU thrash becomes a real complaint (would relax the `projectID` filter to host-wide). 🟡
 3. **Queue instead of prompt?** v0 prompts (Run anyway / Cancel). A "wait until it finishes, then
    run" option (à la LOCKING's Wait-for-Access) is a natural follow-up. 🟡
