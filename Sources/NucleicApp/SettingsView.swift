@@ -121,6 +121,13 @@ private struct GeneralSettingsTab: View {
                 Toggle("Play a sound when a chat needs you", isOn: $playBlockedSound)
                 Text("Plays the “Pop” system sound when a chat becomes blocked on you — waiting for a reply or an approval.")
                     .settingsCaption()
+
+                Toggle("Escalating alarm until you return", isOn: $escalatingAlarm)
+                    .onChange(of: escalatingAlarm) { _, isOn in
+                        if !isOn { ChatAlarm.shared.setActive(false) }  // silence any alarm in progress
+                    }
+                Text("Instead of a single cue, repeats the “Submarine” system sound until you open the chat that needs you. Off by default.")
+                    .settingsCaption()
             }
 
             Section("To-dos") {
