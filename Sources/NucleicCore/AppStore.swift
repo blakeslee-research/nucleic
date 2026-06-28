@@ -2524,6 +2524,9 @@ public final class AppStore: ConflictArbiter {
                 // so it can't have added anything). Optimistic: avoids a git diff on every edit.
                 if case .landed(let sha) = result {
                     nvrsionPendingByID[session.projectID] = true
+                    // Remember this file as part of the turn's contribution, to fold into the trunk's
+                    // running change summary at turn-end (NVRSION §6).
+                    nvrsionTurnLanded[sessionID, default: []].insert(rel)
                     // Newly-pending: arm the auto-integrate countdown (a no-op until this project's
                     // chats fall quiet, since the landing session is itself mid-turn right now).
                     reconsiderNvrsionAutoIntegration(session.projectID)
