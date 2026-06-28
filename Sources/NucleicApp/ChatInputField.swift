@@ -210,6 +210,67 @@ final class ComposerTextView: NSTextView {
     var placeholderString: String = "" { didSet { needsDisplay = true } }
     var submitMode: SubmitKeyMode = .modifierSends
     var onSend: (() -> Void)?
+    /// Files/images pasted or dropped onto the field. Set by `ChatInputField`.
+    var onAttach: (([ComposerAttachment]) -> Void)?
+    /// Drag-hover state for the field's drop-zone highlight.
+    var onDropTargetedChanged: ((Bool) -> Void)?
+
+    // MARK: Paste
+
+    /// Intercept ⌘V when the clipboard holds files or an image, staging them as attachments
+    /// instead of pasting a path/picture into the text. Ordinary text (including rich text that
+    /// merely carries an image rep) falls through to the normal paste.
+    override func paste(_ sender: Any?) {
+        let pasteboard = NSPasteboard.general
+        if let onAttach, ComposerAttachment.pasteboardHasAttachments(pasteboard) {
+            let attachments = ComposerAttachment.fromPasteboard(pasteboard)
+            if !attachments.isEmpty {
+                onAttach(attachments)
+                return
+            }
+        }
+        super.paste(sender)
+    }
+
+    // MARK: Drag & drop
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if ComposerAttachment.pasteboardHasDraggableMedia(sender.draggingPasteboard) {
+            onDropTargetedChanged?(true)
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if ComposerAttachment.pasteboardHasDraggableMedia(sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onDropTargetedChanged?(false)
+        super.draggingExited(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if ComposerAttachment.pasteboardHasDraggableMedia(sender.draggingPasteboard) { return true }
+        return super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onDropTargetedChanged?(false)
+        let pasteboard = sender.draggingPasteboard
+        if let onAttach, ComposerAttachment.pasteboardHasDraggableMedia(pasteboard) {
+            let attachments = ComposerAttachment.fromPasteboard(pasteboard)
+            if !attachments.isEmpty {
+                onAttach(attachments)
+                return true
+            }
+        }
+        return super.performDragOperation(sender)
+    }
 
     override func keyDown(with event: NSEvent) {
         let isReturn = event.keyCode == 36 || event.keyCode == 76  // Return, numeric-keypad Enter
