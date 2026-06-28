@@ -91,7 +91,7 @@ struct GitHubCredentialsTests {
         #expect(cmd.contains("ssh -i '\(containerKey)'"))
         #expect(cmd.contains("IdentitiesOnly=yes"))
         #expect(cmd.contains("StrictHostKeyChecking=accept-new"))
-        #expect(cmd.contains("UserKnownHostsFile=\(known)"))
+        #expect(cmd.contains("UserKnownHostsFile='\(known)'"))
 
         // Key written 0600 with a trailing newline appended.
         let hostKey = (home as NSString)
