@@ -996,7 +996,7 @@ struct SessionDetailView: View {
             // is visible above it — but only when the user is already parked there, so
             // scrolling up to read history isn't yanked back down.
             .onChange(of: store.openApprovals.first?.id) { _, id in
-                if id != nil && isScrolledToBottom { scrollToEnd(proxy) }
+                if id != nil && isScrolledToBottom { scrollToEnd(proxy, animated: !transcriptSettling) }
             }
             // An explicit jump — the down arrow or sending a message — always wins.
             .onChange(of: scrollToBottomRequest) { _, _ in scrollToEnd(proxy) }
