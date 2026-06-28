@@ -322,6 +322,22 @@ chat and an nvrsion chat without them mixing: each keeps the mode it was born wi
 different lock domains. Toggling nvrsion therefore changes only how *new* chats are created — it never
 disturbs an in-flight or idle chat — so it is always safe and needs **no flip guard** (§10).
 
+### 7.1 Telling the agent the model is different
+
+The agent inside an nvrsion chat would otherwise reason in the ordinary per-branch git model and get
+it wrong — "your changes are only in the working tree", "you still need to commit / open a PR to
+ship" — or take actively harmful actions (`git reset`/`commit`/`branch` on a tree **other agents
+share**). So nvrsion chats get a version-control guidance paragraph appended to the system prompt
+(`SessionController.nvrsionVersionControlGuidance`, threaded through `appendedSystemPrompt` beside the
+sandbox build guidance and the Orchestra consent, and re-sent every turn since the CLI doesn't persist
+`--append-system-prompt`). It teaches the one structural difference — a *shared* trunk where every
+edit is committed the instant it lands — and the behavior that follows: don't hand-run history-mutating
+git on the shared tree (read-only git is fine), expect to re-read files a sibling moved, and reach the
+real branch only via the user's promotion (§6), never an agent merge/push/PR. It is gated on
+`isNvrsionSession` (working dir *is* the trunk), the same creation-fixed signal as everything else
+here — so a worktree chat in an nvrsion project never gets it, and an nvrsion chat whose project was
+later toggled off still does.
+
 ---
 
 ## 8. Persistence & recovery
