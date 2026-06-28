@@ -3299,7 +3299,8 @@ public final class AppStore: ConflictArbiter {
     /// (chats/active) come straight from the cheap session list; the message count and
     /// activity grid are supplied by the caller (cache-served, refined as stale entries land).
     private func publishDashboard(
-        projects: [Project], sessions: [Session], activity: [Date: Int], messages: Int
+        projects: [Project], sessions: [Session], activity: [Date: Int], messages: Int,
+        tokensByDay: [Date: Int], tokens: Int
     ) {
         let visible = sessions.filter { !$0.archived }
         let active = visible.filter { !$0.status.isTerminal }.count
@@ -3308,8 +3309,10 @@ public final class AppStore: ConflictArbiter {
             chats: visible.count,
             activeChats: active,
             messages: messages,
-            activeDays: activity.count)
+            activeDays: activity.count,
+            tokens: tokens)
         activityByDay = activity
+        self.tokensByDay = tokensByDay
     }
 
     /// Non-archived chats for a project, favorites first, then by most recent user
