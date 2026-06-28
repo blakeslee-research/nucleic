@@ -379,6 +379,30 @@ struct GitHubCredentialsTests {
         #expect(!FileManager.default.fileExists(atPath: hostConfig))
     }
 
+    @Test func gitHubOnlyScopeWritesWrapperPinningOnlyGitHub() throws {
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey),
+            hostHomeDir: home, containerHomeDir: home, scope: .gitHubOnly)
+
+        // GIT_SSH_COMMAND is just the (single-quoted) wrapper path — not a bare `ssh -i …`. The pin
+        // lives inside the wrapper, applied only when the target host is github.com.
+        let cmd = try #require(env["GIT_SSH_COMMAND"])
+        let wrapper = (home as NSString)
+            .appendingPathComponent(GitHubCredentialProvisioner.sshWrapperFile)
+        #expect(cmd == "'\(wrapper)'")
+        #expect(!cmd.contains("IdentitiesOnly"))  // the pin is in the script, not the env command
+
+        // The wrapper: github.com → the hermetic managed-key ssh; any other host → plain `ssh "$@"`.
+        let script = try String(contentsOfFile: wrapper, encoding: .utf8)
+        #expect(script.contains("github.com)") || script.contains("@github.com)"))
+        #expect(script.contains("IdentitiesOnly=yes"))      // managed-key branch is hermetic
+        #expect(script.contains("-F /dev/null"))
+        #expect(script.contains("exec ssh \"$@\""))          // non-GitHub falls through untouched
+        let perms = try FileManager.default.attributesOfItem(atPath: wrapper)[.posixPermissions] as? Int
+        #expect(perms == 0o700)
+    }
+
     @Test func provisionHostWithSSHConfigHonorsItInsteadOfDevNull() throws {
         let cfg = "Host github.com\n  Port 443"
         let (env, cleanup) = GitHubCredentialProvisioner.provisionHost(
