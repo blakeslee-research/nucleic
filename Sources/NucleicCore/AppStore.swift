@@ -2613,19 +2613,74 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Fold one nvrsion session turn's contribution (its `digest`) into the project trunk's running
+    /// change summary (NVRSION §6), off the hot path. Serialized per project via `nvrsionSummaryFold`
+    /// so each fold reads the prior fold's result before laying its own increment over it — and runs
+    /// OUTSIDE the trunk's index gate, so a slow on-device fold can never stall a sibling's land. The
+    /// read-modify-write goes through the sidecar (`NvrsionTrunk.changeSummary`/`recordChangeSummary`)
+    /// so it survives a restart, exactly as the trunk itself does.
+    private func foldNvrsionSummary(projectID: ProjectID, trunkPath: String, digest: String) {
+        let intelligence = self.intelligence
+        let trunk = self.nvrsionTrunk
+        let prior = nvrsionSummaryFold[projectID]
+        nvrsionSummaryFold[projectID] = Task {
+            _ = await prior?.value  // chain after the previous fold so the sidecar isn't raced
+            let previous = await trunk.changeSummary(trunkPath: trunkPath)
+            let updated = await intelligence.updateTrunkSummary(previous: previous, with: digest)
+            await trunk.recordChangeSummary(trunkPath: trunkPath, updated)
+        }
+    }
+
+    /// A concise, model- and heuristic-friendly description of one session turn's contribution to the
+    /// trunk — the chat's intent (its title and the turn's request) plus the files it landed — that
+    /// `updateTrunkSummary` folds into the running summary (NVRSION §6). Kept short and at task
+    /// altitude (not a command log) so the on-device fold stays accurate. The `Chat:`/`Goal:` labels
+    /// are what the heuristic fold's `trunkClause` keys off when no model is available.
+    static func nvrsionTurnDigest(title: String, events: [AgentEvent], files: [String]) -> String {
+        var parts: [String] = []
+        let chat = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !chat.isEmpty { parts.append("Chat: \(chat)") }
+        let request = HeuristicSummary.lastTurn(events).request?
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if let request, !request.isEmpty { parts.append("Goal: \(request.prefix(200))") }
+        if !files.isEmpty {
+            let shown = files.prefix(8).joined(separator: ", ")
+            parts.append("Files changed: \(shown)\(files.count > 8 ? ", …" : "")")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    /// The commit message for a whole-trunk promotion (NVRSION §6): the running change summary
+    /// maintained as sessions landed work, as `nvrsion: <summary>`. Falls back to the plain
+    /// `nvrsion: promote trunk to <base>` when no summary exists (Intelligence off, or nothing
+    /// folded yet). The summary's internal line breaks collapse to a single subject line.
+    static func nvrsionPromoteMessage(summary: String, base: String) -> String {
+        let collapsed = summary
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.isEmpty ? "nvrsion: promote trunk to \(base)" : "nvrsion: \(collapsed)"
+    }
+
     /// Promote an nvrsion project's accumulated trunk work into its real base branch (NVRSION §6) —
     /// the explicit "ship everything on the trunk" action. Squashes the trunk into the base as one
-    /// commit. Returns true on success; reports nothing-to-promote / conflicts / failure via
-    /// `lastError`. (Per-session autoship-on-completion is a future refinement; see docs/NVRSION.md.)
+    /// commit, captioned with the running change summary built up as sessions landed work. Returns
+    /// true on success; reports nothing-to-promote / conflicts / failure via `lastError`.
     @discardableResult
     public func promoteNvrsionTrunk(_ projectID: ProjectID) async -> Bool {
         guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
         else { lastError = "nvrsion is not active for this project."; return false }
         let base = project.defaultBranch.value
+        // Make sure the running summary reflects every landed turn before we read it for the message:
+        // await any in-flight fold for this project (each turn's fold chains onto the stored task).
+        await nvrsionSummaryFold[projectID]?.value
+        let summary = await nvrsionTrunk.changeSummary(trunkPath: project.resolvedTrunkPath)
         switch await nvrsionTrunk.promote(
             root: project.rootPath, trunkPath: project.resolvedTrunkPath,
             trunkBranch: nvrsion.trunkBranch, base: base,
-            message: "nvrsion: promote trunk to \(base)")
+            message: Self.nvrsionPromoteMessage(summary: summary, base: base))
         {
         case .promoted(let sha):
             lastError = nil
