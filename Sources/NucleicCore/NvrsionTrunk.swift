@@ -396,9 +396,10 @@ public actor NvrsionTrunk {
     /// finished chat can ship without waiting for the rest of the project's chats to fall quiet
     /// (NVRSION §6 per-session promotion; the deferred autoship-on-completion, now implemented).
     ///
-    /// Runs entirely in the project's root checkout (on `base`) and the trunk *branch ref* — it
-    /// **never touches the trunk working copy**, so every other session's locks, warm files, and
-    /// re-ground state are left completely intact (the property the user relies on: siblings stay
+    /// Runs in a checkout of `base` chosen so it never depends on where the primary checkout is parked
+    /// (`PromoteCheckout` — the root if it's on `base`, else a private detached worktree) plus the
+    /// trunk *branch ref* — it **never touches the trunk working copy**, so every other session's
+    /// locks, warm files, and re-ground state are left completely intact (the property the user relies on: siblings stay
     /// aware of each other's work, NVRSION §4, §7). The model is nvrsion-native: because the trunk
     /// is always conflict-free composed content (serialized per-file writes + re-ground, NVRSION
     /// §0.3), promoting a chat = lifting the **current trunk content of the files that chat is the
