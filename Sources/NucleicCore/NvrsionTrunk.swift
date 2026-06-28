@@ -431,8 +431,8 @@ public actor NvrsionTrunk {
             // on where the primary checkout is parked (root if it's on `base`, else a detached worktree).
             let checkout: PromoteCheckout
             switch await resolvePromotionCheckout(root: root, trunkPath: trunkPath, base: base) {
-            case .success(let c): checkout = c
-            case .failure(let why): return .failed(why)
+            case .ready(let c): checkout = c
+            case .unavailable(let why): return .failed(why)
             }
             let dir = checkout.dir
             // No trunk branch yet (no session has landed) ⇒ nothing this chat could have shipped.
