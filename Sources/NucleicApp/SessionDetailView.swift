@@ -1020,6 +1020,25 @@ struct SessionDetailView: View {
                     isScrolledToBottom = atBottom
                 }
             }
+            // Reveal the freshly opened transcript only once its content height has come to
+            // rest. On open the eager layout — and the async tool-group summary lines seeded
+            // for history — grow the content for a beat, and `.defaultScrollAnchor(.bottom)`
+            // re-pins on each growth: that re-pin is the visible on-open scroll/jitter. Track
+            // the height, and let `.task(id:)` debounce it — the task restarts on every change
+            // and only reaches its body once the height has held steady. Then pin to the true
+            // bottom explicitly (un-animated, the way sending a message does — the passive
+            // anchor alone lands a hair off on partial layout) and flip the view visible, so a
+            // freshly opened chat appears already parked at the tail with no motion at all.
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
+                transcriptContentHeight = height
+            }
+            .task(id: transcriptContentHeight) {
+                guard !transcriptRevealed, transcriptContentHeight > 0 else { return }
+                try? await Task.sleep(for: .milliseconds(80))
+                if Task.isCancelled { return }
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                transcriptRevealed = true
+            }
             // Live output appended during an active session follows the bottom only when
             // the user is already parked there — scrolling up to read history is never
             // yanked back down. (Neither fires on open: this view is created with the
