@@ -353,7 +353,7 @@ struct GitHubCredentialsTests {
         // …and ssh is pointed at the user's config (container path), honoring its connectivity.
         let containerConfig = (containerHome as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
-        #expect(cmd.contains("-F \(containerConfig)"))
+        #expect(cmd.contains("-F '\(containerConfig)'"))
 
         // The config is written host-side, 0600, with a single trailing newline.
         let hostConfig = (home as NSString)
