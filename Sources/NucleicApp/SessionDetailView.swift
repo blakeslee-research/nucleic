@@ -810,6 +810,15 @@ struct SessionDetailView: View {
     /// is worth seeing even during the very first turn).
     private var showSummaryCard: Bool { hasResponse || isBusy }
 
+    /// Whether the summary card should rest expanded for the open chat: once a turn has a
+    /// recap to show (idle, awaiting input) or while one is running (live progress). Used to
+    /// snap the card into its open-time state without the animated expand that slid the
+    /// transcript (see the `openSessionID`/`status` handlers in `body`).
+    private var summaryShouldRestExpanded: Bool {
+        let status = session?.status
+        return status == .awaitingInput || status == .running
+    }
+
     /// True once the open session's transcript has been loaded (it's cleared
     /// synchronously on open, then filled asynchronously by `reloadOpen`).
     private var transcriptLoaded: Bool { !store.openTranscript.isEmpty }
