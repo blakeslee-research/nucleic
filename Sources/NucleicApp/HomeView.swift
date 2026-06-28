@@ -94,8 +94,8 @@ struct HomeView: View {
                         StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
                         StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
                         StatCard(
-                            value: TokenCount.abbreviated(store.dashboard.tokens),
-                            label: "Tokens", icon: "number",
+                            values: TokenCount.adaptiveCandidates(store.dashboard.tokens),
+                            label: "Tokens", icon: "text.word.spacing",
                             help: "\(store.dashboard.tokens.formatted()) tokens used across all chats")
                     }
 
