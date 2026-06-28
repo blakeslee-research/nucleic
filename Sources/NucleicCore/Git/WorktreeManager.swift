@@ -680,10 +680,21 @@ public actor GitWorktreeManager: WorktreeManaging {
         defer { cleanup() }
         try await git.checked(["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv)
         let gh = GitRunner(executable: "gh")
+        // `gh pr create` runs its own git/SSH against the remote (it can re-push the head, and queries
+        // the remote), so it must inherit the same managed-credential env as the push above. Without
+        // it, gh falls back to the host's ssh — the user's ssh-agent / personal `~/.ssh` keys — which
+        // prompts (e.g. 1Password) and authenticates as the user's own key, NOT the Managed Git key:
+        // the key ends up used only for signing, never transport. `GIT_SSH_COMMAND` pins the transport
+        // here too. Drop only `GH_CONFIG_DIR`: that dir carries `git_protocol: ssh` but no gh auth, and
+        // forcing it would break gh's *API* auth when no token is configured (gh resolves auth from
+        // `GH_TOKEN` or the host gh login instead) — the remote is already SSH, so pr-create needs
+        // nothing from it. A non-GitHub origin left `pushEnv` empty above, so this is a no-op there.
+        var ghEnv = pushEnv
+        ghEnv.removeValue(forKey: "GH_CONFIG_DIR")
         let out = try await gh.checked(
             ["pr", "create", "--base", base.value, "--head", worktree.branch,
              "--title", title, "--body", body],
-            in: worktree.path)
+            in: worktree.path, env: ghEnv)
         guard let url = out.split(separator: "\n").compactMap({ URL(string: String($0)) }).last else {
             throw GitError.commandFailed(command: "gh pr create", status: 0, stderr: "no URL in gh output: \(out)")
         }
