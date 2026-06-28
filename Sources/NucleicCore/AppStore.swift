@@ -4705,6 +4705,7 @@ public final class AppStore: ConflictArbiter {
     private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) {
         guard sessionID == openSessionID, events.count >= openTranscript.count else { return }
         openTranscript = events
+        openTranscriptVersion &+= 1
     }
 
     /// Reconcile a session's "completed but not yet opened" flag so the sidebar shows an
