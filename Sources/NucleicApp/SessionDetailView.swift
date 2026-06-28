@@ -850,14 +850,13 @@ struct SessionDetailView: View {
             }
         }
         // A freshly opened chat must land at the bottom against its OWN geometry, not
-        // the previous chat's last-measured values. Clear those so `isScrolledToBottom`
-        // starts from its at-bottom default, and hold the settling guard up while the
-        // new transcript performs its first layout passes — long enough to cover the
-        // open, short enough that subsequent live output animates normally.
+        // the previous chat's last-measured position. Reset to the at-bottom default,
+        // and hold the settling guard up while the new transcript performs its first
+        // layout passes — long enough to cover the open, short enough that subsequent
+        // live output animates normally.
         .task(id: store.openSessionID) {
             transcriptSettling = true
-            transcriptViewportHeight = 0
-            transcriptBottomEdge = 0
+            isScrolledToBottom = true
             try? await Task.sleep(for: .milliseconds(300))
             transcriptSettling = false
         }
