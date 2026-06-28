@@ -20,6 +20,29 @@ public enum TokenCount {
         }
     }
 
+    /// Renderings of `count` from most detailed to least, widest first — for a `ViewThatFits`
+    /// that shows the fullest number the available width allows and falls back to the compact
+    /// form (the last entry, always the narrowest) when space is tight. Duplicate rungs (small
+    /// values render identically everywhere) are collapsed.
+    ///
+    /// e.g. `1_632_451_000` → `["1,632,451,000", "1,632M", "1.6B"]`,
+    ///      `4_532_100` → `["4,532,100", "4,532K", "4.5M"]`,
+    ///      `12_345` → `["12,345", "12.3K"]`.
+    public static func adaptiveCandidates(_ count: Int) -> [String] {
+        let n = max(0, count)
+        var candidates = [n.formatted()]   // full, grouped — the most digits
+        // A middle rung for billions/millions: group at the unit one step below the compact one,
+        // so a wide-but-not-huge card shows real digits instead of jumping straight to "1.6B".
+        if n >= 1_000_000_000 {
+            candidates.append((n / 1_000_000).formatted() + "M")
+        } else if n >= 1_000_000 {
+            candidates.append((n / 1_000).formatted() + "K")
+        }
+        candidates.append(abbreviated(n))   // narrowest fallback
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0).inserted }
+    }
+
     private static func scaled(_ n: Int, by divisor: Int, suffix: String) -> String {
         // One decimal, but drop a pointless ".0" so round magnitudes read cleanly (and so a value
         // that rounds *up* to a whole — 12.95 → "13.0" → "13" — doesn't keep a stray decimal).
