@@ -110,6 +110,17 @@ extension ComposerAttachment {
         return !hasText && pasteboard.canReadObject(forClasses: [NSImage.self])
     }
 
+    /// Cheap type-only check (no image decode) of whether a *drag* carries media we'd take —
+    /// file URLs or an image. Unlike the paste check there's no text guard: dragging in media is
+    /// always intentional, even when the source also offers a URL string alongside it. Used to
+    /// gate the drag cursor on every `draggingUpdated`, so it must stay cheap.
+    @MainActor
+    static func pasteboardHasDraggableMedia(_ pasteboard: NSPasteboard) -> Bool {
+        if pasteboard.canReadObject(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) { return true }
+        return pasteboard.canReadObject(forClasses: [NSImage.self])
+    }
+
     /// Load attachments from drag-and-drop item providers (file URLs, or raw image data dragged
     /// from an app/browser that offers no file).
     static func load(from providers: [NSItemProvider]) async -> [ComposerAttachment] {
