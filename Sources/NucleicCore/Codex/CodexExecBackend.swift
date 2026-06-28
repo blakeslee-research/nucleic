@@ -206,7 +206,7 @@ public actor CodexExecBackend: AgentBackend {
             } else {
                 let spec = ProcessSpec(
                     executable: configuration.executable, args: args, cwd: run.worktree,
-                    env: run.extraEnv, stdinMode: .closed)
+                    env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new }, stdinMode: .closed)
                 handle = try await processHost.launch(spec)
             }
             self.handle = handle
