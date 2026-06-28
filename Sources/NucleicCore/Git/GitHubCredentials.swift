@@ -629,23 +629,6 @@ public enum GitHubCredentialProvisioner {
         return (flags, env, cleanup)
     }
 
-    /// Whether `url` is a github.com remote in any transport — scp-style `git@github.com:org/repo`,
-    /// `ssh://git@github.com/org/repo`, or `https://github.com/org/repo`. Host-side credential
-    /// provisioning is scoped to GitHub remotes (the "Git in Sandbox" setting is GitHub-specific), so
-    /// a non-GitHub remote — a corporate GitLab over SSH, a local path — keeps using whatever the
-    /// user's own environment provides, unchanged. Matches only github.com, not `github.<enterprise>`.
-    public static func isGitHubRemote(_ url: String) -> Bool {
-        let s = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !s.isEmpty else { return false }
-        // Strip an optional `scheme://`, take the authority (up to the first `/`), drop an optional
-        // `user@`, then take the host (up to a `:` scp-separator or port). scp URLs have no scheme.
-        let afterScheme = s.range(of: "://").map { String(s[$0.upperBound...]) } ?? s
-        let authority = afterScheme.prefix { $0 != "/" }
-        let hostPort = authority.split(separator: "@", maxSplits: 1).last ?? authority
-        let host = hostPort.prefix { $0 != ":" }
-        return host == "github.com"
-    }
-
     /// Write `contents` to `path` with 0600 permissions, enforcing the mode even if the file
     /// already existed (a prior turn's copy). Best-effort, matching the credential-export path.
     private static func writeSecret(_ contents: String, to path: String) {
