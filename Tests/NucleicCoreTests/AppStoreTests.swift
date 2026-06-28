@@ -2299,6 +2299,40 @@ struct AppStoreTests {
         #expect(store.dashboard.activeChats == 0)
     }
 
+    @Test func activityContributionTalliesMessagesAndTokensByDay() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let dayA = Date(timeIntervalSince1970: 1_750_000_000)         // some day
+        let dayB = cal.date(byAdding: .day, value: 1, to: dayA)!      // the next day
+        func event(_ at: Date, _ kind: AgentEvent.Kind) -> AgentEvent {
+            AgentEvent(sessionID: SessionID(rawValue: "s"), seq: 0, at: at,
+                       backend: .claudeCode, nativeType: nil, kind: kind)
+        }
+        let chunk = TextChunk(messageID: "m", text: "hi", isPartial: false)
+        let usageA = Usage(inputTokens: 10, cachedInputTokens: 90, outputTokens: 20)  // 120
+        let usageB = Usage(inputTokens: 5, outputTokens: 5)                            // 10
+        let events = [
+            event(dayA, .userText(chunk)),
+            event(dayA, .userText(chunk)),
+            event(dayA, .usage(usageA)),
+            // The matching turnCompleted carries a *copy* of the same usage — it must NOT be
+            // tallied again, or the day's tokens would double.
+            event(dayA, .turnCompleted(TurnCompleted(stopReason: "end_turn", usage: usageA))),
+            event(dayB, .userText(chunk)),
+            event(dayB, .usage(usageB)),
+        ]
+
+        let c = AppStore.activityContribution(events: events, calendar: cal)
+        #expect(c.messages == 3)
+        #expect(c.tokens == 130)                                  // 120 + 10, no double-count
+        let startA = cal.startOfDay(for: dayA)
+        let startB = cal.startOfDay(for: dayB)
+        #expect(c.messagesByDay[startA] == 2)
+        #expect(c.messagesByDay[startB] == 1)
+        #expect(c.tokensByDay[startA] == 120)
+        #expect(c.tokensByDay[startB] == 10)
+    }
+
     @Test func newChatsInheritDefaults() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
