@@ -58,6 +58,11 @@ struct SessionDetailView: View {
     /// view invisible across them means a freshly opened chat *appears* already at the tail with
     /// no on-screen scroll/jitter, instead of visibly snapping into place over those first frames.
     @State private var transcriptRevealed = false
+    /// Total scroll-content height of the open transcript, tracked live from the scroll
+    /// view's geometry. The reveal above waits for this to stop changing (the eager layout
+    /// and async tool-summary lines grow it for a beat after open), so the chat is shown only
+    /// once it has truly come to rest at the bottom — never mid-settle.
+    @State private var transcriptContentHeight: CGFloat = 0
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
@@ -894,21 +899,14 @@ struct SessionDetailView: View {
         .task(id: store.openSessionID) {
             transcriptSettling = true
             transcriptRevealed = false
+            transcriptContentHeight = 0
             isScrolledToBottom = true
             try? await Task.sleep(for: .milliseconds(300))
             transcriptSettling = false
-            // Fallback reveal: never leave the transcript hidden past the settle window — covers
-            // an empty chat (no load to key off) or a clear→fill that coalesced without a visible
-            // `transcriptLoaded` toggle. The content-keyed task below usually reveals well before.
-            transcriptRevealed = true
-        }
-        // Reveal as soon as the transcript is actually present and has had a couple of layout
-        // passes to pin to the bottom — snappier than waiting out the full settle window, while
-        // still hiding the settle. Fires on the empty→loaded transition each open; the guard
-        // keeps live appends (which don't toggle `transcriptLoaded`) from re-hiding it.
-        .task(id: transcriptLoaded) {
-            guard transcriptLoaded, !transcriptRevealed else { return }
-            try? await Task.sleep(for: .milliseconds(120))
+            // Fallback reveal: a chat whose height never comes to rest (it opened mid-stream)
+            // would otherwise stay hidden. The height-stable reveal in `scrollableTranscript`
+            // wins first for any chat that settles; this just caps how long the wait can run.
+            try? await Task.sleep(for: .milliseconds(150))
             transcriptRevealed = true
         }
     }
@@ -1021,6 +1019,28 @@ struct SessionDetailView: View {
                 } else {
                     isScrolledToBottom = atBottom
                 }
+            }
+            // Reveal the freshly opened transcript only once its content height has come to
+            // rest. On open the eager layout — and the async tool-group summary lines seeded
+            // for history — grow the content for a beat, and `.defaultScrollAnchor(.bottom)`
+            // re-pins on each growth: that re-pin is the visible on-open scroll/jitter. Track
+            // the height, and let `.task(id:)` debounce it — the task restarts on every change
+            // and only reaches its body once the height has held steady. Then pin to the true
+            // bottom explicitly (un-animated, the way sending a message does — the passive
+            // anchor alone lands a hair off on partial layout) and flip the view visible, so a
+            // freshly opened chat appears already parked at the tail with no motion at all.
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height.rounded() } action: { _, height in
+                // Only matters until the reveal; freezing it afterward keeps live streaming
+                // (which changes the height every frame) from re-arming the debounce task.
+                // Rounded so sub-pixel layout noise can't keep it from ever settling.
+                if !transcriptRevealed { transcriptContentHeight = height }
+            }
+            .task(id: transcriptContentHeight) {
+                guard !transcriptRevealed, transcriptContentHeight > 0 else { return }
+                try? await Task.sleep(for: .milliseconds(80))
+                if Task.isCancelled { return }
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                transcriptRevealed = true
             }
             // Live output appended during an active session follows the bottom only when
             // the user is already parked there — scrolling up to read history is never
