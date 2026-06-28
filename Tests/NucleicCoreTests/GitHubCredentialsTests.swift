@@ -276,7 +276,7 @@ struct GitHubCredentialsTests {
 
         let containerKey = (containerHome as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
-        #expect(try #require(env["GIT_SSH_COMMAND"]).contains("ssh -i \(containerKey)"))
+        #expect(try #require(env["GIT_SSH_COMMAND"]).contains("ssh -i '\(containerKey)'"))
         // No askpass — managed keys are passphrase-free.
         #expect(env["SSH_ASKPASS"] == nil)
 
