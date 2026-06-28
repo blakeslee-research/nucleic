@@ -471,12 +471,17 @@ public actor NvrsionTrunk {
         guard !mine.isEmpty else { return .empty }
 
         // Added/removed line counts for exactly this chat's files, base→trunk (one numstat scoped to
-        // `mine`), summed via the same parser the worktree status path uses.
+        // `mine`). Each line is "added\tremoved\tpath"; a "-" count (binary file) reads as 0.
         let numstat = (try? await git.run(
             ["diff", "--numstat", "--no-renames", base, trunkBranch, "--"] + mine, in: root))?
             .stdout ?? ""
         var added = 0, removed = 0
-        for (_, ar) in WorktreeManager.parseNumstat(numstat) { added += ar.added; removed += ar.removed }
+        for line in numstat.split(separator: "\n") {
+            let cols = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard cols.count == 3 else { continue }
+            added += Int(cols[0]) ?? 0
+            removed += Int(cols[1]) ?? 0
+        }
         return DiffStat(filesChanged: mine.count, added: added, removed: removed)
     }
 
