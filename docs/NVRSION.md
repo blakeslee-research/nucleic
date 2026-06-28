@@ -432,11 +432,16 @@ public actor NvrsionTrunk {
     /// Land exactly `paths` for `session` as one path-scoped commit (serialized). Runs the
     /// pre-land hook first; returns .rejected(stderr) if it fails (lock kept warm by the caller).
     public func land(_ session: SessionID, paths: [String]) async -> NvrLandResult
-    /// Promote the whole trunk → base (squash; §6).
-    public func promote(...) async -> NvrPromoteResult
+    /// Promote the whole trunk → base (squash; §6). `message` is the running change summary
+    /// (`nvrsion: <summary>`); a successful promote clears the sidecar summary.
+    public func promote(..., message: String) async -> NvrPromoteResult
     /// Promote one chat → base (§6): lift the current trunk content of the files `session` is the
     /// latest author of onto base as one commit. Idempotent; never touches the trunk working copy.
     public func promoteSession(..., session: SessionID, message: String) async -> NvrPromoteResult
+    /// The trunk's running change summary, maintained incrementally as sessions land work (§6),
+    /// and recorded back after each per-turn fold. Persisted in `<repo>/.nucleic/trunk-summary`.
+    public func changeSummary(trunkPath: String) -> String
+    public func recordChangeSummary(trunkPath: String, _ summary: String)
 }
 
 // AppStore surfaces both as user actions:
