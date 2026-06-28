@@ -40,4 +40,17 @@ public actor ConflictCoordinator {
     public func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async {
         await arbiter?.observeCommand(sessionID: sessionID, call: call)
     }
+
+    /// Try to claim a host-run slot before a `host_exec` command runs (HOST_EXEC §concurrency).
+    /// **Fail-open**: returns `.clear` when no arbiter is attached, so a coordination gap never
+    /// blocks a host command.
+    public func beginHostCommand(sessionID: SessionID, command: String, override: Bool) async -> HostCommandClearance {
+        guard let arbiter else { return .clear }
+        return await arbiter.beginHostCommand(sessionID: sessionID, command: command, override: override)
+    }
+
+    /// Release a host-run slot. Best-effort: dropped when no arbiter is attached.
+    public func endHostCommand(sessionID: SessionID) async {
+        await arbiter?.endHostCommand(sessionID: sessionID)
+    }
 }
