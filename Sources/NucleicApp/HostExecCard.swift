@@ -139,20 +139,44 @@ struct HostExecToolCard: View {
     private var accent: Color { palette.accent }
     @State private var expanded = false
 
-    /// Expandable only when there's output to reveal.
+    /// The deterministic, command-derived breakdown (program, actions, flags, inferred purpose) —
+    /// parsed from the command string alone, so the collapsed line can lead with what the call
+    /// *does* rather than the raw command. Recomputed cheaply from the command on each render.
+    private var parsed: HostCommandSummary.Summary? { HostCommandSummary.summary(for: command) }
+
+    /// Whether there's output to reveal.
     private var hasOutput: Bool { !(output ?? "").isEmpty }
+
+    /// Whether the parse carries structure worth revealing (a working dir, more than one step, or
+    /// any flags/args/env) — so a richer command is expandable even before it has output.
+    private var hasBreakdown: Bool {
+        guard let parsed else { return false }
+        if parsed.workingDirectory != nil || parsed.invocations.count > 1 { return true }
+        return parsed.invocations.contains {
+            !$0.flags.isEmpty || !$0.arguments.isEmpty || !$0.env.isEmpty
+        }
+    }
+
+    private var canExpand: Bool { hasOutput || hasBreakdown }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    guard hasOutput else { return }
+                    guard canExpand else { return }
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }
-            if expanded, let output, !output.isEmpty {
-                Divider().overlay(accent.opacity(0.14))
-                outputBody(output)
+            if expanded {
+                if hasBreakdown, let parsed {
+                    Divider().overlay(accent.opacity(0.14))
+                    HostCommandBreakdown(summary: parsed, accent: accent, showPurpose: false)
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                }
+                if let output, !output.isEmpty {
+                    Divider().overlay(accent.opacity(0.14))
+                    outputBody(output)
+                }
             }
         }
         .background(accent.opacity(0.06))
@@ -160,15 +184,49 @@ struct HostExecToolCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    /// The host glyph, a "Host" tag, and the command in a `$`-prefixed monospaced run — one line,
-    /// truncated, when collapsed; wrapping in full once expanded — plus a running spinner and,
-    /// when there's output, a disclosure chevron. Mirrors `ToolCallRow`'s header layout.
+    /// The host glyph, a "Host" tag, the inferred purpose (the easy-to-read headline), and the
+    /// `$`-prefixed command beneath it as the literal — plus a running spinner and, when there's
+    /// detail to reveal, a disclosure chevron.
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: "desktopcomputer")
                 .font(.caption).foregroundStyle(accent).frame(width: 15)
-            Text("Host")
-                .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("Host")
+                        .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                    if let parsed {
+                        // The command-derived purpose, rendered with its `code` spans, as the line
+                        // the user reads first — what the call looks like it does.
+                        Text(TranscriptRow.inlineMarkdown(parsed.purpose))
+                            .font(.callout).foregroundStyle(AppTheme.primaryText)
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                }
+                commandLine
+            }
+            Spacer(minLength: 0)
+            if !finished {
+                ProgressView().controlSize(.small).scaleEffect(0.7)
+            }
+            if canExpand {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .animation(.easeInOut(duration: 0.15), value: expanded)
+    }
+
+    /// The literal command in a `$`-prefixed monospaced run — one line, truncated, when
+    /// collapsed; wrapping in full once expanded — so the exact command stays visible beneath the
+    /// human-readable purpose.
+    private var commandLine: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text("$")
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(accent.opacity(0.7))
@@ -179,19 +237,7 @@ struct HostExecToolCard: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: expanded)
-            Spacer(minLength: 0)
-            if !finished {
-                ProgressView().controlSize(.small).scaleEffect(0.7)
-            }
-            if hasOutput {
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-            }
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .animation(.easeInOut(duration: 0.15), value: expanded)
     }
 
     /// The command's output, revealed on expand: a return glyph and the text in a monospaced
