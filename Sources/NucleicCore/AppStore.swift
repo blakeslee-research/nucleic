@@ -3079,6 +3079,9 @@ public final class AppStore: ConflictArbiter {
         // Container health. Resources are config; running/exists is a best-effort runtime probe,
         // only attempted while the service is on and a manager is wired (else all false).
         let serviceEnabled = ContainerServiceSettings.serviceEnabled
+        // Keep the first-run download indicator fresh on the panel's own poll (cheap, no I/O); the
+        // panel reads `containerDownload` directly for its progress bar.
+        await refreshContainerDownload()
         var exists = false, running = false
         var usage: ContainerResourceSample?
         var containerEntries: [ControlContainerEntry] = []
