@@ -356,6 +356,43 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return lines.isEmpty ? fallback : lines
     }
 
+    func updateTrunkSummary(previous: String, with digest: String) async -> String {
+        // Incremental fold (NVRSION §6): rewrite the running trunk summary to absorb just the latest
+        // landed turn. Each call sees one small increment over the prior summary, so the on-device
+        // model keeps its accuracy where summarizing the whole accumulated diff at once would drift.
+        let prev = previous.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digestTrimmed = digest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !digestTrimmed.isEmpty else { return prev }
+        let instructions = """
+            You maintain a short, running summary of the changes accumulating on a shared coding \
+            "trunk" before they ship to the real branch as one commit. You are given the summary SO \
+            FAR and a description of the LATEST change that just landed. Return an UPDATED summary \
+            that folds the latest change into the prior one: a concise, plain-language description of \
+            everything the trunk now contains, phrased as the body of a commit message. Lead with \
+            imperative verbs (Add, Fix, Refactor, Remove, Update…), group related work into one \
+            clause, and keep it to a single line well under 200 characters. Preserve earlier work \
+            still described in the summary; never invent changes the inputs don't mention. No \
+            preamble, bullets, quotes, or code fences — output only the summary text.
+            """
+        let prompt = """
+            Summary so far:
+            \(prev.isEmpty ? "(nothing yet — this is the first change)" : prev)
+
+            Latest change just landed:
+            \(digestTrimmed)
+
+            Updated summary:
+            """
+        // Trunk-summary folds are background-tier — they fire at turn end, never block the user, and
+        // are already serialized per project by AppStore, so no coalescing is needed.
+        if let raw = await generate(priority: .background, label: "Trunk summary", instructions: instructions, prompt: prompt) {
+            let line = firstLine(of: raw)
+            if !line.isEmpty { return line }
+        }
+        // Off / unavailable / empty — fall back to the deterministic accumulating fold.
+        return HeuristicSummary.foldTrunkSummary(previous: previous, digest: digest)
+    }
+
     /// The first non-empty line of a model reply, stripped of leading list/bullet markers
     /// — the single glanceable line these collapsed summaries want.
     private func firstLine(of raw: String) -> String {
