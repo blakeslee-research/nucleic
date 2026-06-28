@@ -90,14 +90,15 @@ public enum HostCommandConflictDetector {
     }
 
     /// Whether two host commands are similar enough that running them concurrently would contend,
-    /// returning a short human reason when they match (else nil). Three signals, cheapest first:
+    /// returning a short human reason when they match (else nil). Three signals, cheapest first.
+    /// Project scoping is the caller's job (`conflicts`); this compares two commands in the abstract.
     ///
     /// 1. **Identical** (after whitespace/case normalization) — unmistakably the same op.
-    /// 2. **Same build/compile tool** — both classify to the `build` category with the same command
-    ///    word (`swift`, `make`, `npm`, `cargo`, …). This is the canonical contended case: two
-    ///    builds at once thrash the toolchain, and two nvrsion sessions share one `.build`. We
-    ///    deliberately match on the *tool*, not just the category, so `swift build` and `make` (two
-    ///    unrelated toolchains) don't flag, but `swift build` and `swift test` do.
+    /// 2. **Both builds** — both classify to the `build` category (`swift`, `make`, `npm`, `cargo`,
+    ///    `gcc`, …), regardless of toolchain. Within one project any two builds contend: they thrash
+    ///    the toolchain and, for nvrsion sessions sharing one trunk, write the same build directory.
+    ///    (Cross-toolchain pairs are caught here too; the per-project scope in `conflicts` is what
+    ///    keeps two unrelated projects' builds from flagging.)
     /// 3. **Near-identical text** — a high token-set Jaccard catches the same operation with minor
     ///    flag/argument differences even when it isn't a modelled build (e.g. re-running one script).
     public static func similarity(_ a: String, _ b: String) -> String? {
@@ -109,8 +110,8 @@ public enum HostCommandConflictDetector {
         let ca = CommandSummary.classify(commandLine: a)
         let cb = CommandSummary.classify(commandLine: b)
         if let ca, let cb, ca.recognized, cb.recognized,
-            ca.category == "build", cb.category == "build", ca.command == cb.command {
-            return "both are \(ca.command) build/compile commands"
+            ca.category == "build", cb.category == "build" {
+            return "both are build/compile commands"
         }
 
         if jaccard(tokenSet(na), tokenSet(nb)) >= nearIdenticalThreshold {
