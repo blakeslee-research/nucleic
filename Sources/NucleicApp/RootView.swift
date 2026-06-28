@@ -978,7 +978,7 @@ struct SessionRow: View {
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
-                    if summary.isOrchestra {
+                    if isOrchestraActive {
                         // Orchestration mode marker, sat beside the Auto bolt. Always the
                         // signature orchestra gold (not switched on selection like the bolt):
                         // the gold *is* the "orchestra is on" signal, and it stays legible
