@@ -909,16 +909,6 @@ struct SessionDetailView: View {
                     Color.clear
                         .frame(height: transcriptBottomPadding)
                         .id(Self.bottomAnchorID)
-                        // Report the spacer's bottom edge in the scroll viewport's
-                        // coordinate space; compared against the viewport height it
-                        // tells us whether the user is parked at the bottom.
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(
-                                    key: TranscriptBottomEdgeKey.self,
-                                    value: g.frame(in: .named(Self.scrollSpace)).maxY)
-                            }
-                        )
                 }
                 .font(.system(size: transcriptFontSize))
                 // Hand each tool card the lock lines folded onto it (keyed by tool-call id), so the
