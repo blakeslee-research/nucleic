@@ -730,11 +730,43 @@ struct SessionDetailView: View {
     /// tool-call id for the rows to render, and a note that matched no card stays a standalone row
     /// (and is still gated by the "Show lock events" filter below).
     private func projectedTranscript() -> (items: [TranscriptItem], lockLines: [String: [NoteLock]]) {
+        // The projection is an O(n) partition/fold/coalesce over the whole transcript, and
+        // `body` re-evaluates far more often than the transcript actually changes — every
+        // scroll moves a preference (viewport height, bottom edge), and hover/selection also
+        // re-run it. Memoize on a token that captures exactly the inputs: the open session,
+        // its monotonic transcript version (bumps on any content change, see AppStore), the
+        // worktree root, and the two display filters. Identical token ⇒ identical projection.
+        let token = ProjectionToken(
+            session: store.openSessionID,
+            version: store.openTranscriptVersion,
+            worktree: store.openSession?.worktreePath,
+            showDebug: showDebugLines,
+            showLock: showLockEvents)
+        if projectionCache.token == token { return projectionCache.value }
         var result = TranscriptProjection.items(
             store.openTranscript, worktreeRoot: store.openSession?.worktreePath)
         if !showDebugLines { result.items = result.items.filter { !$0.isDebug } }
         if !showLockEvents { result.items = result.items.filter { !$0.isLockEvent } }
+        projectionCache.token = token
+        projectionCache.value = result
         return result
+    }
+
+    /// A token that changes iff `projectedTranscript`'s inputs change.
+    private struct ProjectionToken: Equatable {
+        let session: SessionID?
+        let version: Int
+        let worktree: String?
+        let showDebug: Bool
+        let showLock: Bool
+    }
+
+    /// Reference box for the memoized projection. A plain (unobserved) class, so mutating it
+    /// inside `body` neither triggers a re-render nor trips "modifying state during update";
+    /// `@State` just keeps the same instance alive across this view's body re-evaluations.
+    private final class ProjectionCache {
+        var token: ProjectionToken?
+        var value: (items: [TranscriptItem], lockLines: [String: [NoteLock]]) = ([], [:])
     }
 
     /// True once the agent's first turn has completed. The summary card stays hidden
