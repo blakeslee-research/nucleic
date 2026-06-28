@@ -327,6 +327,9 @@ struct TranscriptRow: View {
         case "WebFetch": arg("url")
         case "WebSearch": arg("query")
         case "Task", "Agent": arg("description")
+        // The host command itself, so a per-call host_exec row (e.g. inside an expanded group)
+        // shows "$ command" rather than the raw `{"command": …}` JSON the fallback would print.
+        case MCPApprovalServer.qualifiedHostExecToolName: arg("command")
         default: nil
         }
         // Trim any worktree path mentioned anywhere in the detail (commands, patterns,
