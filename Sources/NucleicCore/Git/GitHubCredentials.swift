@@ -401,7 +401,8 @@ public enum GitHubCredentialProvisioner {
     public static func provision(
         _ config: GitHubCredentialConfig,
         hostHomeDir: String,
-        containerHomeDir: String
+        containerHomeDir: String,
+        scope: ManagedGitSSHScope = .allHosts
     ) -> [String: String] {
         guard config.isActive else { return [:] }
 
