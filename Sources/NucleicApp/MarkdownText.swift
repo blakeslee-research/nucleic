@@ -34,7 +34,26 @@ struct MarkdownText: View {
 
     private enum Block { case code(String), text(String), table([[String]]) }
 
+    /// Parsed-block cache. The same message string is re-parsed on every body
+    /// re-evaluation (scrolling, hover, a sibling row streaming) and on every chat
+    /// reopen, yet structural parsing is independent of `bodySize` — so the source
+    /// string is a complete key. Bounded; `NSCache` also evicts under memory pressure.
+    private final class ParsedBlocks { let blocks: [Block]; init(_ b: [Block]) { self.blocks = b } }
+    private static let blockCache: NSCache<NSString, ParsedBlocks> = {
+        let cache = NSCache<NSString, ParsedBlocks>()
+        cache.countLimit = 2048
+        return cache
+    }()
+
     private static func parse(_ markdown: String) -> [Block] {
+        let key = markdown as NSString
+        if let hit = blockCache.object(forKey: key) { return hit.blocks }
+        let blocks = parseUncached(markdown)
+        blockCache.setObject(ParsedBlocks(blocks), forKey: key)
+        return blocks
+    }
+
+    private static func parseUncached(_ markdown: String) -> [Block] {
         var blocks: [Block] = []
         var textBuffer: [String] = []
         func flush() {
