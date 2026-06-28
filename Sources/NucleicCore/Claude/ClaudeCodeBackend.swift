@@ -562,6 +562,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await teardownRun()
                 continuation.finish()
             } else {
+                // A genuine failure still has to release any approval waiter blocked on this
+                // run, or its MCP serve task (and the connection it holds) leaks until the
+                // whole session shuts down. Deny-resolving it returns the agent's blocked
+                // call; the UI side is dismissed independently by the consumer at run end.
+                await approvals.cancelOutstanding(reason: "Run failed")
                 await teardownRun()
                 continuation.finish(throwing: error)
             }
