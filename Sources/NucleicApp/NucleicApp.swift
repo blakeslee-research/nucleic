@@ -146,6 +146,7 @@ struct NucleicApp: App {
         WindowGroup {
             RootView()
                 .environment(store)
+                .environmentObject(updater)
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
                     await store.activateConflictArbitration()
