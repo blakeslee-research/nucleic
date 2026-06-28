@@ -290,8 +290,12 @@ public final class AppStore: ConflictArbiter {
     private var sessionsCreatedThisRun: Set<SessionID> = []
     /// Home-dashboard rollup across all projects/sessions (recomputed on demand).
     public private(set) var dashboard: DashboardStats = .empty
-    /// User-message counts per calendar day, for the activity grid.
+    /// User-message counts per calendar day, for the activity grid and the streak.
     public private(set) var activityByDay: [Date: Int] = [:]
+    /// Tokens used per calendar day — the activity grid's primary intensity signal (it falls back
+    /// to `activityByDay` for days with no recorded usage), and the per-day series behind the
+    /// dashboard's total-tokens metric.
+    public private(set) var tokensByDay: [Date: Int] = [:]
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
