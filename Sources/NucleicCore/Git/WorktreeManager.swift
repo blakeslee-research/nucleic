@@ -684,7 +684,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         // here too. Drop only `GH_CONFIG_DIR`: that dir carries `git_protocol: ssh` but no gh auth, and
         // forcing it would break gh's *API* auth when no token is configured (gh resolves auth from
         // `GH_TOKEN` or the host gh login instead) — the remote is already SSH, so pr-create needs
-        // nothing from it. A non-GitHub origin left `pushEnv` empty above, so this is a no-op there.
+        // nothing from it. `pushEnv` is empty when no Managed Git credential is set, so this no-ops then.
         var ghEnv = pushEnv
         ghEnv.removeValue(forKey: "GH_CONFIG_DIR")
         let out = try await gh.checked(
