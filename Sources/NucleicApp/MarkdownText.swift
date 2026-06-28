@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// A lightweight Markdown renderer for chat messages: fenced code blocks, headings,
