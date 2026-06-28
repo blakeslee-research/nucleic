@@ -215,8 +215,9 @@ public actor ContainerEngine {
     public func currentDownloadProgress() -> ContainerDownloadProgress? { downloadProgress }
 
     /// Mark the start of acquiring `phase`'s artifact and reset its byte accumulators. Paired with
-    /// ``endDownload()`` (use `defer`) so the indicator clears even on a thrown pull.
-    private func beginDownload(_ phase: ContainerDownloadProgress.Phase) {
+    /// ``endDownload()`` (use `defer`) so the indicator clears even on a thrown pull. Internal (not
+    /// private) so the rootfs builder in the extension file can drive the image-pull phase.
+    func beginDownload(_ phase: ContainerDownloadProgress.Phase) {
         downloadDepth += 1
         downloadReceived = 0
         downloadTotal = 0
@@ -225,7 +226,7 @@ public actor ContainerEngine {
 
     /// Move the active acquisition to a later stage *under the same* begin/end (e.g. image-pull →
     /// unpack), resetting the byte accumulators so the new stage starts from zero.
-    private func setDownloadPhase(_ phase: ContainerDownloadProgress.Phase) {
+    func setDownloadPhase(_ phase: ContainerDownloadProgress.Phase) {
         downloadReceived = 0
         downloadTotal = 0
         downloadProgress = ContainerDownloadProgress(phase: phase)
@@ -233,7 +234,7 @@ public actor ContainerEngine {
 
     /// Fold incremental registry progress events into the current phase's running byte totals and
     /// republish. Called from the `ProgressHandler` the pull APIs invoke as layers stream in.
-    private func advanceDownload(_ events: [ProgressEvent], phase: ContainerDownloadProgress.Phase) {
+    func advanceDownload(_ events: [ProgressEvent], phase: ContainerDownloadProgress.Phase) {
         for event in events {
             switch event {
             case .addSize(let v): downloadReceived += v
