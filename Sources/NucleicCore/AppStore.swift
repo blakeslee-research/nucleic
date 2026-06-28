@@ -318,6 +318,15 @@ public final class AppStore: ConflictArbiter {
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
     public private(set) var openTranscript: [AgentEvent] = []
+    /// Monotonic token bumped on every assignment to `openTranscript` (the three writers:
+    /// the session-switch reset above, `revertOpenSession`, and `applyOpenTranscript`). The
+    /// transcript view keys its projection cache on this, so the many body re-evaluations
+    /// that don't touch the transcript (scrolling, hover, viewport measurement) can skip
+    /// recomputing the O(n) projection. A plain `count`/`last.seq` signature is *not* enough:
+    /// `revert` resets the canonical seq counter (Transcript.swift), so a revert-then-regrow
+    /// can reuse a prior (count, seq) pair over different content — a strictly increasing
+    /// version cannot collide.
+    public private(set) var openTranscriptVersion: Int = 0
     public private(set) var openApprovals: [ApprovalRequest] = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
