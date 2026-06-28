@@ -105,6 +105,8 @@ extension ComposerAttachment {
         return !hasText && pasteboard.canReadObject(forClasses: [NSImage.self])
     }
 
+    // MARK: Drag
+
     /// Cheap type-only check (no image decode) of whether a *drag* carries media we'd take —
     /// file URLs or an image. Unlike the paste check there's no text guard: dragging in media is
     /// always intentional, even when the source also offers a URL string alongside it. Used to
