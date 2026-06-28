@@ -730,15 +730,16 @@ struct ActivityGrid: View {
         let startOfThisWeek = calendar.date(byAdding: .day, value: -(weekday - 1), to: today)!
         let gridStart = calendar.date(byAdding: .day, value: -7 * (weeks - 1), to: startOfThisWeek)!
         // Brightness is relative to *this user's* activity, with outliers excluded so a few
-        // marathon days don't crush the everyday range. Computed once for the whole grid.
-        let scale = ActivityScale(activityByDay: activityByDay)
+        // marathon days don't crush the everyday range. Shades by tokens-per-day, falling back to
+        // message count for days without recorded usage. Computed once for the whole grid.
+        let shading = ActivityShading(tokensByDay: tokensByDay, messagesByDay: activityByDay)
 
         return HStack(alignment: .top, spacing: gap) {
             ForEach(0..<weeks, id: \.self) { column in
                 VStack(spacing: gap) {
                     ForEach(0..<7, id: \.self) { row in
                         let date = calendar.date(byAdding: .day, value: column * 7 + row, to: gridStart)!
-                        cellView(date: date, today: today, scale: scale, column: column, row: row)
+                        cellView(date: date, today: today, shading: shading, column: column, row: row)
                     }
                 }
             }
@@ -746,12 +747,14 @@ struct ActivityGrid: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func cellView(date: Date, today: Date, scale: ActivityScale, column: Int, row: Int) -> some View {
+    private func cellView(date: Date, today: Date, shading: ActivityShading, column: Int, row: Int) -> some View {
         let isFuture = date > today
         let isFrozen = !isFuture && frozenDays.contains(date)
         let count = activityByDay[date] ?? 0
+        let tokens = tokensByDay[date] ?? 0
         let fill = isFuture ? Color.clear
-            : (isFrozen ? palette.frozen : palette.activity(intensity: scale.intensity(for: count)))
+            : (isFrozen ? palette.frozen
+                : palette.activity(intensity: shading.intensity(tokens: tokens, messages: count)))
         let isHovered = hovered?.date == date
         return RoundedRectangle(cornerRadius: 2)
             .fill(fill)
@@ -759,11 +762,11 @@ struct ActivityGrid: View {
             // A faint outline marks the square the tooltip is describing.
             .overlay(RoundedRectangle(cornerRadius: 2)
                 .strokeBorder(Color.primary.opacity(isHovered ? 0.35 : 0), lineWidth: 1))
-            .accessibilityLabel(isFuture ? "" : Self.tooltipText(date: date, count: count, isFrozen: isFrozen))
+            .accessibilityLabel(isFuture ? "" : Self.tooltipText(date: date, count: count, tokens: tokens, isFrozen: isFrozen))
             .onHover { inside in
                 guard !isFuture else { return }
                 if inside {
-                    hovered = HoveredCell(date: date, count: count, isFrozen: isFrozen, column: column, row: row)
+                    hovered = HoveredCell(date: date, count: count, tokens: tokens, isFrozen: isFrozen, column: column, row: row)
                 } else if hovered?.date == date {
                     hovered = nil
                 }
