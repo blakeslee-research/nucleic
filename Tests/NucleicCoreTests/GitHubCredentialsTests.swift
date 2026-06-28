@@ -359,14 +359,17 @@ struct GitHubCredentialsTests {
         #expect(perms == 0o600)
     }
 
-    @Test func noSSHConfigWritesNoFileAndNoDashF() {
+    @Test func noSSHConfigPinsDevNullAndWritesNoFile() {
         let home = tempHome()
         let env = GitHubCredentialProvisioner.provision(
             GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey),
             hostHomeDir: home, containerHomeDir: home)
-        // The sandbox command carries no `-F` when there's no extra config (the container has no
-        // personal ssh_config to shut out); the host adds `-F /dev/null` itself.
-        #expect(env["GIT_SSH_COMMAND"]?.contains(" -F ") == false)
+        // With no user ssh config, the sandbox command is hermetic: `-F /dev/null` so ssh ignores the
+        // container's `/etc/ssh/ssh_config` and any `~/.ssh/config` a tool/agent might write — which
+        // could otherwise carry a `Host github.com IdentityFile` that diverts the push off the key.
+        #expect(env["GIT_SSH_COMMAND"]?.contains(" -F /dev/null") == true)
+        #expect(env["GIT_SSH_COMMAND"]?.contains("IdentitiesOnly=yes") == true)
+        // No user-config file is written when none was supplied.
         let hostConfig = (home as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
         #expect(!FileManager.default.fileExists(atPath: hostConfig))
