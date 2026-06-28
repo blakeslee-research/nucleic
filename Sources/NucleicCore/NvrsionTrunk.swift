@@ -252,6 +252,13 @@ public actor NvrsionTrunk {
         let baseBefore: String
     }
 
+    /// Outcome of resolving a promotion checkout: a ready `PromoteCheckout`, or a reason `base`
+    /// couldn't be prepared (surfaced as the promote's `.failed`).
+    private enum PromoteCheckoutResolution {
+        case ready(PromoteCheckout)
+        case unavailable(String)
+    }
+
     /// The dedicated promote worktree path: `<repo>/.nucleic/promote`, a sibling of the trunk.
     private func promoteWorktreePath(trunkPath: String) -> String {
         ((trunkPath as NSString).deletingLastPathComponent as NSString)
