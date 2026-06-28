@@ -79,6 +79,10 @@ struct RootView: View {
         @Bindable var store = store
         NavigationSplitView {
             VStack(spacing: 0) {
+                // An auto-update prompt, pinned above everything when a background check has
+                // found an update (invisible otherwise). Stays put while the list scrolls so it
+                // can't be missed; click to update and relaunch. See `UpdateSidebarBanner`.
+                UpdateSidebarBanner()
                 // The mode switcher leads the sidebar list (recents / AI / Control) as its
                 // first row, so it scrolls away with the content rather than staying pinned
                 // above it. It used to sit here in the VStack, outside the List's scroll.
