@@ -58,6 +58,11 @@ struct SessionDetailView: View {
     /// view invisible across them means a freshly opened chat *appears* already at the tail with
     /// no on-screen scroll/jitter, instead of visibly snapping into place over those first frames.
     @State private var transcriptRevealed = false
+    /// Total scroll-content height of the open transcript, tracked live from the scroll
+    /// view's geometry. The reveal above waits for this to stop changing (the eager layout
+    /// and async tool-summary lines grow it for a beat after open), so the chat is shown only
+    /// once it has truly come to rest at the bottom — never mid-settle.
+    @State private var transcriptContentHeight: CGFloat = 0
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
