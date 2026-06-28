@@ -157,14 +157,45 @@ public actor SessionController {
         OrchestrationMode.isOrchestra(session.effort) && project?.isNucleicControlled == true
     }
 
-    /// The system prompt appended to a run: the sandbox build guidance (when sandboxed) plus,
-    /// when Orchestra is active (selected, on a Control project), the orchestration standing-
-    /// consent text. Re-applied on every start / resume because the CLI doesn't persist
-    /// `--append-system-prompt`, which keeps the consent in effect as Orchestra's per-turn reminder.
+    /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
+    /// nvrsion version-control guidance (when this chat edits the shared trunk), and — when
+    /// Orchestra is active (selected, on a Control project) — the orchestration standing-consent
+    /// text. Re-applied on every start / resume because the CLI doesn't persist
+    /// `--append-system-prompt`, which keeps these in effect as the per-turn reminders.
     private var appendedSystemPrompt: String? {
-        OrchestrationMode.combinedSystemPrompt(
-            environment: environmentSystemPrompt,
+        // Build + version-control guidance both describe this run's environment; join them as the
+        // `environment` paragraph(s) the orchestration combiner appends the consent after.
+        let environment = [environmentSystemPrompt, nvrsionSystemPrompt]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n")
+        return OrchestrationMode.combinedSystemPrompt(
+            environment: environment.isEmpty ? nil : environment,
             effort: orchestraActive ? session.effort : nil)
+    }
+
+    /// Whether this chat edits the project's shared **nvrsion** trunk (NVRSION) rather than a
+    /// private per-session worktree — its working dir *is* the trunk. Mirrors
+    /// `AppStore.isNvrsionSession`: the mode is fixed at creation, so this reads the session's
+    /// working dir, not the project's *current* nvrsion toggle (which only governs how *new* chats
+    /// are made — NVRSION §7). So a worktree chat in an nvrsion project stays false, and an nvrsion
+    /// chat whose project was later toggled off stays true — each keeps the model it was born with.
+    private var isNvrsionSession: Bool {
+        guard let project, let wt = session.worktreePath else { return false }
+        return wt == project.resolvedTrunkPath
+    }
+
+    /// System-prompt guidance appended to an nvrsion run so the agent's version-control mental model
+    /// matches reality: it edits a *shared, live-committed trunk*, not a private worktree it later
+    /// commits. Without it the agent reasons in the ordinary per-branch git model and says wrong
+    /// things ("your changes are only in the working tree", "you still need to commit / open a PR to
+    /// ship") or takes harmful actions (a `git reset`/`commit`/`branch` on a tree other agents
+    /// share). `nil` for non-nvrsion chats — the ordinary worktree model, where that reasoning holds.
+    private var nvrsionSystemPrompt: String? {
+        guard isNvrsionSession, let project else { return nil }
+        return Self.nvrsionVersionControlGuidance(
+            base: project.defaultBranch.value,
+            trunkBranch: project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch)
     }
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
@@ -196,6 +227,35 @@ public actor SessionController {
             not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
             task requires building or running a Swift/macOS target, say so rather than guessing.
             """
+    }
+
+    /// The nvrsion version-control guidance text (NVRSION). Separated like `sandboxBuildGuidance`
+    /// so it can be unit-tested without standing up a full controller. It teaches the one thing that
+    /// makes nvrsion different from ordinary git — a *shared* trunk where every edit is committed the
+    /// instant it lands — and the behavior that follows: don't hand-run history-mutating git on the
+    /// shared tree, and the real branch is reached only by the user's promotion, not by the agent.
+    static func nvrsionVersionControlGuidance(base: String, trunkBranch: String) -> String {
+        """
+        Version control in this session uses nvrsion, which differs from the ordinary per-branch \
+        git model — keep this in mind whenever you describe or act on version control. Your working \
+        directory IS a shared trunk checkout (branch `\(trunkBranch)`) that other agents edit live \
+        and concurrently; it is NOT a private worktree or feature branch. Nucleic commits each \
+        Edit/Write/MultiEdit into the trunk the instant it completes (one path-scoped commit per \
+        edit), so your work is version-controlled on its own — it is never just "uncommitted \
+        changes in the working tree" waiting to be saved, and you never commit it yourself: moments \
+        after each edit completes it is already a commit on the trunk. Do not run \
+        git commands that rewrite history or move the shared tree — no `commit`, `add`, `branch`, \
+        `checkout`/`switch`, `reset`, `revert`, `stash`, `merge`, `rebase`, or `clean` — because the \
+        tree is shared with other agents and your work is already committed for you, so those would \
+        clobber siblings' concurrent edits or fight the live commit machinery; read-only inspection \
+        (`git status`, `git log`, `git diff`, `git show`) is fine. Because the trunk is shared, a \
+        file you read earlier may have been changed by another agent before your next edit — when \
+        that happens you'll be told to re-read it, so don't assume an earlier read is still current. \
+        Your edits reach the project's real `\(base)` branch only when the user runs the separate \
+        "Integrate trunk → \(base)" promotion (which squashes the trunk's accumulated work into one \
+        commit); you do not merge into `\(base)`, push, or open a pull request to ship — just make \
+        the edits and they land on the trunk for the user to promote.
+        """
     }
 
     /// Build the sandbox `ContainerSpec` for this session when its project is effectively

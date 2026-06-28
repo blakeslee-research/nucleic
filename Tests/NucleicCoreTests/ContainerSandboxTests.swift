@@ -526,6 +526,37 @@ struct ContainerSandboxTests {
         #expect(text.contains("Node/npm"))
     }
 
+    // MARK: - nvrsion version-control guidance (NVRSION)
+
+    /// An nvrsion chat edits a *shared, live-committed* trunk, so the guidance must correct the
+    /// ordinary-git assumptions an agent would otherwise carry: edits are committed the instant they
+    /// land (not "only in the working tree"), hand-run history-mutating git on the shared tree is off
+    /// limits, and the only path to the real branch is the user-run promotion (named with the base).
+    @Test func nvrsionGuidanceExplainsSharedLiveCommittedTrunk() {
+        let text = SessionController.nvrsionVersionControlGuidance(
+            base: "main", trunkBranch: "nucleic/trunk")
+        #expect(text.contains("nvrsion"))
+        #expect(text.contains("nucleic/trunk"))
+        // The misconception this guidance exists to kill: that edits sit uncommitted in a worktree.
+        #expect(text.contains("uncommitted changes in the working tree"))
+        #expect(text.contains("already a commit"))
+        // Don't hand-run history-mutating git on the shared tree; read-only git stays fine.
+        #expect(text.contains("reset"))
+        #expect(text.contains("git status"))
+        // The real branch is reached only by the user's promotion, named with the actual base.
+        #expect(text.contains("Integrate trunk → main"))
+    }
+
+    /// The base and trunk-branch names are interpolated, so a project that renamed either still gets
+    /// accurate guidance (the promotion button label and branch name match what it actually sees).
+    @Test func nvrsionGuidanceUsesTheProjectsOwnBranchNames() {
+        let text = SessionController.nvrsionVersionControlGuidance(
+            base: "dev", trunkBranch: "nucleic/shared")
+        #expect(text.contains("nucleic/shared"))
+        #expect(text.contains("Integrate trunk → dev"))
+        #expect(!text.contains("main"))
+    }
+
     // MARK: - approval MCP URL host rewrite
 
     @Test func mcpConfigRewritesHostForContainerGateway() {

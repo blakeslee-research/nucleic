@@ -118,6 +118,38 @@ struct SessionControllerTests {
         #expect(offControl.prompt?.lowercased().contains("standing consent") != true)
     }
 
+    @Test func nvrsionGuidanceRidesOnlyOnTrunkSessions() async throws {
+        // Report the system prompt the controller appends for a run on `project` with `worktree`.
+        func appendedPrompt(project: Project, worktree: Worktree?) async throws -> String? {
+            let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+            let (controller, _, cleanup) = try makeController(
+                backend: backend, project: project, worktree: worktree)
+            defer { cleanup() }
+            await controller.start(prompt: AgentInput(text: "hi"))
+            await controller.join()
+            return backend.lastRun?.appendSystemPrompt
+        }
+
+        let project = controlledProject()
+
+        // An nvrsion chat's working dir IS the shared trunk (path == resolvedTrunkPath), so the
+        // version-control guidance rides along — and names the project's own base branch.
+        let trunk = Worktree(
+            sessionID: .generate(), path: project.resolvedTrunkPath,
+            branch: "nucleic/trunk", baseSHA: "", createdAt: fixedNow)
+        let onTrunk = try await appendedPrompt(project: project, worktree: trunk)
+        #expect(onTrunk?.contains("uses nvrsion") == true)
+        #expect(onTrunk?.contains("Integrate trunk → main") == true)
+
+        // A worktree chat in the same project edits a private worktree, not the trunk → the ordinary
+        // git model holds, so the nvrsion guidance must NOT be injected (it'd be actively wrong).
+        let wt = Worktree(
+            sessionID: .generate(), path: "/tmp/nucleic-test-private-worktree",
+            branch: "feature", baseSHA: "", createdAt: fixedNow)
+        let offTrunk = try await appendedPrompt(project: project, worktree: wt)
+        #expect(offTrunk?.contains("uses nvrsion") != true)
+    }
+
     @Test func orchestraIsAOneWayLatchOnceActive() async throws {
         // On a Control project, Orchestra is active once selected — and can't be turned off.
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
