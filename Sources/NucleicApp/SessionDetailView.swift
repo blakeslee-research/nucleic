@@ -30,13 +30,12 @@ struct SessionDetailView: View {
     @State private var shipBranches: [String] = []
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
-    /// Live scroll-position tracking for the transcript, both measured in the scroll
-    /// view's coordinate space: the bottom spacer's bottom edge and the viewport
-    /// height. When the spacer sits at (within a hair of) the viewport bottom the user
-    /// is "at the bottom" and live output keeps following; once they scroll up,
-    /// following stops and the jump-to-bottom button appears.
-    @State private var transcriptViewportHeight: CGFloat = 0
-    @State private var transcriptBottomEdge: CGFloat = 0
+    /// Live scroll-position tracking for the transcript, updated by
+    /// `onScrollGeometryChange`. True while the user is parked at (within a hair of) the
+    /// bottom, so live output keeps following; once they scroll up it flips false,
+    /// following stops, and the jump-to-bottom chevron appears. Starts true — a freshly
+    /// opened chat is anchored at the bottom.
+    @State private var isScrolledToBottom = true
     /// Memoizes the last transcript projection across body re-evaluations (see
     /// `projectedTranscript`); a reference box so it survives the value-type view's re-inits.
     @State private var projectionCache = ProjectionCache()
