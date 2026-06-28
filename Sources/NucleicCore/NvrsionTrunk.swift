@@ -420,22 +420,23 @@ public actor NvrsionTrunk {
         session: SessionID, message: String
     ) async -> NvrPromoteResult {
         await withGate {
-            // We write to whatever `root` has checked out — require that to be `base`, so a chat's
-            // work never lands on the wrong branch (mirrors `promote`).
-            let onBranch = (try? await git.run(["rev-parse", "--abbrev-ref", "HEAD"], in: root))?
-                .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard onBranch == base else {
-                return .failed("root checkout is on \(onBranch ?? "?"), not \(base) — can't promote")
+            // We commit a chat's content onto `base`. Resolve a checkout for that which doesn't depend
+            // on where the primary checkout is parked (root if it's on `base`, else a detached worktree).
+            let checkout: PromoteCheckout
+            switch await resolvePromotionCheckout(root: root, trunkPath: trunkPath, base: base) {
+            case .success(let c): checkout = c
+            case .failure(let why): return .failed(why)
             }
+            let dir = checkout.dir
             // No trunk branch yet (no session has landed) ⇒ nothing this chat could have shipped.
             let exists = (try? await git.run(
-                ["rev-parse", "--verify", "--quiet", "\(trunkBranch)^{commit}"], in: root))?.ok == true
+                ["rev-parse", "--verify", "--quiet", "\(trunkBranch)^{commit}"], in: dir))?.ok == true
             guard exists else { return .nothingToPromote }
 
             // The unshipped files: where the trunk's tree differs from base. (`--no-renames` keeps a
             // rename as delete+add so per-file attribution stays simple.) None ⇒ trunk already shipped.
             let diff = try? await git.run(
-                ["diff", "--name-only", "--no-renames", base, trunkBranch], in: root)
+                ["diff", "--name-only", "--no-renames", base, trunkBranch], in: dir)
             guard let diff else { return .failed("git did not run") }
             let unshipped = diff.stdout.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
             guard !unshipped.isEmpty else { return .nothingToPromote }
@@ -445,7 +446,7 @@ public actor NvrsionTrunk {
             for f in unshipped {
                 let owner = (try? await git.run(
                     ["log", "-1", "--format=%(trailers:key=Nucleic-Session,valueonly,separator=%x2C)",
-                     trunkBranch, "--", f], in: root))?
+                     trunkBranch, "--", f], in: dir))?
                     .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let owners = owner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
                 if owners.contains(session.rawValue) { mine.append(f) }
@@ -456,11 +457,11 @@ public actor NvrsionTrunk {
             // trunk since the fork, a content overwrite would clobber that edit — decline and report
             // it, exactly like the whole-trunk promote's conflict path. Common case (root untouched
             // by agents, NVRSION §6): no divergence, so this is empty and we ship cleanly.
-            let mergeBase = (try? await git.run(["merge-base", base, trunkBranch], in: root))?
+            let mergeBase = (try? await git.run(["merge-base", base, trunkBranch], in: dir))?
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? base
             var conflicted: [String] = []
             for f in mine {
-                if let d = try? await git.run(["diff", "--quiet", mergeBase, base, "--", f], in: root),
+                if let d = try? await git.run(["diff", "--quiet", mergeBase, base, "--", f], in: dir),
                    d.status != 0 { conflicted.append(f) }
             }
             if !conflicted.isEmpty {
@@ -472,21 +473,21 @@ public actor NvrsionTrunk {
             // trunk tree is checked out (add/modify); one the chat deleted (absent in trunk) is removed.
             var present: [String] = [], absent: [String] = []
             for f in mine {
-                let inTrunk = (try? await git.run(["cat-file", "-e", "\(trunkBranch):\(f)"], in: root))?.ok == true
+                let inTrunk = (try? await git.run(["cat-file", "-e", "\(trunkBranch):\(f)"], in: dir))?.ok == true
                 if inTrunk { present.append(f) } else { absent.append(f) }
             }
             if !present.isEmpty {
-                let co = try? await git.run(["checkout", trunkBranch, "--"] + present, in: root)
+                let co = try? await git.run(["checkout", trunkBranch, "--"] + present, in: dir)
                 if co?.ok != true {
-                    _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+                    _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                     return .failed(co?.stderr ?? "could not stage trunk content")
                 }
             }
-            for f in absent { _ = try? await git.run(["rm", "-q", "--ignore-unmatch", "--", f], in: root) }
+            for f in absent { _ = try? await git.run(["rm", "-q", "--ignore-unmatch", "--", f], in: dir) }
 
             // Nothing actually staged (base already matched the trunk for this chat's files) ⇒ no-op.
-            if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: root), staged.status == 0 {
-                _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+            if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: dir), staged.status == 0 {
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                 return .nothingToPromote
             }
             // Sign the per-session promotion with the Managed Git key when signing is enabled (it
@@ -498,14 +499,20 @@ public actor NvrsionTrunk {
                 gpgArgs + ["commit", "-m", message,
                  "--trailer", "Nucleic-Promote: 1", "--trailer", "Nucleic-Session: \(session.rawValue)",
                  "--trailer", Self.coauthorTrailer],
-                in: root, env: signEnv)
+                in: dir, env: signEnv)
             guard let commit, commit.ok else {
-                _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                 return .failed(commit?.stderr ?? "commit failed")
             }
-            let head = (try? await git.run(["rev-parse", "HEAD"], in: root))?
+            let head = (try? await git.run(["rev-parse", "HEAD"], in: dir))?
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            // No resync needed: idempotence comes from the content comparison above (a re-promote
+            // On the detached-worktree path the commit landed on a detached HEAD — advance the real
+            // base ref to it (the root path already moved base by committing on it).
+            if let err = await advanceBase(checkout, base: base, to: head) {
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
+                return .failed(err)
+            }
+            // No trunk resync needed: idempotence comes from the content comparison above (a re-promote
             // finds these files already in base), and the trunk is never touched — so this can't
             // disturb any sibling session's in-flight work.
             nvrsionLog.notice("nvrsion promoteSession session=\(session.rawValue, privacy: .public) base=\(base, privacy: .public) files=\(mine.joined(separator: ","), privacy: .public) sha=\(head, privacy: .public)")
