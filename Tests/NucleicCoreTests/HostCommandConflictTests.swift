@@ -21,19 +21,15 @@ struct HostCommandConflictTests {
         #expect(sim("  make  ", "make"))
     }
 
-    @Test func sameBuildToolDifferentSubcommandConflicts() {
-        // The canonical contended case: two ops on the same build toolchain (they share the build
-        // directory / toolchain), even though the subcommands differ.
+    @Test func anyTwoBuildsConflict() {
+        // Within a project, ANY two builds contend (same or different toolchain): they share the
+        // toolchain and, for nvrsion sessions, the same trunk build directory. Project scoping lives
+        // in `conflicts`; at the command level every build pair matches.
         #expect(sim("swift build", "swift test"))
         #expect(sim("make", "make test"))
         #expect(sim("swift build", "swift build && swift test"))
-    }
-
-    @Test func differentBuildToolchainsDoNotConflict() {
-        // Different toolchains aren't "similar" — flagging them would false-positive on polyglot
-        // repos. (A genuine clash is still escapable, but the default stays conservative.)
-        #expect(!sim("swift build", "npm run build"))
-        #expect(!sim("cargo build", "go build"))
+        #expect(sim("swift build", "npm run build"))
+        #expect(sim("cargo build", "go build"))
     }
 
     @Test func nearIdenticalNonBuildCommandsConflict() {
