@@ -1132,7 +1132,7 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .help("Unarchive this chat to send messages and interact with it")
-                } else if isBusy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                } else if isBusy && !canSend {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
                     }
@@ -1148,7 +1148,7 @@ struct SessionDetailView: View {
                     .help(isBusy
                         ? "Queue this message — it sends when the agent finishes its turn"
                         : submitMode.detail)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canSend)
                 }
             }
             HStack(spacing: 8) {
