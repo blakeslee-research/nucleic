@@ -228,12 +228,103 @@ public actor NvrsionTrunk {
         observed[session] = nil
     }
 
+    // MARK: Promotion checkout (NVRSION §6) — make promotion independent of the primary checkout
+
+    /// Where a promotion's git runs and how it finalizes onto `base`. A promotion has to land a commit
+    /// on `base`, which needs a worktree holding `base`'s content. Historically that was *always* the
+    /// project **root** checkout — which silently required the user to have left the root parked on
+    /// `base`. If the root sat on a feature branch (or the trunk, or a detached HEAD), the squash /
+    /// `checkout … --` would build the promotion on the wrong branch, so promotion just failed.
+    /// `PromoteCheckout` decouples the two: use the root only when it's *already* on `base` (unchanged
+    /// behavior — the commit advances `base` itself), otherwise run in a dedicated, Nucleic-managed
+    /// worktree **detached at `base`** and advance the real `base` ref ourselves. So where the user
+    /// parks the primary checkout no longer matters, and a detached worktree never *holds* the `base`
+    /// branch — the user stays free to `git checkout <base>` in the primary.
+    private struct PromoteCheckout {
+        /// Directory to run the promotion's git in.
+        let dir: String
+        /// True when `dir` is the dedicated worktree (detached at `base`): the commit lands on a
+        /// detached HEAD, so `base` is advanced explicitly via `advanceBase`. False when `dir` is the
+        /// root already on `base`, where committing moves `base` on its own.
+        let detached: Bool
+        /// `base`'s tip when the checkout was resolved — the compare-and-swap old value for the
+        /// detached `update-ref` (guards against `base` moving under us). Unused on the root path.
+        let baseBefore: String
+    }
+
+    /// The dedicated promote worktree path: `<repo>/.nucleic/promote`, a sibling of the trunk.
+    private func promoteWorktreePath(trunkPath: String) -> String {
+        ((trunkPath as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent("promote")
+    }
+
+    /// Resolve the `PromoteCheckout` for `root`/`base`. Root-on-`base` ⇒ promote in the root (legacy
+    /// path, unchanged). Otherwise ensure `<repo>/.nucleic/promote` is a clean worktree detached at
+    /// `base`'s tip and use that — so promotion never depends on, nor disturbs, the primary checkout.
+    /// `.failure` if `base` is missing or the worktree can't be prepared. Call inside `withGate`.
+    private func resolvePromotionCheckout(
+        root: String, trunkPath: String, base: String
+    ) async -> Result<PromoteCheckout, String> {
+        let baseTip = (try? await git.run(["rev-parse", "--verify", "--quiet", "refs/heads/\(base)"], in: root))?
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !baseTip.isEmpty else { return .failure("base branch \(base) does not exist") }
+
+        let onBranch = (try? await git.run(["rev-parse", "--abbrev-ref", "HEAD"], in: root))?
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if onBranch == base {
+            return .success(PromoteCheckout(dir: root, detached: false, baseBefore: baseTip))
+        }
+
+        // Root is parked off `base`, so `base` is checked out nowhere — we can stand up a private
+        // worktree on it. Detached, so it never holds the `base` branch and advancing `base` (below)
+        // can't desync any working tree.
+        let promotePath = promoteWorktreePath(trunkPath: trunkPath)
+        let dotGit = (promotePath as NSString).appendingPathComponent(".git")
+        if FileManager.default.fileExists(atPath: dotGit) {
+            // Reuse: force it back to a clean checkout detached at the current base tip, dropping any
+            // residue an aborted prior promote may have left.
+            let det = try? await git.run(
+                ["checkout", "--force", "--detach", "refs/heads/\(base)"], in: promotePath)
+            guard det?.ok == true else {
+                return .failure("could not ground promote worktree at \(base): \(det?.stderr ?? "git did not run")")
+            }
+            _ = try? await git.run(["clean", "-ffd"], in: promotePath)
+        } else {
+            let parent = (promotePath as NSString).deletingLastPathComponent
+            try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            _ = try? await git.run(["worktree", "prune"], in: root)
+            let add = try? await git.run(
+                ["worktree", "add", "--detach", promotePath, "refs/heads/\(base)"], in: root)
+            guard add?.ok == true else {
+                return .failure("could not create promote worktree at \(promotePath): \(add?.stderr ?? "git did not run")")
+            }
+        }
+        nvrsionLog.notice("nvrsion promote via detached worktree path=\(promotePath, privacy: .public) base=\(base, privacy: .public)")
+        return .success(PromoteCheckout(dir: promotePath, detached: true, baseBefore: baseTip))
+    }
+
+    /// After a promotion commit on the detached promote worktree, fast-forward the real `base` ref to
+    /// it (compare-and-swap on the tip we grounded at, so a concurrent `base` move is caught rather
+    /// than clobbered). No-op on the root path — committing there already moved `base`. Returns an
+    /// error string on failure, else `nil`.
+    private func advanceBase(_ checkout: PromoteCheckout, base: String, to head: String) async -> String? {
+        guard checkout.detached else { return nil }
+        let upd = try? await git.run(
+            ["update-ref", "refs/heads/\(base)", head, checkout.baseBefore], in: checkout.dir)
+        guard upd?.ok == true else {
+            return "could not advance \(base) to \(head): \(upd?.stderr ?? "update-ref did not run")"
+        }
+        return nil
+    }
+
     // MARK: Promotion — trunk → base (NVRSION §6)
 
-    /// Squash the trunk's accumulated work into the real `base` branch as one clean commit, run in
-    /// the project's root checkout (which is on `base` and untouched by nvrsion agents). Then
-    /// best-effort merge `base` back into the trunk so the next promotion is incremental. Conflicts
-    /// (e.g. `base` edited outside the trunk) leave both branches untouched and are reported.
+    /// Squash the trunk's accumulated work into the real `base` branch as one clean commit. Promotion
+    /// runs wherever `base` can be committed onto **without depending on where the user parked the
+    /// primary checkout** (`PromoteCheckout`): in the root when it's already on `base`, else in a
+    /// private worktree detached at `base`. Then best-effort merge `base` back into the trunk so the
+    /// next promotion is incremental. Conflicts (e.g. `base` edited outside the trunk) leave both
+    /// branches untouched and are reported.
     public func promote(
         root: String, trunkPath: String, trunkBranch: String, base: String, message: String
     ) async -> NvrPromoteResult {
