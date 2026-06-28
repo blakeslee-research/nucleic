@@ -1029,8 +1029,11 @@ struct SessionDetailView: View {
             // bottom explicitly (un-animated, the way sending a message does — the passive
             // anchor alone lands a hair off on partial layout) and flip the view visible, so a
             // freshly opened chat appears already parked at the tail with no motion at all.
-            .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
-                transcriptContentHeight = height
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height.rounded() } action: { _, height in
+                // Only matters until the reveal; freezing it afterward keeps live streaming
+                // (which changes the height every frame) from re-arming the debounce task.
+                // Rounded so sub-pixel layout noise can't keep it from ever settling.
+                if !transcriptRevealed { transcriptContentHeight = height }
             }
             .task(id: transcriptContentHeight) {
                 guard !transcriptRevealed, transcriptContentHeight > 0 else { return }
