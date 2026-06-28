@@ -930,33 +930,34 @@ struct SessionDetailView: View {
                 // snap, and animate only genuine resizes once the chat has landed.
                 .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
             }
-            // On macOS 14 the single-argument `defaultScrollAnchor(.bottom)` governs
-            // BOTH the initial offset AND how the scroll view re-pins on content size
-            // changes — it sticks the bottom edge in view as the transcript grows. That
-            // native stickiness is what we want while the user is parked at the bottom
-            // (the chat opens at the end and follows live output), but it's also what
-            // yanked them back down whenever anything changed while they'd scrolled up
-            // to read history — it overrides any gating we do in `onChange`.
+            // The single-argument `defaultScrollAnchor(.bottom)` governs BOTH the initial
+            // offset AND how the scroll view re-pins on content size changes — it sticks
+            // the bottom edge in view as the transcript grows. That native stickiness is
+            // what we want while the user is parked at the bottom (the chat opens at the
+            // end and follows live output), but it's also what yanked them back down
+            // whenever anything changed while they'd scrolled up to read history — it
+            // overrides any gating we do in `onChange`.
             //
             // So gate the anchor itself: drop it to `nil` the moment the user scrolls
             // away from the bottom, which lets new content land off-screen below instead
             // of dragging the viewport. It returns to `.bottom` (following resumes) once
-            // they're back at the end. The first appearance always reads at-bottom (the
-            // measurements start at 0 ⇒ `isScrolledToBottom` is true), so an opened chat
-            // still lands on the true bottom in one pass.
+            // they're back at the end. `isScrolledToBottom` defaults true, so an opened
+            // chat still lands on the true bottom in one pass.
             .defaultScrollAnchor(isScrolledToBottom ? .bottom : nil)
             .scrollContentBackground(.hidden)
-            .coordinateSpace(name: Self.scrollSpace)
-            // Measure the viewport (the scroll view's own bounds) so the bottom-edge
-            // reading above has something to compare against.
-            .background(
-                GeometryReader { g in
-                    Color.clear.preference(
-                        key: TranscriptViewportHeightKey.self, value: g.size.height)
-                }
-            )
-            .onPreferenceChange(TranscriptViewportHeightKey.self) { transcriptViewportHeight = $0 }
-            .onPreferenceChange(TranscriptBottomEdgeKey.self) { transcriptBottomEdge = $0 }
+            // Track the live scroll position straight from the scroll view's geometry:
+            // how much content still sits below the viewport bottom. Within the slack
+            // threshold means the user is parked at the end, so live output keeps
+            // following; scrolling up flips this false, which drops the anchor (above)
+            // and reveals the jump-to-bottom chevron. (Replaces a coordinate-space /
+            // preference measurement that never updated mid-scroll, so `isScrolledToBottom`
+            // was stuck true — the chat always re-followed and the chevron never showed.)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y
+                    <= bottomFollowThreshold
+            } action: { _, atBottom in
+                isScrolledToBottom = atBottom
+            }
             // Live output appended during an active session follows the bottom only when
             // the user is already parked there — scrolling up to read history is never
             // yanked back down. (Neither fires on open: this view is created with the
