@@ -4388,6 +4388,24 @@ public final class AppStore: ConflictArbiter {
     /// only when a chat *transitions* into done/blocked, never repeatedly while it sits there.
     private var lastChatCueState: [SessionID: ChatCueState] = [:]
 
+    /// Sessions that are blocked-and-unviewed — the escalating alarm rings while this set is
+    /// non-empty. A chat joins when it transitions into "needs you" away from the user's view;
+    /// it leaves when the user opens it (`openSessionID`'s `didSet`), when it settles out of
+    /// blocked (`announceChatCue`), or when it's deleted.
+    private var alarmingSessions: Set<SessionID> = []
+
+    /// Add and/or remove a session from the alarm set and, when that flips the set between
+    /// empty and non-empty, tell the app layer to start or stop ringing. The app layer owns
+    /// the repeating sound and the off-by-default switch, so a `true` here is a no-op when the
+    /// user hasn't opted in. Clearing a session that wasn't alarming is a harmless no-op.
+    private func updateAlarm(adding: SessionID? = nil, clearing: SessionID? = nil) {
+        let wasRinging = !alarmingSessions.isEmpty
+        if let adding { alarmingSessions.insert(adding) }
+        if let clearing { alarmingSessions.remove(clearing) }
+        let nowRinging = !alarmingSessions.isEmpty
+        if nowRinging != wasRinging { chatAlarmHook?(nowRinging) }
+    }
+
     /// Ring the matching system sound when a chat's displayed status transitions into "Done"
     /// (Funk) or "needs you" (Pop). Called for every summary the sidebar shows, so it covers
     /// all blocked states uniformly. The first time a session is seen its state is seeded
