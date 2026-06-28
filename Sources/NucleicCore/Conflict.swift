@@ -201,6 +201,17 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// shim or bash-tracer report). The arbiter classifies it and records it into the command
     /// activity feed + structured log. No-op outside Nucleic Control.
     @MainActor func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async
+    /// Try to claim a host-run slot for `sessionID` before a `host_exec` command runs on the shared
+    /// host (HOST_EXEC §concurrency). Registers the command as running and returns `.clear` when no
+    /// *similar* command is already running in another session (the fuzzy
+    /// `HostCommandConflictDetector`); otherwise registers nothing and returns `.conflict` naming the
+    /// overlapping session(s), so the caller can surface the in-chat override prompt. Pass
+    /// `override: true` to force the claim (the user dismissed a false positive). Fails open
+    /// (`.clear`) when coordination is unavailable, so a gap never blocks a build.
+    @MainActor func beginHostCommand(sessionID: SessionID, command: String, override: Bool) async -> HostCommandClearance
+    /// Release the host-run slot claimed by `beginHostCommand` once the command finishes (or the
+    /// claim is abandoned), so later commands stop conflicting with it. Idempotent.
+    @MainActor func endHostCommand(sessionID: SessionID) async
 }
 
 /// Pure, deterministic conflict detection — the model-free core (mirrors

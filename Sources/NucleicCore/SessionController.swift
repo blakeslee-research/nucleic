@@ -1198,8 +1198,39 @@ public actor SessionController {
         }
     }
 
+    /// Resolve every approval still pending now that the run has ended. With the backend
+    /// stream closed there is no live waiter left to answer — the request cards are orphaned
+    /// (their Allow/Deny buttons would call into a coordinator that no longer holds the
+    /// continuation, so clicking changes nothing on screen). This happens when a run ends
+    /// before an approval is answered: the agent deny-resolves at teardown but the
+    /// `approvalResolved` races the stream close and is dropped, or the waiter is lost
+    /// outright when the transport drops (e.g. the Mac sleeps mid-approval and the CLI gives
+    /// up). Emit a synthetic `approvalResolved` (deny, by "system") for each so the normal
+    /// `ingest` path dismisses the card, records the resolution, and tells any connected
+    /// phone to dismiss it too. A no-op when nothing is pending; `ingest`'s per-id removal
+    /// keeps this from double-resolving an approval whose real `approvalResolved` already
+    /// arrived (that id is gone from the set, so it isn't iterated).
+    private func resolveOrphanedApprovals(reason: String) async {
+        guard !pendingApprovals.isEmpty else { return }
+        for request in pendingApprovals.values.sorted(by: { $0.createdAt < $1.createdAt }) {
+            await ingest(
+                synthetic(
+                    .approvalResolved(
+                        ApprovalResolved(
+                            id: request.id,
+                            decision: .deny(reason: reason),
+                            decidedBy: "system",
+                            decidedAt: now()))))
+        }
+    }
+
     private func finishRun() async {
         runTask = nil
+        // Dismiss any approval cards orphaned by this run ending — the single choke point
+        // every run passes through, so a lost/raced `approvalResolved` can never leave a
+        // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
+        // starts, so a stale approval can't bleed into the next turn.
+        await resolveOrphanedApprovals(reason: "The run ended before this request was answered.")
         if conversational {
             // A follow-up that arrived mid-close runs now — never dropped. (Guarded on
             // non-terminal so a message queued just as the session is shutting down or

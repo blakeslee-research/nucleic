@@ -646,6 +646,14 @@ public final class AppStore: ConflictArbiter {
     /// Recomputed alongside `sessionsWaitingForAccess`.
     public private(set) var deadlockedSessions: Set<SessionID> = []
 
+    /// Host commands currently running on the shared macOS host, keyed by the session running each
+    /// (HOST_EXEC §concurrency). Every `host_exec` command claims an entry here for its duration via
+    /// `beginHostCommand`/`endHostCommand`, so a *new* host command can detect when a similar one is
+    /// already running elsewhere (the simultaneous-builds case) and offer the user an override.
+    /// Observable so a future UI could show "the host is busy"; the contention check reads it
+    /// synchronously, which is what keeps the check-and-claim atomic (no `await` mid-claim).
+    public private(set) var runningHostCommands: [SessionID: RunningHostCommand] = [:]
+
     /// Recent git operations the in-container interceptor shim observed for Nucleic Control
     /// sessions, newest-first and capped at `maxInterceptorEvents`. Feeds the Control panel's
     /// activity section — the ground-truth record of what the agents' own git did (see
@@ -2337,6 +2345,47 @@ public final class AppStore: ConflictArbiter {
                 icon: "exclamationmark.triangle")
             return ArbitrationOutcome(.cancelled)
         }
+    }
+
+    // MARK: - Host-command concurrency (HOST_EXEC §concurrency)
+
+    /// `ConflictArbiter`: claim a host-run slot for `sessionID` before its `host_exec` command runs
+    /// on the shared host. Registers the command and returns `.clear` when no *similar* command is
+    /// already running in another session (the fuzzy `HostCommandConflictDetector`); otherwise
+    /// registers nothing and returns `.conflict` naming the overlapping session(s), so the backend
+    /// can surface the in-chat override prompt. `override == true` forces the claim past a dismissed
+    /// false positive.
+    ///
+    /// **Atomicity:** there is no `await` between reading `runningHostCommands` and writing it, so two
+    /// sessions racing into this method are serialized on the MainActor — the first claims its slot,
+    /// the second then observes it and conflicts. Without that, both could pass the check and run.
+    public func beginHostCommand(sessionID: SessionID, command: String, override: Bool) async -> HostCommandClearance {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .clear }  // nothing to coordinate
+
+        // Self-heal first: drop slots whose session is no longer live (a session that vanished
+        // mid-command without releasing — a crash, an interrupt) so it can't pin a phantom conflict.
+        // Doing it here keeps the observable registry tidy without threading cleanup through every
+        // session-teardown path. No `await`, so the prune→check→claim stays one atomic MainActor turn.
+        let liveIDs = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
+        runningHostCommands = runningHostCommands.filter { liveIDs.contains($0.key) }
+
+        if !override {
+            let conflicts = HostCommandConflictDetector.conflicts(
+                command: trimmed, sessionID: sessionID, against: Array(runningHostCommands.values))
+            if !conflicts.isEmpty { return .conflict(conflicts) }  // claim nothing; let the user decide
+        }
+
+        let title = summaries.first(where: { $0.id == sessionID })?.title ?? sessionID.rawValue
+        runningHostCommands[sessionID] = RunningHostCommand(
+            sessionID: sessionID, title: title, command: trimmed, startedAt: now())
+        return .clear
+    }
+
+    /// `ConflictArbiter`: release the slot claimed by `beginHostCommand` once the command finishes
+    /// (or the claim is abandoned). Idempotent — releasing a never-claimed session is a no-op.
+    public func endHostCommand(sessionID: SessionID) async {
+        runningHostCommands[sessionID] = nil
     }
 
     /// Start the release-reconcile driver if it isn't already running (LOCKING §4.4). The driver

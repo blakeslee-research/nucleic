@@ -100,3 +100,119 @@ private struct HostExecHeightKey: PreferenceKey {
         value = max(value, nextValue())
     }
 }
+
+// MARK: - Host-command conflict (HOST_EXEC §concurrency)
+
+/// View-model for the host-command conflict override prompt: the command this session is about to
+/// run on the shared host, plus the other session(s) already running something the fuzzy detector
+/// judged *similar* (the simultaneous-builds case). Built from the approval's `host_command_conflict`
+/// payload in `ApprovalBar`.
+struct HostCommandConflictInfo: Equatable {
+    struct Other: Equatable, Identifiable {
+        /// The conflicting session's title — so the user knows exactly *which* session clashes.
+        let session: String
+        /// The command that session is currently running.
+        let command: String
+        /// Why the two are considered similar (e.g. "both are swift build/compile commands").
+        let reason: String
+        var id: String { session + "\u{1}" + command }
+    }
+    /// The command this session wants to run on the host.
+    let command: String
+    /// The already-running command(s) it would collide with — never empty when this is shown.
+    let others: [Other]
+}
+
+/// Renders the host-command conflict override prompt as a structured card: it names *which* session
+/// is already running a similar command, shows both commands, and explains why running them at once
+/// could collide — so the user can either let the other finish ("Cancel") or, if it's a false
+/// positive, proceed ("Run anyway"). The buttons live in `ApprovalBar`; this card is the rationale.
+struct HostCommandConflictCard: View {
+    @Environment(\.appPalette) private var palette
+    let info: HostCommandConflictInfo
+    /// The card's accent — `attention` in a pending approval.
+    var tint: Color? = nil
+
+    private var accent: Color { tint ?? palette.attention }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            // What this session wants to run.
+            labelledCommand("This session wants to run", info.command)
+            // Each session it would collide with: who, why, and what they're running.
+            ForEach(info.others) { other in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "person.fill.questionmark")
+                            .font(.caption).foregroundStyle(accent).frame(width: 14)
+                        Text(other.session)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(AppTheme.primaryText)
+                            .textSelection(.enabled)
+                        Text("is already running")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !other.command.isEmpty { commandBlock(other.command) }
+                    if !other.reason.isEmpty {
+                        Text(other.reason)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.top, 2)
+            }
+            Text("Running both on the host at once can collide — e.g. two builds contending for the "
+                + "toolchain, or sharing one trunk's build directory. Run anyway if this isn't a real "
+                + "conflict.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.06))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.16), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Image(systemName: "exclamationmark.arrow.triangle.2.circlepath")
+                .font(.callout).foregroundStyle(accent).frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Possible host-command conflict")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(AppTheme.primaryText)
+                Text("another session is running a similar command")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// A captioned command line — `label` above a monospaced command block.
+    private func labelledCommand(_ label: String, _ command: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            commandBlock(command)
+        }
+    }
+
+    /// A single command in a snug monospaced block with a `$` prompt — mirrors `HostExecCard`.
+    private func commandBlock(_ command: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("$")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(accent.opacity(0.7))
+            Text(command)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(AppTheme.primaryText)
+                .textSelection(.enabled)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(8)
+        .background(accent.opacity(0.05), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(accent.opacity(0.12), lineWidth: 1))
+    }
+}

@@ -218,6 +218,50 @@ struct SessionControllerTests {
         #expect(snap.pendingApprovals.isEmpty)
     }
 
+    @Test func orphanedApprovalResolvedWhenRunEndsWithoutAnswer() async throws {
+        // Models the Mac sleeping mid-approval (or any transport drop): the agent's
+        // `approve` call is abandoned and the run ends WITHOUT ever emitting
+        // `approvalResolved`, so the request card is orphaned — its Allow/Deny buttons
+        // would resolve into a coordinator with no waiter and change nothing on screen.
+        // `finishRun` must auto-resolve it so the card dismisses. Regression: the card
+        // previously lingered forever with dead buttons.
+        let reqID = ApprovalID.generate()
+        let backend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be-orphan", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.approvalRequested(ApprovalRequest(
+                id: reqID, sessionID: e.sessionID, toolCallID: "t1", toolName: "Write",
+                input: .object(["path": .string("a.txt")]), title: "Write a.txt", risk: .write,
+                createdAt: fixedNow)))
+            // The run ends here — no `waitForDecision`, no `approvalResolved`. The waiter is gone.
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        let stream = await controller.subscribe()
+        let collected = Task { () -> [AgentEvent] in
+            var events: [AgentEvent] = []
+            for await event in stream { events.append(event) }
+            return events
+        }
+        await controller.start(prompt: AgentInput(text: "edit"))
+        let events = await collected.value
+
+        // The orphaned card is gone…
+        #expect(await controller.snapshot.pendingApprovals.isEmpty)
+        // …because the run-end resolved it exactly once: a deny attributed to "system".
+        let resolved = events.compactMap { event -> ApprovalResolved? in
+            if case .approvalResolved(let r) = event.kind { return r } else { return nil }
+        }
+        #expect(resolved.count == 1)
+        #expect(resolved.first?.id == reqID)
+        #expect(resolved.first?.decidedBy == "system")
+        if case .deny = resolved.first?.decision {} else {
+            Issue.record("expected a deny decision, got \(String(describing: resolved.first?.decision))")
+        }
+    }
+
     @Test func multiTurnChatInjectsUserTextAndStaysAlive() async throws {
         // Turn 1, then await a follow-up turn, then end — modeling streaming Claude
         // where a success `result` is a turn boundary (awaitingInput), not run end.

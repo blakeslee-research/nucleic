@@ -92,6 +92,15 @@ struct ConflictCoordinatorTests {
             sessionID: SessionID(rawValue: "s"), task: "t", files: [])
         #expect(resolution.resolution == .deferred)
     }
+
+    @Test func hostCommandFailsOpenWithoutArbiter() async {
+        // No arbiter attached → host-command coordination must not block a command (HOST_EXEC).
+        let coordinator = ConflictCoordinator()
+        let clearance = await coordinator.beginHostCommand(
+            sessionID: SessionID(rawValue: "s"), command: "swift build", override: false)
+        #expect(clearance == .clear)
+        await coordinator.endHostCommand(sessionID: SessionID(rawValue: "s"))  // no-op, must not crash
+    }
 }
 
 /// Minimal arbiter for the coordinator forwarding test.
@@ -105,4 +114,8 @@ private final class StubArbiter: ConflictArbiter {
     func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
     func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
     func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async {}
+    func beginHostCommand(sessionID: SessionID, command: String, override: Bool) async -> HostCommandClearance {
+        .clear
+    }
+    func endHostCommand(sessionID: SessionID) async {}
 }

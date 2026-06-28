@@ -1434,18 +1434,39 @@ struct ApprovalBar: View {
     /// card (tool identity + pretty command block) instead of the raw `{"command": …}` JSON the
     /// generic detail box would otherwise show. Nil for any other tool. The command escapes the
     /// sandbox onto the host, so naming the tool and showing the command in full both matter.
+    /// Nil for a host-command *conflict* prompt — that has its own card (`hostCommandConflict`).
     private var hostExecCommand: String? {
         guard request.toolName == MCPApprovalServer.qualifiedHostExecToolName,
+              hostCommandConflict == nil,
               let command = request.input["command"]?.stringValue,
               !command.isEmpty
         else { return nil }
         return command
     }
 
+    /// The host-command conflict payload of a `host_exec` override prompt, when this request is one
+    /// (HOST_EXEC §concurrency): another session is already running a *similar* command. Drives the
+    /// dedicated conflict card + "Run anyway" / "Cancel" buttons. Nil for an ordinary host-exec gate.
+    private var hostCommandConflict: HostCommandConflictInfo? {
+        guard request.toolName == MCPApprovalServer.qualifiedHostExecToolName,
+              let entries = request.input["host_command_conflict"]?["with"]?.arrayValue,
+              !entries.isEmpty
+        else { return nil }
+        let others = entries.compactMap { entry -> HostCommandConflictInfo.Other? in
+            guard let session = entry["session"]?.stringValue else { return nil }
+            return .init(
+                session: session,
+                command: entry["command"]?.stringValue ?? "",
+                reason: entry["reason"]?.stringValue ?? "")
+        }
+        guard !others.isEmpty else { return nil }
+        return .init(command: request.input["command"]?.stringValue ?? "", others: others)
+    }
+
     /// Whether a structured card carries the request's detail — when one does, the title row
     /// just states the gate and the card supplies the specifics.
     private var showsCard: Bool {
-        gitBlock != nil || shellBlock != nil || hostExecCommand != nil
+        gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
     }
 
     var body: some View {
@@ -1464,9 +1485,9 @@ struct ApprovalBar: View {
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    // The host-exec card names the tool in its own header, so the generic
-                    // `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
-                    if hostExecCommand == nil {
+                    // The host-exec and conflict cards name the tool in their own headers, so the
+                    // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
+                    if hostExecCommand == nil, hostCommandConflict == nil {
                         Text("\(request.toolName) · \(request.risk.rawValue)")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
@@ -1481,6 +1502,11 @@ struct ApprovalBar: View {
                 // A mixed `rm`/`git` pipeline as a step list, destructive deletes flagged; the
                 // literal command stays one tap away under "Show command".
                 CommandStepsCard(block: shellBlock, rawCommand: detail, tint: palette.attention)
+            } else if let hostCommandConflict {
+                // A host-command conflict: another session is already running a similar command.
+                // Name which session(s) and why, so the user can spot a true clash — or override a
+                // false positive — at a glance (HOST_EXEC §concurrency).
+                HostCommandConflictCard(info: hostCommandConflict, tint: palette.attention)
             } else if let hostExecCommand {
                 // A `host_exec` call: name the tool being invoked and show the command it wants
                 // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
@@ -1496,17 +1522,27 @@ struct ApprovalBar: View {
             }
             HStack(spacing: 8) {
                 Spacer()
-                Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
-                if request.risk == .hostExec {
-                    // Host execution escapes the sandbox: the only "remember" option is a
-                    // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
-                    Button("Allow for Session") { respond(.allowAlways(.session)) }
+                if hostCommandConflict != nil {
+                    // A conflict override is a one-off judgement call, not a trust grant: just
+                    // "Cancel" (skip this command, let the other session finish) or "Run anyway"
+                    // (it's a false positive). Never a remembered allow (HOST_EXEC §concurrency).
+                    Button("Cancel") { respond(.deny(reason: "Skipped to avoid a concurrent host command")) }
+                    Button("Run anyway") { respond(.allow()) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
                 } else {
-                    Button("Allow Always") { respond(.allowAlways(.toolName)) }
+                    Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
+                    if request.risk == .hostExec {
+                        // Host execution escapes the sandbox: the only "remember" option is a
+                        // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
+                        Button("Allow for Session") { respond(.allowAlways(.session)) }
+                    } else {
+                        Button("Allow Always") { respond(.allowAlways(.toolName)) }
+                    }
+                    Button("Allow") { respond(.allow()) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
                 }
-                Button("Allow") { respond(.allow()) }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(12)

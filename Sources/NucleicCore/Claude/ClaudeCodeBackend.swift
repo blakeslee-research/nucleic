@@ -562,6 +562,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await teardownRun()
                 continuation.finish()
             } else {
+                // A genuine failure still has to release any approval waiter blocked on this
+                // run, or its MCP serve task (and the connection it holds) leaks until the
+                // whole session shuts down. Deny-resolving it returns the agent's blocked
+                // call; the UI side is dismissed independently by the consumer at run end.
+                await approvals.cancelOutstanding(reason: "Run failed")
                 await teardownRun()
                 continuation.finish(throwing: error)
             }
@@ -739,7 +744,105 @@ public actor ClaudeCodeBackend: AgentBackend {
                 break
             }
         }
-        return await runOnHost(command: call.command, workdir: workdir)
+
+        // Host-command concurrency gate (HOST_EXEC §concurrency): before running on the shared host,
+        // claim a run slot so two sessions don't fire *similar* commands (e.g. two builds) at once —
+        // which thrash the host toolchain, and for nvrsion sessions sharing one trunk collide on the
+        // same build directory. On a detected conflict the user gets an in-chat prompt naming the
+        // other session; "Run anyway" overrides a false positive, "Cancel" skips. The slot is held
+        // only for the command's duration. Fail-open: with no coordinator (host-only/test setups),
+        // just run, exactly as before.
+        guard let coordinator = conflictCoordinator, let sid = sessionID else {
+            return await runOnHost(command: call.command, workdir: workdir)
+        }
+        var override = false
+        while true {
+            switch await coordinator.beginHostCommand(
+                sessionID: sid, command: call.command, override: override)
+            {
+            case .clear:
+                let reply = await runOnHost(command: call.command, workdir: workdir)
+                await coordinator.endHostCommand(sessionID: sid)
+                return reply
+            case .conflict(let conflicts):
+                if await surfaceHostCommandConflict(command: call.command, conflicts: conflicts) {
+                    override = true  // user dismissed it as a false positive — re-claim, forcing past it
+                    continue
+                }
+                return .denied(message: Self.hostConflictDenial(conflicts))
+            }
+        }
+    }
+
+    /// Surface the in-chat override prompt when a host command would collide with a *similar* command
+    /// already running in another session (HOST_EXEC §concurrency). The approval carries a
+    /// `host_command_conflict` payload (which session, its command, why) that the GUI renders as a
+    /// dedicated card with **Run anyway** / **Cancel**. Returns true to run anyway (override the
+    /// detector), false to skip. Deliberately one-shot — a false positive now isn't remembered, so the
+    /// next overlap is re-evaluated on its own merits.
+    private func surfaceHostCommandConflict(command: String, conflicts: [HostCommandConflict]) async
+        -> Bool
+    {
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: nil,
+            toolName: MCPApprovalServer.qualifiedHostExecToolName,
+            input: .object([
+                "command": .string(command),
+                "host_command_conflict": .object([
+                    "with": .array(conflicts.map { c in
+                        .object([
+                            "session": .string(c.sessionTitle),
+                            "command": .string(c.command),
+                            "reason": .string(c.reason),
+                        ])
+                    })
+                ]),
+            ]),
+            title: "Possible conflict with \(Self.conflictSessionNames(conflicts)): "
+                + "a similar host command is already running",
+            risk: .hostExec,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .allow, .allowAlways:
+            return true  // "Run anyway" (and any blanket allow) → override the detector
+        case .deny:
+            return false
+        case .cancelRun:
+            interruptRequested = true
+            handle?.sendSignal(SIGINT)
+            return false
+        }
+    }
+
+    /// Name the conflicting session(s) for the prompt title / denial message: "session 'A'",
+    /// "sessions 'A' and 'B'", or "sessions 'A', 'B', and 1 more".
+    private static func conflictSessionNames(_ conflicts: [HostCommandConflict]) -> String {
+        let titles = conflicts.map { "'\($0.sessionTitle)'" }
+        switch titles.count {
+        case 0: return "another session"
+        case 1: return "session \(titles[0])"
+        case 2: return "sessions \(titles[0]) and \(titles[1])"
+        default:
+            return "sessions \(titles.prefix(2).joined(separator: ", ")), and \(titles.count - 2) more"
+        }
+    }
+
+    /// The tool-result text when the user skips a conflicting host command: name the session(s) and
+    /// frame it as "wait and retry," not a hard failure, so the agent coordinates rather than gives up.
+    private static func hostConflictDenial(_ conflicts: [HostCommandConflict]) -> String {
+        let detail = conflicts.first.map { " (\($0.sessionTitle) is running `\(oneLine($0.command))`)" } ?? ""
+        return "Not run: a similar host command is already in progress in "
+            + "\(conflictSessionNames(conflicts))\(detail). To avoid two host commands colliding "
+            + "(e.g. simultaneous builds sharing the host, or a shared trunk's build directory), the "
+            + "user chose not to run both at once. Wait for the other to finish and retry, or run a "
+            + "non-overlapping command."
     }
 
     /// Run `command` on the host via the login shell in the session's worktree, capturing
