@@ -144,6 +144,13 @@ struct ChatInputField: NSViewRepresentable {
             guard let textView, textView.isEditable else { return }
             coordinator?.parent.onSend()
         }
+        // Route through the coordinator's live `parent` so these never capture a stale closure.
+        textView.onAttach = { [weak coordinator] attachments in
+            coordinator?.parent.onAttach(attachments)
+        }
+        textView.onDropTargetedChanged = { [weak coordinator] targeted in
+            coordinator?.parent.onDropTargetedChanged(targeted)
+        }
     }
 
     @MainActor
