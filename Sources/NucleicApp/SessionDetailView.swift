@@ -1485,9 +1485,9 @@ struct ApprovalBar: View {
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    // The host-exec card names the tool in its own header, so the generic
-                    // `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
-                    if hostExecCommand == nil {
+                    // The host-exec and conflict cards name the tool in their own headers, so the
+                    // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
+                    if hostExecCommand == nil, hostCommandConflict == nil {
                         Text("\(request.toolName) · \(request.risk.rawValue)")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
