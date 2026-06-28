@@ -60,11 +60,6 @@ struct ComposerAttachment: Identifiable, Equatable, Sendable {
 // MARK: - Ingestion
 
 extension ComposerAttachment {
-    /// Image content types worth pulling out of a drag/paste, most specific first; `.image` is the
-    /// catch-all so an unusual image format still comes through.
-    private static let droppableImageTypes: [UTType] =
-        [.png, .jpeg, .tiff, .gif, .heic, .bmp, .pdf, .image]
-
     /// Wrap file URLs (from the attach panel, a dropped file, or a copied Finder item).
     static func fromFileURLs(_ urls: [URL]) -> [ComposerAttachment] {
         urls.filter(\.isFileURL).map { url in
