@@ -526,8 +526,8 @@ struct HomeView: View {
     private func start() {
         let trimmed = store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let project = selectedProject, !trimmed.isEmpty || !attachments.isEmpty else { return }
-        // Read the staged attachments' bytes now, on the way out, then clear the composer.
-        let pending = attachments.compactMap { try? $0.pending() }
+        // Hand the staged attachments to the start Task and clear the composer immediately.
+        let staged = attachments
         store.homeDraft = ""
         attachments = []
         let text = SingularityPreparation.prepare(trimmed)
@@ -536,6 +536,8 @@ struct HomeView: View {
         let auto = effectiveAuto
         let ship = effectiveShip
         Task {
+            // Read each attachment's bytes off the main thread — media can be large.
+            let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,
                 base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending)
