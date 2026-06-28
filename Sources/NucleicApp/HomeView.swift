@@ -518,10 +518,19 @@ struct HomeView: View {
         .help("Base branch the new chat starts from")
     }
 
+    /// Whether the new chat can start: a typed prompt, or staged attachments on their own (an
+    /// attachment-only first message is allowed — the references become its body).
+    private var canStart: Bool {
+        !store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
     private func start() {
         let trimmed = store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let project = selectedProject, !trimmed.isEmpty else { return }
+        guard let project = selectedProject, !trimmed.isEmpty || !attachments.isEmpty else { return }
+        // Read the staged attachments' bytes now, on the way out, then clear the composer.
+        let pending = attachments.compactMap { try? $0.pending() }
         store.homeDraft = ""
+        attachments = []
         let text = SingularityPreparation.prepare(trimmed)
         let base = GitRef(effectiveBranch)
         let worktree = useWorktree
@@ -530,7 +539,7 @@ struct HomeView: View {
         Task {
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,
-                base: base, useWorktree: worktree, auto: auto, autoShip: ship)
+                base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending)
         }
     }
 
