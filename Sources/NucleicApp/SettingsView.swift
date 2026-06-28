@@ -89,6 +89,9 @@ private struct GeneralSettingsTab: View {
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
     @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
+    /// Auto-update controller (shared with the sidebar banner). Drives the "Updates" section's
+    /// manual check; its background updates surface in the sidebar, not here.
+    @EnvironmentObject private var updater: AppUpdater
 
     var body: some View {
         Form {
