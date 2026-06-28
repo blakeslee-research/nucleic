@@ -182,6 +182,19 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
         }
+        migrator.registerMigration("v22-activity-tokens") { db in
+            // Extend the per-session rollup with token usage: a grand total and a per-day
+            // histogram (same shape as activity_json), so the dashboard can show total tokens and
+            // the activity grid can shade by tokens-per-day. Additive + defaulted so existing rows
+            // stay valid; they re-fill with token data when their transcript is next rescanned
+            // (the rollup is a pure cache — a stale last_seq forces recompute anyway).
+            try db.execute(sql: """
+                ALTER TABLE session_activity ADD COLUMN token_count INTEGER NOT NULL DEFAULT 0;
+                """)
+            try db.execute(sql: """
+                ALTER TABLE session_activity ADD COLUMN tokens_json TEXT NOT NULL DEFAULT '{}';
+                """)
+        }
         return migrator
     }
 
