@@ -523,6 +523,15 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
 
         do {
+            // Sign the integration commit(s) with the configured Managed Git key when "Sign commits
+            // with this SSH key" is on. Without this, the merge/squash/rebase commits run with no
+            // credential env and fall back to the host's ambient gitconfig — signing with the user's
+            // *personal* key (or not at all), never the configured Managed Git key. Empty flags + env
+            // when signing is off, so the commands run exactly as before. (`provisionHost`, used for
+            // the push below, carries the same signing config but reaches no commit — only transport.)
+            let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
+            defer { signCleanup() }
+
             // When a worktree already holds `target`, mergeDir is on target by construction;
             // only when falling back to root do we need to switch it onto target (safe — clean).
             if targetCheckout == nil {
