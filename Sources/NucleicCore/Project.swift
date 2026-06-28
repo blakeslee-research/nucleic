@@ -54,9 +54,10 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// reconcile prunes the superseded cache. (`v2` added the cross-language build tools:
     /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`. `v4` added the
     /// Codex + Grok CLIs and `control-bridge.js` — the latter is REQUIRED by the now-default vsock
-    /// control plane, so `v4` must ship before `vsockControlPlaneEnabled` defaults on.)
+    /// control plane, so `v4` must ship before `vsockControlPlaneEnabled` defaults on. `v5` added
+    /// `openssh-client` for `ssh-keygen`, so the agent can sign commits with `gpg.format=ssh`.)
     /// Keep in lockstep with `.github/workflows/sandbox-image.yml`'s `IMAGE_TAG`.
-    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v4"
+    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v5"
 
     /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
     /// **package** — an OCI artifact carrying the single `vmlinux-arm64` blob, pushed by
