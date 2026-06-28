@@ -1094,11 +1094,6 @@ struct SessionDetailView: View {
                 // usable whenever a session is open. While a turn runs, sending
                 // *queues* the message (see `send()`); the trailing button shows Stop
                 // when the box is empty and a send/queue arrow once the user types.
-                if !isArchived {
-                    ComposerAttachButton(isEnabled: session != nil) { picked in
-                        attachments.append(contentsOf: picked)
-                    }
-                }
                 ChatInputField(
                     text: $draft,
                     placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
@@ -1160,6 +1155,12 @@ struct SessionDetailView: View {
                 if autoOn && !nvrsionActive {
                     shipControl
                         .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+                // Attach files/images. Sits with the left-hand controls (not beside the field) so
+                // it never indents the composer. The row's `.disabled(isArchived)` keeps it inert
+                // in an archived chat.
+                ComposerAttachButton(isEnabled: session != nil) { picked in
+                    attachments.append(contentsOf: picked)
                 }
                 Spacer()
                 modelMenu

@@ -239,9 +239,6 @@ struct HomeView: View {
                     .padding(.trailing, sendButtonWidth + 8)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                ComposerAttachButton(isEnabled: selectedProject != nil) { picked in
-                    attachments.append(contentsOf: picked)
-                }
                 ChatInputField(
                     text: $store.homeDraft, placeholder: "Start a new chat…",
                     submitMode: submitMode, isEnabled: selectedProject != nil,
@@ -287,6 +284,11 @@ struct HomeView: View {
                 if effectiveAuto && !nvrsionActive {
                     shipToggle
                         .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+                // Attach files/images. Sits with the left-hand controls (not beside the field) so
+                // it never indents the composer.
+                ComposerAttachButton(isEnabled: selectedProject != nil) { picked in
+                    attachments.append(contentsOf: picked)
                 }
                 Spacer()
                 modelMenu
