@@ -314,6 +314,37 @@ struct AppStoreTests {
         #expect(store.lastError?.contains("Nothing on the nvrsion trunk") == true)
     }
 
+    @Test func nvrsionPromoteCommitMessageIsTheRunningChangeSummary() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.intelligence = FixedTrunkSummaryIntelligence()  // deterministic per-turn fold
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        // A scripted session lands made.txt; at turn-end its contribution folds into the trunk's
+        // running change summary (here the stub returns a fixed line).
+        let session = try await store.createSession(in: project, title: "alpha", prompt: "go")
+        store.openSessionID = session
+        await store.awaitOpenSessionSettled()
+
+        // Promote captions the squashed commit with the running summary as `nvrsion: <summary>` —
+        // not the legacy fixed "promote trunk to main" line.
+        #expect(await store.promoteNvrsionTrunk(project.id) == true)
+        let body = try await repo.run(["log", "-1", "--format=%B", "main"]).stdout
+        #expect(body.contains("nvrsion: Add the made.txt fixture"))
+        #expect(!body.contains("promote trunk to main"))
+    }
+
+    @Test func nvrsionPromoteMessageFormatsSummaryAndFallsBack() {
+        // A summary becomes the `nvrsion: <summary>` subject, with internal newlines collapsed.
+        #expect(AppStore.nvrsionPromoteMessage(summary: "Add a\n  Fix b", base: "main")
+            == "nvrsion: Add a Fix b")
+        // An empty/blank summary falls back to the legacy fixed line.
+        #expect(AppStore.nvrsionPromoteMessage(summary: "   ", base: "main")
+            == "nvrsion: promote trunk to main")
+    }
+
     @Test func nvrsionTrunkAutoIntegratesOnceTheProjectFallsQuiet() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
