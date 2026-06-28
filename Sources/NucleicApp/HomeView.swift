@@ -815,9 +815,13 @@ struct ActivityGrid: View {
     }()
     static func dayLabel(_ date: Date) -> String { formatter.string(from: date) }
 
-    /// "Jun 12, 2026 · 5 messages" — the day and its activity count, or a streak-freeze note.
-    static func tooltipText(date: Date, count: Int, isFrozen: Bool) -> String {
+    /// "Jun 12, 2026 · 12.3K tokens · 5 messages" — the day with its token usage (when recorded)
+    /// and message count, or a streak-freeze note. Tokens lead since they drive the shade; the
+    /// clause is dropped on days with no recorded usage so older days still read cleanly.
+    static func tooltipText(date: Date, count: Int, tokens: Int, isFrozen: Bool) -> String {
         if isFrozen { return "\(dayLabel(date)) · Streak freeze" }
-        return "\(dayLabel(date)) · \(count) message\(count == 1 ? "" : "s")"
+        let messages = "\(count) message\(count == 1 ? "" : "s")"
+        guard tokens > 0 else { return "\(dayLabel(date)) · \(messages)" }
+        return "\(dayLabel(date)) · \(TokenCount.abbreviated(tokens)) tokens · \(messages)"
     }
 }
