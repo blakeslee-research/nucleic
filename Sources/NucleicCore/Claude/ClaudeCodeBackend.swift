@@ -387,6 +387,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.allowHostExec {
                 allowedTools.append(MCPApprovalServer.qualifiedHostExecToolName)
             }
+            // Orchestra: pre-allow the subagent-spawn tools so a fan-out runs without an approval
+            // prompt on every spawn. Only the *spawn* is auto-approved — the subagent's own inner
+            // tool calls (Edit/Bash/…) aren't in this list, so they still route through the
+            // approval server and the conflict coordinator. Names match the spawn tools the rest
+            // of the core recognizes (`RiskClassifier`, transcript projection).
+            if run.orchestraActive {
+                allowedTools += ["Task", "Agent"]
+            }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]
             }
