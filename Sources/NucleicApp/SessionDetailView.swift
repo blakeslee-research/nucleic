@@ -1224,15 +1224,19 @@ struct SessionDetailView: View {
 
     private func send() {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        // Allow an attachment-only message (no typed text), but never an empty send.
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        // Read the staged attachments' bytes now, on the way out, then clear the composer.
+        let pending = attachments.compactMap { try? $0.pending() }
+        draft = ""
+        attachments = []
         // While the agent is busy this queues the message (the controller holds it and sends
         // it the moment the current turn finishes); otherwise it sends immediately.
-        draft = ""
         // Sending is a deliberate "show me what happens next" — jump to the bottom even
         // if the user had scrolled up to read history.
         scrollToBottomRequest += 1
         let text = SingularityPreparation.prepare(trimmed)
-        Task { await store.sendToOpenSession(text) }
+        Task { await store.sendToOpenSession(text, attachments: pending) }
     }
 
     /// Flip the open chat out of the archive, restoring an interactive composer and
