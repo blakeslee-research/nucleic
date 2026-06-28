@@ -169,14 +169,26 @@ struct SessionDetailView: View {
             Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
             composer
         }
+        // The summary card auto-expands to show a finished turn's recap (idle, awaiting input)
+        // or its live "Working…" progress (running). On a *live* transition within the chat
+        // you're already viewing, that expand animates — a nice cue. But on a chat *switch* the
+        // status also "changes" (the previous chat's status → this one's), and animating the
+        // expand then grew the card's hidden space-twin inside the transcript, sliding all the
+        // prose down for the length of the animation. That slow slide — text composited (thin
+        // and fuzzy) while it moves — is what read as the transcript jittering on load. So snap
+        // to the resting state on open with no animation, and reserve the animation for genuine
+        // live transitions. `summaryStatusSession` records which chat the expand state belongs
+        // to, making the live-vs-open decision independent of onChange firing order.
+        .onChange(of: store.openSessionID) { _, id in
+            summaryStatusSession = id
+            summaryExpanded = summaryShouldRestExpanded
+        }
         .onChange(of: session?.status) { _, newStatus in
-            // Expand both when a turn finishes (to show the recap) and when one starts
-            // (to show the live "Working…" progress the card now carries).
+            guard summaryStatusSession == store.openSessionID else { return }
             if newStatus == .awaitingInput || newStatus == .running {
                 withAnimation { summaryExpanded = true }
             }
         }
-        .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
         // While a turn is in flight, keep the shared-container download indicator fresh so the
         // working row can attribute a slow first response to the sandbox still downloading. Cheap
         // (one actor hop, no I/O); polls only while busy and refreshes once on the way out to clear
