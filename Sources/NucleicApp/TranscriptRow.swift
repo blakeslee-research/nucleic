@@ -202,6 +202,20 @@ struct TranscriptRow: View {
         return GitBlockCard(block: block, rawCommand: command, output: output)
     }
 
+    /// A `mcp__nucleic__host_exec` call renders as a structured host-execution card — a
+    /// host-machine glyph, the command pretty-printed with a `$` prompt, and its output revealed
+    /// on tap — instead of the generic "mcp__nucleic__host_exec {"command": …}" JSON row the
+    /// catch-all tool card would show. Nil for any other tool (which keeps the normal row), and
+    /// for a host call with no command (a malformed input falls back to the generic row).
+    private func hostExecCard(call: ToolCall, result: ToolResult?, finished: Bool) -> HostExecToolCard? {
+        guard call.name == MCPApprovalServer.qualifiedHostExecToolName,
+              let command = call.input["command"]?.stringValue, !command.isEmpty
+        else { return nil }
+        let output = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
+        return HostExecToolCard(
+            command: command, output: output, finished: finished, isError: result?.isError == true)
+    }
+
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
     /// choices, or nil when this isn't that (wrong tool, still pending, errored, or an
     /// unexpected result shape) — in which case the row falls back to a normal tool card.
