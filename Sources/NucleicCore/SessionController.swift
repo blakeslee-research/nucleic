@@ -593,6 +593,7 @@ public actor SessionController {
             worktree: worktreePath,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
+            orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
