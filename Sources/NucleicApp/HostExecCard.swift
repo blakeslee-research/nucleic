@@ -1,4 +1,5 @@
 import SwiftUI
+import NucleicCore
 
 /// Renders a `mcp__nucleic__host_exec` approval — the agent asking to run a shell command on
 /// the macOS **host**, OUTSIDE the sandbox container — as a structured card instead of the raw
