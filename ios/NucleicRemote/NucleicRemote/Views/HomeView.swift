@@ -61,7 +61,9 @@ struct HomeView: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Activity").font(.headline)
-                        ActivityGrid(activityByDay: activityByDay, frozenDays: streak.frozenDays)
+                        ActivityGrid(
+                            activityByDay: activityByDay, tokensByDay: tokensByDay,
+                            frozenDays: streak.frozenDays)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .card()
