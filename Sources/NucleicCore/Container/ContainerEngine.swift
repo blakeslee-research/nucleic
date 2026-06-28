@@ -207,6 +207,50 @@ public actor ContainerEngine {
         return base.appendingPathComponent("Nucleic/containers", isDirectory: true)
     }
 
+    // MARK: - Download progress
+
+    /// The artifact acquisition currently in flight, for the Control panel's progress bar and the
+    /// chat's "why is this slow" hint. `nil` once every artifact is cached. A trivial property read
+    /// (no I/O), so callers can poll it on the snapshot's critical path without risk of a stall.
+    public func currentDownloadProgress() -> ContainerDownloadProgress? { downloadProgress }
+
+    /// Mark the start of acquiring `phase`'s artifact and reset its byte accumulators. Paired with
+    /// ``endDownload()`` (use `defer`) so the indicator clears even on a thrown pull.
+    private func beginDownload(_ phase: ContainerDownloadProgress.Phase) {
+        downloadDepth += 1
+        downloadReceived = 0
+        downloadTotal = 0
+        downloadProgress = ContainerDownloadProgress(phase: phase)
+    }
+
+    /// Move the active acquisition to a later stage *under the same* begin/end (e.g. image-pull →
+    /// unpack), resetting the byte accumulators so the new stage starts from zero.
+    private func setDownloadPhase(_ phase: ContainerDownloadProgress.Phase) {
+        downloadReceived = 0
+        downloadTotal = 0
+        downloadProgress = ContainerDownloadProgress(phase: phase)
+    }
+
+    /// Fold incremental registry progress events into the current phase's running byte totals and
+    /// republish. Called from the `ProgressHandler` the pull APIs invoke as layers stream in.
+    private func advanceDownload(_ events: [ProgressEvent], phase: ContainerDownloadProgress.Phase) {
+        for event in events {
+            switch event {
+            case .addSize(let v): downloadReceived += v
+            case .addTotalSize(let v): downloadTotal += v
+            case .addItems, .addTotalItems: break  // item counts aren't surfaced; bytes drive the bar
+            }
+        }
+        downloadProgress = ContainerDownloadProgress(
+            phase: phase, receivedBytes: downloadReceived, totalBytes: downloadTotal)
+    }
+
+    /// Mark one acquisition done; clears the indicator once the last concurrent one finishes.
+    private func endDownload() {
+        downloadDepth = max(0, downloadDepth - 1)
+        if downloadDepth == 0 { downloadProgress = nil }
+    }
+
     // MARK: - Shared runtime (lazy)
 
     /// Build (once) the shared VM manager from the kernel + vminitd initfs — both acquired
