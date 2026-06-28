@@ -93,12 +93,16 @@ import Testing
     }
 
     @Test func adaptiveCandidatesRunWidestToNarrowest() {
+        // The full grouped number is locale-dependent, so assert against `.formatted()` rather
+        // than hardcoded separators; the compact suffixes are locale-independent.
         // Billions: full → grouped-millions middle rung → compact.
-        #expect(TokenCount.adaptiveCandidates(1_632_451_000) == ["1,632,451,000", "1,632M", "1.6B"])
+        #expect(TokenCount.adaptiveCandidates(1_632_451_000)
+            == [1_632_451_000.formatted(), 1_632.formatted() + "M", "1.6B"])
         // Millions: full → grouped-thousands middle rung → compact.
-        #expect(TokenCount.adaptiveCandidates(4_532_100) == ["4,532,100", "4,532K", "4.5M"])
+        #expect(TokenCount.adaptiveCandidates(4_532_100)
+            == [4_532_100.formatted(), 4_532.formatted() + "K", "4.5M"])
         // Thousands: just full + compact (no meaningful middle rung).
-        #expect(TokenCount.adaptiveCandidates(12_345) == ["12,345", "12.3K"])
+        #expect(TokenCount.adaptiveCandidates(12_345) == [12_345.formatted(), "12.3K"])
     }
 
     @Test func adaptiveCandidatesCollapseDuplicates() {
