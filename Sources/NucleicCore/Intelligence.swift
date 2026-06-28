@@ -283,6 +283,8 @@ public enum HeuristicSummary {
         case "WebFetch": return path("url").map { "fetched \($0)" }
         case "WebSearch": return path("query").map { "web-searched “\($0)”" }
         case "Task": return "ran a subagent"
+        case MCPApprovalServer.qualifiedHostExecToolName:
+            return path("command").map { "ran `\($0.prefix(80))` on the host" }
         default: return call.name
         }
     }
