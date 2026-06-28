@@ -2347,6 +2347,46 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    // MARK: - Host-command concurrency (HOST_EXEC §concurrency)
+
+    /// `ConflictArbiter`: claim a host-run slot for `sessionID` before its `host_exec` command runs
+    /// on the shared host. Registers the command and returns `.clear` when no *similar* command is
+    /// already running in another session (the fuzzy `HostCommandConflictDetector`); otherwise
+    /// registers nothing and returns `.conflict` naming the overlapping session(s), so the backend
+    /// can surface the in-chat override prompt. `override == true` forces the claim past a dismissed
+    /// false positive.
+    ///
+    /// **Atomicity:** there is no `await` between reading `runningHostCommands` and writing it, so two
+    /// sessions racing into this method are serialized on the MainActor — the first claims its slot,
+    /// the second then observes it and conflicts. Without that, both could pass the check and run.
+    public func beginHostCommand(sessionID: SessionID, command: String, override: Bool) async -> HostCommandClearance {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .clear }  // nothing to coordinate
+
+        // Compare only against slots whose session is still live: a session that vanished mid-command
+        // without releasing (a crash) must not pin a phantom conflict forever. (Teardown also prunes
+        // the registry; this is the belt-and-suspenders read-time guard.)
+        let liveIDs = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
+        let running = runningHostCommands.values.filter { liveIDs.contains($0.sessionID) }
+
+        if !override {
+            let conflicts = HostCommandConflictDetector.conflicts(
+                command: trimmed, sessionID: sessionID, against: Array(running))
+            if !conflicts.isEmpty { return .conflict(conflicts) }  // claim nothing; let the user decide
+        }
+
+        let title = summaries.first(where: { $0.id == sessionID })?.title ?? sessionID.rawValue
+        runningHostCommands[sessionID] = RunningHostCommand(
+            sessionID: sessionID, title: title, command: trimmed, startedAt: now())
+        return .clear
+    }
+
+    /// `ConflictArbiter`: release the slot claimed by `beginHostCommand` once the command finishes
+    /// (or the claim is abandoned). Idempotent — releasing a never-claimed session is a no-op.
+    public func endHostCommand(sessionID: SessionID) async {
+        runningHostCommands[sessionID] = nil
+    }
+
     /// Start the release-reconcile driver if it isn't already running (LOCKING §4.4). The driver
     /// is **persistent**: once started it lives until the store is torn down (the signal stream
     /// finishing), parking with zero work while idle and polling only while locks are held.
