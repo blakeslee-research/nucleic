@@ -182,7 +182,6 @@ struct ComposerAttachmentBar: View {
             }
             .padding(.vertical, 2)
         }
-        .scrollClipDisabled()
     }
 }
 
