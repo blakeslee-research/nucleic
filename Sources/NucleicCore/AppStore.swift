@@ -147,9 +147,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         return questions.count
     }
 
-    /// Whether this chat runs in orchestra (orchestration) mode — drives the sidebar row's
-    /// gold "music.note.list" marker. Reads the raw per-session effort, so a chat only counts
-    /// as orchestra once the user has explicitly selected it (which requires Nucleic Control).
+    /// Whether the user has selected orchestra (orchestration) mode for this chat — the *raw*
+    /// per-session effort, not control-gated. This stays true for a stray "orchestra" effort on a
+    /// project that isn't (or is no longer) under Nucleic Control, where the host actually withholds
+    /// the fan-out consent (`SessionController.orchestraActive`). UI that signals "orchestra is on"
+    /// (the sidebar's gold marker) should gate on `AppStore.orchestraActive(_:)` instead, so it
+    /// never implies an orchestration the host has demoted to plain `xhigh`.
     public var isOrchestra: Bool { OrchestrationMode.isOrchestra(effort) }
 
     /// The sidebar's status line. Refines the raw `SessionStatus` label two ways: a
