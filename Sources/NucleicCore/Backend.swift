@@ -205,6 +205,12 @@ public struct RunSpec: Sendable {
     /// Expose the `host_exec` tool so the (sandboxed) agent can request to build/run on the
     /// host, each call approval-gated and never auto-approved (HOST_EXEC).
     public let allowHostExec: Bool
+    /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
+    /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
+    /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
+    /// interrupted by an approval prompt on every spawn; other backends ignore it. The fan-out
+    /// consent itself rides in separately on `appendSystemPrompt`.
+    public let orchestraActive: Bool
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -221,6 +227,7 @@ public struct RunSpec: Sendable {
         sandbox: SandboxMode? = nil,
         container: ContainerSpec? = nil,
         allowHostExec: Bool = false,
+        orchestraActive: Bool = false,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -236,6 +243,7 @@ public struct RunSpec: Sendable {
         self.sandbox = sandbox
         self.container = container
         self.allowHostExec = allowHostExec
+        self.orchestraActive = orchestraActive
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
@@ -257,6 +265,11 @@ public struct ResumeSpec: Sendable {
     public let container: ContainerSpec?
     /// Expose the `host_exec` tool on this resumed turn (HOST_EXEC). See `RunSpec`.
     public let allowHostExec: Bool
+    /// Orchestra is in effect for this resumed turn — pre-allow the subagent-spawn tools so a
+    /// fan-out isn't interrupted by an approval prompt on every spawn. Re-applied each turn (the
+    /// CLI doesn't persist `--allowedTools` across `--resume`), since every follow-up Claude turn
+    /// is a fresh single-shot `--resume` run. See `RunSpec.orchestraActive`.
+    public let orchestraActive: Bool
     /// Re-applied every resumed turn (the CLI doesn't persist it across `--resume`), so
     /// environment guidance like the sandbox build instructions stays in effect. See `RunSpec`.
     public let appendSystemPrompt: String?
@@ -265,7 +278,8 @@ public struct ResumeSpec: Sendable {
         sessionID: SessionID, backendSessionID: String, worktree: WorktreePath,
         prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil,
         autoApprove: Bool = false, fork: Bool = false, container: ContainerSpec? = nil,
-        allowHostExec: Bool = false, appendSystemPrompt: String? = nil
+        allowHostExec: Bool = false, orchestraActive: Bool = false,
+        appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
         self.backendSessionID = backendSessionID
@@ -277,6 +291,7 @@ public struct ResumeSpec: Sendable {
         self.fork = fork
         self.container = container
         self.allowHostExec = allowHostExec
+        self.orchestraActive = orchestraActive
         self.appendSystemPrompt = appendSystemPrompt
     }
 }

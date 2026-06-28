@@ -48,20 +48,34 @@ public enum OrchestrationMode {
     /// It grants the agent blanket permission to orchestrate multi-agent workflows for the
     /// session and points at the fan-out / verification patterns to reach for. Re-sent every
     /// turn by the caller, so it doubles as the mode's recurring reminder.
+    ///
+    /// The middle paragraph is load-bearing: Orchestra is purely a prompt nudge (Nucleic spawns
+    /// no subagents itself — the fan-out is whatever Task calls the model decides to emit), and the
+    /// model's most common failure is to *narrate* a fan-out in prose without emitting a single
+    /// Task call. So the consent is written imperatively and names that failure mode directly:
+    /// claiming to have fanned out without an actual Task call is the one thing it must not do.
     public static let consentPrompt = """
         Orchestra (orchestration mode) is on: optimize for the most exhaustive, correct \
         answer rather than the fastest one, and put maximum thoroughness behind every \
         substantive request. Standing consent: you may fan work out to parallel subagents \
         (the Task tool, or a Workflow/orchestration tool when available) on every substantive \
-        task without asking first — scout the task yourself, then decompose it into \
-        independent subtasks sized to the problem's natural structure and run them \
-        concurrently, reading their results between phases. Lean on the quality patterns that \
-        fit: adversarial verification (a second wave that tries to refute the first wave's \
-        findings against the source), a completeness critic (one agent hunting for what the \
-        others missed), and multi-phase sequencing (understand, design, implement, review as \
-        separate fan-outs). Work solo only on conversational or trivial turns. The fan-out \
-        multiplies token usage, so keep each subtask scoped to a distinct concern rather than \
-        splitting per line or file.
+        task without asking first.
+
+        Make the fan-out real, not narrated. When a task is substantive, actually emit Task \
+        tool calls this turn: scout the task yourself, decompose it into independent subtasks \
+        sized to the problem's natural structure, and dispatch them as concurrent Task calls, \
+        reading their results between phases. Describing a fan-out in prose is not a fan-out — \
+        never say you are "fanning out", "delegating", "spawning subagents", or running work \
+        "in parallel" unless you have actually issued the corresponding Task tool calls in the \
+        same turn. If a turn is conversational or trivial enough that subagents would not help, \
+        say so plainly and do the work solo; do not announce an orchestration you are not \
+        performing.
+
+        Lean on the quality patterns that fit: adversarial verification (a second wave that \
+        tries to refute the first wave's findings against the source), a completeness critic \
+        (one agent hunting for what the others missed), and multi-phase sequencing (understand, \
+        design, implement, review as separate fan-outs). The fan-out multiplies token usage, so \
+        keep each subtask scoped to a distinct concern rather than splitting per line or file.
         """
 
     /// The system prompt appended for a run: the caller's environment guidance (sandbox build

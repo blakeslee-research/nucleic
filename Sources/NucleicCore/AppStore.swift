@@ -147,9 +147,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         return questions.count
     }
 
-    /// Whether this chat runs in orchestra (orchestration) mode — drives the sidebar row's
-    /// gold "music.note.list" marker. Reads the raw per-session effort, so a chat only counts
-    /// as orchestra once the user has explicitly selected it (which requires Nucleic Control).
+    /// Whether the user has selected orchestra (orchestration) mode for this chat — the *raw*
+    /// per-session effort, not control-gated. This stays true for a stray "orchestra" effort on a
+    /// project that isn't (or is no longer) under Nucleic Control, where the host actually withholds
+    /// the fan-out consent (`SessionController.orchestraActive`). UI that signals "orchestra is on"
+    /// (the sidebar's gold marker) should gate on `AppStore.orchestraActive(_:)` instead, so it
+    /// never implies an orchestration the host has demoted to plain `xhigh`.
     public var isOrchestra: Bool { OrchestrationMode.isOrchestra(effort) }
 
     /// The sidebar's status line. Refines the raw `SessionStatus` label two ways: a
@@ -1615,6 +1618,15 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
+
+    /// Whether Orchestra is *actually in effect* for `summary`: selected AND its project is under
+    /// Nucleic Control — the same gate the host applies in `SessionController.orchestraActive`. The
+    /// sidebar's orchestra marker uses this rather than the raw `SessionSummary.isOrchestra` so a
+    /// stray "orchestra" effort on an uncontrolled project (left over after it leaves control, or
+    /// arriving from a remote) doesn't imply an orchestration the host has withheld.
+    public func orchestraActive(_ summary: SessionSummary) -> Bool {
+        summary.isOrchestra && project(summary.projectID)?.isNucleicControlled == true
+    }
 
     /// The project to act on by default: the open chat's project, else the first.
     public var currentProject: Project? {

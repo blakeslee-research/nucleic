@@ -570,4 +570,114 @@ struct NvrsionTrunkTests {
         // And once B has re-read (state updated), a further grant with no movement is clean again.
         #expect(await trunk.regroundOnGrant(trunkPath: trunkPath, session: b, files: ["x.txt"]) == .clean)
     }
+
+    // MARK: Trunk never left mid-merge (the "cannot do a partial commit during a merge" wedge)
+
+    /// The reported failure: a trunk left with a live `MERGE_HEAD` (an interrupted/cancelled resync)
+    /// breaks every later per-edit `land`, because a land is a path-scoped (partial) commit and git
+    /// refuses those during a merge. `recover` must abort that stuck merge on launch — NOT commit it,
+    /// which would bake conflict markers into trunk history — so the trunk is landable again with no
+    /// committed work lost.
+    @Test func recoverClearsAStuckMergeSoTheTrunkIsLandableAgain() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+
+        // Land real trunk work: a.txt = "base\n".
+        try repo.write("a.txt", "base\n", in: trunkPath)
+        guard case .landed = await trunk.land(
+            trunkPath: trunkPath, session: a, paths: ["a.txt"], message: "a1") else {
+            Issue.record("seed land failed"); return
+        }
+        let tr1 = try await repo.revParse("refs/heads/\(trunkBranch)")
+
+        // A side branch off TR1 that edits a.txt differently — the device that forces a real merge
+        // conflict (its history is discarded by the abort; it is never "landed" trunk work).
+        let sidePath = (repo.container as NSString).appendingPathComponent("side")
+        try await repo.run(["worktree", "add", "-b", "side", sidePath, tr1], in: repo.root)
+        try repo.write("a.txt", "side\n", in: sidePath)
+        try await repo.run(["add", "-A"], in: sidePath)
+        try await repo.run(["-c", "commit.gpgsign=false", "commit", "-m", "side"], in: sidePath)
+
+        // Advance the trunk past TR1 with a CONFLICTING change, then merge `side` to wedge the trunk
+        // into a conflicted merge — exactly the on-disk state the production symptom comes from.
+        try repo.write("a.txt", "trunk\n", in: trunkPath)
+        guard case .landed = await trunk.land(
+            trunkPath: trunkPath, session: a, paths: ["a.txt"], message: "a2") else {
+            Issue.record("second land failed"); return
+        }
+        let tr2 = try await repo.revParse("refs/heads/\(trunkBranch)")
+        #expect(try await repo.run(["merge", "--no-edit", "side"], in: trunkPath).ok == false)
+        #expect(try await repo.run(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: trunkPath).ok)
+
+        // Reproduce the exact reported symptom: a path-scoped land can't commit during the merge.
+        let wedged = await trunk.land(trunkPath: trunkPath, session: a, paths: ["a.txt"], message: "a3")
+        guard case .failed(let why) = wedged else {
+            Issue.record("expected .failed while wedged, got \(wedged)"); return
+        }
+        #expect(why.contains("partial commit"))  // "cannot do a partial commit during a merge"
+
+        // Recovery aborts the stuck merge rather than committing its markers.
+        await trunk.recover(root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main")
+
+        // The merge is gone; HEAD is unchanged at the real trunk tip (no markers committed); and the
+        // landed work survives intact on disk and in the tree.
+        #expect(try await repo.run(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: trunkPath).ok == false)
+        #expect(try await repo.revParse("refs/heads/\(trunkBranch)") == tr2)
+        #expect(repo.read("a.txt", in: trunkPath) == "trunk\n")
+        let status = try await repo.run(["status", "--porcelain"], in: trunkPath).stdout
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(status.isEmpty)
+
+        // And the trunk lands again — the wedge is cleared.
+        try repo.write("c.txt", "after\n", in: trunkPath)
+        guard case .landed = await trunk.land(
+            trunkPath: trunkPath, session: a, paths: ["c.txt"], message: "c") else {
+            Issue.record("post-recover land failed"); return
+        }
+    }
+
+    /// The whole-trunk promote's post-squash resync folds base-only edits back into the trunk (so the
+    /// next promote squashes only NEW work). The fix keeps that clean-merge propagation byte-for-byte
+    /// and only guards the failure path — it never wedges the trunk, so a land always follows. (A
+    /// disjoint base edit merges cleanly here; an overlapping one would trip the squash first and
+    /// promote would return `.conflicted` without ever touching the trunk — also non-wedging.)
+    @Test func promoteResyncPropagatesBaseEditsAndNeverWedgesTheTrunk() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+
+        // Trunk lands work on f.txt.
+        try repo.write("f.txt", "f-from-trunk\n", in: trunkPath)
+        guard case .landed = await trunk.land(
+            trunkPath: trunkPath, session: a, paths: ["f.txt"], message: "f") else {
+            Issue.record("land failed"); return
+        }
+        // Base grows a DISJOINT hand commit (g.txt) outside the trunk — the realistic divergence the
+        // post-promote resync folds back into the trunk.
+        try repo.write("g.txt", "g-on-base\n")
+        try await repo.run(["add", "g.txt"])
+        try await repo.run(["-c", "commit.gpgsign=false", "commit", "-m", "hand g on base"])
+
+        guard case .promoted = await trunk.promote(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            message: "promote") else {
+            Issue.record("promote failed"); return
+        }
+        // Base carries BOTH the hand edit and the trunk's work.
+        #expect(repo.read("f.txt", in: repo.root) == "f-from-trunk\n")
+        #expect(repo.read("g.txt", in: repo.root) == "g-on-base\n")
+        // The resync folded the base-only edit back into the trunk — the propagation we preserve by
+        // aborting only on conflict instead of switching the resync to `-s ours`.
+        #expect(repo.read("g.txt", in: trunkPath) == "g-on-base\n")
+        // …and left the trunk clean: no stuck merge.
+        #expect(try await repo.run(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: trunkPath).ok == false)
+
+        // So a subsequent edit still lands — the trunk is never wedged by promotion.
+        try repo.write("h.txt", "after\n", in: trunkPath)
+        guard case .landed = await trunk.land(
+            trunkPath: trunkPath, session: a, paths: ["h.txt"], message: "h") else {
+            Issue.record("post-promote land failed"); return
+        }
+    }
 }

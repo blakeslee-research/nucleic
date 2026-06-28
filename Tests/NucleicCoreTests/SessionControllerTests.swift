@@ -93,29 +93,37 @@ struct SessionControllerTests {
     }
 
     @Test func orchestraConsentIsGatedOnNucleicControl() async throws {
-        // Run one Orchestra turn against `project` and report the effort + appended prompt the
-        // controller handed the backend.
-        func orchestraRun(on project: Project) async throws -> (effort: String?, prompt: String?) {
+        // Run one Orchestra turn against `project` and report the effort, appended prompt, and
+        // whether the controller flagged the run Orchestra-active (which pre-allows the
+        // subagent-spawn tools) to the backend.
+        func orchestraRun(on project: Project) async throws
+            -> (effort: String?, prompt: String?, orchestraActive: Bool)
+        {
             let backend = ScriptedBackend { e, _ in simpleTurn(e) }
             let (controller, _, cleanup) = try makeController(backend: backend, project: project)
             defer { cleanup() }
             await controller.setEffort(OrchestrationMode.effortSentinel)
             await controller.start(prompt: AgentInput(text: "hi"))
             await controller.join()
-            return (backend.lastRun?.effort, backend.lastRun?.appendSystemPrompt)
+            return (backend.lastRun?.effort, backend.lastRun?.appendSystemPrompt,
+                    backend.lastRun?.orchestraActive ?? false)
         }
 
-        // Control project → Orchestra honored: the sentinel resolves to xhigh and the standing-
-        // consent text rides along on the appended system prompt.
+        // Control project → Orchestra honored: the sentinel resolves to xhigh, the standing-consent
+        // text rides along on the appended system prompt, and the run is flagged Orchestra-active so
+        // the backend pre-allows the subagent-spawn tools (no approval prompt on every spawn).
         let onControl = try await orchestraRun(on: controlledProject())
         #expect(onControl.effort == "xhigh")
         #expect(onControl.prompt?.lowercased().contains("standing consent") == true)
+        #expect(onControl.orchestraActive)
 
         // Non-control project → consent withheld. The effort still resolves to xhigh (a valid
-        // level), but the fan-out grant must never reach a project that isn't Nucleic Control.
+        // level), but neither the fan-out grant nor the Orchestra-active pre-allow flag may reach a
+        // project that isn't Nucleic Control.
         let offControl = try await orchestraRun(on: uncontrolledProject())
         #expect(offControl.effort == "xhigh")
         #expect(offControl.prompt?.lowercased().contains("standing consent") != true)
+        #expect(!offControl.orchestraActive)
     }
 
     @Test func nvrsionGuidanceRidesOnlyOnTrunkSessions() async throws {
