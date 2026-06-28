@@ -271,15 +271,15 @@ public actor NvrsionTrunk {
     /// `.failure` if `base` is missing or the worktree can't be prepared. Call inside `withGate`.
     private func resolvePromotionCheckout(
         root: String, trunkPath: String, base: String
-    ) async -> Result<PromoteCheckout, String> {
+    ) async -> PromoteCheckoutResolution {
         let baseTip = (try? await git.run(["rev-parse", "--verify", "--quiet", "refs/heads/\(base)"], in: root))?
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !baseTip.isEmpty else { return .failure("base branch \(base) does not exist") }
+        guard !baseTip.isEmpty else { return .unavailable("base branch \(base) does not exist") }
 
         let onBranch = (try? await git.run(["rev-parse", "--abbrev-ref", "HEAD"], in: root))?
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if onBranch == base {
-            return .success(PromoteCheckout(dir: root, detached: false, baseBefore: baseTip))
+            return .ready(PromoteCheckout(dir: root, detached: false, baseBefore: baseTip))
         }
 
         // Root is parked off `base`, so `base` is checked out nowhere — we can stand up a private
