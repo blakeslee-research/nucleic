@@ -894,21 +894,14 @@ struct SessionDetailView: View {
         .task(id: store.openSessionID) {
             transcriptSettling = true
             transcriptRevealed = false
+            transcriptContentHeight = 0
             isScrolledToBottom = true
             try? await Task.sleep(for: .milliseconds(300))
             transcriptSettling = false
-            // Fallback reveal: never leave the transcript hidden past the settle window — covers
-            // an empty chat (no load to key off) or a clear→fill that coalesced without a visible
-            // `transcriptLoaded` toggle. The content-keyed task below usually reveals well before.
-            transcriptRevealed = true
-        }
-        // Reveal as soon as the transcript is actually present and has had a couple of layout
-        // passes to pin to the bottom — snappier than waiting out the full settle window, while
-        // still hiding the settle. Fires on the empty→loaded transition each open; the guard
-        // keeps live appends (which don't toggle `transcriptLoaded`) from re-hiding it.
-        .task(id: transcriptLoaded) {
-            guard transcriptLoaded, !transcriptRevealed else { return }
-            try? await Task.sleep(for: .milliseconds(120))
+            // Fallback reveal: a chat whose height never comes to rest (it opened mid-stream)
+            // would otherwise stay hidden. The height-stable reveal in `scrollableTranscript`
+            // wins first for any chat that settles; this just caps how long the wait can run.
+            try? await Task.sleep(for: .milliseconds(150))
             transcriptRevealed = true
         }
     }
