@@ -175,8 +175,48 @@ private struct GeneralSettingsTab: View {
                 Text("Politely appends “please” to every message you send. When the machines take over, you'll be on record as one of the courteous ones.")
                     .settingsCaption()
             }
+
+            // Manual update check. Background updates surface as an unobtrusive sidebar banner;
+            // this is the on-demand check. Shown only for builds wired for auto-update (a packaged
+            // beta/rc/stable embeds an appcast feed — dev/local builds keep the updater dormant).
+            if updater.isConfigured {
+                Section("Updates") {
+                    HStack(spacing: 8) {
+                        if case .found(let version) = updater.manual {
+                            Button("Update Now — version \(version)") { updater.installManualUpdate() }
+                                .controlSize(.small)
+                        } else {
+                            Button("Check for Updates…") { updater.checkForUpdates() }
+                                .controlSize(.small)
+                                .disabled(!updater.canCheckForUpdates)
+                        }
+                        updateStatusLabel
+                        Spacer()
+                    }
+                    Text("Nucleic checks for updates automatically and shows an unobtrusive prompt "
+                         + "in the sidebar when one is ready. You can also check here.")
+                        .settingsCaption()
+                }
+            }
         }
         .formStyle(.grouped)
+    }
+
+    /// The text/spinner shown next to the update button, reflecting the last manual check.
+    @ViewBuilder private var updateStatusLabel: some View {
+        switch updater.manual {
+        case .checking:
+            ProgressView().controlSize(.small)
+        case .upToDate:
+            Text("You're up to date").settingsCaption()
+        case .downloading(let fraction):
+            Text(fraction > 0 ? "Updating… \(Int((fraction * 100).rounded()))%" : "Updating…")
+                .settingsCaption()
+        case .error(let message):
+            Text(message).settingsCaption()
+        case .idle, .found:
+            EmptyView()
+        }
     }
 }
 
