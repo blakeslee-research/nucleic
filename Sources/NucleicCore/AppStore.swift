@@ -3879,7 +3879,8 @@ public final class AppStore: ConflictArbiter {
         // approval push for approval kinds, and the updated session summary.
         broadcast(.events(sessionID, [event]))
         switch event.kind {
-        case .approvalRequested(let req): broadcast(.approvalRequested(req))
+        case .approvalRequested(let req):
+            broadcast(.approvalRequested(req))
         case .approvalResolved(let res): broadcast(.approvalResolved(res))
         default: break
         }

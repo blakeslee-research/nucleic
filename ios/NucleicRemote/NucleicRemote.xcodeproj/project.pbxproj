@@ -8,11 +8,11 @@
 
 /* Begin PBXBuildFile section */
 		BF00000000000000000001 /* NucleicProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000001 /* NucleicProtocol */; };
-		E7313E872FEF723300717105 /* app-logo-file.icon in Resources */ = {isa = PBXBuildFile; fileRef = E7313E862FEF723300717105 /* app-logo-file.icon */; };
+		E7D43FF12FF0806800BF2407 /* app-logo-file.icon in Resources */ = {isa = PBXBuildFile; fileRef = E7D43FF02FF0806800BF2407 /* app-logo-file.icon */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		E7313E862FEF723300717105 /* app-logo-file.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = "app-logo-file.icon"; sourceTree = "<group>"; };
+		E7D43FF02FF0806800BF2407 /* app-logo-file.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = "app-logo-file.icon"; sourceTree = "<group>"; };
 		FR00000000000000000001 /* NucleicRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NucleicRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -54,7 +54,7 @@
 			children = (
 				SG00000000000000000001 /* NucleicRemote */,
 				GR00000000000000000002 /* Products */,
-				E7313E862FEF723300717105 /* app-logo-file.icon */,
+				E7D43FF02FF0806800BF2407 /* app-logo-file.icon */,
 			);
 			sourceTree = "<group>";
 		};
@@ -134,7 +134,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				E7313E872FEF723300717105 /* app-logo-file.icon in Resources */,
+				E7D43FF12FF0806800BF2407 /* app-logo-file.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
