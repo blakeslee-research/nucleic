@@ -1082,20 +1082,42 @@ struct SessionDetailView: View {
             if let queued = session?.queuedMessage, !queued.isEmpty {
                 queuedMessageBar(queued)
             }
+            // Staged attachments (attach button / paste / drag), shown above the field. Hidden in
+            // an archived chat, where the composer is inert.
+            if !attachments.isEmpty && !isArchived {
+                ComposerAttachmentBar(attachments: $attachments)
+                    .padding(.trailing, sendButtonWidth + 8)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 // Conversational sessions can always be resumed by sending — even
                 // after an interrupt or an errored turn — so the composer stays
                 // usable whenever a session is open. While a turn runs, sending
                 // *queues* the message (see `send()`); the trailing button shows Stop
                 // when the box is empty and a send/queue arrow once the user types.
+                if !isArchived {
+                    ComposerAttachButton(isEnabled: session != nil) { picked in
+                        attachments.append(contentsOf: picked)
+                    }
+                    .frame(height: composerHeight, alignment: .bottom)
+                }
                 ChatInputField(
                     text: $draft,
                     placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
                     submitMode: submitMode, isEnabled: session != nil && !isArchived,
-                    height: $composerHeight, onSend: send)
+                    height: $composerHeight, onSend: send,
+                    onAttach: { attachments.append(contentsOf: $0) },
+                    onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    // Light up the field's border while a file/image drag hovers it.
+                    .overlay {
+                        if composerDropTargeted {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(composerAccent, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     // An archived chat is inert, so don't glow even if its effort was orchestra.
                     // Cap the pulse below the home screen's full swell so the glow stays a calm
                     // presence while you're reading a conversation.
