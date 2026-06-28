@@ -37,6 +37,9 @@ struct SessionDetailView: View {
     /// following stops and the jump-to-bottom button appears.
     @State private var transcriptViewportHeight: CGFloat = 0
     @State private var transcriptBottomEdge: CGFloat = 0
+    /// Memoizes the last transcript projection across body re-evaluations (see
+    /// `projectedTranscript`); a reference box so it survives the value-type view's re-inits.
+    @State private var projectionCache = ProjectionCache()
     /// Bumped to force a scroll to the bottom (e.g. when the user sends a message),
     /// overriding the at-bottom gate.
     @State private var scrollToBottomRequest = 0
