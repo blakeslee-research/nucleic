@@ -836,19 +836,28 @@ public enum HeuristicSummary {
     /// turn — capped so the promotion commit message stays glanceable. The on-device provider
     /// replaces this with a rewritten summary; this is the fallback and the seed it refines.
     public static func foldTrunkSummary(previous: String, digest: String) -> String {
-        let clause = trunkClause(digest)
-        let kept = previous
-            .split(separator: ";")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("+") }  // drop any prior "+N more" tail
-        guard !clause.isEmpty else { return kept.joined(separator: "; ") }
-        var clauses = kept
-        if !clauses.contains(where: { $0.caseInsensitiveCompare(clause) == .orderedSame }) {
-            clauses.append(clause)
+        // Parse the prior summary back into its named clauses plus any "+N more" overflow count, so
+        // the count survives folds rather than resetting each time the tail is dropped.
+        var kept: [String] = []
+        var overflow = 0
+        for raw in previous.split(separator: ";") {
+            let part = raw.trimmingCharacters(in: .whitespaces)
+            if part.isEmpty { continue }
+            if part.hasPrefix("+"), part.hasSuffix("more"),
+               let n = Int(part.dropFirst().split(separator: " ").first ?? "") {
+                overflow += n
+            } else {
+                kept.append(part)
+            }
         }
-        let shown = clauses.prefix(6)
-        let more = clauses.count > 6 ? "; +\(clauses.count - 6) more" : ""
-        return shown.joined(separator: "; ") + more
+        let clause = trunkClause(digest)
+        if !clause.isEmpty, !kept.contains(where: { $0.caseInsensitiveCompare(clause) == .orderedSame }) {
+            // Keep up to six named clauses inline; anything beyond folds into the overflow count.
+            if kept.count < 6 { kept.append(clause) } else { overflow += 1 }
+        }
+        let extra = overflow + max(0, kept.count - 6)
+        let more = extra > 0 ? "; +\(extra) more" : ""
+        return kept.prefix(6).joined(separator: "; ") + more
     }
 
     /// The short clause a model-free fold derives from a turn `digest` (see `nvrsionTurnDigest`):
