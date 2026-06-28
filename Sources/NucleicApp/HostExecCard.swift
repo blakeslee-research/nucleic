@@ -233,7 +233,9 @@ struct HostExecToolCard: View {
             Text(command)
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .lineLimit(expanded ? nil : 1)
+                // Expanded, the literal wraps but stays bounded — a long chain's command string
+                // is itself long, and the compact step list above carries the structure.
+                .lineLimit(expanded ? 6 : 1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: expanded)
