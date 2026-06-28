@@ -1,6 +1,7 @@
 import Foundation
 import Containerization
 import ContainerizationOCI
+import ContainerizationExtras
 
 /// Errors surfaced from the in-process container engine.
 public enum ContainerError: Error, Sendable, CustomStringConvertible {
