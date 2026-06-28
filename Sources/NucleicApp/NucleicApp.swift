@@ -180,7 +180,7 @@ struct NucleicApp: App {
             }
         }
         Settings {
-            SettingsView().environment(store)
+            SettingsView().environment(store).environmentObject(updater)
         }
     }
 
