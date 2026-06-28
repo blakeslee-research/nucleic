@@ -170,9 +170,9 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
 
     func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
 
-    func showUpdateReleaseNotesFailedToDownload(withError error: Error) {}
+    func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
 
-    func showUpdateNotFound(withError error: Error) async {
+    func showUpdateNotFoundWithError(_ error: Error) async {
         // Only a manual check surfaces "no update"; tell the user they're current.
         manual = .upToDate
     }
