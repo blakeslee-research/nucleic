@@ -581,8 +581,12 @@ public enum GitHubCredentialProvisioner {
     /// The caller MUST invoke `cleanup()` once the git command finishes, to shred the temp secret.
     /// Returns an empty env and a no-op cleanup when nothing is configured (mode `.none`/inactive) —
     /// leaving the host git operation to behave exactly as before.
+    /// `scope` controls how widely the key is pinned: `.allHosts` (default) for Nucleic's own
+    /// GitHub-only git (clone/push/PR), `.gitHubOnly` for a host process that also runs other ssh
+    /// (host_exec/builds/hooks/an unsandboxed agent) so non-GitHub ssh keeps using the user's setup.
     public static func provisionHost(
-        _ config: GitHubCredentialConfig = .current()
+        _ config: GitHubCredentialConfig = .current(),
+        scope: ManagedGitSSHScope = .allHosts
     ) -> (env: [String: String], cleanup: @Sendable () -> Void) {
         guard config.isActive else { return ([:], {}) }
         let dir = (NSTemporaryDirectory() as NSString)
@@ -595,7 +599,7 @@ public enum GitHubCredentialProvisioner {
         // ssh command hermetic — `-F /dev/null` (no user config) or `-F <that file>` (user config) —
         // so the host inherits the same isolation from the user's `~/.ssh/config` / ssh-agent that the
         // sandbox gets, with no extra step here.
-        let env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
+        let env = provision(config, hostHomeDir: dir, containerHomeDir: dir, scope: scope)
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (env, cleanup)
     }
