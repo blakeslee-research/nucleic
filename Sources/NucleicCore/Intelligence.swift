@@ -125,6 +125,13 @@ extension IntelligenceProviding {
     public func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String] {
         HeuristicSummary.families(calls).map { HeuristicSummary.line(for: $0, relativeTo: worktreeRoot) }
     }
+
+    /// Default: accumulate a short, deduped "; "-joined clause list (the model-free fold) — the
+    /// fallback when Intelligence is off/unavailable, and the seed the model-backed provider
+    /// refines (see `summarizeTodos` for why this is both a requirement and an extension default).
+    public func updateTrunkSummary(previous: String, with digest: String) async -> String {
+        HeuristicSummary.foldTrunkSummary(previous: previous, digest: digest)
+    }
 }
 
 /// Decides — without a model — whether an agent's final reply ends by asking the
