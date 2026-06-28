@@ -312,7 +312,11 @@ public actor ContainerEngine {
                 return cacheURL
             }
         }
-        // Download it (background, one-time, cached).
+        // Download it (background, one-time, cached). The raw blob GET gives no incremental size,
+        // so this phase shows as an indeterminate "Downloading runtime kernel" bar — fine, since the
+        // kernel is small next to the sandbox image that follows.
+        beginDownload(.kernel)
+        defer { endDownload() }
         try await downloadKernel(to: cacheURL)
         return cacheURL
     }
