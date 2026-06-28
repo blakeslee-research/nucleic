@@ -476,7 +476,13 @@ public enum GitHubCredentialProvisioner {
             }
             if config.signCommits {
                 // SSH commit signing: ssh-keygen signs with the private key at `user.signingkey`.
+                // Pin the signer to OpenSSH's ssh-keygen at its standard path. In the container this
+                // just makes the default explicit (the image's `openssh-client` installs it there); the
+                // payoff is host-side — when this env is used by `provisionHost`/host_exec, it overrides
+                // a global `gpg.ssh.program` like 1Password's `op-ssh-sign`, which can't sign with this
+                // key (it would fail the commit). Mirrors `commitSigning`'s same pin.
                 gitConfig.append(("gpg.format", "ssh"))
+                gitConfig.append(("gpg.ssh.program", "/usr/bin/ssh-keygen"))
                 gitConfig.append(("user.signingkey", containerKey))
                 gitConfig.append(("commit.gpgsign", "true"))
                 gitConfig.append(("tag.gpgsign", "true"))
