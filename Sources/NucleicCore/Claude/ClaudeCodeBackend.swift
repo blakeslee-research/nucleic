@@ -446,7 +446,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                     executable: configuration.executable,
                     args: args,
                     cwd: run.worktree,
-                    env: Self.mcpTimeoutEnv.merging(run.extraEnv) { _, new in new },
+                    env: Self.mcpTimeoutEnv
+                        .merging(run.extraEnv) { _, new in new }
+                        .merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }
