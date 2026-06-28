@@ -265,11 +265,19 @@ public actor NvrsionTrunk {
             if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: root), staged.status == 0 {
                 return .nothingToPromote
             }
+            // Sign the promotion with the configured Managed Git key when "Sign commits with this
+            // SSH key" is on; otherwise keep `commit.gpgsign=false` so the user's ambient signing
+            // config can't break/slow this commit (the prior always-off behavior). NVRSION promotions
+            // become real base-branch history, so they're in scope for signing (per-edit trunk
+            // snapshots aren't — those stay unsigned for speed).
+            let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
+            defer { signCleanup() }
+            let gpgArgs = signFlags.isEmpty ? ["-c", "commit.gpgsign=false"] : signFlags
             let commit = try? await git.run(
-                ["-c", "commit.gpgsign=false", "commit", "-m", message,
+                gpgArgs + ["commit", "-m", message,
                  "--trailer", "Nucleic-Promote: 1",
                  "--trailer", Self.coauthorTrailer],
-                in: root)
+                in: root, env: signEnv)
             guard let commit, commit.ok else {
                 _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
                 return .failed(commit?.stderr ?? "commit failed")
