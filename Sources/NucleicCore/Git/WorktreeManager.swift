@@ -603,18 +603,24 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
     }
 
-    /// Whether the commit at `ref` carries a recorded signature — read from the presence of a
-    /// `gpgsig` header on the raw commit object (`%GG` is git's "raw signature" placeholder, empty
-    /// when the commit is unsigned). This is deliberately *not* `%G?`: that placeholder reports the
-    /// *verification* result, which for an SSH signature is "N" (treated as unsigned) whenever no
+    /// Whether the commit at `ref` carries a recorded signature — detected from the presence of a
+    /// `gpgsig` header on the raw commit object (`git cat-file commit`). This is deliberately *not*
+    /// git's `%G?`/`%GG` verification placeholders: those report the *verification* result, which
+    /// for an SSH signature collapses to "no signature" (`%G?` → "N", `%GG` → empty) whenever no
     /// `gpg.ssh.allowedSignersFile` is configured — the common case on a dev host — so a genuinely
-    /// signed commit would be misreported as unsigned. Detecting the stored signature itself avoids
-    /// depending on a verifier the host may not have set up. Best-effort — a failed query reports
+    /// signed commit gets misreported as unsigned. Reading the stored signature header instead
+    /// depends on no verifier the host may not have set up. Best-effort — a failed query reports
     /// "unsigned" rather than throwing, so a missing signing note can't fail a good integration.
     private func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
-        guard let result = try? await git.run(["show", "-s", "--format=%GG", ref], in: cwd),
+        guard let result = try? await git.run(["cat-file", "commit", ref], in: cwd),
               result.ok else { return false }
-        return !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // The commit object's headers precede the first blank line; a signed commit carries a
+        // `gpgsig` header there (an SSH signature is stored under `gpgsig`, just like GPG).
+        for line in result.stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.isEmpty { break }  // end of headers, start of the message
+            if line.hasPrefix("gpgsig ") { return true }
+        }
+        return false
     }
 
     /// Sets aside any uncommitted changes (tracked edits *and* untracked files) in `cwd`
