@@ -316,6 +316,14 @@ public actor ContainerManager {
         return nil
     }
 
+    /// The shared engine's in-flight artifact download (kernel / init / image pull + unpack), for
+    /// the Control panel's progress bar and the chat's delay hint. One engine backs every container,
+    /// so this is a single, cheap read (no I/O); `nil` whenever everything is cached and nothing is
+    /// downloading.
+    public func controlDownloadProgress() async -> ContainerDownloadProgress? {
+        await engine.currentDownloadProgress()
+    }
+
     /// Post-mortem for an agent that exited 137/SIGKILL in container `name`: was the container
     /// itself taken down, did the kernel OOM-kill, or was it killed while healthy? Forwards to the
     /// runtime; pure lookup, no lifecycle effect. Best-effort.
