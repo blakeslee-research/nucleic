@@ -293,7 +293,7 @@ public actor NvrsionTrunk {
             let det = try? await git.run(
                 ["checkout", "--force", "--detach", "refs/heads/\(base)"], in: promotePath)
             guard det?.ok == true else {
-                return .failure("could not ground promote worktree at \(base): \(det?.stderr ?? "git did not run")")
+                return .unavailable("could not ground promote worktree at \(base): \(det?.stderr ?? "git did not run")")
             }
             _ = try? await git.run(["clean", "-ffd"], in: promotePath)
         } else {
@@ -303,11 +303,11 @@ public actor NvrsionTrunk {
             let add = try? await git.run(
                 ["worktree", "add", "--detach", promotePath, "refs/heads/\(base)"], in: root)
             guard add?.ok == true else {
-                return .failure("could not create promote worktree at \(promotePath): \(add?.stderr ?? "git did not run")")
+                return .unavailable("could not create promote worktree at \(promotePath): \(add?.stderr ?? "git did not run")")
             }
         }
         nvrsionLog.notice("nvrsion promote via detached worktree path=\(promotePath, privacy: .public) base=\(base, privacy: .public)")
-        return .success(PromoteCheckout(dir: promotePath, detached: true, baseBefore: baseTip))
+        return .ready(PromoteCheckout(dir: promotePath, detached: true, baseBefore: baseTip))
     }
 
     /// After a promotion commit on the detached promote worktree, fast-forward the real `base` ref to
