@@ -1522,17 +1522,27 @@ struct ApprovalBar: View {
             }
             HStack(spacing: 8) {
                 Spacer()
-                Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
-                if request.risk == .hostExec {
-                    // Host execution escapes the sandbox: the only "remember" option is a
-                    // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
-                    Button("Allow for Session") { respond(.allowAlways(.session)) }
+                if hostCommandConflict != nil {
+                    // A conflict override is a one-off judgement call, not a trust grant: just
+                    // "Cancel" (skip this command, let the other session finish) or "Run anyway"
+                    // (it's a false positive). Never a remembered allow (HOST_EXEC §concurrency).
+                    Button("Cancel") { respond(.deny(reason: "Skipped to avoid a concurrent host command")) }
+                    Button("Run anyway") { respond(.allow()) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
                 } else {
-                    Button("Allow Always") { respond(.allowAlways(.toolName)) }
+                    Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
+                    if request.risk == .hostExec {
+                        // Host execution escapes the sandbox: the only "remember" option is a
+                        // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
+                        Button("Allow for Session") { respond(.allowAlways(.session)) }
+                    } else {
+                        Button("Allow Always") { respond(.allowAlways(.toolName)) }
+                    }
+                    Button("Allow") { respond(.allow()) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
                 }
-                Button("Allow") { respond(.allow()) }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(12)
