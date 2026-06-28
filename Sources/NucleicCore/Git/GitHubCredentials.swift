@@ -541,20 +541,11 @@ public enum GitHubCredentialProvisioner {
             atPath: dir, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
         // On the host the secret dir *is* the path the env references (no bind-mount remap), so the
-        // host home and the "container" home are the same directory.
-        var env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
-        if let ssh = env["GIT_SSH_COMMAND"], !ssh.contains(" -F ") {
-            // No user-supplied Managed-Git ssh config, so `provision` left `-F` off. Add `-F /dev/null`
-            // to make the host's ssh hermetic from the user's personal setup: it ignores
-            // `~/.ssh/config` and the system config entirely, so a `Host *` stanza with a non-default
-            // `IdentityAgent` (e.g. 1Password's SSH agent) or an extra `IdentityFile` can't redirect
-            // us — and it drops those config `IdentityFile`s, which `IdentitiesOnly` would otherwise
-            // still honor. (`provision` already set `IdentityAgent=none`, covering an `SSH_AUTH_SOCK`
-            // agent too, and `IdentitiesOnly=yes`, dropping the default `~/.ssh/id_*` keys.) When the
-            // user *does* supply a config, `provision` emits `-F <that file>` instead — honoring its
-            // connectivity directives while the command-line identity/agent pins still win.
-            env["GIT_SSH_COMMAND"] = ssh + " -F /dev/null"
-        }
+        // host home and the "container" home are the same directory. `provision` already makes the
+        // ssh command hermetic — `-F /dev/null` (no user config) or `-F <that file>` (user config) —
+        // so the host inherits the same isolation from the user's `~/.ssh/config` / ssh-agent that the
+        // sandbox gets, with no extra step here.
+        let env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (env, cleanup)
     }
