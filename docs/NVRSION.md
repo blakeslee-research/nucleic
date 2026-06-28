@@ -248,6 +248,19 @@ per-edit churn.
   surfaced as the **"Integrate trunk → `<base>`"** button. `git merge --squash nucleic/trunk` into a
   checkout of `base` → **one clean commit** on the real branch (trailer `Nucleic-Promote: 1`), then a
   best-effort merge of `base` back into the trunk so the *next* promotion squashes only new work.
+  The commit **message is the trunk's running change summary** — `nvrsion: <summary of changes>`,
+  not a fixed "promoted trunk to `<base>`". The summary is **built incrementally**: each time a
+  session finishes a turn that landed work, `AppStore` folds a small per-turn digest (the chat's
+  goal + the files it landed) into the running summary via `IntelligenceProviding.updateTrunkSummary`
+  (the on-device model when available, else a deterministic accumulating fold). Folding small
+  increments — rather than summarizing the whole accumulated diff at promote time — is what keeps a
+  small **on-device** model accurate. The summary is persisted in a sidecar
+  (`<repo>/.nucleic/trunk-summary`, beside the trunk/promote worktrees), so it survives restarts;
+  folds are serialized per project and run outside the trunk's index gate, so a slow fold never
+  stalls a sibling's land. A successful promotion clears it (the work shipped), so the next message
+  describes only work landed afterward; if Intelligence is off or nothing has folded yet, the message
+  falls back to `nvrsion: promote trunk to <base>`. (Per-session promotion keeps its own
+  chat-named message — it ships one chat, not the whole accumulated trunk.)
   Conflicts (e.g. `base` edited outside the trunk) reset cleanly and are reported; an unchanged trunk
   returns *nothing-to-promote*. It waits for the project to fall quiet (no chat mid-turn), and an
   auto-integrate countdown ships it on its own once it does. **Where it runs (`PromoteCheckout`):**
