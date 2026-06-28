@@ -603,15 +603,18 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
     }
 
-    /// Whether the commit at `ref` carries a recorded signature, read from git's `%G?`
-    /// placeholder: "N" means no signature, while every other status (G/U/X/Y/R/E/B) means
-    /// git stored one. Best-effort — a failed query reports "unsigned" rather than throwing,
-    /// so a missing signing note can never fail an otherwise-successful integration.
+    /// Whether the commit at `ref` carries a recorded signature — read from the presence of a
+    /// `gpgsig` header on the raw commit object (`%GG` is git's "raw signature" placeholder, empty
+    /// when the commit is unsigned). This is deliberately *not* `%G?`: that placeholder reports the
+    /// *verification* result, which for an SSH signature is "N" (treated as unsigned) whenever no
+    /// `gpg.ssh.allowedSignersFile` is configured — the common case on a dev host — so a genuinely
+    /// signed commit would be misreported as unsigned. Detecting the stored signature itself avoids
+    /// depending on a verifier the host may not have set up. Best-effort — a failed query reports
+    /// "unsigned" rather than throwing, so a missing signing note can't fail a good integration.
     private func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
-        guard let result = try? await git.run(["show", "-s", "--format=%G?", ref], in: cwd),
+        guard let result = try? await git.run(["show", "-s", "--format=%GG", ref], in: cwd),
               result.ok else { return false }
-        let status = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !status.isEmpty && status != "N"
+        return !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Sets aside any uncommitted changes (tracked edits *and* untracked files) in `cwd`
