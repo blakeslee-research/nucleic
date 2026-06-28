@@ -96,7 +96,7 @@ struct HomeView: View {
             StatCard(value: running.count, label: "In progress", icon: "circle.lefthalf.filled")
             StatCard(value: counts.activeChats, label: "Active", icon: "bolt")
             StatCard(value: counts.messages, label: "Messages", icon: "paperplane")
-            StatCard(value: TokenCount.abbreviated(counts.tokens), label: "Tokens", icon: "number")
+            StatCard(values: TokenCount.adaptiveCandidates(counts.tokens), label: "Tokens", icon: "text.word.spacing")
         }
     }
 }
