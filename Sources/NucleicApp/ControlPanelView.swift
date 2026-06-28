@@ -440,6 +440,45 @@ private struct ControlInfoRow: View {
     }
 }
 
+/// The container section's first-run download indicator: a labeled progress bar shown while the
+/// engine acquires the sandbox's on-disk artifacts (the Linux kernel, the container runtime, and —
+/// the dominant cost — the sandbox image, then its unpack). Determinate when the registry reports
+/// byte totals (a real fill + percentage + "MB" readout), otherwise an indeterminate sweeping bar.
+/// Either way it tells the user the container is *downloading*, the usual reason a first session
+/// stalls before it responds.
+private struct DownloadBar: View {
+    @Environment(\.appPalette) private var palette
+    let progress: ContainerDownloadProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Text(progress.label).font(.caption).lineLimit(1)
+                Spacer(minLength: 8)
+                if let fraction = progress.fraction {
+                    Text("\(Int((fraction * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            // Determinate when bytes are known; an indeterminate sweep otherwise.
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction).tint(palette.accent)
+            } else {
+                ProgressView().progressViewStyle(.linear).tint(palette.accent)
+            }
+            if let detail = progress.byteDetail {
+                Text(detail).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("The sandbox container is downloading — the first session waits for this to finish.")
+    }
+}
+
 /// A compact "progress-like" usage line for the container resource monitor: a fixed-width label
 /// (`CPU` / `RAM`), a thin capsule bar filled to `percent`, and the percentage. The fill is
 /// color-coded by load — green below 70%, amber 70–89%, red 90%+ — so a container creeping toward
