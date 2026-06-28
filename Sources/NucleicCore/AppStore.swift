@@ -843,7 +843,8 @@ public final class AppStore: ConflictArbiter {
                     let contribution = activityContribution(events: events, calendar: calendar)
                     return PreparedSession(
                         id: item.id, events: events, lastReply: lastReply(in: events),
-                        messageCount: contribution.messages, activityByDay: contribution.byDay)
+                        messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
+                        tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay)
                 }
             }
             var result: [SessionID: PreparedSession] = [:]
