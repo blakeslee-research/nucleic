@@ -1502,6 +1502,11 @@ struct ApprovalBar: View {
                 // A mixed `rm`/`git` pipeline as a step list, destructive deletes flagged; the
                 // literal command stays one tap away under "Show command".
                 CommandStepsCard(block: shellBlock, rawCommand: detail, tint: palette.attention)
+            } else if let hostCommandConflict {
+                // A host-command conflict: another session is already running a similar command.
+                // Name which session(s) and why, so the user can spot a true clash — or override a
+                // false positive — at a glance (HOST_EXEC §concurrency).
+                HostCommandConflictCard(info: hostCommandConflict, tint: palette.attention)
             } else if let hostExecCommand {
                 // A `host_exec` call: name the tool being invoked and show the command it wants
                 // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
