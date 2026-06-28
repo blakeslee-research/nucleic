@@ -1393,7 +1393,7 @@ private struct TranscriptBottomEdgeKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
-/// The floating "jump to the latest" arrow shown above the chat bar while the user
+/// The floating "jump to the latest" chevron shown above the chat bar while the user
 /// has scrolled up away from the bottom of the transcript.
 private struct JumpToBottomButton: View {
     @Environment(\.appPalette) private var palette
@@ -1401,7 +1401,7 @@ private struct JumpToBottomButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: "arrow.down")
+            Image(systemName: "chevron.down")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(palette.accent)
                 .frame(width: 30, height: 30)
