@@ -226,10 +226,11 @@ final class BuildRunRunner {
     }
 
     private func run(command: String, cwd: String) async {
-        // Pin github.com git/gh in this host build/run to the Managed Git key (never the user's
-        // ssh-agent/personal keys), while non-GitHub ssh keeps using the user's own setup. No-op
-        // when no Managed Git credential is configured. Mirrors host_exec (`runOnHost`).
-        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost(scope: .gitHubOnly)
+        // Pin this host build/run's git (every remote) to the Managed Git key (never the user's
+        // ssh-agent/personal keys). GIT_SSH_COMMAND governs only git, so a standalone `ssh` the
+        // build runs is unaffected. No-op when no Managed Git credential is configured. Mirrors
+        // host_exec (`runOnHost`).
+        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { gitCleanup() }
         var env = gitEnv
         env.removeValue(forKey: "GH_CONFIG_DIR")
