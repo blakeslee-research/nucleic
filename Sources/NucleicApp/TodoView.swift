@@ -422,22 +422,12 @@ private struct TodoRow: View {
     @ViewBuilder
     private var dispatchControl: some View {
         if let project = taggedProject {
-            // A split button: the main face fires the agent and stays put; the trailing
-            // chevron drops a menu whose one action also follows into the new session.
-            // (.borderedProminent reads gray here because .menuStyle(.button) overrides the
-            // prominent tint — kept intentionally; the alternative teal is harder to read.)
-            Menu {
-                Button {
-                    Task { await store.dispatchTodo(todo.id, in: project, follow: true) }
-                } label: {
-                    Label("Dispatch and Follow", systemImage: "paperplane.fill")
-                }
+            // A plain button that fires the agent in the tagged project and stays put.
+            Button {
+                Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
             } label: {
                 Label("Dispatch", systemImage: "paperplane.fill")
-            } primaryAction: {
-                Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
             }
-            .menuStyle(.button)
             .buttonStyle(.borderedProminent)
             .fixedSize()
             .help("Start an agent on this in \(project.name)")

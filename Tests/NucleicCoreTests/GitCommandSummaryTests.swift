@@ -87,6 +87,23 @@ import Testing
         #expect(
             GitCommandSummary.summary(for: "git clone https://github.com/org/repo.git")
                 == "Clone repo")
+        // Regression: a value option preceding the URL must not be read as the repo name.
+        // `git clone --depth 1 <url>` used to mislabel as "Clone 1" (the `--depth` value),
+        // hiding the repo and confusing the Control activity feed.
+        #expect(
+            GitCommandSummary.summary(for: "git clone --depth 1 https://github.com/org/repo.git")
+                == "Clone repo")
+        #expect(
+            GitCommandSummary.summary(for: "git clone --branch main --depth 1 https://github.com/org/repo.git")
+                == "Clone repo")
+        // The interceptor classifies a raw argv (the shim's report) the same way.
+        #expect(
+            GitCommandSummary.classify(argv: ["clone", "--depth", "1", "git@github.com:org/repo.git"])?.label
+                == "Clone repo")
+        // `--depth=1` (self-contained) already parsed correctly — keep it working.
+        #expect(
+            GitCommandSummary.summary(for: "git clone --depth=1 https://github.com/org/repo.git")
+                == "Clone repo")
     }
 
     @Test func worktreeAndRevParse() {

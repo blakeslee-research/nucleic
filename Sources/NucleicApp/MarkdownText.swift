@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// A lightweight Markdown renderer for chat messages: fenced code blocks, headings,
@@ -34,7 +35,26 @@ struct MarkdownText: View {
 
     private enum Block { case code(String), text(String), table([[String]]) }
 
+    /// Parsed-block cache. The same message string is re-parsed on every body
+    /// re-evaluation (scrolling, hover, a sibling row streaming) and on every chat
+    /// reopen, yet structural parsing is independent of `bodySize` — so the source
+    /// string is a complete key. Bounded; `NSCache` also evicts under memory pressure.
+    private final class ParsedBlocks { let blocks: [Block]; init(_ b: [Block]) { self.blocks = b } }
+    private static let blockCache: NSCache<NSString, ParsedBlocks> = {
+        let cache = NSCache<NSString, ParsedBlocks>()
+        cache.countLimit = 2048
+        return cache
+    }()
+
     private static func parse(_ markdown: String) -> [Block] {
+        let key = markdown as NSString
+        if let hit = blockCache.object(forKey: key) { return hit.blocks }
+        let blocks = parseUncached(markdown)
+        blockCache.setObject(ParsedBlocks(blocks), forKey: key)
+        return blocks
+    }
+
+    private static func parseUncached(_ markdown: String) -> [Block] {
         var blocks: [Block] = []
         var textBuffer: [String] = []
         func flush() {
@@ -184,11 +204,29 @@ struct MarkdownText: View {
     }
 
     private func inline(_ string: String) -> Text {
+        Text(Self.attributedInline(string))
+    }
+
+    /// Inline-Markdown cache. `AttributedString(markdown:)` is the dominant per-row cost
+    /// when a transcript first lays out — it runs once per prose line — and the same lines
+    /// recur across re-renders and reopens, so memoize the parsed result. Independent of
+    /// `bodySize` (callers apply the font), so the source string is a complete key.
+    private final class InlineBox { let value: AttributedString; init(_ v: AttributedString) { self.value = v } }
+    private static let inlineCache: NSCache<NSString, InlineBox> = {
+        let cache = NSCache<NSString, InlineBox>()
+        cache.countLimit = 16384
+        return cache
+    }()
+
+    private static func attributedInline(_ string: String) -> AttributedString {
+        let key = string as NSString
+        if let hit = inlineCache.object(forKey: key) { return hit.value }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        if let attributed = try? AttributedString(markdown: string, options: options) {
-            return Text(attributed)
-        }
-        return Text(string)
+        // Fall back to the plain string on parse failure — `Text(AttributedString(string))`
+        // renders identically to `Text(string)`, so callers see no behavioral change.
+        let parsed = (try? AttributedString(markdown: string, options: options)) ?? AttributedString(string)
+        inlineCache.setObject(InlineBox(parsed), forKey: key)
+        return parsed
     }
 }

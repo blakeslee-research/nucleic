@@ -304,6 +304,7 @@ public final class AppStore: ConflictArbiter {
             // Reset synchronously so the (possibly shorter) newly-selected session's
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
+            openTranscriptVersion &+= 1
             openApprovals = []
             openSession = nil
             openSummary = ""
@@ -318,6 +319,15 @@ public final class AppStore: ConflictArbiter {
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
     public private(set) var openTranscript: [AgentEvent] = []
+    /// Monotonic token bumped on every assignment to `openTranscript` (the three writers:
+    /// the session-switch reset above, `revertOpenSession`, and `applyOpenTranscript`). The
+    /// transcript view keys its projection cache on this, so the many body re-evaluations
+    /// that don't touch the transcript (scrolling, hover, viewport measurement) can skip
+    /// recomputing the O(n) projection. A plain `count`/`last.seq` signature is *not* enough:
+    /// `revert` resets the canonical seq counter (Transcript.swift), so a revert-then-regrow
+    /// can reuse a prior (count, seq) pair over different content — a strictly increasing
+    /// version cannot collide.
+    public private(set) var openTranscriptVersion: Int = 0
     public private(set) var openApprovals: [ApprovalRequest] = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
@@ -582,6 +592,16 @@ public final class AppStore: ConflictArbiter {
     /// How long a project's trunk must stay continuously integratable before it auto-promotes.
     /// Internal so tests can shorten it (or drive `fireNvrsionAutoIntegration` directly).
     var nvrsionAutoIntegrateDelay: Duration = .seconds(3)
+    /// Repo-relative paths each nvrsion session has landed into the trunk during its *current* turn
+    /// (NVRSION §6). Accumulated as edits land and consumed at turn-end (`.runFinished`) to fold a
+    /// per-turn digest into the trunk's running change summary, then cleared. Keyed by session.
+    private var nvrsionTurnLanded: [SessionID: Set<String>] = [:]
+    /// Per-project serial chain for the running-summary fold (NVRSION §6): each turn's fold awaits
+    /// the prior one, so the read-modify-write of the trunk's summary sidecar can't race — without
+    /// holding the trunk's index gate, so a slow on-device fold never stalls a sibling's land. The
+    /// stored task is always the latest in the chain; awaiting it (e.g. before a promote reads the
+    /// summary) awaits every fold queued so far.
+    private var nvrsionSummaryFold: [ProjectID: Task<Void, Never>] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -2514,6 +2534,9 @@ public final class AppStore: ConflictArbiter {
                 // so it can't have added anything). Optimistic: avoids a git diff on every edit.
                 if case .landed(let sha) = result {
                     nvrsionPendingByID[session.projectID] = true
+                    // Remember this file as part of the turn's contribution, to fold into the trunk's
+                    // running change summary at turn-end (NVRSION §6).
+                    nvrsionTurnLanded[sessionID, default: []].insert(rel)
                     // Newly-pending: arm the auto-integrate countdown (a no-op until this project's
                     // chats fall quiet, since the landing session is itself mid-turn right now).
                     reconsiderNvrsionAutoIntegration(session.projectID)
@@ -2538,7 +2561,16 @@ public final class AppStore: ConflictArbiter {
                                       icon: "exclamationmark.triangle")
             }
         case .runFinished:
-            // Turn-end: release every file the turn held warm (NVRSION §4).
+            // Turn-end: if this turn landed work, fold its contribution into the trunk's running
+            // change summary (NVRSION §6) — built incrementally, per turn, so the eventual promotion
+            // ships a meaningful, on-device-accurate message instead of summarizing the whole diff.
+            if let landed = nvrsionTurnLanded.removeValue(forKey: sessionID), !landed.isEmpty {
+                let digest = Self.nvrsionTurnDigest(
+                    title: session.title, events: await controller.transcriptSoFar(),
+                    files: landed.sorted())
+                foldNvrsionSummary(projectID: session.projectID, trunkPath: trunkPath, digest: digest)
+            }
+            // Release every file the turn held warm (NVRSION §4).
             await lockManager.releaseAll(sessionID)
             await nvrsionGovernor.forget(sessionID)
         default:
@@ -2591,19 +2623,74 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Fold one nvrsion session turn's contribution (its `digest`) into the project trunk's running
+    /// change summary (NVRSION §6), off the hot path. Serialized per project via `nvrsionSummaryFold`
+    /// so each fold reads the prior fold's result before laying its own increment over it — and runs
+    /// OUTSIDE the trunk's index gate, so a slow on-device fold can never stall a sibling's land. The
+    /// read-modify-write goes through the sidecar (`NvrsionTrunk.changeSummary`/`recordChangeSummary`)
+    /// so it survives a restart, exactly as the trunk itself does.
+    private func foldNvrsionSummary(projectID: ProjectID, trunkPath: String, digest: String) {
+        let intelligence = self.intelligence
+        let trunk = self.nvrsionTrunk
+        let prior = nvrsionSummaryFold[projectID]
+        nvrsionSummaryFold[projectID] = Task {
+            _ = await prior?.value  // chain after the previous fold so the sidecar isn't raced
+            let previous = await trunk.changeSummary(trunkPath: trunkPath)
+            let updated = await intelligence.updateTrunkSummary(previous: previous, with: digest)
+            await trunk.recordChangeSummary(trunkPath: trunkPath, updated)
+        }
+    }
+
+    /// A concise, model- and heuristic-friendly description of one session turn's contribution to the
+    /// trunk — the chat's intent (its title and the turn's request) plus the files it landed — that
+    /// `updateTrunkSummary` folds into the running summary (NVRSION §6). Kept short and at task
+    /// altitude (not a command log) so the on-device fold stays accurate. The `Chat:`/`Goal:` labels
+    /// are what the heuristic fold's `trunkClause` keys off when no model is available.
+    static func nvrsionTurnDigest(title: String, events: [AgentEvent], files: [String]) -> String {
+        var parts: [String] = []
+        let chat = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !chat.isEmpty { parts.append("Chat: \(chat)") }
+        let request = HeuristicSummary.lastTurn(events).request?
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if let request, !request.isEmpty { parts.append("Goal: \(request.prefix(200))") }
+        if !files.isEmpty {
+            let shown = files.prefix(8).joined(separator: ", ")
+            parts.append("Files changed: \(shown)\(files.count > 8 ? ", …" : "")")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    /// The commit message for a whole-trunk promotion (NVRSION §6): the running change summary
+    /// maintained as sessions landed work, as `nvrsion: <summary>`. Falls back to the plain
+    /// `nvrsion: promote trunk to <base>` when no summary exists (Intelligence off, or nothing
+    /// folded yet). The summary's internal line breaks collapse to a single subject line.
+    static func nvrsionPromoteMessage(summary: String, base: String) -> String {
+        let collapsed = summary
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.isEmpty ? "nvrsion: promote trunk to \(base)" : "nvrsion: \(collapsed)"
+    }
+
     /// Promote an nvrsion project's accumulated trunk work into its real base branch (NVRSION §6) —
     /// the explicit "ship everything on the trunk" action. Squashes the trunk into the base as one
-    /// commit. Returns true on success; reports nothing-to-promote / conflicts / failure via
-    /// `lastError`. (Per-session autoship-on-completion is a future refinement; see docs/NVRSION.md.)
+    /// commit, captioned with the running change summary built up as sessions landed work. Returns
+    /// true on success; reports nothing-to-promote / conflicts / failure via `lastError`.
     @discardableResult
     public func promoteNvrsionTrunk(_ projectID: ProjectID) async -> Bool {
         guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
         else { lastError = "nvrsion is not active for this project."; return false }
         let base = project.defaultBranch.value
+        // Make sure the running summary reflects every landed turn before we read it for the message:
+        // await any in-flight fold for this project (each turn's fold chains onto the stored task).
+        await nvrsionSummaryFold[projectID]?.value
+        let summary = await nvrsionTrunk.changeSummary(trunkPath: project.resolvedTrunkPath)
         switch await nvrsionTrunk.promote(
             root: project.rootPath, trunkPath: project.resolvedTrunkPath,
             trunkBranch: nvrsion.trunkBranch, base: base,
-            message: "nvrsion: promote trunk to \(base)")
+            message: Self.nvrsionPromoteMessage(summary: summary, base: base))
         {
         case .promoted(let sha):
             lastError = nil
@@ -3588,6 +3675,7 @@ public final class AppStore: ConflictArbiter {
         let history = await controller.transcriptSoFar()
         let snapshot = await controller.snapshot
         openTranscript = history
+        openTranscriptVersion &+= 1
         openSession = snapshot.session
         openApprovals = snapshot.pendingApprovals
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
@@ -4617,6 +4705,7 @@ public final class AppStore: ConflictArbiter {
     private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) {
         guard sessionID == openSessionID, events.count >= openTranscript.count else { return }
         openTranscript = events
+        openTranscriptVersion &+= 1
     }
 
     /// Reconcile a session's "completed but not yet opened" flag so the sidebar shows an

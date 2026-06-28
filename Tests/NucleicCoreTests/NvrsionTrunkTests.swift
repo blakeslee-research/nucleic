@@ -309,6 +309,41 @@ struct NvrsionTrunkTests {
             message: "promote") == .nothingToPromote)
     }
 
+    @Test func changeSummaryRoundTripsAndClears() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+
+        // Empty before anything is recorded.
+        #expect(await trunk.changeSummary(trunkPath: trunkPath) == "")
+        // Recorded text round-trips (trimmed).
+        await trunk.recordChangeSummary(trunkPath: trunkPath, "  Add login button; fix token refresh\n")
+        #expect(await trunk.changeSummary(trunkPath: trunkPath) == "Add login button; fix token refresh")
+        // An empty/blank record clears it (deletes the sidecar).
+        await trunk.recordChangeSummary(trunkPath: trunkPath, "   ")
+        #expect(await trunk.changeSummary(trunkPath: trunkPath) == "")
+    }
+
+    @Test func promoteCommitsTheSummaryMessageAndClearsIt() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+
+        // A running summary accumulated as work landed, plus the work itself on the trunk.
+        await trunk.recordChangeSummary(trunkPath: trunkPath, "Add a; tidy b")
+        try repo.write("a.txt", "from A\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: .generate(), paths: ["a.txt"], message: "A")
+
+        // Promoting uses the caller-supplied (summary-derived) message verbatim as the commit subject…
+        guard case .promoted = await trunk.promote(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            message: "nvrsion: Add a; tidy b") else {
+            Issue.record("promote failed"); return
+        }
+        let body = try await repo.run(["log", "-1", "--format=%B", "main"]).stdout
+        #expect(body.contains("nvrsion: Add a; tidy b"))
+        // …and a successful promotion consumes the running summary, so the next cycle starts fresh.
+        #expect(await trunk.changeSummary(trunkPath: trunkPath) == "")
+    }
+
     @Test func hasPendingWorkTracksTheTrunkAgainstBase() async throws {
         let (repo, trunk, trunkPath) = try await makeTrunk()
         defer { repo.cleanup() }

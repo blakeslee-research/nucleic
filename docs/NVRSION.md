@@ -248,6 +248,19 @@ per-edit churn.
   surfaced as the **"Integrate trunk → `<base>`"** button. `git merge --squash nucleic/trunk` into a
   checkout of `base` → **one clean commit** on the real branch (trailer `Nucleic-Promote: 1`), then a
   best-effort merge of `base` back into the trunk so the *next* promotion squashes only new work.
+  The commit **message is the trunk's running change summary** — `nvrsion: <summary of changes>`,
+  not a fixed "promoted trunk to `<base>`". The summary is **built incrementally**: each time a
+  session finishes a turn that landed work, `AppStore` folds a small per-turn digest (the chat's
+  goal + the files it landed) into the running summary via `IntelligenceProviding.updateTrunkSummary`
+  (the on-device model when available, else a deterministic accumulating fold). Folding small
+  increments — rather than summarizing the whole accumulated diff at promote time — is what keeps a
+  small **on-device** model accurate. The summary is persisted in a sidecar
+  (`<repo>/.nucleic/trunk-summary`, beside the trunk/promote worktrees), so it survives restarts;
+  folds are serialized per project and run outside the trunk's index gate, so a slow fold never
+  stalls a sibling's land. A successful promotion clears it (the work shipped), so the next message
+  describes only work landed afterward; if Intelligence is off or nothing has folded yet, the message
+  falls back to `nvrsion: promote trunk to <base>`. (Per-session promotion keeps its own
+  chat-named message — it ships one chat, not the whole accumulated trunk.)
   Conflicts (e.g. `base` edited outside the trunk) reset cleanly and are reported; an unchanged trunk
   returns *nothing-to-promote*. It waits for the project to fall quiet (no chat mid-turn), and an
   auto-integrate countdown ships it on its own once it does. **Where it runs (`PromoteCheckout`):**
@@ -419,11 +432,16 @@ public actor NvrsionTrunk {
     /// Land exactly `paths` for `session` as one path-scoped commit (serialized). Runs the
     /// pre-land hook first; returns .rejected(stderr) if it fails (lock kept warm by the caller).
     public func land(_ session: SessionID, paths: [String]) async -> NvrLandResult
-    /// Promote the whole trunk → base (squash; §6).
-    public func promote(...) async -> NvrPromoteResult
+    /// Promote the whole trunk → base (squash; §6). `message` is the running change summary
+    /// (`nvrsion: <summary>`); a successful promote clears the sidecar summary.
+    public func promote(..., message: String) async -> NvrPromoteResult
     /// Promote one chat → base (§6): lift the current trunk content of the files `session` is the
     /// latest author of onto base as one commit. Idempotent; never touches the trunk working copy.
     public func promoteSession(..., session: SessionID, message: String) async -> NvrPromoteResult
+    /// The trunk's running change summary, maintained incrementally as sessions land work (§6),
+    /// and recorded back after each per-turn fold. Persisted in `<repo>/.nucleic/trunk-summary`.
+    public func changeSummary(trunkPath: String) -> String
+    public func recordChangeSummary(trunkPath: String, _ summary: String)
 }
 
 // AppStore surfaces both as user actions:
@@ -489,6 +507,7 @@ New: `NvrsionTrunkTests`, `NvrsionReleaseGovernorTests`.
 | 14 | Per-chat promote, shared file | A edits a file after B: A (latest author) ships the file whole; B then has nothing left to promote. |
 | 15 | Per-chat promote, base diverged | A file edited on `base` outside the trunk → `.conflicted`; base's edit survives untouched. |
 | 16 | Per-chat promote doesn't wait | With a long-running sibling, whole-trunk integrate is unavailable, yet a finished chat promotes; a mid-turn chat's own promote is refused. |
+| 17 | Running summary as promote message | Per-turn folds accumulate a change summary; the whole-trunk promote commits `nvrsion: <summary>`; a successful promote clears the sidecar so the next message starts fresh; empty summary falls back to `nvrsion: promote trunk to <base>`. |
 
 ---
 

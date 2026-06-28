@@ -182,6 +182,22 @@ public actor CodexAppServerBackend: AgentBackend {
             // 1. Spawn `codex app-server` — inside the shared control container (stdio over vsock)
             // when this run carries a vsock control socket, else on the host. Gated on that signal,
             // so default behavior is unchanged. (Requires `codex` + its auth in the sandbox image.)
+            // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
+            // run's lifetime (shredded when this `do` block exits — after the agent process ends). A
+            // containerized run gets the key via `provision` (cspec.env). No-op when unset.
+            let isHostRun = !(containerManager != nil && run.container?.controlSocketHostPath != nil)
+            var hostManagedGitEnv: [String: String] = [:]
+            let hostManagedGitCleanup: @Sendable () -> Void
+            if isHostRun {
+                let (e, c) = GitHubCredentialProvisioner.provisionHost()
+                hostManagedGitEnv = e
+                hostManagedGitEnv.removeValue(forKey: "GH_CONFIG_DIR")
+                hostManagedGitCleanup = c
+            } else {
+                hostManagedGitCleanup = {}
+            }
+            defer { hostManagedGitCleanup() }
+
             let handle: any ProcessHandle
             if let containerManager, let cspec = run.container, let controlSock = cspec.controlSocketHostPath {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
@@ -225,7 +241,7 @@ public actor CodexAppServerBackend: AgentBackend {
                     executable: configuration.executable,
                     args: ["app-server"],
                     cwd: run.worktree,
-                    env: run.extraEnv,
+                    env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }

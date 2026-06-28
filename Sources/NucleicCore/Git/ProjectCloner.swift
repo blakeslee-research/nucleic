@@ -72,15 +72,12 @@ public struct ProjectCloner: Sendable {
         let fm = FileManager.default
         let parent = (destination as NSString).deletingLastPathComponent
         try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
-        // For a GitHub clone, run with the app's configured GitHub credential (e.g. a
-        // Nucleic-managed key) pinned via `IdentitiesOnly`, so the host's ssh never falls back to —
-        // or prompts the keychain for — the user's personal ~/.ssh keys. A non-GitHub URL (a local
-        // path, another host) is cloned with the user's own environment, unchanged.
-        var env: [String: String] = [:]
-        var cleanup: @Sendable () -> Void = {}
-        if GitHubCredentialProvisioner.isGitHubRemote(url) {
-            (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
-        }
+        // Run with the app's configured Managed Git credential (e.g. a Nucleic-managed key) pinned via
+        // `IdentitiesOnly`, so the host's ssh never falls back to — or prompts the keychain for — the
+        // user's personal ~/.ssh keys. Applied to **every** remote, not just github.com: Managed Git
+        // is the one git identity. GIT_SSH_COMMAND governs only ssh transport, so a local-path clone is
+        // unaffected; a no-op when no Managed Git credential is configured.
+        let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
         try await git.checked(["clone", url, destination], in: parent, env: env)
     }

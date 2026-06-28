@@ -265,6 +265,38 @@ public actor NvrsionTrunk {
             .appendingPathComponent("promote")
     }
 
+    // MARK: Running change summary (NVRSION §6)
+
+    /// Sidecar file holding the trunk's running change summary: `<repo>/.nucleic/trunk-summary`, a
+    /// plain-text sibling of the trunk/promote worktrees (so it persists across restarts and is
+    /// never itself committed into the trunk). One per project — there is one trunk per project.
+    private func summaryFilePath(trunkPath: String) -> String {
+        ((trunkPath as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent("trunk-summary")
+    }
+
+    /// The trunk's running summary of changes accumulated since its last promotion (NVRSION §6),
+    /// or "" when none has been recorded yet. Read at promote time for the commit message, and
+    /// before each fold so the next increment lays over the current text. A plain file read — no
+    /// git, no index gate.
+    public func changeSummary(trunkPath: String) -> String {
+        let text = (try? String(contentsOfFile: summaryFilePath(trunkPath: trunkPath), encoding: .utf8)) ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Persist the trunk's running change summary, replacing any prior text; an empty/blank
+    /// `summary` clears it (deletes the sidecar). Folds are serialized per project by the caller
+    /// (`AppStore`), so this needn't take the index gate — it touches only the sidecar file.
+    public func recordChangeSummary(trunkPath: String, _ summary: String) {
+        let path = summaryFilePath(trunkPath: trunkPath)
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? FileManager.default.removeItem(atPath: path)
+        } else {
+            try? trimmed.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+    }
+
     /// Resolve the `PromoteCheckout` for `root`/`base`. Root-on-`base` ⇒ promote in the root (legacy
     /// path, unchanged). Otherwise ensure `<repo>/.nucleic/promote` is a clean worktree detached at
     /// `base`'s tip and use that — so promotion never depends on, nor disturbs, the primary checkout.
@@ -392,6 +424,9 @@ public actor NvrsionTrunk {
             // Resync the trunk onto the new base so the next promotion squashes only NEW work
             // (advances the merge-base). Best-effort: skipped harmlessly if the trunk is dirty.
             _ = try? await git.run(["merge", base], in: trunkPath)
+            // The trunk's accumulated work just shipped, so its running change summary is consumed —
+            // clear it so the next promotion's message describes only the work landed after this one.
+            recordChangeSummary(trunkPath: trunkPath, "")
             nvrsionLog.notice("nvrsion promote base=\(base, privacy: .public) sha=\(head, privacy: .public)")
             return .promoted(sha: head)
         }
@@ -617,6 +652,12 @@ public actor NvrsionTrunk {
         process.currentDirectoryURL = URL(fileURLWithPath: trunkPath)
         var env = ProcessInfo.processInfo.environment
         env["NUCLEIC_NVR_PATHS"] = paths.joined(separator: " ")
+        // Pin any git (every remote) the hook runs to the Managed Git key (never the user's
+        // ssh-agent/personal keys). GIT_SSH_COMMAND governs only git, so a standalone `ssh` is
+        // unaffected. No-op when unset. Shredded after the hook exits (the func awaits it).
+        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost()
+        defer { gitCleanup() }
+        for (k, v) in gitEnv where k != "GH_CONFIG_DIR" { env[k] = v }
         process.environment = env
         let outPipe = Pipe(), errPipe = Pipe()
         process.standardOutput = outPipe

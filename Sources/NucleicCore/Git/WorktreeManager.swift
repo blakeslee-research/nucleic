@@ -668,22 +668,29 @@ public actor GitWorktreeManager: WorktreeManaging {
     public func createPR(
         _ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String
     ) async throws -> URL {
-        // Pin a GitHub push to the app's configured credential (e.g. the Nucleic-managed key) so the
-        // host's ssh uses it instead of falling back to — or prompting the keychain for — the user's
-        // personal ~/.ssh keys. A non-GitHub origin keeps using the user's own environment, unchanged.
-        let origin = (try? await git.checked(["remote", "get-url", "origin"], in: worktree.path)) ?? ""
-        var pushEnv: [String: String] = [:]
-        var cleanup: @Sendable () -> Void = {}
-        if GitHubCredentialProvisioner.isGitHubRemote(origin) {
-            (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
-        }
+        // Pin the push to the app's configured Managed Git credential (e.g. the Nucleic-managed key)
+        // so the host's ssh uses it instead of falling back to — or prompting the keychain for — the
+        // user's personal ~/.ssh keys. Applied to **every** origin, not just github.com: Managed Git
+        // is the one git identity. A no-op when no Managed Git credential is configured.
+        let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
         try await git.checked(["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv)
         let gh = GitRunner(executable: "gh")
+        // `gh pr create` runs its own git/SSH against the remote (it can re-push the head, and queries
+        // the remote), so it must inherit the same managed-credential env as the push above. Without
+        // it, gh falls back to the host's ssh — the user's ssh-agent / personal `~/.ssh` keys — which
+        // prompts (e.g. 1Password) and authenticates as the user's own key, NOT the Managed Git key:
+        // the key ends up used only for signing, never transport. `GIT_SSH_COMMAND` pins the transport
+        // here too. Drop only `GH_CONFIG_DIR`: that dir carries `git_protocol: ssh` but no gh auth, and
+        // forcing it would break gh's *API* auth when no token is configured (gh resolves auth from
+        // `GH_TOKEN` or the host gh login instead) — the remote is already SSH, so pr-create needs
+        // nothing from it. `pushEnv` is empty when no Managed Git credential is set, so this no-ops then.
+        var ghEnv = pushEnv
+        ghEnv.removeValue(forKey: "GH_CONFIG_DIR")
         let out = try await gh.checked(
             ["pr", "create", "--base", base.value, "--head", worktree.branch,
              "--title", title, "--body", body],
-            in: worktree.path)
+            in: worktree.path, env: ghEnv)
         guard let url = out.split(separator: "\n").compactMap({ URL(string: String($0)) }).last else {
             throw GitError.commandFailed(command: "gh pr create", status: 0, stderr: "no URL in gh output: \(out)")
         }

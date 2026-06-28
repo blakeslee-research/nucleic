@@ -87,10 +87,11 @@ struct GitHubCredentialsTests {
         let known = (containerHome as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.knownHostsFile)
         let cmd = try #require(env["GIT_SSH_COMMAND"])
-        #expect(cmd.contains("ssh -i \(containerKey)"))
+        // Paths are single-quoted so a home dir with spaces survives git's shell word-split.
+        #expect(cmd.contains("ssh -i '\(containerKey)'"))
         #expect(cmd.contains("IdentitiesOnly=yes"))
         #expect(cmd.contains("StrictHostKeyChecking=accept-new"))
-        #expect(cmd.contains("UserKnownHostsFile=\(known)"))
+        #expect(cmd.contains("UserKnownHostsFile='\(known)'"))
 
         // Key written 0600 with a trailing newline appended.
         let hostKey = (home as NSString)
@@ -124,6 +125,9 @@ struct GitHubCredentialsTests {
             cfg[k] = v
         }
         #expect(cfg["gpg.format"] == "ssh")
+        // Signer pinned to OpenSSH so this env is safe host-side too (a global 1Password
+        // `gpg.ssh.program` would otherwise hijack signing and reject the key).
+        #expect(cfg["gpg.ssh.program"] == "/usr/bin/ssh-keygen")
         #expect(cfg["user.signingkey"] == containerKey)
         #expect(cfg["commit.gpgsign"] == "true")
         #expect(cfg["tag.gpgsign"] == "true")
@@ -272,7 +276,7 @@ struct GitHubCredentialsTests {
 
         let containerKey = (containerHome as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
-        #expect(try #require(env["GIT_SSH_COMMAND"]).contains("ssh -i \(containerKey)"))
+        #expect(try #require(env["GIT_SSH_COMMAND"]).contains("ssh -i '\(containerKey)'"))
         // No askpass — managed keys are passphrase-free.
         #expect(env["SSH_ASKPASS"] == nil)
 
@@ -312,10 +316,10 @@ struct GitHubCredentialsTests {
         #expect(cmd.contains("IdentityAgent=none"))
         #expect(cmd.contains("-F /dev/null"))
 
-        // The `-i <path>` key is written into a private temp dir, 0600…
-        let parts = cmd.split(separator: " ").map(String.init)
-        let i = try #require(parts.firstIndex(of: "-i"))
-        let keyPath = parts[i + 1]
+        // The `-i <path>` key is written into a private temp dir, 0600… (path is single-quoted in
+        // the command, so pull it out from between the quotes — robust even if it contained spaces).
+        let afterDashI = try #require(cmd.range(of: "-i '")).upperBound
+        let keyPath = String(cmd[afterDashI...].prefix { $0 != "'" })
         #expect(FileManager.default.fileExists(atPath: keyPath))
         let perms = try FileManager.default.attributesOfItem(atPath: keyPath)[.posixPermissions] as? Int
         #expect(perms == 0o600)
@@ -349,7 +353,7 @@ struct GitHubCredentialsTests {
         // …and ssh is pointed at the user's config (container path), honoring its connectivity.
         let containerConfig = (containerHome as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
-        #expect(cmd.contains("-F \(containerConfig)"))
+        #expect(cmd.contains("-F '\(containerConfig)'"))
 
         // The config is written host-side, 0600, with a single trailing newline.
         let hostConfig = (home as NSString)
@@ -359,14 +363,17 @@ struct GitHubCredentialsTests {
         #expect(perms == 0o600)
     }
 
-    @Test func noSSHConfigWritesNoFileAndNoDashF() {
+    @Test func noSSHConfigPinsDevNullAndWritesNoFile() {
         let home = tempHome()
         let env = GitHubCredentialProvisioner.provision(
             GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey),
             hostHomeDir: home, containerHomeDir: home)
-        // The sandbox command carries no `-F` when there's no extra config (the container has no
-        // personal ssh_config to shut out); the host adds `-F /dev/null` itself.
-        #expect(env["GIT_SSH_COMMAND"]?.contains(" -F ") == false)
+        // With no user ssh config, the sandbox command is hermetic: `-F /dev/null` so ssh ignores the
+        // container's `/etc/ssh/ssh_config` and any `~/.ssh/config` a tool/agent might write — which
+        // could otherwise carry a `Host github.com IdentityFile` that diverts the push off the key.
+        #expect(env["GIT_SSH_COMMAND"]?.contains(" -F /dev/null") == true)
+        #expect(env["GIT_SSH_COMMAND"]?.contains("IdentitiesOnly=yes") == true)
+        // No user-config file is written when none was supplied.
         let hostConfig = (home as NSString)
             .appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
         #expect(!FileManager.default.fileExists(atPath: hostConfig))
@@ -384,20 +391,6 @@ struct GitHubCredentialsTests {
         #expect(cmd.contains(GitHubCredentialProvisioner.sshConfigFile))
         #expect(!cmd.contains("/dev/null"))
         #expect(cmd.contains("IdentityAgent=none"))
-    }
-
-    @Test func isGitHubRemoteRecognizesGitHubTransportsOnly() {
-        // Every transport for github.com is recognized.
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("git@github.com:org/repo.git"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("ssh://git@github.com/org/repo.git"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("https://github.com/org/repo.git"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("https://user@github.com:443/org/repo"))
-        #expect(GitHubCredentialProvisioner.isGitHubRemote("  HTTPS://GitHub.com/Org/Repo  "))
-        // Non-GitHub remotes are left to the user's own environment.
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote("git@gitlab.com:org/repo.git"))
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote("https://github.example.com/org/repo"))
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote("/Users/me/local/repo"))
-        #expect(!GitHubCredentialProvisioner.isGitHubRemote(""))
     }
 
     // MARK: - Host-side commit signing (promote / integration commits)

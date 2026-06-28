@@ -54,6 +54,16 @@ public protocol IntelligenceProviding: Sendable {
     /// merge). `worktreeRoot`, when given, makes file paths render relative to the project's
     /// working directory. Has a heuristic default; the model-backed provider rewrites it.
     func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String]
+    /// Fold one newly-landed chunk of trunk work into the running summary of everything the
+    /// nvrsion trunk has accumulated since its last promotion (NVRSION §6). `previous` is the
+    /// summary so far ("" on the first chunk); `digest` describes the latest contribution (one
+    /// session's turn — its goal and the files it landed). Returns the updated summary: a short,
+    /// plain-language, imperative-verb description of the trunk's changes, used as the body of the
+    /// promotion commit message. Maintained INCREMENTALLY — each call sees only the newest
+    /// increment laid over the prior summary — so a small on-device model stays accurate where
+    /// summarizing the whole accumulated diff at once would not. Has a heuristic default (accumulate
+    /// short clauses); the model-backed provider rewrites it into a clean summary.
+    func updateTrunkSummary(previous: String, with digest: String) async -> String
 }
 
 /// Which tool-call families the AI rewrites in the collapsed block. Read families are
@@ -114,6 +124,13 @@ extension IntelligenceProviding {
     /// fallback for a non-Bash eligible family.
     public func summarizeToolFamily(_ calls: [ToolCall], worktreeRoot: String?) async -> [String] {
         HeuristicSummary.families(calls).map { HeuristicSummary.line(for: $0, relativeTo: worktreeRoot) }
+    }
+
+    /// Default: accumulate a short, deduped "; "-joined clause list (the model-free fold) — the
+    /// fallback when Intelligence is off/unavailable, and the seed the model-backed provider
+    /// refines (see `summarizeTodos` for why this is both a requirement and an extension default).
+    public func updateTrunkSummary(previous: String, with digest: String) async -> String {
+        HeuristicSummary.foldTrunkSummary(previous: previous, digest: digest)
     }
 }
 
@@ -813,6 +830,50 @@ public enum HeuristicSummary {
     }
 
     private static func fileName(_ path: String) -> String { (path as NSString).lastPathComponent }
+
+    /// Model-free fold of one newly-landed turn's `digest` into the running nvrsion trunk summary
+    /// (NVRSION §6). Keeps a short, deduped, "; "-joined list of clauses — one per contributing
+    /// turn — capped so the promotion commit message stays glanceable. The on-device provider
+    /// replaces this with a rewritten summary; this is the fallback and the seed it refines.
+    public static func foldTrunkSummary(previous: String, digest: String) -> String {
+        // Parse the prior summary back into its named clauses plus any "+N more" overflow count, so
+        // the count survives folds rather than resetting each time the tail is dropped.
+        var kept: [String] = []
+        var overflow = 0
+        for raw in previous.split(separator: ";") {
+            let part = raw.trimmingCharacters(in: .whitespaces)
+            if part.isEmpty { continue }
+            if part.hasPrefix("+"), part.hasSuffix("more"),
+               let n = Int(part.dropFirst().split(separator: " ").first ?? "") {
+                overflow += n
+            } else {
+                kept.append(part)
+            }
+        }
+        let clause = trunkClause(digest)
+        if !clause.isEmpty, !kept.contains(where: { $0.caseInsensitiveCompare(clause) == .orderedSame }) {
+            // Keep up to six named clauses inline; anything beyond folds into the overflow count.
+            if kept.count < 6 { kept.append(clause) } else { overflow += 1 }
+        }
+        let extra = overflow + max(0, kept.count - 6)
+        let more = extra > 0 ? "; +\(extra) more" : ""
+        return kept.prefix(6).joined(separator: "; ") + more
+    }
+
+    /// The short clause a model-free fold derives from a turn `digest` (see `nvrsionTurnDigest`):
+    /// its "Goal:" line (else "Chat:" line, else the first non-empty line), clipped to a handful of
+    /// words with surrounding punctuation removed.
+    private static func trunkClause(_ digest: String) -> String {
+        let lines = digest.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        func value(_ prefix: String) -> String? {
+            lines.first { $0.lowercased().hasPrefix(prefix) }
+                .map { String($0.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let base = value("goal:") ?? value("chat:") ?? lines.first(where: { !$0.isEmpty }) ?? ""
+        let words = base.split(separator: " ").prefix(10).joined(separator: " ")
+        return words.trimmingCharacters(in: CharacterSet(charactersIn: " .?!,:;\"'`"))
+    }
 
     /// A glanceable, model-free gist of a cluster of captured ideas: their count and
     /// the first few clipped to a clause each. The fallback for the to-do groups.

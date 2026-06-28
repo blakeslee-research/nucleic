@@ -425,9 +425,12 @@ public enum GitHubCredentialProvisioner {
             // or a user `-F` config); `accept-new` trusts GitHub's host key on first connect and
             // records it in a writable known_hosts inside the sandbox — avoids bundling host keys that
             // GitHub periodically rotates.
+            // Every path is single-quoted: `GIT_SSH_COMMAND` is word-split by the shell when git
+            // invokes it, so an unquoted macOS home (`~/Library/Application Support/…`) would split
+            // mid-path — ssh would read a truncated `-i` path and treat the rest as the hostname.
             var sshCommand =
-                "ssh -i \(containerKey) -o IdentitiesOnly=yes -o IdentityAgent=none"
-                + " -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=\(containerKnown)"
+                "ssh -i \(singleQuoted(containerKey)) -o IdentitiesOnly=yes -o IdentityAgent=none"
+                + " -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=\(singleQuoted(containerKnown))"
             if let extraConfig = config.sshConfig?.trimmingCharacters(in: .whitespacesAndNewlines),
                !extraConfig.isEmpty {
                 // The user's extra ssh config (a custom Hostname/Port, a ProxyCommand…). Written to a
@@ -439,8 +442,25 @@ public enum GitHubCredentialProvisioner {
                 let hostConfig = (hostHomeDir as NSString).appendingPathComponent(sshConfigFile)
                 let containerConfig = (containerHomeDir as NSString).appendingPathComponent(sshConfigFile)
                 writeSecret(extraConfig.hasSuffix("\n") ? extraConfig : extraConfig + "\n", to: hostConfig)
-                sshCommand += " -F \(containerConfig)"
+                sshCommand += " -F \(singleQuoted(containerConfig))"
+            } else {
+                // No user-supplied ssh config: pin ssh to its command-line options only, ignoring BOTH
+                // the container's `/etc/ssh/ssh_config` AND any `~/.ssh/config`. Without this, a
+                // `Host github.com` stanza in either — one a tool, `gh`, or the agent itself could write
+                // into the bind-mounted home mid-session — would be honored, and a stray `IdentityFile`
+                // there is added to ssh's identity list *even under `IdentitiesOnly`* (which only
+                // suppresses agent-offered keys, not config/default IdentityFiles), diverting the push
+                // off the Managed Git key onto whatever that file names. `IdentityAgent=none` already
+                // covers an agent; `-F /dev/null` closes the config-file vector too. This makes the
+                // sandbox ssh hermetic exactly like the host path (which previously appended this in
+                // `provisionHost`); a user who needs real connectivity directives supplies them via the
+                // "Extra OpenSSH config" setting, which takes the `-F <that file>` branch above instead.
+                sshCommand += " -F /dev/null"
             }
+            // `GIT_SSH_COMMAND` pins git's ssh to the Managed Git key for **every** remote (GitLab,
+            // Bitbucket, self-hosted, …), not just github.com — Managed Git is the one git identity.
+            // It governs only git's own ssh, so a standalone `ssh somehost` the agent/build runs is
+            // unaffected; a host needing different connectivity uses the "Extra OpenSSH config" setting.
             env["GIT_SSH_COMMAND"] = sshCommand
             if let passphrase = config.sshPassphrase, !passphrase.isEmpty {
                 // Encrypted key: OpenSSH can read the passphrase from an askpass helper instead of a
@@ -463,7 +483,13 @@ public enum GitHubCredentialProvisioner {
             }
             if config.signCommits {
                 // SSH commit signing: ssh-keygen signs with the private key at `user.signingkey`.
+                // Pin the signer to OpenSSH's ssh-keygen at its standard path. In the container this
+                // just makes the default explicit (the image's `openssh-client` installs it there); the
+                // payoff is host-side — when this env is used by `provisionHost`/host_exec, it overrides
+                // a global `gpg.ssh.program` like 1Password's `op-ssh-sign`, which can't sign with this
+                // key (it would fail the commit). Mirrors `commitSigning`'s same pin.
                 gitConfig.append(("gpg.format", "ssh"))
+                gitConfig.append(("gpg.ssh.program", "/usr/bin/ssh-keygen"))
                 gitConfig.append(("user.signingkey", containerKey))
                 gitConfig.append(("commit.gpgsign", "true"))
                 gitConfig.append(("tag.gpgsign", "true"))
@@ -528,20 +554,11 @@ public enum GitHubCredentialProvisioner {
             atPath: dir, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
         // On the host the secret dir *is* the path the env references (no bind-mount remap), so the
-        // host home and the "container" home are the same directory.
-        var env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
-        if let ssh = env["GIT_SSH_COMMAND"], !ssh.contains(" -F ") {
-            // No user-supplied Managed-Git ssh config, so `provision` left `-F` off. Add `-F /dev/null`
-            // to make the host's ssh hermetic from the user's personal setup: it ignores
-            // `~/.ssh/config` and the system config entirely, so a `Host *` stanza with a non-default
-            // `IdentityAgent` (e.g. 1Password's SSH agent) or an extra `IdentityFile` can't redirect
-            // us — and it drops those config `IdentityFile`s, which `IdentitiesOnly` would otherwise
-            // still honor. (`provision` already set `IdentityAgent=none`, covering an `SSH_AUTH_SOCK`
-            // agent too, and `IdentitiesOnly=yes`, dropping the default `~/.ssh/id_*` keys.) When the
-            // user *does* supply a config, `provision` emits `-F <that file>` instead — honoring its
-            // connectivity directives while the command-line identity/agent pins still win.
-            env["GIT_SSH_COMMAND"] = ssh + " -F /dev/null"
-        }
+        // host home and the "container" home are the same directory. `provision` already makes the
+        // ssh command hermetic — `-F /dev/null` (no user config) or `-F <that file>` (user config) —
+        // so the host inherits the same isolation from the user's `~/.ssh/config` / ssh-agent that the
+        // sandbox gets, with no extra step here.
+        let env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (env, cleanup)
     }
@@ -610,23 +627,6 @@ public enum GitHubCredentialProvisioner {
         ]
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (flags, env, cleanup)
-    }
-
-    /// Whether `url` is a github.com remote in any transport — scp-style `git@github.com:org/repo`,
-    /// `ssh://git@github.com/org/repo`, or `https://github.com/org/repo`. Host-side credential
-    /// provisioning is scoped to GitHub remotes (the "Git in Sandbox" setting is GitHub-specific), so
-    /// a non-GitHub remote — a corporate GitLab over SSH, a local path — keeps using whatever the
-    /// user's own environment provides, unchanged. Matches only github.com, not `github.<enterprise>`.
-    public static func isGitHubRemote(_ url: String) -> Bool {
-        let s = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !s.isEmpty else { return false }
-        // Strip an optional `scheme://`, take the authority (up to the first `/`), drop an optional
-        // `user@`, then take the host (up to a `:` scp-separator or port). scp URLs have no scheme.
-        let afterScheme = s.range(of: "://").map { String(s[$0.upperBound...]) } ?? s
-        let authority = afterScheme.prefix { $0 != "/" }
-        let hostPort = authority.split(separator: "@", maxSplits: 1).last ?? authority
-        let host = hostPort.prefix { $0 != ":" }
-        return host == "github.com"
     }
 
     /// Write `contents` to `path` with 0600 permissions, enforcing the mode even if the file
