@@ -1094,11 +1094,6 @@ struct SessionDetailView: View {
                 // usable whenever a session is open. While a turn runs, sending
                 // *queues* the message (see `send()`); the trailing button shows Stop
                 // when the box is empty and a send/queue arrow once the user types.
-                if !isArchived {
-                    ComposerAttachButton(isEnabled: session != nil) { picked in
-                        attachments.append(contentsOf: picked)
-                    }
-                }
                 ChatInputField(
                     text: $draft,
                     placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
