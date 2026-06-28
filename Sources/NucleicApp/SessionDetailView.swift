@@ -1429,20 +1429,6 @@ struct SessionDetailView: View {
     }
 }
 
-/// Reports the transcript scroll view's viewport height (its own bounds), so the
-/// bottom spacer's measured position can be compared against it.
-private struct TranscriptViewportHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
-/// Reports the bottom spacer's bottom edge, measured in the scroll view's coordinate
-/// space — near the viewport height when the user is parked at the bottom.
-private struct TranscriptBottomEdgeKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 /// The floating "jump to the latest" chevron shown above the chat bar while the user
 /// has scrolled up away from the bottom of the transcript.
 private struct JumpToBottomButton: View {
