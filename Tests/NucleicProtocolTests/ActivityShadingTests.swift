@@ -93,21 +93,27 @@ import Testing
     }
 
     @Test func adaptiveCandidatesRunWidestToNarrowest() {
-        // The full grouped number is locale-dependent, so assert against `.formatted()` rather
-        // than hardcoded separators; the compact suffixes are locale-independent.
-        // Billions: full → grouped-millions middle rung → compact.
-        #expect(TokenCount.adaptiveCandidates(1_632_451_000)
-            == [1_632_451_000.formatted(), 1_632.formatted() + "M", "1.6B"])
-        // Millions: full → grouped-thousands middle rung → compact.
-        #expect(TokenCount.adaptiveCandidates(4_532_100)
-            == [4_532_100.formatted(), 4_532.formatted() + "K", "4.5M"])
-        // Thousands: just full + compact (no meaningful middle rung).
-        #expect(TokenCount.adaptiveCandidates(12_345) == [12_345.formatted(), "12.3K"])
+        // Three significant numerals wide, two narrow — never the full number.
+        #expect(TokenCount.adaptiveCandidates(1_632_451_000) == ["1.63B", "1.6B"])
+        #expect(TokenCount.adaptiveCandidates(4_532_100) == ["4.53M", "4.5M"])
+        #expect(TokenCount.adaptiveCandidates(12_345) == ["12.3K", "12K"])
+    }
+
+    @Test func adaptiveCandidatesNeverExceedThreeNumerals() {
+        // The cap is the whole point: no rendering of any value shows more than three numerals.
+        for n in [0, 7, 942, 1_000, 12_345, 123_456, 4_532_100, 999_999_999, 1_632_451_000] {
+            for candidate in TokenCount.adaptiveCandidates(n) {
+                let numerals = candidate.filter(\.isNumber).count
+                #expect(numerals <= 3, "\(candidate) (from \(n)) shows \(numerals) numerals")
+            }
+        }
     }
 
     @Test func adaptiveCandidatesCollapseDuplicates() {
-        // Small values render identically at every rung — collapse to a single candidate.
+        // Round numbers and sub-unit values render identically at both rungs — one candidate.
         #expect(TokenCount.adaptiveCandidates(942) == ["942"])
         #expect(TokenCount.adaptiveCandidates(0) == ["0"])
+        #expect(TokenCount.adaptiveCandidates(2_000_000_000) == ["2B"])
+        #expect(TokenCount.adaptiveCandidates(123_456) == ["123K"])
     }
 }
