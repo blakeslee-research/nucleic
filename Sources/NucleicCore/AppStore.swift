@@ -826,6 +826,8 @@ public final class AppStore: ConflictArbiter {
         let lastReply: String?
         let messageCount: Int
         let activityByDay: [Date: Int]
+        let tokenCount: Int
+        let tokensByDay: [Date: Int]
     }
 
     /// Read every session's transcript concurrently OFF the main actor (this is the work
