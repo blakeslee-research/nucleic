@@ -329,31 +329,32 @@ public actor NvrsionTrunk {
         root: String, trunkPath: String, trunkBranch: String, base: String, message: String
     ) async -> NvrPromoteResult {
         await withGate {
-            // The squash merges trunk INTO whatever `root` has checked out — require that to be `base`,
-            // so we never land trunk work on the wrong branch.
-            let onBranch = (try? await git.run(["rev-parse", "--abbrev-ref", "HEAD"], in: root))?
-                .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard onBranch == base else {
-                return .failed("root checkout is on \(onBranch ?? "?"), not \(base) — can't promote")
+            // The squash merges trunk into a checkout of `base`. Resolve one that doesn't depend on
+            // where the primary checkout is parked (root if it's on `base`, else a detached worktree).
+            let checkout: PromoteCheckout
+            switch await resolvePromotionCheckout(root: root, trunkPath: trunkPath, base: base) {
+            case .success(let c): checkout = c
+            case .failure(let why): return .failed(why)
             }
+            let dir = checkout.dir
             // Nothing to do when the trunk's content already equals base.
-            if let diff = try? await git.run(["diff", "--quiet", base, trunkBranch], in: root), diff.status == 0 {
+            if let diff = try? await git.run(["diff", "--quiet", base, trunkBranch], in: dir), diff.status == 0 {
                 return .nothingToPromote
             }
-            let merge = try? await git.run(["merge", "--squash", trunkBranch], in: root)
+            let merge = try? await git.run(["merge", "--squash", trunkBranch], in: dir)
             guard let merge else { return .failed("git did not run") }
             if !merge.ok {
                 // Capture the conflicted paths, then reset (── --squash sets no MERGE_HEAD, so only a
                 // hard reset is the true inverse, mirroring WorktreeManager.integrate).
                 let conflicts = (try? await git.run(
-                    ["diff", "--name-only", "--diff-filter=U"], in: root))?
+                    ["diff", "--name-only", "--diff-filter=U"], in: dir))?
                     .stdout.split(separator: "\n").map(String.init) ?? []
-                _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                 nvrsionLog.error("nvrsion promote CONFLICT base=\(base, privacy: .public) files=\(conflicts.joined(separator: ","), privacy: .public)")
                 return .conflicted(conflicts.isEmpty ? ["<unknown>"] : conflicts)
             }
             // --squash stages without committing; commit unless the squash was a no-op.
-            if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: root), staged.status == 0 {
+            if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: dir), staged.status == 0 {
                 return .nothingToPromote
             }
             // Sign the promotion with the configured Managed Git key when "Sign commits with this
@@ -368,13 +369,19 @@ public actor NvrsionTrunk {
                 gpgArgs + ["commit", "-m", message,
                  "--trailer", "Nucleic-Promote: 1",
                  "--trailer", Self.coauthorTrailer],
-                in: root, env: signEnv)
+                in: dir, env: signEnv)
             guard let commit, commit.ok else {
-                _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                 return .failed(commit?.stderr ?? "commit failed")
             }
-            let head = (try? await git.run(["rev-parse", "HEAD"], in: root))?
+            let head = (try? await git.run(["rev-parse", "HEAD"], in: dir))?
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // On the detached-worktree path the commit landed on a detached HEAD — advance the real
+            // base ref to it (the root path already moved base by committing on it).
+            if let err = await advanceBase(checkout, base: base, to: head) {
+                _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
+                return .failed(err)
+            }
             // Resync the trunk onto the new base so the next promotion squashes only NEW work
             // (advances the merge-base). Best-effort: skipped harmlessly if the trunk is dirty.
             _ = try? await git.run(["merge", base], in: trunkPath)
