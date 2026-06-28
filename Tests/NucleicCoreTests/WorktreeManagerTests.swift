@@ -571,9 +571,18 @@ struct WorktreeManagerTests {
         #expect(await signed.count == 1)
         #expect(await signed.sha == commit)
         // …and git really recorded a signature on it.
-        let status = try await repo.run(["show", "-s", "--format=%G?", commit])
-            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        #expect(status != "N" && !status.isEmpty)
+        #expect(await Self.hasSignatureHeader(repo, commit))
+    }
+
+    /// Whether the commit `ref` carries a `gpgsig` header — the verification-independent signal
+    /// `WorktreeManager.commitIsSigned` uses (see its doc on why not `%G?`/`%GG`).
+    private static func hasSignatureHeader(_ repo: GitTestRepo, _ ref: String) async -> Bool {
+        guard let obj = try? await repo.run(["cat-file", "commit", ref]), obj.ok else { return false }
+        for line in obj.stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.isEmpty { break }
+            if line.hasPrefix("gpgsig ") { return true }
+        }
+        return false
     }
 
     // On the common path — no commit signing configured — the merge commit is unsigned, so
