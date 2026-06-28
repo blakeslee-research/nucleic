@@ -86,7 +86,7 @@ extension ContainerEngine {
             }
             // 8 GiB ext4: room for the image contents plus the agent's working files. Unpack reports
             // no byte stream, so this stage shows as an indeterminate "Unpacking sandbox image" bar.
-            await setDownloadPhase(.unpack)
+            setDownloadPhase(.unpack)
             let unpacker = EXT4Unpacker(blockSizeInBytes: 8 * 1024 * 1024 * 1024)
             _ = try await unpacker.unpack(image, for: .current, at: tmpURL)
             try? FileManager.default.removeItem(at: cacheURL)
