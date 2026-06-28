@@ -24,6 +24,35 @@ struct IntelligenceTests {
         #expect(!HeuristicTitle.looksLikeTitle("Title: Fix Login Button"))
     }
 
+    @Test func foldTrunkSummaryAccumulatesDedupedClauses() {
+        // First fold off an empty summary derives a clause from the digest's Goal line.
+        let one = HeuristicSummary.foldTrunkSummary(
+            previous: "", digest: "Chat: Login\nGoal: Add a login button\nFiles changed: ui/Login.swift")
+        #expect(one == "Add a login button")
+        // A second turn appends its clause; clauses join with "; ".
+        let two = HeuristicSummary.foldTrunkSummary(
+            previous: one, digest: "Chat: Auth\nGoal: Fix token refresh\nFiles changed: Auth.swift")
+        #expect(two == "Add a login button; Fix token refresh")
+        // Re-folding the same contribution is idempotent (case-insensitive de-dup).
+        let again = HeuristicSummary.foldTrunkSummary(
+            previous: two, digest: "Goal: fix token refresh")
+        #expect(again == two)
+    }
+
+    @Test func foldTrunkSummaryFallsBackToChatThenFirstLineAndCaps() {
+        // No Goal line → key off the Chat line.
+        #expect(HeuristicSummary.foldTrunkSummary(previous: "", digest: "Chat: Tidy settings layout")
+            == "Tidy settings layout")
+        // No labels at all → the first non-empty line, clipped to ~10 words.
+        #expect(HeuristicSummary.foldTrunkSummary(
+            previous: "", digest: "one two three four five six seven eight nine ten eleven twelve")
+            == "one two three four five six seven eight nine ten")
+        // Past six clauses the tail collapses to "+N more" rather than growing without bound.
+        var s = ""
+        for i in 1...8 { s = HeuristicSummary.foldTrunkSummary(previous: s, digest: "Goal: change \(i)") }
+        #expect(s == "change 1; change 2; change 3; change 4; change 5; change 6; +2 more")
+    }
+
     @Test func clipTruncatesOnWordBoundary() {
         // Drops the trailing partial word rather than leaving a mangled fragment.
         #expect(HeuristicTitle.clip("Fix The Authentication Middleware Layer", max: 30)
