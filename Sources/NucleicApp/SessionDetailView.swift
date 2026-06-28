@@ -977,15 +977,29 @@ struct SessionDetailView: View {
             // An explicit jump — the down arrow or sending a message — always wins.
             .onChange(of: scrollToBottomRequest) { _, _ in scrollToEnd(proxy) }
             // Floating down arrow above the chat bar, shown only while scrolled up; tap
-            // to jump back to the latest output.
+            // to jump back to the latest output. The fade in/out is animated on
+            // `isScrolledToBottom`, but the animation is scoped to *this overlay* only.
+            //
+            // A blanket `.animation(value: isScrolledToBottom)` on the whole ScrollView (as
+            // this once was) also animates the `.defaultScrollAnchor` re-pin and any layout
+            // shift that lands in the same transaction. While a freshly opened chat settles,
+            // the viewport/bottom-edge measurements arrive over several passes and the
+            // bottom edge transiently overshoots the viewport by a hair, flipping
+            // `isScrolledToBottom` a couple of times before it rests true. The blanket
+            // animation smoothed each of those flips into a 150ms eased scroll nudge — the
+            // tiny up-and-down jitter before the chat settled at the bottom. Scoping the
+            // animation to the button keeps its transition while letting anchor corrections
+            // snap instantly, so the chat lands at the bottom in one motion.
             .overlay(alignment: .bottom) {
-                if !isScrolledToBottom {
-                    JumpToBottomButton { scrollToEnd(proxy) }
-                        .padding(.bottom, 12)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                ZStack {
+                    if !isScrolledToBottom {
+                        JumpToBottomButton { scrollToEnd(proxy) }
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
+                .animation(.easeInOut(duration: 0.15), value: isScrolledToBottom)
             }
-            .animation(.easeInOut(duration: 0.15), value: isScrolledToBottom)
         }
     }
 
