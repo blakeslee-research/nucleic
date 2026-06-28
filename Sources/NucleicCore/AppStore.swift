@@ -697,6 +697,12 @@ public final class AppStore: ConflictArbiter {
     private var controlUsageSample: ContainerResourceSample?
     private var controlUsageProbe: Task<Void, Never>?
 
+    /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
+    /// unpack), or `nil` when nothing is downloading — the steady state once everything is cached.
+    /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
+    /// it as the cause of a slow first response). Refreshed by `refreshContainerDownload()`.
+    public private(set) var containerDownload: ContainerDownloadProgress?
+
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
     /// syncing the parent back in, or a second observed op for the same already-landed work —
