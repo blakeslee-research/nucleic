@@ -71,13 +71,16 @@ public enum HostCommandClearance: Sendable, Equatable {
 /// categories. Conservative by design: a false *negative* just lets two commands run (the status
 /// quo today), while a false *positive* is always escapable via the user's override.
 public enum HostCommandConflictDetector {
-    /// The currently-running commands that conflict with `command` (excluding `sessionID`'s own
-    /// entry, so a session never conflicts with itself). One `HostCommandConflict` per overlap.
+    /// The currently-running commands that conflict with `command`. Scoped to `projectID`: contention
+    /// is per-project (collisions come from shared build state — most sharply a shared trunk's build
+    /// directory, NVRSION), and two commands in *different* projects only share host CPU, which we
+    /// deliberately tolerate. Excludes `sessionID`'s own entry, so a session never conflicts with
+    /// itself. One `HostCommandConflict` per overlap.
     public static func conflicts(
-        command: String, sessionID: SessionID, against running: [RunningHostCommand]
+        command: String, sessionID: SessionID, projectID: ProjectID, against running: [RunningHostCommand]
     ) -> [HostCommandConflict] {
         var out: [HostCommandConflict] = []
-        for entry in running where entry.sessionID != sessionID {
+        for entry in running where entry.sessionID != sessionID && entry.projectID == projectID {
             guard let reason = similarity(command, entry.command) else { continue }
             out.append(HostCommandConflict(
                 sessionID: entry.sessionID, sessionTitle: entry.title,
