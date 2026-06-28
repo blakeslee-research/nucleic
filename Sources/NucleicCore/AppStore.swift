@@ -3492,11 +3492,30 @@ public final class AppStore: ConflictArbiter {
         return text
     }
 
+    /// Refresh `sessionID`'s live diffstat so its sidebar change-count is current. A worktree session
+    /// diffs its worktree against its base (`SessionController.refreshStatus`); an nvrsion session has
+    /// no worktree (it shares the trunk, NVRSION §2), so instead the trunk is measured for the files
+    /// this chat is the latest author of — the same set per-session promotion would ship (NVRSION §6).
+    /// Best-effort: a transient git failure leaves the prior value in place; the next turn (or a
+    /// manual refresh) recomputes it.
+    private func refreshDiffStat(_ sessionID: SessionID, _ controller: SessionController) async {
+        let session = await controller.snapshot.session
+        if let project = projectsByID[session.projectID], isNvrsionSession(session, in: project),
+           let nvrsion = project.nvrsion {
+            let stat = await nvrsionTrunk.sessionDiffStat(
+                root: project.rootPath, trunkBranch: nvrsion.trunkBranch,
+                base: project.defaultBranch.value, session: sessionID)
+            await controller.setLiveDiffStat(stat)
+        } else {
+            _ = try? await controller.refreshStatus()
+        }
+    }
+
     /// Recompute the open session's worktree status/diffstat on demand (a UI
     /// "refresh" affordance, and a deterministic settle point once a run is idle).
     public func refreshOpenStatus() async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        guard (try? await controller.refreshStatus()) != nil else { return }
+        await refreshDiffStat(sessionID, controller)
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
     }
