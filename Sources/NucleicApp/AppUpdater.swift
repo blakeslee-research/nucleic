@@ -133,7 +133,7 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
 
     // MARK: - SPUUserDriver
 
-    func showUpdatePermissionRequest(
+    func show(
         _ request: SPUUpdatePermissionRequest,
         reply: @escaping (SUUpdatePermissionResponse) -> Void
     ) {
