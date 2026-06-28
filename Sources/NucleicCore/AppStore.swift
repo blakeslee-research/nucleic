@@ -646,6 +646,14 @@ public final class AppStore: ConflictArbiter {
     /// Recomputed alongside `sessionsWaitingForAccess`.
     public private(set) var deadlockedSessions: Set<SessionID> = []
 
+    /// Host commands currently running on the shared macOS host, keyed by the session running each
+    /// (HOST_EXEC §concurrency). Every `host_exec` command claims an entry here for its duration via
+    /// `beginHostCommand`/`endHostCommand`, so a *new* host command can detect when a similar one is
+    /// already running elsewhere (the simultaneous-builds case) and offer the user an override.
+    /// Observable so a future UI could show "the host is busy"; the contention check reads it
+    /// synchronously, which is what keeps the check-and-claim atomic (no `await` mid-claim).
+    public private(set) var runningHostCommands: [SessionID: RunningHostCommand] = [:]
+
     /// Recent git operations the in-container interceptor shim observed for Nucleic Control
     /// sessions, newest-first and capped at `maxInterceptorEvents`. Feeds the Control panel's
     /// activity section — the ground-truth record of what the agents' own git did (see
