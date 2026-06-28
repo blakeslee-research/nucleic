@@ -124,6 +124,9 @@ struct GitHubCredentialsTests {
             cfg[k] = v
         }
         #expect(cfg["gpg.format"] == "ssh")
+        // Signer pinned to OpenSSH so this env is safe host-side too (a global 1Password
+        // `gpg.ssh.program` would otherwise hijack signing and reject the key).
+        #expect(cfg["gpg.ssh.program"] == "/usr/bin/ssh-keygen")
         #expect(cfg["user.signingkey"] == containerKey)
         #expect(cfg["commit.gpgsign"] == "true")
         #expect(cfg["tag.gpgsign"] == "true")
