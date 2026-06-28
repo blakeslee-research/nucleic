@@ -1511,7 +1511,7 @@ private struct OrchestrationCard: View {
                 .foregroundStyle(accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Multi-agent fan-out")
+                Text("Multiple Subagents")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                 Text("\(calls.count) subagents · \(doneCount) done")
