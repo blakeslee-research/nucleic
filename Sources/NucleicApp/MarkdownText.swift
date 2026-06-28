@@ -203,11 +203,29 @@ struct MarkdownText: View {
     }
 
     private func inline(_ string: String) -> Text {
+        Text(Self.attributedInline(string))
+    }
+
+    /// Inline-Markdown cache. `AttributedString(markdown:)` is the dominant per-row cost
+    /// when a transcript first lays out — it runs once per prose line — and the same lines
+    /// recur across re-renders and reopens, so memoize the parsed result. Independent of
+    /// `bodySize` (callers apply the font), so the source string is a complete key.
+    private final class InlineBox { let value: AttributedString; init(_ v: AttributedString) { self.value = v } }
+    private static let inlineCache: NSCache<NSString, InlineBox> = {
+        let cache = NSCache<NSString, InlineBox>()
+        cache.countLimit = 16384
+        return cache
+    }()
+
+    private static func attributedInline(_ string: String) -> AttributedString {
+        let key = string as NSString
+        if let hit = inlineCache.object(forKey: key) { return hit.value }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        if let attributed = try? AttributedString(markdown: string, options: options) {
-            return Text(attributed)
-        }
-        return Text(string)
+        // Fall back to the plain string on parse failure — `Text(AttributedString(string))`
+        // renders identically to `Text(string)`, so callers see no behavioral change.
+        let parsed = (try? AttributedString(markdown: string, options: options)) ?? AttributedString(string)
+        inlineCache.setObject(InlineBox(parsed), forKey: key)
+        return parsed
     }
 }
