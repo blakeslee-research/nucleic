@@ -436,10 +436,14 @@ public actor ContainerEngine {
         if FileManager.default.fileExists(atPath: cacheURL.path) {
             return .block(format: "ext4", source: cacheURL.path, destination: "/", options: ["ro"])
         }
+        beginDownload(.initfs)
+        defer { endDownload() }
         let store = try sharedImageStore()
         let initImage: InitImage
         do {
-            initImage = try await store.getInitImage(reference: Self.vminitReference)
+            initImage = try await store.getInitImage(
+                reference: Self.vminitReference,
+                progress: { [self] events in await advanceDownload(events, phase: .initfs) })
         } catch {
             throw ContainerError.imagePullFailed("vminit (\(Self.vminitReference)): \(error)")
         }
