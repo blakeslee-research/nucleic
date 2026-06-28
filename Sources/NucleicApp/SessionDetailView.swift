@@ -169,6 +169,17 @@ struct SessionDetailView: View {
             }
         }
         .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
+        // While a turn is in flight, keep the shared-container download indicator fresh so the
+        // working row can attribute a slow first response to the sandbox still downloading. Cheap
+        // (one actor hop, no I/O); polls only while busy and refreshes once on the way out to clear
+        // a stale value. Restarts whenever `isBusy` flips.
+        .task(id: isBusy) {
+            await store.refreshContainerDownload()
+            while isBusy && !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                await store.refreshContainerDownload()
+            }
+        }
         .toolbar {
             ToolbarItemGroup {
                 if isBusy {
@@ -977,12 +988,25 @@ struct SessionDetailView: View {
             case .assistantText(let chunk) where chunk.isPartial:
                 return "Writing…"
             case .userText:
+                // The agent hasn't produced anything since the user's message. If the shared sandbox
+                // container is still downloading, that — not a stuck agent — is the delay; name it.
+                if let download = store.containerDownload { return Self.downloadText(download) }
                 return "Working…"
             default:
                 continue
             }
         }
+        if let download = store.containerDownload { return Self.downloadText(download) }
         return "Working…"
+    }
+
+    /// The working-row label for an in-flight container download (e.g. "Downloading sandbox image
+    /// 42%…"), so a first turn waiting on the sandbox reads as "downloading", not a hung agent.
+    private static func downloadText(_ download: ContainerDownloadProgress) -> String {
+        if let fraction = download.fraction {
+            return "\(download.label) \(Int((fraction * 100).rounded()))%…"
+        }
+        return "\(download.label)…"
     }
 
     /// Turns a tool name into a present-progressive status line — "Read" → "Reading…",

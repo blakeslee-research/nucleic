@@ -194,14 +194,18 @@ struct HostExecToolCard: View {
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("Host")
-                        .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                    Text("HOST")
+                        .font(.caption2.weight(.bold)).foregroundStyle(accent)
                     if let parsed {
-                        // The command-derived purpose, rendered with its `code` spans, as the line
-                        // the user reads first — what the call looks like it does.
+                        // The command-derived purpose leads as the bold headline — what the call
+                        // looks like it does — rendered with its `code` spans; "HOST" is just a
+                        // quiet tag beside it (the desktop glyph already marks it as a host call).
                         Text(TranscriptRow.inlineMarkdown(parsed.purpose))
-                            .font(.callout).foregroundStyle(AppTheme.primaryText)
+                            .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
                             .lineLimit(1).truncationMode(.tail)
+                    } else {
+                        Text("Host")
+                            .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
                     }
                 }
                 commandLine
@@ -233,7 +237,9 @@ struct HostExecToolCard: View {
             Text(command)
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .lineLimit(expanded ? nil : 1)
+                // Expanded, the literal wraps but stays bounded — a long chain's command string
+                // is itself long, and the compact step list above carries the structure.
+                .lineLimit(expanded ? 6 : 1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: expanded)
@@ -284,31 +290,96 @@ struct HostCommandBreakdown: View {
             if let dir = summary.workingDirectory {
                 detailRow(icon: "folder", lines: ["in \(dir)"])
             }
-            ForEach(Array(summary.invocations.enumerated()), id: \.element.id) { index, inv in
-                if index > 0 { Divider().overlay(accent.opacity(0.12)) }
-                invocationView(inv)
-            }
+            steps
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// The deterministic, command-derived purpose — labeled so the user knows it's *Nucleic's*
-    /// reading of the command, not the agent's claim about it.
+    /// At most this many steps render in the compact chain list before the rest fold into a
+    /// "+N more" tail — so a long `cmd1 && cmd2 && …` pipeline can't grow the card unbounded
+    /// (the exact command shown alongside is always the complete source of truth).
+    private static let maxVisibleSteps = 7
+
+    /// The invocations, rendered to fit the chain length: a lone command gets the full block
+    /// (program + actions + every env/flag/operand spelled out for verification); a *chain*
+    /// collapses to one compact line per command so a long pipeline stays short, not a tall
+    /// stack of blocks.
+    @ViewBuilder private var steps: some View {
+        if summary.invocations.count <= 1 {
+            if let only = summary.invocations.first { invocationView(only) }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(summary.invocations.prefix(Self.maxVisibleSteps))) { inv in
+                    stepRow(inv)
+                }
+                let hidden = summary.invocations.count - Self.maxVisibleSteps
+                if hidden > 0 {
+                    Text("+\(hidden) more step\(hidden == 1 ? "" : "s")")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                        .padding(.leading, 22)
+                }
+            }
+        }
+    }
+
+    /// One command in a chain, compacted to a single line: a step glyph, the program + actions
+    /// emphasized, then a truncated tail of its env/flags/operands — so each command reads at a
+    /// glance without the multi-line block. A destructive/elevated step is tinted and glyphed in
+    /// the danger color so it still stands out in the list.
+    private func stepRow(_ inv: HostCommandSummary.Invocation) -> some View {
+        let risky = inv.destructive || inv.elevated
+        let tail = stepTail(inv)
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: stepGlyph(inv))
+                .font(.caption2).foregroundStyle(risky ? palette.danger : accent).frame(width: 14)
+            (Text(inv.headline)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundColor(AppTheme.primaryText)
+             + Text(tail.isEmpty ? "" : " " + tail)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(.secondary))
+                .lineLimit(1).truncationMode(.middle)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// The trailing detail of a compacted step — its env, flags, and operands joined on one line,
+    /// truncated by the row. The literal command block carries the untruncated form.
+    private func stepTail(_ inv: HostCommandSummary.Invocation) -> String {
+        (inv.env.map(\.display) + inv.flags.map(\.display) + inv.arguments).joined(separator: " ")
+    }
+
+    /// The leading glyph for a compacted step: a delete/elevation marker takes priority so the
+    /// risky step is unmistakable; otherwise a plain terminal glyph.
+    private func stepGlyph(_ inv: HostCommandSummary.Invocation) -> String {
+        if inv.destructive { return "trash" }
+        if inv.elevated { return "lock.shield" }
+        return "terminal"
+    }
+
+    /// The deterministic, command-derived purpose — the card's focal point, set in a prominent
+    /// accent banner so the user reads *what this does* first, with a quiet caption clarifying
+    /// it's *Nucleic's* reading of the command, not the agent's claim about it.
     private var purposeRow: some View {
-        HStack(alignment: .top, spacing: 9) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: "sparkles")
-                .font(.callout).foregroundStyle(accent).frame(width: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Likely purpose · inferred from the command")
-                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                .font(.title3).foregroundStyle(accent).frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(TranscriptRow.inlineMarkdown(summary.purpose))
-                    .font(.callout.weight(.semibold))
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                Text("Likely purpose · inferred from the command")
+                    .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
+        .padding(.horizontal, 11).padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.12), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.22), lineWidth: 1))
         .help("Inferred by Nucleic from the command itself — not from anything the agent said.")
     }
 

@@ -63,6 +63,11 @@ extension ContainerEngine {
         if FileManager.default.fileExists(atPath: cacheURL.path) { return cacheURL }
         try FileManager.default.createDirectory(at: rootfsDir, withIntermediateDirectories: true)
 
+        // The dominant first-run download — surface it to the Control panel + chat for the whole
+        // pull-then-unpack span (one begin/end, with the phase advanced from .image to .unpack).
+        beginDownload(.image)
+        defer { endDownload() }
+
         // Unpack into a temp file (EXT4Unpacker refuses to overwrite an existing path), then publish
         // atomically so a partial/interrupted pull never leaves a corrupt cache in place.
         let tmpURL = rootfsDir.appendingPathComponent(".pull-\(UUID().uuidString).ext4")
@@ -72,12 +77,16 @@ extension ContainerEngine {
             let image: Containerization.Image
             do {
                 // Pull with registry credentials when configured (private GHCR), else anonymously.
+                // The progress handler streams layer byte totals into the panel's determinate bar.
                 image = try await store.pull(
-                    reference: imageRef, platform: .current, auth: registryAuth(for: imageRef))
+                    reference: imageRef, platform: .current, auth: registryAuth(for: imageRef),
+                    progress: { [self] events in await advanceDownload(events, phase: .image) })
             } catch {
                 throw ContainerError.imagePullFailed("\(imageRef): \(error)")
             }
-            // 8 GiB ext4: room for the image contents plus the agent's working files.
+            // 8 GiB ext4: room for the image contents plus the agent's working files. Unpack reports
+            // no byte stream, so this stage shows as an indeterminate "Unpacking sandbox image" bar.
+            setDownloadPhase(.unpack)
             let unpacker = EXT4Unpacker(blockSizeInBytes: 8 * 1024 * 1024 * 1024)
             _ = try await unpacker.unpack(image, for: .current, at: tmpURL)
             try? FileManager.default.removeItem(at: cacheURL)

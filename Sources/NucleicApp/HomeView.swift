@@ -94,8 +94,8 @@ struct HomeView: View {
                         StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
                         StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
                         StatCard(
-                            value: TokenCount.abbreviated(store.dashboard.tokens),
-                            label: "Tokens", icon: "number",
+                            values: TokenCount.adaptiveCandidates(store.dashboard.tokens),
+                            label: "Tokens", icon: "text.word.spacing",
                             help: "\(store.dashboard.tokens.formatted()) tokens used across all chats")
                     }
 
@@ -662,7 +662,10 @@ struct StreakBadge: View {
 }
 
 private struct StatCard: View {
-    let value: String
+    /// Candidate renderings of the value, widest first: the card shows the fullest one its width
+    /// allows (via `ViewThatFits`) and falls back to the narrowest. A single entry for the plain
+    /// integer cards; several for the token card, so a wide card shows more digits than "1.6B".
+    let values: [String]
     let label: String
     let icon: String
     /// Help text shown on hover — used to spell out an abbreviated value (e.g. the exact token
@@ -670,14 +673,15 @@ private struct StatCard: View {
     var help: String?
 
     init(value: Int, label: String, icon: String) {
-        self.value = value.formatted()
-        self.label = label
-        self.icon = icon
-        self.help = nil
+        self.init(values: [value.formatted()], label: label, icon: icon)
     }
 
     init(value: String, label: String, icon: String, help: String? = nil) {
-        self.value = value
+        self.init(values: [value], label: label, icon: icon, help: help)
+    }
+
+    init(values: [String], label: String, icon: String, help: String? = nil) {
+        self.values = values.isEmpty ? [""] : values
         self.label = label
         self.icon = icon
         self.help = help
@@ -686,7 +690,14 @@ private struct StatCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Image(systemName: icon).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 26, weight: .semibold).monospacedDigit())
+            // Show the fullest value the card's width fits, shrinking toward the compact form when
+            // narrow; ViewThatFits renders the last candidate if none fit, so it never overflows.
+            ViewThatFits(in: .horizontal) {
+                ForEach(Array(values.enumerated()), id: \.offset) { _, value in
+                    Text(value).font(.system(size: 26, weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
+                }
+            }
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -1,6 +1,7 @@
 import Foundation
 import Containerization
 import ContainerizationOCI
+import ContainerizationExtras
 
 /// Errors surfaced from the in-process container engine.
 public enum ContainerError: Error, Sendable, CustomStringConvertible {
@@ -149,6 +150,19 @@ public actor ContainerEngine {
     /// Lazily-built NAT network; `var` because `createInterface` mutates it.
     private var network: VmnetNetwork?
 
+    /// The artifact acquisition currently in flight (kernel / init / image pull + unpack), surfaced
+    /// to the Control panel's progress bar and the chat's delay hint. `nil` whenever everything is
+    /// cached and nothing is downloading — the steady state. Mutated only on the actor; read via
+    /// ``currentDownloadProgress()``.
+    private var downloadProgress: ContainerDownloadProgress?
+    /// Nesting depth of in-flight acquisitions, so the *last* one to finish clears the indicator even
+    /// when two containers provision concurrently against the shared on-disk cache.
+    private var downloadDepth = 0
+    /// Running byte accumulators for the active phase (reset at each ``beginDownload``); the registry
+    /// progress handler reports increments, which we fold into these to drive a determinate bar.
+    private var downloadReceived: Int64 = 0
+    private var downloadTotal: Int64 = 0
+
     public init(storageRoot: URL? = nil) {
         self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
     }
@@ -191,6 +205,51 @@ public actor ContainerEngine {
             appropriateFor: nil, create: true))
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         return base.appendingPathComponent("Nucleic/containers", isDirectory: true)
+    }
+
+    // MARK: - Download progress
+
+    /// The artifact acquisition currently in flight, for the Control panel's progress bar and the
+    /// chat's "why is this slow" hint. `nil` once every artifact is cached. A trivial property read
+    /// (no I/O), so callers can poll it on the snapshot's critical path without risk of a stall.
+    public func currentDownloadProgress() -> ContainerDownloadProgress? { downloadProgress }
+
+    /// Mark the start of acquiring `phase`'s artifact and reset its byte accumulators. Paired with
+    /// ``endDownload()`` (use `defer`) so the indicator clears even on a thrown pull. Internal (not
+    /// private) so the rootfs builder in the extension file can drive the image-pull phase.
+    func beginDownload(_ phase: ContainerDownloadProgress.Phase) {
+        downloadDepth += 1
+        downloadReceived = 0
+        downloadTotal = 0
+        downloadProgress = ContainerDownloadProgress(phase: phase)
+    }
+
+    /// Move the active acquisition to a later stage *under the same* begin/end (e.g. image-pull →
+    /// unpack), resetting the byte accumulators so the new stage starts from zero.
+    func setDownloadPhase(_ phase: ContainerDownloadProgress.Phase) {
+        downloadReceived = 0
+        downloadTotal = 0
+        downloadProgress = ContainerDownloadProgress(phase: phase)
+    }
+
+    /// Fold incremental registry progress events into the current phase's running byte totals and
+    /// republish. Called from the `ProgressHandler` the pull APIs invoke as layers stream in.
+    func advanceDownload(_ events: [ProgressEvent], phase: ContainerDownloadProgress.Phase) {
+        for event in events {
+            switch event {
+            case .addSize(let v): downloadReceived += v
+            case .addTotalSize(let v): downloadTotal += v
+            case .addItems, .addTotalItems: break  // item counts aren't surfaced; bytes drive the bar
+            }
+        }
+        downloadProgress = ContainerDownloadProgress(
+            phase: phase, receivedBytes: downloadReceived, totalBytes: downloadTotal)
+    }
+
+    /// Mark one acquisition done; clears the indicator once the last concurrent one finishes.
+    func endDownload() {
+        downloadDepth = max(0, downloadDepth - 1)
+        if downloadDepth == 0 { downloadProgress = nil }
     }
 
     // MARK: - Shared runtime (lazy)
@@ -254,7 +313,11 @@ public actor ContainerEngine {
                 return cacheURL
             }
         }
-        // Download it (background, one-time, cached).
+        // Download it (background, one-time, cached). The raw blob GET gives no incremental size,
+        // so this phase shows as an indeterminate "Downloading runtime kernel" bar — fine, since the
+        // kernel is small next to the sandbox image that follows.
+        beginDownload(.kernel)
+        defer { endDownload() }
         try await downloadKernel(to: cacheURL)
         return cacheURL
     }
@@ -374,10 +437,14 @@ public actor ContainerEngine {
         if FileManager.default.fileExists(atPath: cacheURL.path) {
             return .block(format: "ext4", source: cacheURL.path, destination: "/", options: ["ro"])
         }
+        beginDownload(.initfs)
+        defer { endDownload() }
         let store = try sharedImageStore()
         let initImage: InitImage
         do {
-            initImage = try await store.getInitImage(reference: Self.vminitReference)
+            initImage = try await store.getInitImage(
+                reference: Self.vminitReference,
+                progress: { [self] events in await advanceDownload(events, phase: .initfs) })
         } catch {
             throw ContainerError.imagePullFailed("vminit (\(Self.vminitReference)): \(error)")
         }

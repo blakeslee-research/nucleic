@@ -153,6 +153,58 @@ public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Progress of acquiring the sandbox container's on-disk artifacts — the one-time downloads that
+/// gate a Control session's first turn and are the usual cause of a slow first response: the Linux
+/// kernel, the vminitd init filesystem, and (the dominant cost) the `nucleic-sandbox` base image,
+/// then the image's unpack to the cached ext4 rootfs. `ContainerEngine` publishes this while a
+/// pull/download is in flight so the Control panel can show a progress bar and the chat can explain
+/// the delay; it's `nil` once every artifact is cached (the steady state on every later launch).
+public struct ContainerDownloadProgress: Sendable, Equatable {
+    /// Which artifact the engine is acquiring right now.
+    public enum Phase: String, Sendable, Equatable {
+        case kernel   // the Linux kernel blob
+        case initfs   // the vminitd init filesystem image
+        case image    // the sandbox base image — the large, dominant download
+        case unpack   // unpacking the pulled image into the cached ext4 rootfs
+    }
+
+    public let phase: Phase
+    /// Bytes pulled so far for the current phase (best-effort; 0 when the source reports no size,
+    /// e.g. an indeterminate kernel blob or the unpack step).
+    public let receivedBytes: Int64
+    /// Total bytes expected for the current phase, or 0 when unknown (→ an indeterminate bar).
+    public let totalBytes: Int64
+
+    public init(phase: Phase, receivedBytes: Int64 = 0, totalBytes: Int64 = 0) {
+        self.phase = phase
+        self.receivedBytes = max(0, receivedBytes)
+        self.totalBytes = max(0, totalBytes)
+    }
+
+    /// A 0…1 completion fraction when the total is known, else `nil` — the caller then shows an
+    /// indeterminate (sweeping) bar rather than a misleading 0%.
+    public var fraction: Double? {
+        totalBytes > 0 ? min(1, max(0, Double(receivedBytes) / Double(totalBytes))) : nil
+    }
+
+    /// Short human label for the active phase, for the panel bar and the chat delay line.
+    public var label: String {
+        switch phase {
+        case .kernel: return "Downloading runtime kernel"
+        case .initfs: return "Downloading container runtime"
+        case .image:  return "Downloading sandbox image"
+        case .unpack: return "Unpacking sandbox image"
+        }
+    }
+
+    /// A compact "12 / 480 MB" byte readout when a total is known, else `nil`.
+    public var byteDetail: String? {
+        guard totalBytes > 0 else { return nil }
+        func mb(_ b: Int64) -> String { String(format: "%.0f", Double(b) / 1_048_576) }
+        return "\(mb(receivedBytes)) / \(mb(totalBytes)) MB"
+    }
+}
+
 public struct ControlContainerInfo: Sendable, Equatable {
     /// The app-wide container-service master switch. When off, Control features are inert.
     public let serviceEnabled: Bool

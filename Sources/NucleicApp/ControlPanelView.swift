@@ -130,6 +130,12 @@ struct SidebarControlPanel: View {
     private func containerSection(_ c: ControlContainerInfo) -> some View {
         section("Container") {
             VStack(alignment: .leading, spacing: 6) {
+                // First-run acquisition: while the engine is pulling the kernel / runtime / sandbox
+                // image (the usual cause of a slow first session), show a labeled progress bar above
+                // the identity rows. Reads the shared observable the panel poll keeps fresh.
+                if let download = store.containerDownload {
+                    DownloadBar(progress: download)
+                }
                 // Identity: friendly type as the heading, the opaque (randomized) container name as
                 // subtext. One row per live control container; a generic row when none exists yet.
                 if c.entries.isEmpty {
@@ -431,6 +437,45 @@ private struct ControlInfoRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture { onOpen() }
+    }
+}
+
+/// The container section's first-run download indicator: a labeled progress bar shown while the
+/// engine acquires the sandbox's on-disk artifacts (the Linux kernel, the container runtime, and —
+/// the dominant cost — the sandbox image, then its unpack). Determinate when the registry reports
+/// byte totals (a real fill + percentage + "MB" readout), otherwise an indeterminate sweeping bar.
+/// Either way it tells the user the container is *downloading*, the usual reason a first session
+/// stalls before it responds.
+private struct DownloadBar: View {
+    @Environment(\.appPalette) private var palette
+    let progress: ContainerDownloadProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Text(progress.label).font(.caption).lineLimit(1)
+                Spacer(minLength: 8)
+                if let fraction = progress.fraction {
+                    Text("\(Int((fraction * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            // Determinate when bytes are known; an indeterminate sweep otherwise.
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction).tint(palette.accent)
+            } else {
+                ProgressView().progressViewStyle(.linear).tint(palette.accent)
+            }
+            if let detail = progress.byteDetail {
+                Text(detail).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("The sandbox container is downloading — the first session waits for this to finish.")
     }
 }
 
