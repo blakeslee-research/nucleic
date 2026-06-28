@@ -247,7 +247,7 @@ public actor ContainerEngine {
     }
 
     /// Mark one acquisition done; clears the indicator once the last concurrent one finishes.
-    private func endDownload() {
+    func endDownload() {
         downloadDepth = max(0, downloadDepth - 1)
         if downloadDepth == 0 { downloadProgress = nil }
     }
