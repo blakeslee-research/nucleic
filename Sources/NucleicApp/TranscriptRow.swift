@@ -170,6 +170,8 @@ struct TranscriptRow: View {
             card
         } else if let card = gitCommitCard(call: call, result: result) {
             card
+        } else if let card = hostExecCard(call: call, result: result, finished: finished) {
+            card
         } else if Self.isSubagentCall(call) {
             // A lone subagent spawn renders as its own gold subagent card (type, task, and
             // running/done/failed status), making delegated work read distinctly from the
