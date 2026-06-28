@@ -390,11 +390,16 @@ public actor NvrsionTrunk {
                 _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
                 return .nothingToPromote
             }
+            // Sign the per-session promotion with the Managed Git key when signing is enabled (it
+            // lands on the real base branch); otherwise keep `commit.gpgsign=false`. See `promote`.
+            let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
+            defer { signCleanup() }
+            let gpgArgs = signFlags.isEmpty ? ["-c", "commit.gpgsign=false"] : signFlags
             let commit = try? await git.run(
-                ["-c", "commit.gpgsign=false", "commit", "-m", message,
+                gpgArgs + ["commit", "-m", message,
                  "--trailer", "Nucleic-Promote: 1", "--trailer", "Nucleic-Session: \(session.rawValue)",
                  "--trailer", Self.coauthorTrailer],
-                in: root)
+                in: root, env: signEnv)
             guard let commit, commit.ok else {
                 _ = try? await git.run(["reset", "--hard", "HEAD"], in: root)
                 return .failed(commit?.stderr ?? "commit failed")
