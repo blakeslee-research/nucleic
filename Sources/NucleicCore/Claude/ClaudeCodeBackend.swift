@@ -857,11 +857,12 @@ public actor ClaudeCodeBackend: AgentBackend {
         // IdentityAgent=none / -F /dev/null, plus the SSH-signing config). Without it, the login shell
         // below inherits the user's ssh-agent and `~/.ssh` (e.g. 1Password), so the agent's push
         // authenticates with the user's *personal* key — never the Managed Git key — and prompts for
-        // authorization. No-op when no Managed Git credential is configured. GH_CONFIG_DIR is dropped:
-        // it carries only `git_protocol: ssh` (no gh auth), and forcing it would break gh's *API* auth
-        // when no token is set (gh resolves auth from GH_TOKEN or the host gh login instead); the SSH
-        // transport is already pinned by GIT_SSH_COMMAND.
-        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost()
+        // authorization. `.gitHubOnly` scope pins only github.com to the Managed Git key, so a build's
+        // non-GitHub ssh (a private dep, another remote) keeps using the user's own ssh untouched.
+        // No-op when no Managed Git credential is configured. GH_CONFIG_DIR is dropped: it carries only
+        // `git_protocol: ssh` (no gh auth), and forcing it would break gh's *API* auth when no token is
+        // set (gh resolves auth from GH_TOKEN or the host gh login instead); SSH is pinned regardless.
+        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost(scope: .gitHubOnly)
         defer { gitCleanup() }
         var env = gitEnv
         env.removeValue(forKey: "GH_CONFIG_DIR")
