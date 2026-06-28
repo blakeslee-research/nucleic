@@ -668,15 +668,11 @@ public actor GitWorktreeManager: WorktreeManaging {
     public func createPR(
         _ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String
     ) async throws -> URL {
-        // Pin a GitHub push to the app's configured credential (e.g. the Nucleic-managed key) so the
-        // host's ssh uses it instead of falling back to — or prompting the keychain for — the user's
-        // personal ~/.ssh keys. A non-GitHub origin keeps using the user's own environment, unchanged.
-        let origin = (try? await git.checked(["remote", "get-url", "origin"], in: worktree.path)) ?? ""
-        var pushEnv: [String: String] = [:]
-        var cleanup: @Sendable () -> Void = {}
-        if GitHubCredentialProvisioner.isGitHubRemote(origin) {
-            (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
-        }
+        // Pin the push to the app's configured Managed Git credential (e.g. the Nucleic-managed key)
+        // so the host's ssh uses it instead of falling back to — or prompting the keychain for — the
+        // user's personal ~/.ssh keys. Applied to **every** origin, not just github.com: Managed Git
+        // is the one git identity. A no-op when no Managed Git credential is configured.
+        let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
         try await git.checked(["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv)
         let gh = GitRunner(executable: "gh")
