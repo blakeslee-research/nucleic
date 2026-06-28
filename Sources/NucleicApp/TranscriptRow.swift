@@ -308,6 +308,9 @@ struct TranscriptRow: View {
         case "Task", "Agent": "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
+        // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
+        // approval card and the in-chat `HostExecToolCard` use, so it reads alike everywhere.
+        case MCPApprovalServer.qualifiedHostExecToolName: "desktopcomputer"
         default: "wrench.and.screwdriver"
         }
     }
