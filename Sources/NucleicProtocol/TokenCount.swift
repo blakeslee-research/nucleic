@@ -41,23 +41,36 @@ public enum TokenCount {
     /// `n` scaled to a K/M/B unit with at most `digits` significant numerals (so the result never
     /// shows more than `digits` numeral characters, except past 999 of the top unit — beyond any
     /// realistic token total). e.g. `compact(1_632_451_000, 3)` → `"1.63B"`, `digits: 2` → `"1.6B"`.
-    private static func compact(_ n: Int, digits: Int) -> String {
-        let units: [(value: Int, suffix: String)] =
-            [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")]
+    private static func compact(_ count: Int, digits: Int) -> String {
+        let n = max(0, count)
         // Below 1K there's no unit to scale to — the bare integer is already ≤3 numerals.
-        guard let unit = units.first(where: { n >= $0.value }) else { return "\(n)" }
-        let scaled = Double(n) / Double(unit.value)
-        // Count integer digits from the truncated part (exact — avoids log/float-edge miscounts),
-        // then spend the remaining numeral budget on decimals.
-        let intPart = Int(scaled)
-        let intDigits = intPart >= 100 ? 3 : (intPart >= 10 ? 2 : 1)
-        var text = String(format: "%.\(max(0, digits - intDigits))f", scaled)
+        guard n >= 1_000 else { return "\(n)" }
+        let units: [(divisor: Double, suffix: String)] =
+            [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")]
+
+        // Render at unit `index`, spending the numeral budget left after the integer part on
+        // decimals. Returns the text and its leading numeric value (to detect a rounding spill).
+        func render(_ index: Int) -> (text: String, lead: Double) {
+            let scaled = Double(n) / units[index].divisor
+            let intDigits = scaled >= 100 ? 3 : (scaled >= 10 ? 2 : 1)
+            let text = String(format: "%.\(max(0, digits - intDigits))f", scaled)
+            return (text, Double(text) ?? scaled)
+        }
+
+        var index = n >= 1_000_000_000 ? 0 : (n >= 1_000_000 ? 1 : 2)
+        var (text, lead) = render(index)
+        // Rounding to the budget can spill into the next unit (999,999,999 → "1000M"): a value
+        // that rounds to ≥1000 of its unit is really 1 of the next unit up — re-render there.
+        if lead >= 1_000, index > 0 {
+            index -= 1
+            text = render(index).text
+        }
         // Trim a trailing-zero tail (and any dangling point) so "2.00B" → "2B", "1.60B" → "1.6B".
         if text.contains(".") {
             while text.hasSuffix("0") { text.removeLast() }
             if text.hasSuffix(".") { text.removeLast() }
         }
-        return text + unit.suffix
+        return text + units[index].suffix
     }
 
     private static func scaled(_ n: Int, by divisor: Int, suffix: String) -> String {
