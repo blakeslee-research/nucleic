@@ -1098,7 +1098,6 @@ struct SessionDetailView: View {
                     ComposerAttachButton(isEnabled: session != nil) { picked in
                         attachments.append(contentsOf: picked)
                     }
-                    .frame(height: composerHeight, alignment: .bottom)
                 }
                 ChatInputField(
                     text: $draft,
