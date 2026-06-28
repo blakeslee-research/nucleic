@@ -862,22 +862,10 @@ struct SessionDetailView: View {
         }
     }
 
-    /// How close (pts) the bottom spacer must be to the viewport bottom to still count
-    /// as "scrolled to the bottom" — a little slack so sub-pixel rest positions and
-    /// the in-flight growth of a streaming line keep following live output.
+    /// How close (pts) the bottom of the content must be to the viewport bottom to
+    /// still count as "scrolled to the bottom" — a little slack so sub-pixel rest
+    /// positions and the in-flight growth of a streaming line keep following live output.
     private let bottomFollowThreshold: CGFloat = 24
-
-    /// Identifies the transcript scroll view's coordinate space, so child frames can be
-    /// measured relative to the visible viewport to detect the scroll position.
-    private static let scrollSpace = "nucleic.transcript-scroll"
-
-    /// True when the transcript is scrolled to (or within a hair of) the bottom, so new
-    /// output should keep following. Defaults to true before the first measurement — a
-    /// freshly opened chat opens anchored at the bottom.
-    private var isScrolledToBottom: Bool {
-        guard transcriptViewportHeight > 0 else { return true }
-        return transcriptBottomEdge <= transcriptViewportHeight + bottomFollowThreshold
-    }
 
     private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
         let projection = projectedTranscript()
