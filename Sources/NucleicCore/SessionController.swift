@@ -241,9 +241,9 @@ public actor SessionController {
         directory IS a shared trunk checkout (branch `\(trunkBranch)`) that other agents edit live \
         and concurrently; it is NOT a private worktree or feature branch. Nucleic commits each \
         Edit/Write/MultiEdit into the trunk the instant it completes (one path-scoped commit per \
-        edit), so your work is version-controlled immediately — it is never just "uncommitted \
-        changes in the working tree" waiting to be saved, and you never need to commit it yourself: \
-        by the time an edit tool returns, that change is already a commit on the trunk. Do not run \
+        edit), so your work is version-controlled on its own — it is never just "uncommitted \
+        changes in the working tree" waiting to be saved, and you never commit it yourself: moments \
+        after each edit completes it is already a commit on the trunk. Do not run \
         git commands that rewrite history or move the shared tree — no `commit`, `add`, `branch`, \
         `checkout`/`switch`, `reset`, `revert`, `stash`, `merge`, `rebase`, or `clean` — because the \
         tree is shared with other agents and your work is already committed for you, so those would \
