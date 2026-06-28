@@ -801,7 +801,8 @@ public final class AppStore: ConflictArbiter {
             if let prep {
                 try? await database.saveActivityCache(session.id, ActivityCacheEntry(
                     lastSeq: session.lastSeq,
-                    messageCount: prep.messageCount, activityByDay: prep.activityByDay))
+                    messageCount: prep.messageCount, activityByDay: prep.activityByDay,
+                    tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
             }
         }
         if !failed.isEmpty {
