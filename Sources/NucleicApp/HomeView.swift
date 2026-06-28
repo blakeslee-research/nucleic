@@ -233,11 +233,22 @@ struct HomeView: View {
             // Past the text field's trailing edge (sendButtonWidth + 8), plus an optical nudge
             // left so the pill doesn't read as hugging the right edge.
             .padding(.trailing, sendButtonWidth + 20)
+            // Staged attachments (attach button / paste / drag), shown above the field.
+            if !attachments.isEmpty {
+                ComposerAttachmentBar(attachments: $attachments)
+                    .padding(.trailing, sendButtonWidth + 8)
+            }
             HStack(alignment: .bottom, spacing: 8) {
+                ComposerAttachButton(isEnabled: selectedProject != nil) { picked in
+                    attachments.append(contentsOf: picked)
+                }
+                .frame(height: composerHeight, alignment: .bottom)
                 ChatInputField(
                     text: $store.homeDraft, placeholder: "Start a new chat…",
                     submitMode: submitMode, isEnabled: selectedProject != nil,
-                    height: $composerHeight, onSend: start)
+                    height: $composerHeight, onSend: start,
+                    onAttach: { attachments.append(contentsOf: $0) },
+                    onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
@@ -250,6 +261,14 @@ struct HomeView: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    // Light up the field's border while a file/image drag hovers it.
+                    .overlay {
+                        if composerDropTargeted {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(composerPalette.accent, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .orchestraGlow(active: isOrchestra)
                 Button(action: start) {
                     SubmitKeyIcon(mode: submitMode)
@@ -257,7 +276,7 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
                 .help(submitMode.detail)
-                .disabled(selectedProject == nil || store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(selectedProject == nil || !canStart)
             }
             HStack(spacing: 8) {
                 autoToggle
