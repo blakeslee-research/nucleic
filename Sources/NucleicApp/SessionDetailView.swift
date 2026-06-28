@@ -43,6 +43,12 @@ struct SessionDetailView: View {
     /// Bumped to force a scroll to the bottom (e.g. when the user sends a message),
     /// overriding the at-bottom gate.
     @State private var scrollToBottomRequest = 0
+    /// True for a short window right after a chat opens, while its transcript runs its
+    /// first layout passes. Scroll-follow and prose-reflow animations are suppressed
+    /// during this window so a freshly opened chat *snaps* to the bottom in one pass
+    /// instead of easing/oscillating into place as the initial measurements settle —
+    /// the tiny up-and-down jitter on open. Cleared a few frames after the open.
+    @State private var transcriptSettling = true
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
