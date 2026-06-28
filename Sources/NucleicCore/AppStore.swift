@@ -2551,7 +2551,16 @@ public final class AppStore: ConflictArbiter {
                                       icon: "exclamationmark.triangle")
             }
         case .runFinished:
-            // Turn-end: release every file the turn held warm (NVRSION §4).
+            // Turn-end: if this turn landed work, fold its contribution into the trunk's running
+            // change summary (NVRSION §6) — built incrementally, per turn, so the eventual promotion
+            // ships a meaningful, on-device-accurate message instead of summarizing the whole diff.
+            if let landed = nvrsionTurnLanded.removeValue(forKey: sessionID), !landed.isEmpty {
+                let digest = Self.nvrsionTurnDigest(
+                    title: session.title, events: await controller.transcriptSoFar(),
+                    files: landed.sorted())
+                foldNvrsionSummary(projectID: session.projectID, trunkPath: trunkPath, digest: digest)
+            }
+            // Release every file the turn held warm (NVRSION §4).
             await lockManager.releaseAll(sessionID)
             await nvrsionGovernor.forget(sessionID)
         default:
