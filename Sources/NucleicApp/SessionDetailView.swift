@@ -25,6 +25,10 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
+    /// Which chat `summaryExpanded` currently describes. Lets the status handler tell a
+    /// genuine live turn-transition (animate the card open) from the status delta of a chat
+    /// switch (snap, no animated slide of the transcript) without depending on onChange order.
+    @State private var summaryStatusSession: SessionID?
     /// Branch names for the open session's project, populated for the autoship
     /// destination picker inside `shipControl`.
     @State private var shipBranches: [String] = []
@@ -169,14 +173,26 @@ struct SessionDetailView: View {
             Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
             composer
         }
+        // The summary card auto-expands to show a finished turn's recap (idle, awaiting input)
+        // or its live "Working…" progress (running). On a *live* transition within the chat
+        // you're already viewing, that expand animates — a nice cue. But on a chat *switch* the
+        // status also "changes" (the previous chat's status → this one's), and animating the
+        // expand then grew the card's hidden space-twin inside the transcript, sliding all the
+        // prose down for the length of the animation. That slow slide — text composited (thin
+        // and fuzzy) while it moves — is what read as the transcript jittering on load. So snap
+        // to the resting state on open with no animation, and reserve the animation for genuine
+        // live transitions. `summaryStatusSession` records which chat the expand state belongs
+        // to, making the live-vs-open decision independent of onChange firing order.
+        .onChange(of: store.openSessionID) { _, id in
+            summaryStatusSession = id
+            summaryExpanded = summaryShouldRestExpanded
+        }
         .onChange(of: session?.status) { _, newStatus in
-            // Expand both when a turn finishes (to show the recap) and when one starts
-            // (to show the live "Working…" progress the card now carries).
+            guard summaryStatusSession == store.openSessionID else { return }
             if newStatus == .awaitingInput || newStatus == .running {
                 withAnimation { summaryExpanded = true }
             }
         }
-        .onChange(of: store.openSessionID) { _, _ in summaryExpanded = false }
         // While a turn is in flight, keep the shared-container download indicator fresh so the
         // working row can attribute a slow first response to the sandbox still downloading. Cheap
         // (one actor hop, no I/O); polls only while busy and refreshes once on the way out to clear
@@ -794,6 +810,15 @@ struct SessionDetailView: View {
     /// is worth seeing even during the very first turn).
     private var showSummaryCard: Bool { hasResponse || isBusy }
 
+    /// Whether the summary card should rest expanded for the open chat: once a turn has a
+    /// recap to show (idle, awaiting input) or while one is running (live progress). Used to
+    /// snap the card into its open-time state without the animated expand that slid the
+    /// transcript (see the `openSessionID`/`status` handlers in `body`).
+    private var summaryShouldRestExpanded: Bool {
+        let status = session?.status
+        return status == .awaitingInput || status == .running
+    }
+
     /// True once the open session's transcript has been loaded (it's cleared
     /// synchronously on open, then filled asynchronously by `reloadOpen`).
     private var transcriptLoaded: Bool { !store.openTranscript.isEmpty }
@@ -1041,6 +1066,14 @@ struct SessionDetailView: View {
                 : "Waiting for approval…"
         }
         for event in store.openTranscript.reversed() {
+            // Extended-thinking progress pings (`system/thinking_tokens`) arrive as raw events
+            // during the model's reasoning pause — often the long gap right after an
+            // AskUserQuestion answer or a tool result, before any visible output. They mean the
+            // model is actively thinking, so surface that. Without this the walk skips every raw
+            // ping (and the tool result) and lands back on the last tool call, freezing the
+            // indicator on e.g. "Running AskUserQuestion…" for the whole (often many-second)
+            // thinking pause — which reads as a stall even though the model is working.
+            if TranscriptProjection.parseThinkingTokens(event) != nil { return "Thinking…" }
             switch event.kind {
             case .toolCallStarted(let call), .toolCallCompleted(let call):
                 return Self.gerund(for: call.name)
@@ -1048,6 +1081,11 @@ struct SessionDetailView: View {
                 return "Thinking…"
             case .assistantText(let chunk) where chunk.isPartial:
                 return "Writing…"
+            case .toolResult:
+                // The tool has finished (its result landed); the model is now working on what
+                // comes next. Stop here rather than walking back to the call behind it and
+                // reporting a completed tool as still "Running <tool>…".
+                return "Working…"
             case .userText:
                 // The agent hasn't produced anything since the user's message. If the shared sandbox
                 // container is still downloading, that — not a stuck agent — is the delay; name it.
