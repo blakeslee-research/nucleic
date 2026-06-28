@@ -3722,6 +3722,7 @@ public final class AppStore: ConflictArbiter {
         forgetShipState(id)
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }
+        updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
         await reapSharedControlContainerIfUnused()
     }
