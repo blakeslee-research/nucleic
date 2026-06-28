@@ -523,6 +523,15 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
 
         do {
+            // Sign the integration commit(s) with the configured Managed Git key when "Sign commits
+            // with this SSH key" is on. Without this, the merge/squash/rebase commits run with no
+            // credential env and fall back to the host's ambient gitconfig — signing with the user's
+            // *personal* key (or not at all), never the configured Managed Git key. Empty flags + env
+            // when signing is off, so the commands run exactly as before. (`provisionHost`, used for
+            // the push below, carries the same signing config but reaches no commit — only transport.)
+            let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
+            defer { signCleanup() }
+
             // When a worktree already holds `target`, mergeDir is on target by construction;
             // only when falling back to root do we need to switch it onto target (safe — clean).
             if targetCheckout == nil {
@@ -543,7 +552,9 @@ public actor GitWorktreeManager: WorktreeManaging {
 
             switch strategy {
             case .merge:
-                let merge = try await git.run(["merge", "--no-ff", "-m", commitMessage, worktree.branch], in: mergeDir)
+                let merge = try await git.run(
+                    signFlags + ["merge", "--no-ff", "-m", commitMessage, worktree.branch],
+                    in: mergeDir, env: signEnv)
                 if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
 
             case .squash:
@@ -555,13 +566,17 @@ public actor GitWorktreeManager: WorktreeManaging {
                 // --squash stages without committing; commit unless the branch was a no-op.
                 let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
                 if staged.status != 0 {
-                    try await git.checked(["commit", "-m", commitMessage], in: mergeDir)
+                    try await git.checked(
+                        signFlags + ["commit", "-m", commitMessage], in: mergeDir, env: signEnv)
                 }
 
             case .rebase:
                 // Replay the session branch onto target (linear history), then
-                // fast-forward the (clean, checked-out) target to it.
-                let rebase = try await git.run(["rebase", target.value], in: worktree.path)
+                // fast-forward the (clean, checked-out) target to it. The replayed commits are
+                // re-created here, so the signing flags make them carry the Managed Git signature
+                // (git's default merge-backend rebase honors commit.gpgsign).
+                let rebase = try await git.run(
+                    signFlags + ["rebase", target.value], in: worktree.path, env: signEnv)
                 if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
                 let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: mergeDir)
                 guard ff.ok else {
@@ -588,15 +603,24 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
     }
 
-    /// Whether the commit at `ref` carries a recorded signature, read from git's `%G?`
-    /// placeholder: "N" means no signature, while every other status (G/U/X/Y/R/E/B) means
-    /// git stored one. Best-effort — a failed query reports "unsigned" rather than throwing,
-    /// so a missing signing note can never fail an otherwise-successful integration.
+    /// Whether the commit at `ref` carries a recorded signature — detected from the presence of a
+    /// `gpgsig` header on the raw commit object (`git cat-file commit`). This is deliberately *not*
+    /// git's `%G?`/`%GG` verification placeholders: those report the *verification* result, which
+    /// for an SSH signature collapses to "no signature" (`%G?` → "N", `%GG` → empty) whenever no
+    /// `gpg.ssh.allowedSignersFile` is configured — the common case on a dev host — so a genuinely
+    /// signed commit gets misreported as unsigned. Reading the stored signature header instead
+    /// depends on no verifier the host may not have set up. Best-effort — a failed query reports
+    /// "unsigned" rather than throwing, so a missing signing note can't fail a good integration.
     private func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
-        guard let result = try? await git.run(["show", "-s", "--format=%G?", ref], in: cwd),
+        guard let result = try? await git.run(["cat-file", "commit", ref], in: cwd),
               result.ok else { return false }
-        let status = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !status.isEmpty && status != "N"
+        // The commit object's headers precede the first blank line; a signed commit carries a
+        // `gpgsig` header there (an SSH signature is stored under `gpgsig`, just like GPG).
+        for line in result.stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.isEmpty { break }  // end of headers, start of the message
+            if line.hasPrefix("gpgsig ") { return true }
+        }
+        return false
     }
 
     /// Sets aside any uncommitted changes (tracked edits *and* untracked files) in `cwd`

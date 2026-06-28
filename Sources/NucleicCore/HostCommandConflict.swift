@@ -18,16 +18,19 @@ import Foundation
 // passes around; the registry + prompt live in `AppStore` and `ClaudeCodeBackend`.
 
 /// One session's host command that is **currently running** on the shared host — an entry in
-/// `AppStore.runningHostCommands`. `title` is captured at registration so a conflict can name the
-/// session even if it later changes title or goes away mid-build.
+/// `AppStore.runningHostCommands`. `projectID` scopes contention (collisions are per-project — a
+/// shared trunk's build directory, NVRSION), and `title` is captured at registration so a conflict
+/// can name the session even if it later changes title or goes away mid-build.
 public struct RunningHostCommand: Sendable, Equatable, Identifiable {
     public let sessionID: SessionID
+    public let projectID: ProjectID
     public let title: String
     public let command: String
     public let startedAt: Date
     public var id: String { sessionID.rawValue }
-    public init(sessionID: SessionID, title: String, command: String, startedAt: Date) {
+    public init(sessionID: SessionID, projectID: ProjectID, title: String, command: String, startedAt: Date) {
         self.sessionID = sessionID
+        self.projectID = projectID
         self.title = title
         self.command = command
         self.startedAt = startedAt
@@ -68,13 +71,16 @@ public enum HostCommandClearance: Sendable, Equatable {
 /// categories. Conservative by design: a false *negative* just lets two commands run (the status
 /// quo today), while a false *positive* is always escapable via the user's override.
 public enum HostCommandConflictDetector {
-    /// The currently-running commands that conflict with `command` (excluding `sessionID`'s own
-    /// entry, so a session never conflicts with itself). One `HostCommandConflict` per overlap.
+    /// The currently-running commands that conflict with `command`. Scoped to `projectID`: contention
+    /// is per-project (collisions come from shared build state — most sharply a shared trunk's build
+    /// directory, NVRSION), and two commands in *different* projects only share host CPU, which we
+    /// deliberately tolerate. Excludes `sessionID`'s own entry, so a session never conflicts with
+    /// itself. One `HostCommandConflict` per overlap.
     public static func conflicts(
-        command: String, sessionID: SessionID, against running: [RunningHostCommand]
+        command: String, sessionID: SessionID, projectID: ProjectID, against running: [RunningHostCommand]
     ) -> [HostCommandConflict] {
         var out: [HostCommandConflict] = []
-        for entry in running where entry.sessionID != sessionID {
+        for entry in running where entry.sessionID != sessionID && entry.projectID == projectID {
             guard let reason = similarity(command, entry.command) else { continue }
             out.append(HostCommandConflict(
                 sessionID: entry.sessionID, sessionTitle: entry.title,
@@ -84,14 +90,15 @@ public enum HostCommandConflictDetector {
     }
 
     /// Whether two host commands are similar enough that running them concurrently would contend,
-    /// returning a short human reason when they match (else nil). Three signals, cheapest first:
+    /// returning a short human reason when they match (else nil). Three signals, cheapest first.
+    /// Project scoping is the caller's job (`conflicts`); this compares two commands in the abstract.
     ///
     /// 1. **Identical** (after whitespace/case normalization) — unmistakably the same op.
-    /// 2. **Same build/compile tool** — both classify to the `build` category with the same command
-    ///    word (`swift`, `make`, `npm`, `cargo`, …). This is the canonical contended case: two
-    ///    builds at once thrash the toolchain, and two nvrsion sessions share one `.build`. We
-    ///    deliberately match on the *tool*, not just the category, so `swift build` and `make` (two
-    ///    unrelated toolchains) don't flag, but `swift build` and `swift test` do.
+    /// 2. **Both builds** — both classify to the `build` category (`swift`, `make`, `npm`, `cargo`,
+    ///    `gcc`, …), regardless of toolchain. Within one project any two builds contend: they thrash
+    ///    the toolchain and, for nvrsion sessions sharing one trunk, write the same build directory.
+    ///    (Cross-toolchain pairs are caught here too; the per-project scope in `conflicts` is what
+    ///    keeps two unrelated projects' builds from flagging.)
     /// 3. **Near-identical text** — a high token-set Jaccard catches the same operation with minor
     ///    flag/argument differences even when it isn't a modelled build (e.g. re-running one script).
     public static func similarity(_ a: String, _ b: String) -> String? {
@@ -103,8 +110,8 @@ public enum HostCommandConflictDetector {
         let ca = CommandSummary.classify(commandLine: a)
         let cb = CommandSummary.classify(commandLine: b)
         if let ca, let cb, ca.recognized, cb.recognized,
-            ca.category == "build", cb.category == "build", ca.command == cb.command {
-            return "both are \(ca.command) build/compile commands"
+            ca.category == "build", cb.category == "build" {
+            return "both are build/compile commands"
         }
 
         if jaccard(tokenSet(na), tokenSet(nb)) >= nearIdenticalThreshold {

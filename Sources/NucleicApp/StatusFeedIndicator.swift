@@ -127,11 +127,18 @@ struct StatusFeedIndicator: View {
     @ViewBuilder
     private func incidentTitle(_ incident: StatusIncident) -> some View {
         if let url = incident.url {
-            Link(incident.title, destination: url)
-                .font(.callout)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            // A Link is a control that expands to fill an `.infinity` frame and then *centers*
+            // its label (button default), so a leading frame on the Link itself is ignored and
+            // the title renders centered. Put the fill-and-align on the label Text inside the
+            // Link so the text left-aligns and the Link merely wraps it. The else-branch Text
+            // needs no such care — a Text hugs its content and the frame aligns it directly.
+            Link(destination: url) {
+                Text(incident.title)
+                    .font(.callout)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         } else {
             Text(incident.title)
                 .font(.callout)

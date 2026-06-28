@@ -2362,6 +2362,10 @@ public final class AppStore: ConflictArbiter {
     public func beginHostCommand(sessionID: SessionID, command: String, override: Bool) async -> HostCommandClearance {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .clear }  // nothing to coordinate
+        // Contention is per-project (collisions come from shared build state — most sharply a shared
+        // trunk's build directory). Without a known project we can't scope it, so fail open.
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else { return .clear }
+        let projectID = summary.projectID
 
         // Self-heal first: drop slots whose session is no longer live (a session that vanished
         // mid-command without releasing — a crash, an interrupt) so it can't pin a phantom conflict.
@@ -2372,13 +2376,14 @@ public final class AppStore: ConflictArbiter {
 
         if !override {
             let conflicts = HostCommandConflictDetector.conflicts(
-                command: trimmed, sessionID: sessionID, against: Array(runningHostCommands.values))
+                command: trimmed, sessionID: sessionID, projectID: projectID,
+                against: Array(runningHostCommands.values))
             if !conflicts.isEmpty { return .conflict(conflicts) }  // claim nothing; let the user decide
         }
 
-        let title = summaries.first(where: { $0.id == sessionID })?.title ?? sessionID.rawValue
         runningHostCommands[sessionID] = RunningHostCommand(
-            sessionID: sessionID, title: title, command: trimmed, startedAt: now())
+            sessionID: sessionID, projectID: projectID, title: summary.title, command: trimmed,
+            startedAt: now())
         return .clear
     }
 

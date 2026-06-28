@@ -542,14 +542,18 @@ struct WorktreeManagerTests {
         try await repo.run(["config", "gpg.format", "ssh"])
         try await repo.run(["config", "user.signingkey", keyPath + ".pub"])
         try await repo.run(["config", "commit.gpgsign", "true"])
+        // Pin the signer to OpenSSH so this runs on a host whose global `gpg.ssh.program` is a
+        // third-party signer (e.g. 1Password's `op-ssh-sign`, which can't sign with this ad-hoc
+        // key) — otherwise the probe below would fail to sign and the test would skip there.
+        try await repo.run(["config", "gpg.ssh.program", "ssh-keygen"])
 
-        // Probe: confirm this host actually produces a signed commit before asserting.
+        // Probe: confirm this host actually produces a signed commit before asserting. Detect the
+        // stored `gpgsig` header rather than `%G?` — verification needs an allowed-signers file the
+        // host needn't have, and would report a genuinely signed commit as "N".
         try repo.write("probe.txt", "p\n")
         try await repo.run(["add", "-A"])
         try await repo.run(["commit", "-m", "probe"])
-        let probe = try await repo.run(["show", "-s", "--format=%G?", "HEAD"])
-            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard probe != "N", !probe.isEmpty else { return }  // signing unsupported here — skip
+        guard await Self.hasSignatureHeader(repo, "HEAD") else { return }  // signing unsupported — skip
 
         let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "signed")
         try repo.write("work.txt", "w\n", in: wt.path)
@@ -567,9 +571,18 @@ struct WorktreeManagerTests {
         #expect(await signed.count == 1)
         #expect(await signed.sha == commit)
         // …and git really recorded a signature on it.
-        let status = try await repo.run(["show", "-s", "--format=%G?", commit])
-            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        #expect(status != "N" && !status.isEmpty)
+        #expect(await Self.hasSignatureHeader(repo, commit))
+    }
+
+    /// Whether the commit `ref` carries a `gpgsig` header — the verification-independent signal
+    /// `WorktreeManager.commitIsSigned` uses (see its doc on why not `%G?`/`%GG`).
+    private static func hasSignatureHeader(_ repo: GitTestRepo, _ ref: String) async -> Bool {
+        guard let obj = try? await repo.run(["cat-file", "commit", ref]), obj.ok else { return false }
+        for line in obj.stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.isEmpty { break }
+            if line.hasPrefix("gpgsig ") { return true }
+        }
+        return false
     }
 
     // On the common path — no commit signing configured — the merge commit is unsigned, so

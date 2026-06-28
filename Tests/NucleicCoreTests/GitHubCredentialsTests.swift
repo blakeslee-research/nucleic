@@ -399,4 +399,58 @@ struct GitHubCredentialsTests {
         #expect(!GitHubCredentialProvisioner.isGitHubRemote("/Users/me/local/repo"))
         #expect(!GitHubCredentialProvisioner.isGitHubRemote(""))
     }
+
+    // MARK: - Host-side commit signing (promote / integration commits)
+
+    @Test func commitSigningOffReturnsNothing() {
+        // signCommits off, or a non-SSH mode, ⇒ no signing flags so the commit runs as before.
+        let (flags, env, cleanup) = GitHubCredentialProvisioner.commitSigning(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, signCommits: false))
+        #expect(flags.isEmpty)
+        #expect(env.isEmpty)
+        cleanup()  // no-op; must not crash
+
+        let (tokenFlags, _, tokenCleanup) = GitHubCredentialProvisioner.commitSigning(
+            GitHubCredentialConfig(mode: .token, token: "t", signCommits: true))
+        #expect(tokenFlags.isEmpty)  // token mode has no signing key
+        tokenCleanup()
+    }
+
+    @Test func commitSigningWritesKeyAndReturnsSSHSigningFlags() throws {
+        let (flags, env, cleanup) = GitHubCredentialProvisioner.commitSigning(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, signCommits: true))
+        // SSH-format signing with commit + tag signing forced on.
+        #expect(flags.contains("gpg.format=ssh"))
+        #expect(flags.contains("commit.gpgsign=true"))
+        #expect(flags.contains("tag.gpgsign=true"))
+        // The signer is pinned to OpenSSH, hermetic from a user's 1Password `gpg.ssh.program`
+        // (which would otherwise hijack signing and reject the Managed Git key).
+        #expect(flags.contains("gpg.ssh.program=/usr/bin/ssh-keygen"))
+        // A managed key carries no passphrase, so no askpass env is needed.
+        #expect(env.isEmpty)
+
+        // user.signingkey points at the private key, written into a temp dir 0600…
+        let signingKeyArg = try #require(flags.first { $0.hasPrefix("user.signingkey=") })
+        let keyPath = String(signingKeyArg.dropFirst("user.signingkey=".count))
+        #expect(FileManager.default.fileExists(atPath: keyPath))
+        let perms = try FileManager.default.attributesOfItem(atPath: keyPath)[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+
+        // …and cleanup shreds it, so the private key never lingers on disk.
+        cleanup()
+        #expect(!FileManager.default.fileExists(atPath: keyPath))
+    }
+
+    @Test func commitSigningWithPassphraseAddsAskpass() throws {
+        // A passphrase-protected user `.ssh` key gets an askpass helper so headless signing never
+        // blocks on a prompt (managed keys are passphrase-free, so this only applies to `.ssh`).
+        let (flags, env, cleanup) = GitHubCredentialProvisioner.commitSigning(
+            GitHubCredentialConfig(
+                mode: .ssh, sshPrivateKey: fakeKey, sshPassphrase: "secret", signCommits: true))
+        defer { cleanup() }
+        #expect(flags.contains("gpg.format=ssh"))
+        let askpass = try #require(env["SSH_ASKPASS"])
+        #expect(env["SSH_ASKPASS_REQUIRE"] == "force")
+        #expect(FileManager.default.fileExists(atPath: askpass))
+    }
 }

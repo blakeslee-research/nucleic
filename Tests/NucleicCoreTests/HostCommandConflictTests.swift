@@ -21,19 +21,15 @@ struct HostCommandConflictTests {
         #expect(sim("  make  ", "make"))
     }
 
-    @Test func sameBuildToolDifferentSubcommandConflicts() {
-        // The canonical contended case: two ops on the same build toolchain (they share the build
-        // directory / toolchain), even though the subcommands differ.
+    @Test func anyTwoBuildsConflict() {
+        // Within a project, ANY two builds contend (same or different toolchain): they share the
+        // toolchain and, for nvrsion sessions, the same trunk build directory. Project scoping lives
+        // in `conflicts`; at the command level every build pair matches.
         #expect(sim("swift build", "swift test"))
         #expect(sim("make", "make test"))
         #expect(sim("swift build", "swift build && swift test"))
-    }
-
-    @Test func differentBuildToolchainsDoNotConflict() {
-        // Different toolchains aren't "similar" — flagging them would false-positive on polyglot
-        // repos. (A genuine clash is still escapable, but the default stays conservative.)
-        #expect(!sim("swift build", "npm run build"))
-        #expect(!sim("cargo build", "go build"))
+        #expect(sim("swift build", "npm run build"))
+        #expect(sim("cargo build", "go build"))
     }
 
     @Test func nearIdenticalNonBuildCommandsConflict() {
@@ -54,17 +50,20 @@ struct HostCommandConflictTests {
 
     // MARK: - conflicts()
 
-    private func running(_ id: String, _ command: String) -> RunningHostCommand {
+    private let projectP = ProjectID(rawValue: "p")
+
+    private func running(_ id: String, _ command: String, project: String = "p") -> RunningHostCommand {
         RunningHostCommand(
-            sessionID: SessionID(rawValue: id), title: "Session \(id)", command: command,
-            startedAt: Date(timeIntervalSince1970: 0))
+            sessionID: SessionID(rawValue: id), projectID: ProjectID(rawValue: project),
+            title: "Session \(id)", command: command, startedAt: Date(timeIntervalSince1970: 0))
     }
 
     @Test func conflictsExcludesOwnSession() {
         // A session never conflicts with its own running entry.
         let running = [running("self", "swift build")]
         let hits = HostCommandConflictDetector.conflicts(
-            command: "swift build", sessionID: SessionID(rawValue: "self"), against: running)
+            command: "swift build", sessionID: SessionID(rawValue: "self"), projectID: projectP,
+            against: running)
         #expect(hits.isEmpty)
     }
 
@@ -72,10 +71,11 @@ struct HostCommandConflictTests {
         let running = [
             running("a", "swift build"),
             running("b", "cat notes.md"),
-            running("c", "swift test"),
+            running("c", "go build"),  // different toolchain, same project → still a build conflict
         ]
         let hits = HostCommandConflictDetector.conflicts(
-            command: "swift build", sessionID: SessionID(rawValue: "me"), against: running)
+            command: "swift build", sessionID: SessionID(rawValue: "me"), projectID: projectP,
+            against: running)
         let ids = Set(hits.map(\.sessionID))
         #expect(ids == [SessionID(rawValue: "a"), SessionID(rawValue: "c")])
         // Each conflict carries the other session's title + command for the in-chat prompt.
@@ -85,10 +85,20 @@ struct HostCommandConflictTests {
         #expect(a?.reason.isEmpty == false)
     }
 
+    @Test func conflictsScopedToSameProject() {
+        // A build in another project shares only host CPU, which we tolerate — not a conflict.
+        let running = [running("other", "swift build", project: "q")]
+        let hits = HostCommandConflictDetector.conflicts(
+            command: "swift build", sessionID: SessionID(rawValue: "me"), projectID: projectP,
+            against: running)
+        #expect(hits.isEmpty)
+    }
+
     @Test func conflictsEmptyWhenNothingSimilarRuns() {
         let running = [running("a", "cat a.txt"), running("b", "ls src")]
         let hits = HostCommandConflictDetector.conflicts(
-            command: "swift build", sessionID: SessionID(rawValue: "me"), against: running)
+            command: "swift build", sessionID: SessionID(rawValue: "me"), projectID: projectP,
+            against: running)
         #expect(hits.isEmpty)
     }
 }

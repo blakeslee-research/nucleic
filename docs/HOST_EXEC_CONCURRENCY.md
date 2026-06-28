@@ -54,20 +54,19 @@ the first claims its slot, the second then observes it. Without that, both could
 ## 3. Fuzzy comparison (`HostCommandConflictDetector`)
 
 Pure and deterministic (mirrors `ConflictDetector`). Reuses `CommandSummary.classify` for the
-command word + coarse category, then layers a token net. Two commands conflict when **any** holds:
+command word + coarse category, then layers a token net. **Comparison is scoped to one project**
+(`conflicts` filters by `projectID`): collisions come from shared build state, which is per-project
+(most sharply a shared trunk's build directory, NVRSION); two commands in *different* projects share
+only host CPU, which we deliberately tolerate. Within a project, two commands conflict when **any**
+holds:
 
 1. **Identical** after whitespace/case normalization — unmistakably the same op.
-2. **Same build/compile tool** — both classify to the `build` category with the *same* command word
-   (`swift`, `make`, `npm`, `cargo`, …). The canonical contended case. Matching on the *tool*, not
-   just the category, is deliberate: `swift build` vs `swift test` conflict (they share the build
-   dir), but `swift build` vs `make` (two unrelated toolchains) do **not** — flagging those would
-   false-positive on polyglot repos, and the genuine clash is still escapable.
+2. **Both builds** — both classify to the `build` category (`swift`, `make`, `npm`, `cargo`, `gcc`,
+   …), **regardless of toolchain**. Any two builds in one project contend: they thrash the toolchain
+   and, for nvrsion sessions sharing one trunk, write the same build directory. So `swift build` vs
+   `swift test`, *and* `swift build` vs `cargo build`, both flag — but only within the same project.
 3. **Near-identical text** — token-set Jaccard ≥ `0.6` catches the same op with minor flag/arg
    differences even outside the modelled build category (e.g. re-running one script).
-
-> **Deliberate non-goal:** different build *toolchains* running at once aren't flagged (see #2). If
-> that proves too permissive, broaden the build rule to category-only; the override absorbs the
-> resulting false positives in the meantime.
 
 ## 4. The gate (`ClaudeCodeBackend.handleHostExecCall`)
 
@@ -126,9 +125,10 @@ near-identical / reads / empties / own-session exclusion / multi-session naming)
 
 ## 8. Considerations / open questions
 
-1. **Scope of "contended."** Today: same build tool, or near-identical text. Could grow to cover
-   test runners (`pytest`/`jest`) or long-lived servers if they prove to collide in practice. 🟡
-2. **Different toolchains.** Intentionally not flagged (§3 #2). Revisit if CPU thrash across
-   toolchains becomes a real complaint. 🟡
+1. **Scope of "contended."** Today: any two builds (same project), or near-identical text. Could grow
+   to cover test runners (`pytest`/`jest`) or long-lived servers if they prove to collide. 🟡
+2. **Project scope.** Contention is per-project (§3); two projects' builds running at once aren't
+   flagged, since they have independent build dirs and only share host CPU. Revisit if cross-project
+   CPU thrash becomes a real complaint (would relax the `projectID` filter to host-wide). 🟡
 3. **Queue instead of prompt?** v0 prompts (Run anyway / Cancel). A "wait until it finishes, then
    run" option (à la LOCKING's Wait-for-Access) is a natural follow-up. 🟡

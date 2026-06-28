@@ -546,6 +546,72 @@ public enum GitHubCredentialProvisioner {
         return (env, cleanup)
     }
 
+    /// Host-side **commit signing**. When the user enabled "Sign commits with this SSH key" and an
+    /// SSH/managed key is configured, write that key into a private 0700 temp dir and return the
+    /// `git -c …` flags that make a host-side `git commit`/`git merge`/`git rebase` SSH-sign with it
+    /// (`gpg.format=ssh`, `user.signingkey=<that key>`, `commit.gpgsign=true`, `tag.gpgsign=true`),
+    /// plus any env needed to unlock a passphrase-protected `.ssh` key non-interactively. Returns
+    /// empty flags + env and a no-op cleanup when signing is off or no usable key is configured, so a
+    /// caller can splice the result in unconditionally.
+    ///
+    /// Distinct from `provisionHost`, which pins the *transport* key for clone/push: those operations
+    /// create no commits, so the signing config it builds never reaches one. This is the piece the
+    /// commit-creating host paths (nvrsion promote, WorktreeManager integrate) need — without it,
+    /// Nucleic's own commits fall back to the host's ambient gitconfig, signing with the user's
+    /// personal key (or, where Nucleic forces `commit.gpgsign=false`, not at all) instead of the
+    /// configured Managed Git key. The flags are passed on the command line (not via `GIT_CONFIG_*`)
+    /// so they compose cleanly with — and override — an existing `-c commit.gpgsign=false`.
+    ///
+    /// The caller MUST invoke `cleanup()` once the git command finishes, to shred the temp key.
+    public static func commitSigning(
+        _ config: GitHubCredentialConfig = .current()
+    ) -> (flags: [String], env: [String: String], cleanup: @Sendable () -> Void) {
+        guard config.signCommits,
+              config.mode == .ssh || config.mode == .managed,
+              let key = config.sshPrivateKey, !key.isEmpty
+        else { return ([], [:], {}) }
+
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-gitsign-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(
+            atPath: dir, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let keyPath = (dir as NSString).appendingPathComponent(sshKeyFile)
+        // ssh-keygen signs with the private key at `user.signingkey`; OpenSSH needs it 0600.
+        writeSecret(key.hasSuffix("\n") ? key : key + "\n", to: keyPath)
+
+        var env: [String: String] = [:]
+        if let passphrase = config.sshPassphrase, !passphrase.isEmpty {
+            // Encrypted `.ssh` key: ssh-keygen reads the passphrase from an askpass helper, so the
+            // headless signing path never blocks on a prompt (mirrors `provision`'s sandbox askpass).
+            // Managed keys are passphrase-free, so this branch only ever runs for a user `.ssh` key.
+            let passPath = (dir as NSString).appendingPathComponent(sshPassphraseFile)
+            let askpassPath = (dir as NSString).appendingPathComponent(sshAskpassFile)
+            writeSecret(passphrase.hasSuffix("\n") ? passphrase : passphrase + "\n", to: passPath)
+            writeScript("#!/bin/sh\nexec cat \(singleQuoted(passPath))\n", to: askpassPath)
+            env["SSH_ASKPASS"] = askpassPath
+            env["SSH_ASKPASS_REQUIRE"] = "force"
+            env["DISPLAY"] = ":0"
+        }
+
+        let flags = [
+            "-c", "gpg.format=ssh",
+            // Pin the signer to OpenSSH's own ssh-keygen, hermetic from the user's global
+            // `gpg.ssh.program`. A 1Password user (common — they're the reason `provision` pins
+            // `IdentityAgent=none`) has `gpg.ssh.program` set to 1Password's `op-ssh-sign`, which
+            // signs only with keys in *its* vault and rejects a raw private-key path outright
+            // ("invalid ssh public key", "failed to write commit object"). Without this pin the
+            // Managed Git key can't sign at all, and a key 1Password *does* hold would sign in its
+            // place — a key Nucleic doesn't manage. Absolute path, matching `ManagedSSHKey.generate`.
+            "-c", "gpg.ssh.program=/usr/bin/ssh-keygen",
+            "-c", "user.signingkey=\(keyPath)",
+            "-c", "commit.gpgsign=true",
+            "-c", "tag.gpgsign=true",
+        ]
+        let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
+        return (flags, env, cleanup)
+    }
+
     /// Whether `url` is a github.com remote in any transport — scp-style `git@github.com:org/repo`,
     /// `ssh://git@github.com/org/repo`, or `https://github.com/org/repo`. Host-side credential
     /// provisioning is scoped to GitHub remotes (the "Git in Sandbox" setting is GitHub-specific), so
