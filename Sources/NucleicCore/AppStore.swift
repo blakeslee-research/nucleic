@@ -3675,6 +3675,7 @@ public final class AppStore: ConflictArbiter {
         let history = await controller.transcriptSoFar()
         let snapshot = await controller.snapshot
         openTranscript = history
+        openTranscriptVersion &+= 1
         openSession = snapshot.session
         openApprovals = snapshot.pendingApprovals
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
