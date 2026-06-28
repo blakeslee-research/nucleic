@@ -151,6 +151,22 @@ public actor CodexExecBackend: AgentBackend {
 
             // Spawn `codex exec` — inside the shared control container (stdio over vsock) when this
             // run carries a vsock control socket, else on the host. Gated, so default is unchanged.
+            // Host-run (unsandboxed) agent: pin its github.com git/gh to the Managed Git key for the
+            // run's lifetime (shredded when this `do` block exits — after the agent process ends). A
+            // containerized run gets the key via `provision` (cspec.env). `.gitHubOnly`; no-op unset.
+            let isHostRun = !(containerManager != nil && run.container?.controlSocketHostPath != nil)
+            var hostManagedGitEnv: [String: String] = [:]
+            let hostManagedGitCleanup: @Sendable () -> Void
+            if isHostRun {
+                let (e, c) = GitHubCredentialProvisioner.provisionHost(scope: .gitHubOnly)
+                hostManagedGitEnv = e
+                hostManagedGitEnv.removeValue(forKey: "GH_CONFIG_DIR")
+                hostManagedGitCleanup = c
+            } else {
+                hostManagedGitCleanup = {}
+            }
+            defer { hostManagedGitCleanup() }
+
             let handle: any ProcessHandle
             if let containerManager, let cspec = run.container, let controlSock = cspec.controlSocketHostPath {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
