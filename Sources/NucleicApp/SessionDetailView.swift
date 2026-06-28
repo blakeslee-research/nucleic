@@ -890,6 +890,15 @@ struct SessionDetailView: View {
             // mid-move (the thin/fuzzy look). The flip is set outside any animation, so it snaps
             // rather than fading (a fade would re-introduce the compositing blur it's avoiding).
             .opacity(transcriptRevealed ? 1 : 0)
+            // Until the chat is revealed, suppress *every* implicit animation inside the
+            // transcript — the tool-summary cross-fades (TranscriptRow) and the scroll-anchor
+            // re-pin that fire as the layout settles on open. Animating any of those rasterizes
+            // the affected text into an offscreen layer, where macOS drops font-smoothing — the
+            // thin, fuzzy, shimmering look — until the animation lands. With them forced off, the
+            // settle is instant and the text is drawn straight to the window, so it stays crisp.
+            .transaction { txn in
+                if !transcriptRevealed { txn.animation = nil }
+            }
         }
         // A freshly opened chat must land at the bottom against its OWN geometry, not
         // the previous chat's last-measured position. Reset to the at-bottom default,
