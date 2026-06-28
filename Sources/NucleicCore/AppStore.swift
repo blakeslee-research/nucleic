@@ -3155,6 +3155,19 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Refresh `containerDownload` from the engine. Cheap — a single actor hop reading an in-memory
+    /// value, with no I/O — so it's safe to poll on a short cadence (the Control panel while it's
+    /// open, and a busy chat while its turn waits on the container). Clears the value when the
+    /// container service is off or no manager is wired.
+    public func refreshContainerDownload() async {
+        guard ContainerServiceSettings.serviceEnabled, let containerManager else {
+            if containerDownload != nil { containerDownload = nil }
+            return
+        }
+        let progress = await containerManager.controlDownloadProgress()
+        if containerDownload != progress { containerDownload = progress }
+    }
+
     /// A point-in-time snapshot of which sessions hold file locks and which are queued
     /// ("Wait for Access") behind them, for the queue viewer. Holders come from each
     /// active session's unmerged-file footprint (the same implicit lock the detector
