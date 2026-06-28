@@ -440,6 +440,19 @@ public enum GitHubCredentialProvisioner {
                 let containerConfig = (containerHomeDir as NSString).appendingPathComponent(sshConfigFile)
                 writeSecret(extraConfig.hasSuffix("\n") ? extraConfig : extraConfig + "\n", to: hostConfig)
                 sshCommand += " -F \(containerConfig)"
+            } else {
+                // No user-supplied ssh config: pin ssh to its command-line options only, ignoring BOTH
+                // the container's `/etc/ssh/ssh_config` AND any `~/.ssh/config`. Without this, a
+                // `Host github.com` stanza in either — one a tool, `gh`, or the agent itself could write
+                // into the bind-mounted home mid-session — would be honored, and a stray `IdentityFile`
+                // there is added to ssh's identity list *even under `IdentitiesOnly`* (which only
+                // suppresses agent-offered keys, not config/default IdentityFiles), diverting the push
+                // off the Managed Git key onto whatever that file names. `IdentityAgent=none` already
+                // covers an agent; `-F /dev/null` closes the config-file vector too. This makes the
+                // sandbox ssh hermetic exactly like the host path (which previously appended this in
+                // `provisionHost`); a user who needs real connectivity directives supplies them via the
+                // "Extra OpenSSH config" setting, which takes the `-F <that file>` branch above instead.
+                sshCommand += " -F /dev/null"
             }
             env["GIT_SSH_COMMAND"] = sshCommand
             if let passphrase = config.sshPassphrase, !passphrase.isEmpty {
