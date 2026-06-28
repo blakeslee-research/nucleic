@@ -318,12 +318,17 @@ struct GRDBMetadataStoreTests {
         try await store.saveSession(session)  // cache rows reference a real session (FK)
 
         let day = Calendar.current.startOfDay(for: now)
-        let entry = ActivityCacheEntry(lastSeq: 12, messageCount: 3, activityByDay: [day: 3])
+        // Carries both the message and the token (v22) series — round-trips intact.
+        let entry = ActivityCacheEntry(
+            lastSeq: 12, messageCount: 3, activityByDay: [day: 3],
+            tokenCount: 4_200, tokensByDay: [day: 4_200])
         try await store.saveActivityCache(session.id, entry)
-        #expect(try await store.loadActivityCache()[session.id] == entry)  // v21 round-trip
+        #expect(try await store.loadActivityCache()[session.id] == entry)
 
         // Upsert by session id: the cursor + rollup are replaced, not duplicated.
-        let grown = ActivityCacheEntry(lastSeq: 20, messageCount: 5, activityByDay: [day: 5])
+        let grown = ActivityCacheEntry(
+            lastSeq: 20, messageCount: 5, activityByDay: [day: 5],
+            tokenCount: 9_001, tokensByDay: [day: 9_001])
         try await store.saveActivityCache(session.id, grown)
         let reloaded = try await store.loadActivityCache()
         #expect(reloaded.count == 1)
