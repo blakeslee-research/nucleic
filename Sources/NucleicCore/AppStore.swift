@@ -299,6 +299,8 @@ public final class AppStore: ConflictArbiter {
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
+            // Opening a chat is the user "returning to view it" — silence its escalating alarm.
+            if let opened = openSessionID { updateAlarm(clearing: opened) }
             // Reset synchronously so the (possibly shorter) newly-selected session's
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
