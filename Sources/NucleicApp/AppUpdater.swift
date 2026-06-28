@@ -79,7 +79,7 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
         do {
             // Schedules background checks per SUEnableAutomaticChecks; surfaces found updates
             // through `showUpdateFound...` below.
-            try updater.startUpdater()
+            try updater.start()
         } catch {
             // A misconfigured feed shouldn't take down the app — just leave the updater dormant.
             self.updater = nil
