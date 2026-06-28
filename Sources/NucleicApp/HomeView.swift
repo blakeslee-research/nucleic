@@ -93,6 +93,10 @@ struct HomeView: View {
                         StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
                         StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
                         StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
+                        StatCard(
+                            value: TokenCount.abbreviated(store.dashboard.tokens),
+                            label: "Tokens", icon: "number",
+                            help: "\(store.dashboard.tokens.formatted()) tokens used across all chats")
                     }
 
                     TodoSection()
