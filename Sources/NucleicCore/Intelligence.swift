@@ -283,6 +283,8 @@ public enum HeuristicSummary {
         case "WebFetch": return path("url").map { "fetched \($0)" }
         case "WebSearch": return path("query").map { "web-searched “\($0)”" }
         case "Task": return "ran a subagent"
+        case MCPApprovalServer.qualifiedHostExecToolName:
+            return path("command").map { "ran `\($0.prefix(80))` on the host" }
         default: return call.name
         }
     }
@@ -363,6 +365,7 @@ public enum HeuristicSummary {
         case "WebFetch":          ("webfetch", "Fetched")
         case "WebSearch":         ("websearch", "Searched the web for")
         case "Task", "Agent":     ("task", subagentVerb)
+        case MCPApprovalServer.qualifiedHostExecToolName: ("hostexec", "Ran on host")
         default:                  (name, name)
         }
     }
@@ -396,6 +399,7 @@ public enum HeuristicSummary {
         case "Glob":                               return arg("pattern").map { naturalizeGlobPattern(relativizePaths($0, relativeTo: root), limit: 40) }
         case "WebFetch":                           return arg("url").map(clip)
         case "WebSearch":                          return arg("query").map(clip)
+        case MCPApprovalServer.qualifiedHostExecToolName: return arg("command").map(clip)
         default:                                   return nil
         }
     }

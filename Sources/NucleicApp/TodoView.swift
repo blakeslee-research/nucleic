@@ -422,21 +422,45 @@ private struct TodoRow: View {
     @ViewBuilder
     private var dispatchControl: some View {
         if let project = taggedProject {
-            // A split button: the main face fires the agent and stays put; the trailing
-            // chevron drops a menu whose one action also follows into the new session.
-            Menu {
+            // A hand-built split button: the main face fires the agent and stays put; the
+            // trailing chevron drops a menu whose one action also follows into the new
+            // session. Built by hand rather than Menu(primaryAction:) because the system
+            // split button jams its disclosure chevron flush against the right edge with no
+            // trailing inset — here the chevron carries its own padding inside the fill.
+            HStack(spacing: 0) {
                 Button {
-                    Task { await store.dispatchTodo(todo.id, in: project, follow: true) }
+                    Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
                 } label: {
-                    Label("Dispatch and Follow", systemImage: "paperplane.fill")
+                    Label("Dispatch", systemImage: "paperplane.fill")
+                        .padding(.vertical, 5)
+                        .padding(.leading, 11)
+                        .padding(.trailing, 9)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Label("Dispatch", systemImage: "paperplane.fill")
-            } primaryAction: {
-                Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
+                Rectangle()
+                    .fill(Color.white.opacity(0.35))
+                    .frame(width: 1, height: 14)
+                Menu {
+                    Button {
+                        Task { await store.dispatchTodo(todo.id, in: project, follow: true) }
+                    } label: {
+                        Label("Dispatch and Follow", systemImage: "paperplane.fill")
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2)
+                        .padding(.vertical, 5)
+                        .padding(.leading, 8)
+                        .padding(.trailing, 10)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
             }
-            .menuStyle(.button)
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
+            .foregroundStyle(.white)
+            .background(palette.accent, in: .rect(cornerRadius: 6))
             .fixedSize()
             .help("Start an agent on this in \(project.name)")
         } else if store.projects.isEmpty {
@@ -452,9 +476,16 @@ private struct TodoRow: View {
                     }
                 }
             } label: {
-                Label("Dispatch", systemImage: "paperplane.fill")
+                // Custom chevron with the built-in indicator hidden, so the disclosure sits
+                // inside the button's trailing inset with breathing room instead of jammed
+                // against the right edge the way the system indicator renders.
+                HStack(spacing: 6) {
+                    Label("Dispatch", systemImage: "paperplane.fill")
+                    Image(systemName: "chevron.down").font(.caption2)
+                }
             }
             .menuStyle(.button)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("Pick a project to start an agent on this idea")
         }

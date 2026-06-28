@@ -16,6 +16,11 @@ struct HomeView: View {
     /// `RootView` uses to build palettes).
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @State private var composerHeight = ChatInputField.restingHeight
+    /// Files/images staged in the home composer (attach button, paste, or drag) to send with the
+    /// first message of the new chat; materialized into its worktree once it's created.
+    @State private var attachments: [ComposerAttachment] = []
+    /// True while a file/image drag hovers the home composer, to light up the drop zone.
+    @State private var composerDropTargeted = false
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
@@ -228,11 +233,21 @@ struct HomeView: View {
             // Past the text field's trailing edge (sendButtonWidth + 8), plus an optical nudge
             // left so the pill doesn't read as hugging the right edge.
             .padding(.trailing, sendButtonWidth + 20)
+            // Staged attachments (attach button / paste / drag), shown above the field.
+            if !attachments.isEmpty {
+                ComposerAttachmentBar(attachments: $attachments)
+                    .padding(.trailing, sendButtonWidth + 8)
+            }
             HStack(alignment: .bottom, spacing: 8) {
+                ComposerAttachButton(isEnabled: selectedProject != nil) { picked in
+                    attachments.append(contentsOf: picked)
+                }
                 ChatInputField(
                     text: $store.homeDraft, placeholder: "Start a new chat…",
                     submitMode: submitMode, isEnabled: selectedProject != nil,
-                    height: $composerHeight, onSend: start)
+                    height: $composerHeight, onSend: start,
+                    onAttach: { attachments.append(contentsOf: $0) },
+                    onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
@@ -245,6 +260,14 @@ struct HomeView: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    // Light up the field's border while a file/image drag hovers it.
+                    .overlay {
+                        if composerDropTargeted {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(composerPalette.accent, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .orchestraGlow(active: isOrchestra)
                 Button(action: start) {
                     SubmitKeyIcon(mode: submitMode)
@@ -252,7 +275,7 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
                 .help(submitMode.detail)
-                .disabled(selectedProject == nil || store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(selectedProject == nil || !canStart)
             }
             HStack(spacing: 8) {
                 autoToggle
@@ -494,19 +517,30 @@ struct HomeView: View {
         .help("Base branch the new chat starts from")
     }
 
+    /// Whether the new chat can start: a typed prompt, or staged attachments on their own (an
+    /// attachment-only first message is allowed — the references become its body).
+    private var canStart: Bool {
+        !store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
     private func start() {
         let trimmed = store.homeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let project = selectedProject, !trimmed.isEmpty else { return }
+        guard let project = selectedProject, !trimmed.isEmpty || !attachments.isEmpty else { return }
+        // Hand the staged attachments to the start Task and clear the composer immediately.
+        let staged = attachments
         store.homeDraft = ""
+        attachments = []
         let text = SingularityPreparation.prepare(trimmed)
         let base = GitRef(effectiveBranch)
         let worktree = useWorktree
         let auto = effectiveAuto
         let ship = effectiveShip
         Task {
+            // Read each attachment's bytes off the main thread — media can be large.
+            let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,
-                base: base, useWorktree: worktree, auto: auto, autoShip: ship)
+                base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending)
         }
     }
 
@@ -649,13 +683,37 @@ struct ActivityGrid: View {
     private let cell: CGFloat = 16
     private let gap: CGFloat = 3
     private let minWeeks = 16
+    private var step: CGFloat { cell + gap }
+    private var gridHeight: CGFloat { cell * 7 + gap * 6 }
+
+    /// The square the pointer is currently over — its day plus where it sits in the grid, so
+    /// the floating tooltip can be parked against that exact cell. Nil when the pointer is
+    /// outside the grid.
+    @State private var hovered: HoveredCell?
+
+    private struct HoveredCell: Equatable {
+        let date: Date
+        let count: Int
+        let isFrozen: Bool
+        let column: Int
+        let row: Int
+    }
 
     var body: some View {
         GeometryReader { geo in
             let weeks = max(minWeeks, Int((geo.size.width + gap) / (cell + gap)))
+            let width = geo.size.width
             grid(weeks: weeks)
+                // Four anchored overlays let the bubble pick the corner that keeps it on-grid:
+                // top rows drop the tip below the square, lower rows raise it above; cells past
+                // the midline grow leftward, the rest rightward. Anchoring to a known edge means
+                // no measured tooltip size is needed to position it.
+                .overlay(alignment: .topLeading)     { tooltip(.topLeading, width: width) }
+                .overlay(alignment: .topTrailing)    { tooltip(.topTrailing, width: width) }
+                .overlay(alignment: .bottomLeading)  { tooltip(.bottomLeading, width: width) }
+                .overlay(alignment: .bottomTrailing) { tooltip(.bottomTrailing, width: width) }
         }
-        .frame(height: cell * 7 + gap * 6)
+        .frame(height: gridHeight)
     }
 
     private func grid(weeks: Int) -> some View {
@@ -673,7 +731,7 @@ struct ActivityGrid: View {
                 VStack(spacing: gap) {
                     ForEach(0..<7, id: \.self) { row in
                         let date = calendar.date(byAdding: .day, value: column * 7 + row, to: gridStart)!
-                        cellView(date: date, today: today, scale: scale)
+                        cellView(date: date, today: today, scale: scale, column: column, row: row)
                     }
                 }
             }
@@ -681,18 +739,63 @@ struct ActivityGrid: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func cellView(date: Date, today: Date, scale: ActivityScale) -> some View {
+    private func cellView(date: Date, today: Date, scale: ActivityScale, column: Int, row: Int) -> some View {
         let isFuture = date > today
         let isFrozen = !isFuture && frozenDays.contains(date)
         let count = activityByDay[date] ?? 0
         let fill = isFuture ? Color.clear
             : (isFrozen ? palette.frozen : palette.activity(intensity: scale.intensity(for: count)))
+        let isHovered = hovered?.date == date
         return RoundedRectangle(cornerRadius: 2)
             .fill(fill)
             .frame(width: cell, height: cell)
-            .help(isFuture ? ""
-                : isFrozen ? "Streak freeze · \(Self.dayLabel(date))"
-                : "\(count) message\(count == 1 ? "" : "s") · \(Self.dayLabel(date))")
+            // A faint outline marks the square the tooltip is describing.
+            .overlay(RoundedRectangle(cornerRadius: 2)
+                .strokeBorder(Color.primary.opacity(isHovered ? 0.35 : 0), lineWidth: 1))
+            .accessibilityLabel(isFuture ? "" : Self.tooltipText(date: date, count: count, isFrozen: isFrozen))
+            .onHover { inside in
+                guard !isFuture else { return }
+                if inside {
+                    hovered = HoveredCell(date: date, count: count, isFrozen: isFrozen, column: column, row: row)
+                } else if hovered?.date == date {
+                    hovered = nil
+                }
+            }
+    }
+
+    /// The floating tooltip for the hovered square, rendered only by the anchored overlay whose
+    /// corner keeps the bubble on-grid (see the overlay comment in `body`).
+    @ViewBuilder
+    private func tooltip(_ corner: Alignment, width: CGFloat) -> some View {
+        if let h = hovered {
+            let below = h.row <= 1
+            let trailing = (CGFloat(h.column) * step + cell / 2) > width / 2
+            let wantCorner: Alignment = below
+                ? (trailing ? .topTrailing : .topLeading)
+                : (trailing ? .bottomTrailing : .bottomLeading)
+            if corner == wantCorner {
+                // Leading corners anchor the bubble's left edge to the cell's left; trailing
+                // corners anchor its right edge to the cell's right. Below corners sit just under
+                // the cell; above corners (bottom-anchored) just over it.
+                let x = trailing ? CGFloat(h.column) * step + cell - width
+                                 : CGFloat(h.column) * step
+                let y = below ? CGFloat(h.row) * step + cell + gap
+                              : CGFloat(h.row) * step - gap - gridHeight
+                bubble(h).offset(x: x, y: y).allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func bubble(_ h: HoveredCell) -> some View {
+        Text(Self.tooltipText(date: h.date, count: h.count, isFrozen: h.isFrozen))
+            .font(.caption)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.18), radius: 6, y: 1)
+            .fixedSize()
     }
 
     private static let formatter: DateFormatter = {
@@ -701,4 +804,10 @@ struct ActivityGrid: View {
         return formatter
     }()
     static func dayLabel(_ date: Date) -> String { formatter.string(from: date) }
+
+    /// "Jun 12, 2026 · 5 messages" — the day and its activity count, or a streak-freeze note.
+    static func tooltipText(date: Date, count: Int, isFrozen: Bool) -> String {
+        if isFrozen { return "\(dayLabel(date)) · Streak freeze" }
+        return "\(dayLabel(date)) · \(count) message\(count == 1 ? "" : "s")"
+    }
 }

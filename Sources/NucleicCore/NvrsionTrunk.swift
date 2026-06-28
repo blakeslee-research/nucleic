@@ -432,6 +432,59 @@ public actor NvrsionTrunk {
         return diff.status != 0  // non-zero ⇒ trunk differs from base ⇒ there's work to integrate
     }
 
+    // MARK: Per-session change count (NVRSION §6)
+
+    /// The diffstat of a **single chat's** unshipped trunk work — the files this `session` is the
+    /// latest author of (the identical selection `promoteSession` ships), measured `base`→trunk.
+    /// Drives the sidebar's change-count badge for nvrsion sessions, which have no worktree to
+    /// `WorktreeManaging.status` against (they share the trunk, NVRSION §2). Runs entirely against
+    /// refs in the project `root` checkout — never the trunk working copy or index — so it's
+    /// read-only and needn't take the gate; it can't stall a land. Returns `.empty` when the trunk
+    /// branch doesn't exist yet, nothing is unshipped, or this chat owns none of the unshipped files.
+    public func sessionDiffStat(
+        root: String, trunkBranch: String, base: String, session: SessionID
+    ) async -> DiffStat {
+        // No trunk branch yet (nothing has landed) ⇒ this chat has nothing to show.
+        let exists = (try? await git.run(
+            ["rev-parse", "--verify", "--quiet", "\(trunkBranch)^{commit}"], in: root))?.ok == true
+        guard exists else { return .empty }
+
+        // The unshipped files: where the trunk's tree differs from base. (`--no-renames` keeps a
+        // rename as delete+add so per-file attribution stays simple, mirroring `promoteSession`.)
+        let names = try? await git.run(
+            ["diff", "--name-only", "--no-renames", base, trunkBranch], in: root)
+        let unshipped = (names?.stdout.split(separator: "\n").map(String.init) ?? [])
+            .filter { !$0.isEmpty }
+        guard !unshipped.isEmpty else { return .empty }
+
+        // Of those, the files this chat is the *latest* trunk author of — its files to ship. The same
+        // attribution query `promoteSession` uses, so the badge previews exactly what would ship.
+        var mine: [String] = []
+        for f in unshipped {
+            let owner = (try? await git.run(
+                ["log", "-1", "--format=%(trailers:key=Nucleic-Session,valueonly,separator=%x2C)",
+                 trunkBranch, "--", f], in: root))?
+                .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let owners = owner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if owners.contains(session.rawValue) { mine.append(f) }
+        }
+        guard !mine.isEmpty else { return .empty }
+
+        // Added/removed line counts for exactly this chat's files, base→trunk (one numstat scoped to
+        // `mine`). Each line is "added\tremoved\tpath"; a "-" count (binary file) reads as 0.
+        let numstat = (try? await git.run(
+            ["diff", "--numstat", "--no-renames", base, trunkBranch, "--"] + mine, in: root))?
+            .stdout ?? ""
+        var added = 0, removed = 0
+        for line in numstat.split(separator: "\n") {
+            let cols = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard cols.count == 3 else { continue }
+            added += Int(cols[0]) ?? 0
+            removed += Int(cols[1]) ?? 0
+        }
+        return DiffStat(filesChanged: mine.count, added: added, removed: removed)
+    }
+
     // MARK: Pre-land hook (NVRSION §5)
 
     /// How long a pre-land hook may run before it's killed and the edit rejected.

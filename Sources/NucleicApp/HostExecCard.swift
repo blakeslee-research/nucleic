@@ -1,4 +1,5 @@
 import SwiftUI
+import NucleicCore
 
 /// Renders a `mcp__nucleic__host_exec` approval — the agent asking to run a shell command on
 /// the macOS **host**, OUTSIDE the sandbox container — as a structured card instead of the raw
@@ -98,6 +99,104 @@ private struct HostExecHeightKey: PreferenceKey {
     static var defaultValue: CGFloat { 0 }
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
+    }
+}
+
+// MARK: - In-chat host_exec card
+
+/// Renders a `mcp__nucleic__host_exec` tool call *in the transcript* as a structured card: a
+/// host-machine glyph, the shell command pretty-printed with a `$` prompt, and the command's
+/// output revealed on tap. Replaces the generic `mcp__nucleic__host_exec {"command": …}` JSON
+/// row the catch-all tool card would otherwise show, so a host call reads as cleanly as the
+/// agent's other activity — just flagged, by the desktop glyph and "Host" tag, as running on
+/// the macOS host *outside the sandbox*. `HostExecCard` is the approval-time prompt; this is its
+/// settled, in-chat form, and it mirrors `ToolCallRow`'s collapse behavior so the two read alike.
+struct HostExecToolCard: View {
+    @Environment(\.appPalette) private var palette
+    /// The shell command the agent ran on the host.
+    let command: String
+    /// The command's output, revealed on tap once it has run; nil while still running or empty.
+    var output: String? = nil
+    /// Whether the command has finished — a spinner shows in the header until it has.
+    let finished: Bool
+    /// Whether the result came back an error, which tints the output and its glyph `danger`.
+    var isError: Bool = false
+
+    /// In-chat host calls carry the calm transcript accent (the desktop glyph and "Host" tag do
+    /// the distinguishing); the loud `attention` accent is reserved for the pending approval.
+    private var accent: Color { palette.accent }
+    @State private var expanded = false
+
+    /// Expandable only when there's output to reveal.
+    private var hasOutput: Bool { !(output ?? "").isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard hasOutput else { return }
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                }
+            if expanded, let output, !output.isEmpty {
+                Divider().overlay(accent.opacity(0.14))
+                outputBody(output)
+            }
+        }
+        .background(accent.opacity(0.06))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.14), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// The host glyph, a "Host" tag, and the command in a `$`-prefixed monospaced run — one line,
+    /// truncated, when collapsed; wrapping in full once expanded — plus a running spinner and,
+    /// when there's output, a disclosure chevron. Mirrors `ToolCallRow`'s header layout.
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "desktopcomputer")
+                .font(.caption).foregroundStyle(accent).frame(width: 15)
+            Text("Host")
+                .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+            Text("$")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(accent.opacity(0.7))
+            Text(command)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(expanded ? nil : 1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: expanded)
+            Spacer(minLength: 0)
+            if !finished {
+                ProgressView().controlSize(.small).scaleEffect(0.7)
+            }
+            if hasOutput {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .animation(.easeInOut(duration: 0.15), value: expanded)
+    }
+
+    /// The command's output, revealed on expand: a return glyph and the text in a monospaced
+    /// block, tinted `danger` when the call errored. Mirrors `ToolCallRow`'s result body.
+    private func outputBody(_ output: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
+                .font(.caption2)
+                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
+                .frame(width: 15)
+            Text(output)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
     }
 }
 

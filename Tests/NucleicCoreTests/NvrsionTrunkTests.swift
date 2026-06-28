@@ -343,6 +343,55 @@ struct NvrsionTrunkTests {
             root: repo.root, trunkBranch: "nucleic/trunk", base: "main") == false)
     }
 
+    @Test func sessionDiffStatCountsOnlyThisChatsUnshippedFiles() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+        let b = SessionID.generate()
+
+        // A and B land disjoint work on the shared trunk: A adds a.txt (2 lines), B adds b.txt (3).
+        try repo.write("a.txt", "a1\na2\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: a, paths: ["a.txt"], message: "A")
+        try repo.write("b.txt", "b1\nb2\nb3\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: b, paths: ["b.txt"], message: "B")
+
+        // Each chat's badge reflects only the files it is the latest author of — never the sibling's.
+        let aStat = await trunk.sessionDiffStat(
+            root: repo.root, trunkBranch: trunkBranch, base: "main", session: a)
+        #expect(aStat == DiffStat(filesChanged: 1, added: 2, removed: 0))
+        let bStat = await trunk.sessionDiffStat(
+            root: repo.root, trunkBranch: trunkBranch, base: "main", session: b)
+        #expect(bStat == DiffStat(filesChanged: 1, added: 3, removed: 0))
+    }
+
+    @Test func sessionDiffStatIsEmptyWithNoWorkOrAfterShipping() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+        let idle = SessionID.generate()
+
+        // No trunk branch yet ⇒ nothing for any chat (mirrors hasPendingWork's absent-branch guard).
+        let bare = try await GitTestRepo()
+        defer { bare.cleanup() }
+        #expect(await NvrsionTrunk().sessionDiffStat(
+            root: bare.root, trunkBranch: trunkBranch, base: "main", session: a) == .empty)
+
+        // A has landed work; an idle sibling that authored nothing shows an empty badge.
+        try repo.write("a.txt", "a1\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: a, paths: ["a.txt"], message: "A")
+        #expect(await trunk.sessionDiffStat(
+            root: repo.root, trunkBranch: trunkBranch, base: "main", session: idle) == .empty)
+
+        // Once A's work ships to base, A's badge drains to empty too (the files now match base).
+        guard case .promoted = await trunk.promoteSession(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: a, message: "promote A") else {
+            Issue.record("promote A failed"); return
+        }
+        #expect(await trunk.sessionDiffStat(
+            root: repo.root, trunkBranch: trunkBranch, base: "main", session: a) == .empty)
+    }
+
     @Test func recoverCommitsDirtyTrunkResidueOnLaunch() async throws {
         let (repo, trunk, trunkPath) = try await makeTrunk()
         defer { repo.cleanup() }

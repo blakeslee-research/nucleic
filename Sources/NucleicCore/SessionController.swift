@@ -1011,6 +1011,15 @@ public actor SessionController {
         return status
     }
 
+    /// Apply a diffstat computed outside the controller. An nvrsion session has no worktree to
+    /// `refreshStatus` against (it shares the trunk, NVRSION §2), so the store measures its
+    /// per-session trunk contribution (`NvrsionTrunk.sessionDiffStat`) and pushes it here to drive
+    /// the sidebar's change-count — the worktree-less equivalent of `refreshStatus`'s diffstat update.
+    func setLiveDiffStat(_ stat: DiffStat) {
+        session.diffStat = stat
+        session.updatedAt = now()
+    }
+
     public func diff(_ options: DiffOptions = DiffOptions()) async throws -> Diff {
         let (manager, worktree) = try gitContext()
         return try await manager.diff(of: worktree, options)

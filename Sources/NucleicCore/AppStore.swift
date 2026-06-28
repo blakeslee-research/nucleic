@@ -1573,13 +1573,15 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
-        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil
+        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
+        attachments: [PendingAttachment] = []
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
-                model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip)
+                model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                attachments: attachments)
             openSessionID = id
             return id
         } catch {
@@ -3354,7 +3356,7 @@ public final class AppStore: ConflictArbiter {
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil
+        autoShip: Bool? = nil, attachments: [PendingAttachment] = []
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let resolvedModel = model ?? defaultModel
@@ -3388,7 +3390,12 @@ public final class AppStore: ConflictArbiter {
             sessionID: sessionID, backend: backendID, worktree: worktreePath, createdAt: now())
         let writer = try TranscriptWriter(url: transcriptURL, header: header)
 
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Drop any composer attachments into the new working tree and fold their paths into the
+        // first prompt — done before the turn starts so the opening message references them. A
+        // prompt that was empty becomes non-empty here, so an attachment-only first message still
+        // kicks off a turn (status below keys off `trimmedPrompt`).
+        let trimmedPrompt = await augmentWithAttachments(
+            prompt.trimmingCharacters(in: .whitespacesAndNewlines), attachments, worktree: worktreePath)
         // Ship implies auto: a session that ships must run autonomously.
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
         // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
@@ -3441,8 +3448,11 @@ public final class AppStore: ConflictArbiter {
         catch { lastError = "Approval failed: \(error)" }
     }
 
-    public func sendToOpenSession(_ text: String) async {
+    public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        // Drop any attached files into the session's working tree and fold their paths into the
+        // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
+        let text = await augmentWithAttachments(text, attachments, worktree: openSession?.worktreePath)
         do {
             try await controller.sendInput(AgentInput(text: text))
             maybeNameSession(sessionID, firstMessage: text)  // first send names the session
@@ -3457,6 +3467,25 @@ public final class AppStore: ConflictArbiter {
             }
         } catch {
             lastError = "Send failed: \(error)"
+        }
+    }
+
+    /// Write `attachments` into `worktree` (off the main actor — they may be large media) and
+    /// append their reference block to `text`. Best-effort: on any write failure the message is
+    /// sent without the references rather than dropped, with the reason surfaced in `lastError`.
+    /// A no-op (returns `text` unchanged) when there are no attachments or no working tree.
+    private func augmentWithAttachments(
+        _ text: String, _ attachments: [PendingAttachment], worktree: String?
+    ) async -> String {
+        guard !attachments.isEmpty, let worktree else { return text }
+        do {
+            let paths = try await Task.detached(priority: .userInitiated) {
+                try AttachmentMaterializer.materialize(attachments, intoWorktree: worktree)
+            }.value
+            return AttachmentMaterializer.augment(message: text, withReferencePaths: paths)
+        } catch {
+            lastError = "Attaching files failed: \(error.localizedDescription)"
+            return text
         }
     }
 
@@ -3492,11 +3521,30 @@ public final class AppStore: ConflictArbiter {
         return text
     }
 
+    /// Refresh `sessionID`'s live diffstat so its sidebar change-count is current. A worktree session
+    /// diffs its worktree against its base (`SessionController.refreshStatus`); an nvrsion session has
+    /// no worktree (it shares the trunk, NVRSION §2), so instead the trunk is measured for the files
+    /// this chat is the latest author of — the same set per-session promotion would ship (NVRSION §6).
+    /// Best-effort: a transient git failure leaves the prior value in place; the next turn (or a
+    /// manual refresh) recomputes it.
+    private func refreshDiffStat(_ sessionID: SessionID, _ controller: SessionController) async {
+        let session = await controller.snapshot.session
+        if let project = projectsByID[session.projectID], isNvrsionSession(session, in: project),
+           let nvrsion = project.nvrsion {
+            let stat = await nvrsionTrunk.sessionDiffStat(
+                root: project.rootPath, trunkBranch: nvrsion.trunkBranch,
+                base: project.defaultBranch.value, session: sessionID)
+            await controller.setLiveDiffStat(stat)
+        } else {
+            _ = try? await controller.refreshStatus()
+        }
+    }
+
     /// Recompute the open session's worktree status/diffstat on demand (a UI
     /// "refresh" affordance, and a deterministic settle point once a run is idle).
     public func refreshOpenStatus() async {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        guard (try? await controller.refreshStatus()) != nil else { return }
+        await refreshDiffStat(sessionID, controller)
         let snapshot = await controller.snapshot
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
     }
@@ -3901,12 +3949,11 @@ public final class AppStore: ConflictArbiter {
         if case .runFinished = event.kind, quotaPollTask != nil {
             Task { await refreshSubscriptionUsage() }
         }
-        // Recompute the live diff at turn boundaries so the summary's diffstat is fresh.
+        // Recompute the live diff at turn boundaries so the summary's diffstat is fresh — for an
+        // nvrsion session (no worktree) this measures its per-session trunk contribution instead.
         switch event.kind {
         case .turnCompleted, .runFinished:
-            // Best-effort live diffstat; a transient git failure here is fine — the
-            // next turn or an explicit refreshOpenStatus() recomputes it.
-            _ = try? await controller.refreshStatus()
+            await refreshDiffStat(sessionID, controller)
         default:
             break
         }

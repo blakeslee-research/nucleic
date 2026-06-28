@@ -170,6 +170,8 @@ struct TranscriptRow: View {
             card
         } else if let card = gitCommitCard(call: call, result: result) {
             card
+        } else if let card = hostExecCard(call: call, result: result, finished: finished) {
+            card
         } else if Self.isSubagentCall(call) {
             // A lone subagent spawn renders as its own gold subagent card (type, task, and
             // running/done/failed status), making delegated work read distinctly from the
@@ -198,6 +200,20 @@ struct TranscriptRow: View {
         else { return nil }
         let output = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
         return GitBlockCard(block: block, rawCommand: command, output: output)
+    }
+
+    /// A `mcp__nucleic__host_exec` call renders as a structured host-execution card — a
+    /// host-machine glyph, the command pretty-printed with a `$` prompt, and its output revealed
+    /// on tap — instead of the generic "mcp__nucleic__host_exec {"command": …}" JSON row the
+    /// catch-all tool card would show. Nil for any other tool (which keeps the normal row), and
+    /// for a host call with no command (a malformed input falls back to the generic row).
+    private func hostExecCard(call: ToolCall, result: ToolResult?, finished: Bool) -> HostExecToolCard? {
+        guard call.name == MCPApprovalServer.qualifiedHostExecToolName,
+              let command = call.input["command"]?.stringValue, !command.isEmpty
+        else { return nil }
+        let output = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
+        return HostExecToolCard(
+            command: command, output: output, finished: finished, isError: result?.isError == true)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
@@ -292,6 +308,9 @@ struct TranscriptRow: View {
         case "Task", "Agent": "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
+        // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
+        // approval card and the in-chat `HostExecToolCard` use, so it reads alike everywhere.
+        case MCPApprovalServer.qualifiedHostExecToolName: "desktopcomputer"
         default: "wrench.and.screwdriver"
         }
     }
@@ -308,6 +327,9 @@ struct TranscriptRow: View {
         case "WebFetch": arg("url")
         case "WebSearch": arg("query")
         case "Task", "Agent": arg("description")
+        // The host command itself, so a per-call host_exec row (e.g. inside an expanded group)
+        // shows "$ command" rather than the raw `{"command": …}` JSON the fallback would print.
+        case MCPApprovalServer.qualifiedHostExecToolName: arg("command")
         default: nil
         }
         // Trim any worktree path mentioned anywhere in the detail (commands, patterns,

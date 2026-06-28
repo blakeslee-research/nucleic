@@ -16,6 +16,11 @@ struct SessionDetailView: View {
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
     @State private var draft = ""
+    /// Files/images staged in the composer (attach button, paste, or drag) to send with the
+    /// next message; materialized into the worktree on send (see `send()`).
+    @State private var attachments: [ComposerAttachment] = []
+    /// True while a file/image drag hovers the composer, to light up the drop zone.
+    @State private var composerDropTargeted = false
     @State private var composerHeight = ChatInputField.restingHeight
     @State private var renaming = false
     @State private var renameDraft = ""
@@ -1045,6 +1050,12 @@ struct SessionDetailView: View {
         return store.statusFeed(for: provider)?.hasActiveIncident == true
     }
 
+    /// Whether there's something to send: typed text, or staged attachments on their own (an
+    /// attachment-only message is allowed — the references become the message body).
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1071,20 +1082,41 @@ struct SessionDetailView: View {
             if let queued = session?.queuedMessage, !queued.isEmpty {
                 queuedMessageBar(queued)
             }
+            // Staged attachments (attach button / paste / drag), shown above the field. Hidden in
+            // an archived chat, where the composer is inert.
+            if !attachments.isEmpty && !isArchived {
+                ComposerAttachmentBar(attachments: $attachments)
+                    .padding(.trailing, sendButtonWidth + 8)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 // Conversational sessions can always be resumed by sending — even
                 // after an interrupt or an errored turn — so the composer stays
                 // usable whenever a session is open. While a turn runs, sending
                 // *queues* the message (see `send()`); the trailing button shows Stop
                 // when the box is empty and a send/queue arrow once the user types.
+                if !isArchived {
+                    ComposerAttachButton(isEnabled: session != nil) { picked in
+                        attachments.append(contentsOf: picked)
+                    }
+                }
                 ChatInputField(
                     text: $draft,
                     placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
                     submitMode: submitMode, isEnabled: session != nil && !isArchived,
-                    height: $composerHeight, onSend: send)
+                    height: $composerHeight, onSend: send,
+                    onAttach: { attachments.append(contentsOf: $0) },
+                    onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    // Light up the field's border while a file/image drag hovers it.
+                    .overlay {
+                        if composerDropTargeted {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(composerAccent, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     // An archived chat is inert, so don't glow even if its effort was orchestra.
                     // Cap the pulse below the home screen's full swell so the glow stays a calm
                     // presence while you're reading a conversation.
@@ -1099,7 +1131,7 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .help("Unarchive this chat to send messages and interact with it")
-                } else if isBusy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                } else if isBusy && !canSend {
                     Button { Task { await store.interruptOpenSession() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
                     }
@@ -1115,7 +1147,7 @@ struct SessionDetailView: View {
                     .help(isBusy
                         ? "Queue this message — it sends when the agent finishes its turn"
                         : submitMode.detail)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canSend)
                 }
             }
             HStack(spacing: 8) {
@@ -1191,15 +1223,23 @@ struct SessionDetailView: View {
 
     private func send() {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        // Allow an attachment-only message (no typed text), but never an empty send.
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        // Hand the staged attachments to the send Task and clear the composer immediately.
+        let staged = attachments
+        draft = ""
+        attachments = []
         // While the agent is busy this queues the message (the controller holds it and sends
         // it the moment the current turn finishes); otherwise it sends immediately.
-        draft = ""
         // Sending is a deliberate "show me what happens next" — jump to the bottom even
         // if the user had scrolled up to read history.
         scrollToBottomRequest += 1
         let text = SingularityPreparation.prepare(trimmed)
-        Task { await store.sendToOpenSession(text) }
+        Task {
+            // Read each attachment's bytes off the main thread — media can be large.
+            let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+            await store.sendToOpenSession(text, attachments: pending)
+        }
     }
 
     /// Flip the open chat out of the archive, restoring an interactive composer and
