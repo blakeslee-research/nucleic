@@ -652,10 +652,10 @@ public actor NvrsionTrunk {
         process.currentDirectoryURL = URL(fileURLWithPath: trunkPath)
         var env = ProcessInfo.processInfo.environment
         env["NUCLEIC_NVR_PATHS"] = paths.joined(separator: " ")
-        // Pin github.com git/gh the hook may run to the Managed Git key (never the user's
-        // ssh-agent/personal keys); non-GitHub ssh keeps using the user's own setup. No-op when no
-        // Managed Git credential is configured. Shredded after the hook exits (the func awaits it).
-        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost(scope: .gitHubOnly)
+        // Pin any git (every remote) the hook runs to the Managed Git key (never the user's
+        // ssh-agent/personal keys). GIT_SSH_COMMAND governs only git, so a standalone `ssh` is
+        // unaffected. No-op when unset. Shredded after the hook exits (the func awaits it).
+        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { gitCleanup() }
         for (k, v) in gitEnv where k != "GH_CONFIG_DIR" { env[k] = v }
         process.environment = env
