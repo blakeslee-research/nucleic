@@ -490,7 +490,7 @@ public enum TranscriptProjection {
     /// progress ping (`estimated_tokens` / `estimated_tokens_delta`), or nil for any other
     /// event. These passthrough pings arrive — frequently — only with "advanced detail" on;
     /// `flatItems` coalesces a run of them into one live `.thinkingTokens` meter.
-    static func parseThinkingTokens(_ event: AgentEvent) -> (total: Int, delta: Int)? {
+    public static func parseThinkingTokens(_ event: AgentEvent) -> (total: Int, delta: Int)? {
         guard case .raw(let raw) = event.kind,
               event.nativeType == "system/thinking_tokens"
                 || raw.native["subtype"]?.stringValue == "thinking_tokens",
