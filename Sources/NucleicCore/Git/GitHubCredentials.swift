@@ -442,9 +442,12 @@ public enum GitHubCredentialProvisioner {
             // or a user `-F` config); `accept-new` trusts GitHub's host key on first connect and
             // records it in a writable known_hosts inside the sandbox — avoids bundling host keys that
             // GitHub periodically rotates.
+            // Every path is single-quoted: `GIT_SSH_COMMAND` is word-split by the shell when git
+            // invokes it, so an unquoted macOS home (`~/Library/Application Support/…`) would split
+            // mid-path — ssh would read a truncated `-i` path and treat the rest as the hostname.
             var sshCommand =
-                "ssh -i \(containerKey) -o IdentitiesOnly=yes -o IdentityAgent=none"
-                + " -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=\(containerKnown)"
+                "ssh -i \(singleQuoted(containerKey)) -o IdentitiesOnly=yes -o IdentityAgent=none"
+                + " -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=\(singleQuoted(containerKnown))"
             if let extraConfig = config.sshConfig?.trimmingCharacters(in: .whitespacesAndNewlines),
                !extraConfig.isEmpty {
                 // The user's extra ssh config (a custom Hostname/Port, a ProxyCommand…). Written to a
@@ -456,7 +459,7 @@ public enum GitHubCredentialProvisioner {
                 let hostConfig = (hostHomeDir as NSString).appendingPathComponent(sshConfigFile)
                 let containerConfig = (containerHomeDir as NSString).appendingPathComponent(sshConfigFile)
                 writeSecret(extraConfig.hasSuffix("\n") ? extraConfig : extraConfig + "\n", to: hostConfig)
-                sshCommand += " -F \(containerConfig)"
+                sshCommand += " -F \(singleQuoted(containerConfig))"
             } else {
                 // No user-supplied ssh config: pin ssh to its command-line options only, ignoring BOTH
                 // the container's `/etc/ssh/ssh_config` AND any `~/.ssh/config`. Without this, a
@@ -471,7 +474,31 @@ public enum GitHubCredentialProvisioner {
                 // "Extra OpenSSH config" setting, which takes the `-F <that file>` branch above instead.
                 sshCommand += " -F /dev/null"
             }
-            env["GIT_SSH_COMMAND"] = sshCommand
+            switch scope {
+            case .allHosts:
+                env["GIT_SSH_COMMAND"] = sshCommand
+            case .gitHubOnly:
+                // Pin only github.com to the Managed Git key; any other host uses plain `ssh` (the
+                // process's own config/agent). A tiny wrapper inspects ssh's args for the github.com
+                // host token and dispatches: the hermetic `sshCommand` for GitHub, bare `ssh "$@"`
+                // otherwise. `GIT_SSH_COMMAND` points at the wrapper (path single-quoted for the same
+                // word-split reason). git passes the remote's host as `git@github.com` / `github.com`
+                // (and `ssh.github.com` for the 443 fallback), so those are the cases matched.
+                let script = """
+                    #!/bin/sh
+                    for a in "$@"; do
+                      case "$a" in
+                        github.com|*@github.com|ssh.github.com|*@ssh.github.com)
+                          exec \(sshCommand) "$@" ;;
+                      esac
+                    done
+                    exec ssh "$@"
+                    """
+                let hostWrapper = (hostHomeDir as NSString).appendingPathComponent(sshWrapperFile)
+                let containerWrapper = (containerHomeDir as NSString).appendingPathComponent(sshWrapperFile)
+                writeScript(script.hasSuffix("\n") ? script : script + "\n", to: hostWrapper)
+                env["GIT_SSH_COMMAND"] = singleQuoted(containerWrapper)
+            }
             if let passphrase = config.sshPassphrase, !passphrase.isEmpty {
                 // Encrypted key: OpenSSH can read the passphrase from an askpass helper instead of a
                 // terminal. Write the passphrase to a 0600 file and a 0700 script that prints it,
