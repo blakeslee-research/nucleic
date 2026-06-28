@@ -1,0 +1,15 @@
+{
+  "name": "nucleic-site",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Nucleic teaser site: static marketing page served from website/ on nucleic.blakeslee.xyz.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
