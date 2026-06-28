@@ -242,7 +242,6 @@ struct HomeView: View {
                 ComposerAttachButton(isEnabled: selectedProject != nil) { picked in
                     attachments.append(contentsOf: picked)
                 }
-                .frame(height: composerHeight, alignment: .bottom)
                 ChatInputField(
                     text: $store.homeDraft, placeholder: "Start a new chat…",
                     submitMode: submitMode, isEnabled: selectedProject != nil,
