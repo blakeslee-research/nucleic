@@ -130,8 +130,8 @@ final class RemoteStore: ObservableObject {
         let activity = (0..<40).map { i -> ActivityDay in
             let count = (i * 7) % 6
             // Sample tokens roughly track messages so the preview grid shades by usage.
-            ActivityDay(day: cal.date(byAdding: .day, value: -i, to: today)!,
-                        count: count, tokens: count * 8_500 + (i * 137) % 4_000)
+            return ActivityDay(day: cal.date(byAdding: .day, value: -i, to: today)!,
+                               count: count, tokens: count * 8_500 + (i * 137) % 4_000)
         }
         dashboard = DashboardSnapshot(
             counts: DashboardCounts(

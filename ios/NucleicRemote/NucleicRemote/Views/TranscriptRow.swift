@@ -16,9 +16,12 @@ struct TranscriptRow: View {
             ThinkingRow(text: text)
         case .tool(let group):
             // A lone subagent spawn reads as its own gold subagent card (type, task, status, and
-            // its nested activity on expand); every other tool is a plain collapsible card.
+            // its nested activity on expand); a host_exec call reads as a structured host card
+            // (purpose + command + breakdown); every other tool is a plain collapsible card.
             if group.isOrchestration {
                 SubagentCard(group: group)
+            } else if group.isHostExec {
+                HostExecToolCard(group: group)
             } else {
                 ToolCallCard(group: group)
             }

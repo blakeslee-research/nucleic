@@ -33,10 +33,17 @@ struct ApprovalCardView: View {
                     .background(approval.risk.color.opacity(0.2), in: Capsule())
                     .foregroundStyle(approval.risk.color)
             }
-            // Full, untruncated content — the command wraps and the box fits its
-            // content, only scrolling vertically once it's genuinely tall, so the user
-            // can read exactly what they are granting without a giant half-empty box.
-            if !approval.input.approvalDetail.isEmpty {
+            // A host_exec gate escapes the sandbox onto the macOS host, so lay out what it's
+            // about to run — the inferred purpose and the program/actions/flags, parsed from the
+            // command itself (never from the agent) — then the exact command beneath it. Every
+            // other tool shows its untruncated detail in a single scrollable box.
+            if approval.toolName == HostCommandSummary.hostExecToolName,
+               let command = approval.input["command"]?.stringValue,
+               let parsed = HostCommandSummary.summary(for: command) {
+                HostCommandBreakdown(summary: parsed)
+                Text("Exact command").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                ApprovalDetailBox(text: command)
+            } else if !approval.input.approvalDetail.isEmpty {
                 ApprovalDetailBox(text: approval.input.approvalDetail)
             }
 
