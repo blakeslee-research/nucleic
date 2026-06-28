@@ -52,6 +52,12 @@ struct SessionDetailView: View {
     /// instead of easing/oscillating into place as the initial measurements settle —
     /// the tiny up-and-down jitter on open. Cleared a few frames after the open.
     @State private var transcriptSettling = true
+    /// Gates the transcript's visibility on open: false from the moment a chat opens until its
+    /// transcript has loaded and its eager layout has pinned to the bottom, then flipped true to
+    /// reveal it in one shot. The bottom anchor settles over a few layout passes; holding the
+    /// view invisible across them means a freshly opened chat *appears* already at the tail with
+    /// no on-screen scroll/jitter, instead of visibly snapping into place over those first frames.
+    @State private var transcriptRevealed = false
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
