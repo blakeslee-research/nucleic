@@ -854,7 +854,8 @@ struct RootView: View {
         // while `.swipeActions` slides only the row content.
         SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
                    isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
-                   projectName: projectName)
+                   projectName: projectName,
+                   isOrchestraActive: store.orchestraActive(summary))
             .contentShape(Rectangle())
             .onTapGesture { store.openSessionID = summary.id }
             .listRowInsets(EdgeInsets())
