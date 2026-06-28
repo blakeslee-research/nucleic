@@ -205,6 +205,12 @@ public struct RunSpec: Sendable {
     /// Expose the `host_exec` tool so the (sandboxed) agent can request to build/run on the
     /// host, each call approval-gated and never auto-approved (HOST_EXEC).
     public let allowHostExec: Bool
+    /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
+    /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
+    /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
+    /// interrupted by an approval prompt on every spawn; other backends ignore it. The fan-out
+    /// consent itself rides in separately on `appendSystemPrompt`.
+    public let orchestraActive: Bool
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -221,6 +227,7 @@ public struct RunSpec: Sendable {
         sandbox: SandboxMode? = nil,
         container: ContainerSpec? = nil,
         allowHostExec: Bool = false,
+        orchestraActive: Bool = false,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -236,6 +243,7 @@ public struct RunSpec: Sendable {
         self.sandbox = sandbox
         self.container = container
         self.allowHostExec = allowHostExec
+        self.orchestraActive = orchestraActive
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
