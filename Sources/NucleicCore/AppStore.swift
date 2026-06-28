@@ -862,21 +862,35 @@ public final class AppStore: ConflictArbiter {
         return reply
     }
 
-    /// One session's contribution to the home dashboard: total user messages and their
-    /// per-day (start-of-day) histogram. Pure over an already-read event list, so it runs
-    /// off the main actor (Phase 2 warm-up and the dashboard's stale-entry recompute).
+    /// One session's contribution to the home dashboard: total user messages and total tokens
+    /// used, each with its per-day (start-of-day) histogram. Pure over an already-read event list,
+    /// so it runs off the main actor (Phase 2 warm-up and the dashboard's stale-entry recompute).
+    ///
+    /// Tokens are summed from `.usage` events — one per turn, carrying that turn's cumulative
+    /// totals (`Usage.totalTokens`). Only `.usage` is counted; `turnCompleted`/`runFinished` carry
+    /// copies of the same numbers, so tallying them too would double-count.
     nonisolated static func activityContribution(
         events: [AgentEvent], calendar: Calendar
-    ) -> (messages: Int, byDay: [Date: Int]) {
-        var byDay: [Date: Int] = [:]
+    ) -> (messages: Int, messagesByDay: [Date: Int], tokens: Int, tokensByDay: [Date: Int]) {
+        var messagesByDay: [Date: Int] = [:]
+        var tokensByDay: [Date: Int] = [:]
         var messages = 0
+        var tokens = 0
         for event in events {
-            if case .userText = event.kind {
+            switch event.kind {
+            case .userText:
                 messages += 1
-                byDay[calendar.startOfDay(for: event.at), default: 0] += 1
+                messagesByDay[calendar.startOfDay(for: event.at), default: 0] += 1
+            case .usage(let usage):
+                let used = usage.totalTokens
+                guard used > 0 else { continue }
+                tokens += used
+                tokensByDay[calendar.startOfDay(for: event.at), default: 0] += used
+            default:
+                break
             }
         }
-        return (messages, byDay)
+        return (messages, messagesByDay, tokens, tokensByDay)
     }
 
     private func reconstructController(
