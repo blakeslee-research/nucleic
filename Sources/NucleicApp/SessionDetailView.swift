@@ -25,6 +25,10 @@ struct SessionDetailView: View {
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
+    /// Which chat `summaryExpanded` currently describes. Lets the status handler tell a
+    /// genuine live turn-transition (animate the card open) from the status delta of a chat
+    /// switch (snap, no animated slide of the transcript) without depending on onChange order.
+    @State private var summaryStatusSession: SessionID?
     /// Branch names for the open session's project, populated for the autoship
     /// destination picker inside `shipControl`.
     @State private var shipBranches: [String] = []
