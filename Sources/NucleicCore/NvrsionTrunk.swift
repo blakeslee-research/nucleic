@@ -265,6 +265,38 @@ public actor NvrsionTrunk {
             .appendingPathComponent("promote")
     }
 
+    // MARK: Running change summary (NVRSION §6)
+
+    /// Sidecar file holding the trunk's running change summary: `<repo>/.nucleic/trunk-summary`, a
+    /// plain-text sibling of the trunk/promote worktrees (so it persists across restarts and is
+    /// never itself committed into the trunk). One per project — there is one trunk per project.
+    private func summaryFilePath(trunkPath: String) -> String {
+        ((trunkPath as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent("trunk-summary")
+    }
+
+    /// The trunk's running summary of changes accumulated since its last promotion (NVRSION §6),
+    /// or "" when none has been recorded yet. Read at promote time for the commit message, and
+    /// before each fold so the next increment lays over the current text. A plain file read — no
+    /// git, no index gate.
+    public func changeSummary(trunkPath: String) -> String {
+        let text = (try? String(contentsOfFile: summaryFilePath(trunkPath: trunkPath), encoding: .utf8)) ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Persist the trunk's running change summary, replacing any prior text; an empty/blank
+    /// `summary` clears it (deletes the sidecar). Folds are serialized per project by the caller
+    /// (`AppStore`), so this needn't take the index gate — it touches only the sidecar file.
+    public func recordChangeSummary(trunkPath: String, _ summary: String) {
+        let path = summaryFilePath(trunkPath: trunkPath)
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? FileManager.default.removeItem(atPath: path)
+        } else {
+            try? trimmed.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+    }
+
     /// Resolve the `PromoteCheckout` for `root`/`base`. Root-on-`base` ⇒ promote in the root (legacy
     /// path, unchanged). Otherwise ensure `<repo>/.nucleic/promote` is a clean worktree detached at
     /// `base`'s tip and use that — so promotion never depends on, nor disturbs, the primary checkout.
