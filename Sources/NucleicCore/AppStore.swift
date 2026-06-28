@@ -3388,7 +3388,12 @@ public final class AppStore: ConflictArbiter {
             sessionID: sessionID, backend: backendID, worktree: worktreePath, createdAt: now())
         let writer = try TranscriptWriter(url: transcriptURL, header: header)
 
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Drop any composer attachments into the new working tree and fold their paths into the
+        // first prompt — done before the turn starts so the opening message references them. A
+        // prompt that was empty becomes non-empty here, so an attachment-only first message still
+        // kicks off a turn (status below keys off `trimmedPrompt`).
+        let trimmedPrompt = await augmentWithAttachments(
+            prompt.trimmingCharacters(in: .whitespacesAndNewlines), attachments, worktree: worktreePath)
         // Ship implies auto: a session that ships must run autonomously.
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
         // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
