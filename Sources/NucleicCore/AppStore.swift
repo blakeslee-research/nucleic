@@ -3920,12 +3920,11 @@ public final class AppStore: ConflictArbiter {
         if case .runFinished = event.kind, quotaPollTask != nil {
             Task { await refreshSubscriptionUsage() }
         }
-        // Recompute the live diff at turn boundaries so the summary's diffstat is fresh.
+        // Recompute the live diff at turn boundaries so the summary's diffstat is fresh — for an
+        // nvrsion session (no worktree) this measures its per-session trunk contribution instead.
         switch event.kind {
         case .turnCompleted, .runFinished:
-            // Best-effort live diffstat; a transient git failure here is fine — the
-            // next turn or an explicit refreshOpenStatus() recomputes it.
-            _ = try? await controller.refreshStatus()
+            await refreshDiffStat(sessionID, controller)
         default:
             break
         }
