@@ -948,8 +948,11 @@ struct SessionDetailView: View {
                 // across the easing curve, so words glide across line breaks instead of
                 // snapping frame-by-frame on a fast drag. Scoping it to `containerWidth`
                 // leaves streaming text and newly appended messages instant — those don't
-                // change the width, so this modifier never touches them.
-                .animation(.easeOut(duration: 0.2), value: containerWidth)
+                // change the width, so this modifier never touches them. Suppressed
+                // while the chat is opening: the first layout passes settle the width,
+                // and easing those into place is the open-time reflow jitter — let them
+                // snap, and animate only genuine resizes once the chat has landed.
+                .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
             }
             // On macOS 14 the single-argument `defaultScrollAnchor(.bottom)` governs
             // BOTH the initial offset AND how the scroll view re-pins on content size
