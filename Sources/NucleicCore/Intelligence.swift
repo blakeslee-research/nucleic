@@ -399,6 +399,7 @@ public enum HeuristicSummary {
         case "Glob":                               return arg("pattern").map { naturalizeGlobPattern(relativizePaths($0, relativeTo: root), limit: 40) }
         case "WebFetch":                           return arg("url").map(clip)
         case "WebSearch":                          return arg("query").map(clip)
+        case MCPApprovalServer.qualifiedHostExecToolName: return arg("command").map(clip)
         default:                                   return nil
         }
     }
