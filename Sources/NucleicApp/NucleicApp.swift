@@ -163,13 +163,8 @@ struct NucleicApp: App {
         }
         .windowToolbarStyle(.unified)
         .commands {
-            // "Check for Updates…" under the app menu — only for builds wired for auto-update.
-            CommandGroup(after: .appInfo) {
-                if updater.isConfigured {
-                    Button("Check for Updates…") { updater.checkForUpdates() }
-                        .disabled(!updater.canCheckForUpdates)
-                }
-            }
+            // "Check for Updates…" lives in Settings ▸ General now (see GeneralSettingsTab), not
+            // the app menu — background updates surface as an unobtrusive sidebar banner instead.
             CommandGroup(replacing: .newItem) {
                 // Cmd-N goes to the home dashboard — the surface for starting a new
                 // chat (its chat bar picks the project, model, and effort).
