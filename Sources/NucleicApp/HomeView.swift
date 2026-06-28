@@ -658,14 +658,31 @@ struct StreakBadge: View {
 }
 
 private struct StatCard: View {
-    let value: Int
+    let value: String
     let label: String
     let icon: String
+    /// Help text shown on hover — used to spell out an abbreviated value (e.g. the exact token
+    /// count behind "12.3K"). Nil for the plain integer cards, whose value is already exact.
+    var help: String?
+
+    init(value: Int, label: String, icon: String) {
+        self.value = value.formatted()
+        self.label = label
+        self.icon = icon
+        self.help = nil
+    }
+
+    init(value: String, label: String, icon: String, help: String? = nil) {
+        self.value = value
+        self.label = label
+        self.icon = icon
+        self.help = help
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Image(systemName: icon).foregroundStyle(.secondary)
-            Text("\(value)").font(.system(size: 26, weight: .semibold).monospacedDigit())
+            Text(value).font(.system(size: 26, weight: .semibold).monospacedDigit())
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
