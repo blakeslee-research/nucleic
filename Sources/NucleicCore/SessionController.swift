@@ -229,6 +229,35 @@ public actor SessionController {
             """
     }
 
+    /// The nvrsion version-control guidance text (NVRSION). Separated like `sandboxBuildGuidance`
+    /// so it can be unit-tested without standing up a full controller. It teaches the one thing that
+    /// makes nvrsion different from ordinary git — a *shared* trunk where every edit is committed the
+    /// instant it lands — and the behavior that follows: don't hand-run history-mutating git on the
+    /// shared tree, and the real branch is reached only by the user's promotion, not by the agent.
+    static func nvrsionVersionControlGuidance(base: String, trunkBranch: String) -> String {
+        """
+        Version control in this session uses nvrsion, which differs from the ordinary per-branch \
+        git model — keep this in mind whenever you describe or act on version control. Your working \
+        directory IS a shared trunk checkout (branch `\(trunkBranch)`) that other agents edit live \
+        and concurrently; it is NOT a private worktree or feature branch. Nucleic commits each \
+        Edit/Write/MultiEdit into the trunk the instant it completes (one path-scoped commit per \
+        edit), so your work is version-controlled immediately — it is never just "uncommitted \
+        changes in the working tree" waiting to be saved, and you never need to commit it yourself: \
+        by the time an edit tool returns, that change is already a commit on the trunk. Do not run \
+        git commands that rewrite history or move the shared tree — no `commit`, `add`, `branch`, \
+        `checkout`/`switch`, `reset`, `revert`, `stash`, `merge`, `rebase`, or `clean` — because the \
+        tree is shared with other agents and your work is already committed for you, so those would \
+        clobber siblings' concurrent edits or fight the live commit machinery; read-only inspection \
+        (`git status`, `git log`, `git diff`, `git show`) is fine. Because the trunk is shared, a \
+        file you read earlier may have been changed by another agent before your next edit — when \
+        that happens you'll be told to re-read it, so don't assume an earlier read is still current. \
+        Your edits reach the project's real `\(base)` branch only when the user runs the separate \
+        "Integrate trunk → \(base)" promotion (which squashes the trunk's accumulated work into one \
+        commit); you do not merge into `\(base)`, push, or open a pull request to ship — just make \
+        the edits and they land on the trunk for the user to promote.
+        """
+    }
+
     /// Build the sandbox `ContainerSpec` for this session when its project is effectively
     /// sandboxed; `nil` → run `claude` on the host (default).
     ///
