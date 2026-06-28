@@ -558,7 +558,7 @@ public enum GitHubCredentialProvisioner {
         // ssh command hermetic — `-F /dev/null` (no user config) or `-F <that file>` (user config) —
         // so the host inherits the same isolation from the user's `~/.ssh/config` / ssh-agent that the
         // sandbox gets, with no extra step here.
-        let env = provision(config, hostHomeDir: dir, containerHomeDir: dir, scope: scope)
+        let env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (env, cleanup)
     }
