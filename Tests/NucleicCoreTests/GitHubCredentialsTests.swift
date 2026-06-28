@@ -316,10 +316,10 @@ struct GitHubCredentialsTests {
         #expect(cmd.contains("IdentityAgent=none"))
         #expect(cmd.contains("-F /dev/null"))
 
-        // The `-i <path>` key is written into a private temp dir, 0600…
-        let parts = cmd.split(separator: " ").map(String.init)
-        let i = try #require(parts.firstIndex(of: "-i"))
-        let keyPath = parts[i + 1]
+        // The `-i <path>` key is written into a private temp dir, 0600… (path is single-quoted in
+        // the command, so pull it out from between the quotes — robust even if it contained spaces).
+        let afterDashI = try #require(cmd.range(of: "-i '")).upperBound
+        let keyPath = String(cmd[afterDashI...].prefix { $0 != "'" })
         #expect(FileManager.default.fileExists(atPath: keyPath))
         let perms = try FileManager.default.attributesOfItem(atPath: keyPath)[.posixPermissions] as? Int
         #expect(perms == 0o600)
