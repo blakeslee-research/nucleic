@@ -64,6 +64,12 @@ struct ChatInputField: NSViewRepresentable {
     /// because SwiftUI lets an unconstrained `NSScrollView` grow to fill its parent.
     @Binding var height: CGFloat
     var onSend: () -> Void
+    /// Files/images pasted into or dropped onto the field, handed up so the composer can stage
+    /// them as attachment chips. Defaulted so callers that don't accept attachments are unaffected.
+    var onAttach: ([ComposerAttachment]) -> Void = { _ in }
+    /// Fires true while a file/image drag hovers the field and false when it leaves or drops, so
+    /// the composer can light up the drop zone.
+    var onDropTargetedChanged: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
