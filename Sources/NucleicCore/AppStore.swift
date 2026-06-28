@@ -8,13 +8,20 @@ public struct DashboardStats: Sendable, Equatable {
     public var activeChats: Int
     public var messages: Int
     public var activeDays: Int
+    /// Total tokens used across every session (`Usage.totalTokens` summed). Surfaced as its own
+    /// home stat card; the per-day breakdown lives in `AppStore.tokensByDay`.
+    public var tokens: Int
 
-    public init(projects: Int = 0, chats: Int = 0, activeChats: Int = 0, messages: Int = 0, activeDays: Int = 0) {
+    public init(
+        projects: Int = 0, chats: Int = 0, activeChats: Int = 0, messages: Int = 0,
+        activeDays: Int = 0, tokens: Int = 0
+    ) {
         self.projects = projects
         self.chats = chats
         self.activeChats = activeChats
         self.messages = messages
         self.activeDays = activeDays
+        self.tokens = tokens
     }
 
     public static let empty = DashboardStats()
