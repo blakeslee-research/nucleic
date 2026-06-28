@@ -16,6 +16,11 @@ struct HomeView: View {
     /// `RootView` uses to build palettes).
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @State private var composerHeight = ChatInputField.restingHeight
+    /// Files/images staged in the home composer (attach button, paste, or drag) to send with the
+    /// first message of the new chat; materialized into its worktree once it's created.
+    @State private var attachments: [ComposerAttachment] = []
+    /// True while a file/image drag hovers the home composer, to light up the drop zone.
+    @State private var composerDropTargeted = false
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
