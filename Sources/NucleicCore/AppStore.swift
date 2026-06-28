@@ -1573,13 +1573,15 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
-        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil
+        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
+        attachments: [PendingAttachment] = []
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
-                model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip)
+                model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                attachments: attachments)
             openSessionID = id
             return id
         } catch {
