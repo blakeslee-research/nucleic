@@ -851,11 +851,25 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func runOnHost(command: String, workdir: String) async
         -> MCPApprovalServer.HostExecReply
     {
+        // Pin GitHub-bound git/gh the agent runs on the host (`git push`, `gh pr create`, a signed
+        // `git commit`, …) to the app's Managed Git credential — the same hermetic env Nucleic's own
+        // host-side git uses (`provisionHost`: GIT_SSH_COMMAND on the configured key, IdentitiesOnly /
+        // IdentityAgent=none / -F /dev/null, plus the SSH-signing config). Without it, the login shell
+        // below inherits the user's ssh-agent and `~/.ssh` (e.g. 1Password), so the agent's push
+        // authenticates with the user's *personal* key — never the Managed Git key — and prompts for
+        // authorization. No-op when no Managed Git credential is configured. GH_CONFIG_DIR is dropped:
+        // it carries only `git_protocol: ssh` (no gh auth), and forcing it would break gh's *API* auth
+        // when no token is set (gh resolves auth from GH_TOKEN or the host gh login instead); the SSH
+        // transport is already pinned by GIT_SSH_COMMAND.
+        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost()
+        defer { gitCleanup() }
+        var env = gitEnv
+        env.removeValue(forKey: "GH_CONFIG_DIR")
         let spec = ProcessSpec(
             executable: "/bin/zsh",
             args: ["-lc", command],
             cwd: workdir,
-            env: [:],
+            env: env,
             stdinMode: .closed)
         do {
             let handle = try await processHost.launch(spec)
