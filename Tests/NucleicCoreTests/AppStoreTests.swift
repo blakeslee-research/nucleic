@@ -83,6 +83,16 @@ private final class ReorderingGistIntelligence: IntelligenceProviding, @unchecke
     func startCount(_ group: String) -> Int { starts.get()[group, default: 0] }
 }
 
+/// Returns a fixed trunk-change summary regardless of input, so a test can prove the whole-trunk
+/// promote commits the running summary as its message (rather than the legacy fixed line).
+private struct FixedTrunkSummaryIntelligence: IntelligenceProviding {
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func updateTrunkSummary(previous: String, with digest: String) async -> String {
+        "Add the made.txt fixture"
+    }
+}
+
 @MainActor
 // Serialized: every test here drives an @MainActor AppStore and polls async state via
 // `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
