@@ -20,12 +20,13 @@ on:
       tag:
         description: "Image tag to push (must match ProjectSandbox.defaultImage)"
         required: false
-        default: v4
+        default: v5
 
 env:
   # Sandbox runs are arm64 (Apple silicon hosts). Keep in sync with ProjectSandbox.defaultImage.
   # v4 adds control-bridge.js (required by the default-on vsock control plane) + the Codex/Grok CLIs.
-  IMAGE_TAG: v4
+  # v5 adds openssh-client (ssh-keygen) so the agent can sign commits with gpg.format=ssh.
+  IMAGE_TAG: v5
 
 jobs:
   build-push:
