@@ -1156,6 +1156,12 @@ struct SessionDetailView: View {
                     shipControl
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
+                // Attach files/images. Sits with the left-hand controls (not beside the field) so
+                // it never indents the composer. The row's `.disabled(isArchived)` keeps it inert
+                // in an archived chat.
+                ComposerAttachButton(isEnabled: session != nil) { picked in
+                    attachments.append(contentsOf: picked)
+                }
                 Spacer()
                 modelMenu
                 effortMenu
