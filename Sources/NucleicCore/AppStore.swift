@@ -304,6 +304,7 @@ public final class AppStore: ConflictArbiter {
             // Reset synchronously so the (possibly shorter) newly-selected session's
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
+            openTranscriptVersion &+= 1
             openApprovals = []
             openSession = nil
             openSummary = ""
