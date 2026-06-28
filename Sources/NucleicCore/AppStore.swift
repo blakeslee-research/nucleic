@@ -432,6 +432,12 @@ public final class AppStore: ConflictArbiter {
     /// Called on the main actor; the per-cue on/off switches live in the app layer.
     /// Left `nil` in tests/headless, where firing is a no-op.
     public var chatStatusSoundHook: (@MainActor (ChatStatusSound) -> Void)?
+    /// Installed by NucleicApp to drive the *escalating* alarm — a system sound repeated
+    /// every few seconds while a chat needs the user and they aren't looking, until they
+    /// open it. Called with `true` when at least one chat is blocked-and-unviewed and
+    /// `false` once none remain (see `alarmingSessions`). Off by default; the app layer
+    /// owns the repeating timer and the Settings switch. Left `nil` in tests/headless.
+    public var chatAlarmHook: (@MainActor (Bool) -> Void)?
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
     /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
