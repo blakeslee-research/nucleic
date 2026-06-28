@@ -596,6 +596,14 @@ public enum GitHubCredentialProvisioner {
 
         let flags = [
             "-c", "gpg.format=ssh",
+            // Pin the signer to OpenSSH's own ssh-keygen, hermetic from the user's global
+            // `gpg.ssh.program`. A 1Password user (common — they're the reason `provision` pins
+            // `IdentityAgent=none`) has `gpg.ssh.program` set to 1Password's `op-ssh-sign`, which
+            // signs only with keys in *its* vault and rejects a raw private-key path outright
+            // ("invalid ssh public key", "failed to write commit object"). Without this pin the
+            // Managed Git key can't sign at all, and a key 1Password *does* hold would sign in its
+            // place — a key Nucleic doesn't manage. Absolute path, matching `ManagedSSHKey.generate`.
+            "-c", "gpg.ssh.program=/usr/bin/ssh-keygen",
             "-c", "user.signingkey=\(keyPath)",
             "-c", "commit.gpgsign=true",
             "-c", "tag.gpgsign=true",
