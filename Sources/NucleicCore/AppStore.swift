@@ -582,6 +582,16 @@ public final class AppStore: ConflictArbiter {
     /// How long a project's trunk must stay continuously integratable before it auto-promotes.
     /// Internal so tests can shorten it (or drive `fireNvrsionAutoIntegration` directly).
     var nvrsionAutoIntegrateDelay: Duration = .seconds(3)
+    /// Repo-relative paths each nvrsion session has landed into the trunk during its *current* turn
+    /// (NVRSION §6). Accumulated as edits land and consumed at turn-end (`.runFinished`) to fold a
+    /// per-turn digest into the trunk's running change summary, then cleared. Keyed by session.
+    private var nvrsionTurnLanded: [SessionID: Set<String>] = [:]
+    /// Per-project serial chain for the running-summary fold (NVRSION §6): each turn's fold awaits
+    /// the prior one, so the read-modify-write of the trunk's summary sidecar can't race — without
+    /// holding the trunk's index gate, so a slow on-device fold never stalls a sibling's land. The
+    /// stored task is always the latest in the chain; awaiting it (e.g. before a promote reads the
+    /// summary) awaits every fold queued so far.
+    private var nvrsionSummaryFold: [ProjectID: Task<Void, Never>] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
