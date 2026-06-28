@@ -136,7 +136,9 @@ struct HomeView: View {
     private func activityColumn(frozenDays: Set<Date>) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Activity").font(.headline)
-            ActivityGrid(activityByDay: store.activityByDay, frozenDays: frozenDays)
+            ActivityGrid(
+                activityByDay: store.activityByDay, tokensByDay: store.tokensByDay,
+                frozenDays: frozenDays)
             HStack(spacing: 5) {
                 Text("Less").font(.caption2).foregroundStyle(.secondary)
                 ForEach(0..<4, id: \.self) { level in
