@@ -11,25 +11,58 @@ public struct DashboardCounts: Sendable, Codable, Equatable {
     public let activeChats: Int
     public let messages: Int
     public let activeDays: Int
+    /// Total tokens used across every session (mirrors `DashboardStats.tokens`).
+    public let tokens: Int
 
-    public init(projects: Int, chats: Int, activeChats: Int, messages: Int, activeDays: Int) {
+    public init(
+        projects: Int, chats: Int, activeChats: Int, messages: Int, activeDays: Int, tokens: Int = 0
+    ) {
         self.projects = projects
         self.chats = chats
         self.activeChats = activeChats
         self.messages = messages
         self.activeDays = activeDays
+        self.tokens = tokens
     }
-    public static let empty = DashboardCounts(projects: 0, chats: 0, activeChats: 0, messages: 0, activeDays: 0)
+    public static let empty = DashboardCounts(
+        projects: 0, chats: 0, activeChats: 0, messages: 0, activeDays: 0, tokens: 0)
+
+    private enum CodingKeys: String, CodingKey {
+        case projects, chats, activeChats, messages, activeDays, tokens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.projects = try c.decode(Int.self, forKey: .projects)
+        self.chats = try c.decode(Int.self, forKey: .chats)
+        self.activeChats = try c.decode(Int.self, forKey: .activeChats)
+        self.messages = try c.decode(Int.self, forKey: .messages)
+        self.activeDays = try c.decode(Int.self, forKey: .activeDays)
+        // Tolerate a host that predates token tracking — its dashboards report no token total.
+        self.tokens = try c.decodeIfPresent(Int.self, forKey: .tokens) ?? 0
+    }
 }
 
-/// One day's message count for the activity grid. (An array of these, not a `[Date:Int]` map,
-/// since CBOR map keys are strings — keeps the wire shape clean and ordered.)
+/// One day's activity for the grid: its message count and tokens used. (An array of these, not a
+/// `[Date:Int]` map, since CBOR map keys are strings — keeps the wire shape clean and ordered.)
 public struct ActivityDay: Sendable, Codable, Equatable {
     public let day: Date     // start-of-day
-    public let count: Int
-    public init(day: Date, count: Int) {
+    public let count: Int    // user messages
+    public let tokens: Int   // tokens used that day (0 when none recorded — grid falls back to count)
+    public init(day: Date, count: Int, tokens: Int = 0) {
         self.day = day
         self.count = count
+        self.tokens = tokens
+    }
+
+    private enum CodingKeys: String, CodingKey { case day, count, tokens }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.day = try c.decode(Date.self, forKey: .day)
+        self.count = try c.decode(Int.self, forKey: .count)
+        // Tolerate days from a host that predates token tracking — they shade by message count.
+        self.tokens = try c.decodeIfPresent(Int.self, forKey: .tokens) ?? 0
     }
 }
 
