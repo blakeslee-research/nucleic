@@ -365,6 +365,10 @@
 
 /* activity + usage row (side-by-side, equal columns like the dashboard HStack) */
 .nuc-cockpit .nuc-dash{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:16px;align-items:start}
+/* min-width:0 lets each track honour its 1fr share. Without it the activity
+   grid (a nowrap flex row) imposes its full content as the column's min-content,
+   blowing the track wide on narrow widths and squashing the usage card. */
+.nuc-cockpit .nuc-dash>*{min-width:0}
 .nuc-cockpit .nuc-h{font-size:14px;font-weight:600;color:var(--tx);margin:0 0 8px}
 .nuc-cockpit .nuc-h .ic{color:var(--tx2);margin-right:6px;vertical-align:-2px;display:inline-block}
 
