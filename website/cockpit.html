@@ -120,14 +120,23 @@
 .nuc-cockpit .nuc-tbtn svg{width:16px;height:16px}
 .nuc-cockpit .nuc-wtitle{margin-left:22px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
 
-/* ---- two-column body ---- */
-.nuc-cockpit .nuc-body{display:grid;grid-template-columns:286px 1fr;min-height:600px}
+/* ---- two-column body ----
+   Height is bounded (default 700px, override via `--nuc-h`) and each pane scrolls
+   internally — mirroring the real app (HomeView is a ScrollView with a pinned chat
+   bar; the sidebar is a List). So the cockpit fits a hero slot and adapts to height
+   changes instead of growing to its content. On mobile it falls back to natural
+   height (the page scrolls — see the media query at the end). */
+.nuc-cockpit{--nuc-h:700px}
+.nuc-cockpit .nuc-body{display:grid;grid-template-columns:286px 1fr;height:var(--nuc-h)}
+/* hide the internal scrollbars so the panes read as a clean app window */
+.nuc-cockpit .nuc-side,.nuc-cockpit .nuc-scroll{scrollbar-width:none}
+.nuc-cockpit .nuc-side::-webkit-scrollbar,.nuc-cockpit .nuc-scroll::-webkit-scrollbar{width:0;height:0}
 
 /* =========================== SIDEBAR ===================================== */
 /* Column-edge inset matches the app's safeAreaPadding(5)+row padding(8)=13. */
 .nuc-cockpit .nuc-side{
   background:var(--sidebar);border-right:1px solid var(--hair);
-  padding:10px 13px;display:flex;flex-direction:column;overflow:hidden;
+  padding:10px 13px;display:flex;flex-direction:column;overflow-y:auto;min-height:0;
 }
 
 /* mode switcher — bordered segmented control spanning the column
