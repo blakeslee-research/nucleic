@@ -429,6 +429,11 @@ private struct TodoRow: View {
                 Label("Dispatch", systemImage: "paperplane.fill")
             }
             .buttonStyle(.borderedProminent)
+            // Pin to gray: .borderedProminent otherwise inherits the teal accent. It read
+            // gray for a while because the old .menuStyle(.button) override suppressed the
+            // prominent tint; that override went away when this stopped being a menu, so the
+            // teal crept back. Tinting gray restores the intended look.
+            .tint(.gray)
             .fixedSize()
             .help("Start an agent on this in \(project.name)")
         } else if store.projects.isEmpty {
