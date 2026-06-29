@@ -134,56 +134,75 @@
   .band p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:46ch}
   .band .lede{color:var(--ink)}
 
-  /* ---------- cockpit mock ---------- */
+  /* ---------- app window mock (faithful dark UI) ---------- */
   .showcase{padding:60px 0 16px}
-  .window{
-    border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--panel);
-    box-shadow:0 1px 0 #fff inset, 0 24px 60px -36px rgba(40,30,50,.45);
+  .appwin{
+    --b:#101014;--b2:#0b0b0e;--bar:#1b1b21;--tile:#16161c;--ln:#272730;--ln2:#1d1d24;
+    --tx:#e9e9ec;--tx2:#9a9aa4;--tx3:#67676f;--grn:#57b97b;--tl:#2f857b;--bl:#7088ff;
+    border:1px solid #050506;border-radius:14px;overflow:hidden;background:var(--b);color:var(--tx);
+    box-shadow:0 28px 70px -34px rgba(18,14,28,.6);font-size:13px;line-height:1.45;
   }
-  .titlebar{display:flex;align-items:center;gap:14px;padding:11px 16px;border-bottom:1px solid var(--line-2);background:var(--panel-2)}
-  .lights{display:flex;gap:7px}
-  .lights i{width:11px;height:11px;border-radius:50%;display:block;background:#d8cfc4}
-  .lights i:nth-child(1){background:#e8857d}
-  .lights i:nth-child(2){background:#e6c168}
-  .lights i:nth-child(3){background:#86c08a}
-  .titlebar .t{font-family:var(--mono);font-size:12px;color:var(--ink-soft)}
-  .titlebar .meta{margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--ink-faint)}
+  .appwin .titlebar{display:flex;align-items:center;gap:11px;padding:10px 14px;background:var(--bar);border-bottom:1px solid #050506}
+  .appwin .lights{display:flex;gap:7px}
+  .appwin .lights i{width:11px;height:11px;border-radius:50%;display:block}
+  .appwin .lights i:nth-child(1){background:#e06b60}
+  .appwin .lights i:nth-child(2){background:#e0b94a}
+  .appwin .lights i:nth-child(3){background:#54b86a}
+  .appwin .tbtns{display:flex;gap:5px;margin-left:6px}
+  .appwin .tbtns b{width:24px;height:18px;border-radius:6px;background:#2a2a32;display:block}
+  .appwin .wm{margin-left:4px;font-weight:600;letter-spacing:-.01em}
 
-  .cockpit{display:grid;grid-template-columns:188px 1fr;min-height:312px}
-  .side{border-right:1px solid var(--line-2);padding:14px 12px;background:linear-gradient(180deg,var(--panel),var(--panel-2))}
-  .side .lbl{font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint);padding:6px 8px}
-  .proj{display:flex;align-items:center;gap:9px;padding:7px 8px;border-radius:8px;font-size:13px;color:var(--ink-soft)}
-  .proj.on{background:var(--panel);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line-2)}
-  .proj .c{width:7px;height:7px;border-radius:50%}
-  .badge{margin-left:auto;font-family:var(--mono);font-size:10px;color:#fff;background:var(--pink);border-radius:999px;padding:1px 6px}
+  .appwin .body{display:grid;grid-template-columns:210px 1fr;min-height:380px}
+  .appwin .side{background:var(--b2);border-right:1px solid var(--ln2);padding:12px 10px;display:flex;flex-direction:column;gap:2px}
+  .appwin .tabs{display:flex;gap:4px;margin-bottom:8px}
+  .appwin .tab{flex:1;text-align:center;font-size:11.5px;color:var(--tx2);padding:6px 4px;border-radius:7px}
+  .appwin .tab.on{background:#2a2a32;color:var(--tx);font-weight:500}
+  .appwin .slbl{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--tx3);padding:8px 6px 3px}
+  .appwin .chat{display:flex;align-items:center;gap:9px;padding:7px 8px;border-radius:8px}
+  .appwin .chat.on{background:#1c1c23}
+  .appwin .chat .dot{width:7px;height:7px;border-radius:50%;background:var(--grn);flex:none}
+  .appwin .chat .ct{min-width:0;flex:1}
+  .appwin .chat .nm{color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px}
+  .appwin .chat .sub{color:var(--tx3);font-size:10.5px;margin-top:1px}
+  .appwin .chat .df{font-family:var(--mono);font-size:10.5px;color:var(--tx3);flex:none}
+  .appwin .chat .df .a{color:var(--grn)} .appwin .chat .df .d{color:#d2685f}
+  .appwin .pg{display:flex;align-items:center;gap:7px;padding:10px 6px 2px;color:var(--tx);font-weight:600;font-size:12.5px}
+  .appwin .pg .mut{color:var(--tx3);font-weight:400;font-family:var(--mono);font-size:11px}
+  .appwin .pg .chk{margin-left:auto;color:var(--tx3);font-size:11px}
+  .appwin .empty{color:var(--tx3);font-size:11px;padding:2px 6px 4px}
 
-  .main{padding:8px 6px}
-  .sect{font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint);padding:12px 12px 6px}
-  .row{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:9px;margin:0 4px}
-  .row:hover{background:var(--panel-2)}
-  .row.live{background:linear-gradient(90deg,color-mix(in srgb,var(--pink) 9%,transparent),transparent 70%);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--pink) 28%,transparent)}
-  .st{width:9px;height:9px;border-radius:50%;flex:none}
-  .st.run{background:var(--blue);box-shadow:0 0 0 0 color-mix(in srgb,var(--blue) 60%,transparent);animation:pulse 1.8s ease-out infinite}
-  .st.need{background:var(--pink)}
-  .st.wait{background:var(--amber)}
-  .st.done{background:var(--green)}
-  @keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--blue) 55%,transparent)}100%{box-shadow:0 0 0 7px transparent}}
-  @media (prefers-reduced-motion:reduce){ .st.run{animation:none} }
-  .branch{font-family:var(--mono);font-size:13px;color:var(--ink)}
-  .agent{font-family:var(--mono);font-size:10.5px;color:var(--ink-faint);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
-  .spark{color:var(--amber);font-size:11px}
-  .diff{margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--ink-faint)}
-  .diff .add{color:var(--green)} .diff .del{color:#c8675f}
-  .ask{margin-left:auto;display:flex;align-items:center;gap:8px}
-  .ask .q{font-family:var(--mono);font-size:12px;color:var(--ink)}
-  .ask .q b{color:var(--pink);font-weight:500}
-  .mini{font-family:var(--sans);font-size:11.5px;border-radius:7px;padding:4px 10px;border:1px solid var(--line);background:var(--panel);cursor:default}
-  .mini.allow{background:var(--ink);color:#fff;border-color:var(--ink)}
-  @media (max-width:720px){
-    .cockpit{grid-template-columns:1fr}
-    .side{display:none}
-    .diff,.agent{display:none}
-    .ask{margin-left:auto}
+  .appwin .main{overflow:hidden}
+  .appwin .banner{display:flex;align-items:center;gap:8px;padding:9px 16px;background:linear-gradient(90deg,#3a44a0,#323b91);color:#eef0ff;font-weight:500}
+  .appwin .banner .id{margin-left:auto;font-family:var(--mono);font-size:11px;color:#c4ccff}
+  .appwin .banner .xp{font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;background:#dfe3ff;color:#2c3382;border-radius:5px;padding:2px 7px;font-weight:600}
+  .appwin .mpad{padding:18px 20px}
+  .appwin .hi{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+  .appwin .hi h4{margin:0;font-size:24px;font-weight:600;letter-spacing:-.02em}
+  .appwin .hi .greet{margin:5px 0 0;color:var(--tx2);font-size:12.5px}
+  .appwin .streak{display:inline-flex;align-items:center;gap:7px;background:var(--tile);border:1px solid var(--ln);border-radius:12px;padding:9px 14px;font-weight:600;white-space:nowrap}
+  .appwin .streak svg{color:var(--bl)}
+  .appwin .streak .fz{color:var(--tx3);font-weight:400}
+  .appwin .tiles{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:18px}
+  .appwin .tile{background:var(--tile);border:1px solid var(--ln);border-radius:11px;padding:13px 14px}
+  .appwin .tile .ic{color:var(--tx3)}
+  .appwin .tile .n{font-size:21px;font-weight:600;margin-top:9px;letter-spacing:-.01em}
+  .appwin .tile .l{font-size:11px;color:var(--tx3);margin-top:1px}
+  .appwin .todo{display:flex;align-items:center;justify-content:space-between;margin-top:20px}
+  .appwin .todo .h{font-weight:600}
+  .appwin .todo .act{display:flex;gap:15px;color:var(--tx2);font-size:12px}
+  .appwin .todo .act .add{color:var(--tl)}
+  .appwin .idea{display:flex;align-items:flex-start;gap:11px;background:var(--tile);border:1px solid var(--ln);border-radius:11px;padding:13px 14px;margin-top:10px}
+  .appwin .idea .bulb{color:var(--tx3);flex:none;margin-top:1px}
+  .appwin .idea .ico{min-width:0;flex:1}
+  .appwin .idea .t{color:var(--tx);font-size:13px}
+  .appwin .idea .d{color:var(--tx3);font-size:11.5px;margin-top:3px}
+  .appwin .dispatch{display:inline-flex;align-items:center;gap:6px;background:var(--tl);color:#eafffb;border-radius:8px;padding:7px 12px;font-size:12px;font-weight:500;flex:none}
+  @media (max-width:760px){
+    .appwin .body{grid-template-columns:1fr}
+    .appwin .side{display:none}
+    .appwin .tiles{grid-template-columns:repeat(3,1fr)}
+    .appwin .tile:nth-child(4),.appwin .tile:nth-child(5){display:none}
+    .appwin .idea .d{display:none}
   }
 
   /* ---------- features ---------- */
@@ -329,74 +348,96 @@
   <div class="wrap">
     <h2 class="lede">Agents got fast. <em>You</em> became the bottleneck.</h2>
     <p>One agent per terminal means you babysit one task at a time. Run several by hand and they collide — same files, same branch, same working dir.</p>
-    <p>Nucleic gives every session its own real git worktree and branch. <strong>Infinite agents, one repo, zero collisions</strong> — each reviewed and merged on its own.</p>
+    <p>Nucleic gives every session its own real git worktree and branch. <strong>Infinite agents, zero collisions</strong> — each reviewed and merged, automatically.</p>
   </div>
 </section>
 
-<!-- ===== cockpit mock ===== -->
+<!-- ===== app window mock (faithful to the real UI) ===== -->
 <section class="showcase">
   <div class="wrap">
-    <div class="window" aria-label="Nucleic dashboard, illustrative">
+    <div class="appwin" aria-label="The Nucleic app, illustrative">
       <div class="titlebar">
         <span class="lights"><i></i><i></i><i></i></span>
-        <span class="t">Nucleic — Dashboard</span>
-        <span class="meta">6 sessions · 2 need you</span>
+        <span class="tbtns"><b></b><b></b><b></b></span>
+        <span class="wm">Nucleic</span>
       </div>
-      <div class="cockpit">
+      <div class="body">
+        <!-- sidebar -->
         <aside class="side">
-          <div class="lbl">Projects</div>
-          <div class="proj on"><span class="c" style="background:var(--blue)"></span>orbital-api<span class="badge">2</span></div>
-          <div class="proj"><span class="c" style="background:var(--rust)"></span>nucleic-edge</div>
-          <div class="proj"><span class="c" style="background:var(--magenta)"></span>ios-remote</div>
-          <div class="lbl" style="margin-top:10px">Backends</div>
-          <div class="proj"><span class="agent">claude</span></div>
-          <div class="proj"><span class="agent">codex</span></div>
-          <div class="proj"><span class="agent">grok</span></div>
-          <div class="proj" style="color:var(--ink-faint);font-size:12px;padding-top:4px">+ any ACP agent</div>
+          <div class="tabs">
+            <span class="tab on">Recents</span>
+            <span class="tab">Queue</span>
+            <span class="tab">Control</span>
+          </div>
+          <div class="slbl">4 recent</div>
+          <div class="chat on">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Image File Review</div><div class="sub">nucleic · Done</div></span>
+          </div>
+          <div class="chat">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Generate Content for NUCLEIC…</div><div class="sub">nucleic · Done</div></span>
+            <span class="df"><span class="a">+0</span> <span class="d">−1</span></span>
+          </div>
+          <div class="chat">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Composer Glow Position</div><div class="sub">nucleic · Done</div></span>
+            <span class="df"><span class="a">+15</span> <span class="d">−2</span></span>
+          </div>
+          <div class="chat">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Display Version Info</div><div class="sub">nucleic · Done</div></span>
+            <span class="df"><span class="a">+20</span> <span class="d">−0</span></span>
+          </div>
+          <div class="pg">ivy <span class="mut">›</span></div>
+          <div class="empty">No chats yet</div>
+          <div class="pg">nucleic <span class="mut">⚙ ∞</span> <span class="chk">✓</span></div>
+          <div class="chat"><span class="dot"></span><span class="ct"><div class="nm">Image File Review</div><div class="sub">Done</div></span></div>
+          <div class="pg">nucleic-sandbox <span class="mut">›</span></div>
+          <div class="empty">No chats yet</div>
         </aside>
+        <!-- main -->
         <div class="main">
-          <div class="sect">Needs attention</div>
-          <div class="row live">
-            <span class="st need"></span>
-            <span class="branch">nucleic/auth-refactor</span>
-            <span class="agent">claude</span>
-            <span class="ask">
-              <span class="q">Run <b>`npm test`</b>?</span>
-              <span class="mini">Deny</span>
-              <span class="mini allow">Allow</span>
-            </span>
+          <div class="banner">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8.5" cy="8" r="3"/><circle cx="16" cy="9" r="2.3"/><path d="M2.5 19c0-3.3 2.7-5.6 6-5.6s6 2.3 6 5.6z"/><path d="M14.6 19c0-2.1.8-3.8 2.1-4.8 2.5.2 4.3 2.1 4.3 4.8z"/></svg>
+            Engineering Beta
+            <span class="id">8db160d+</span>
+            <span class="xp">EXPERIMENTAL</span>
           </div>
-          <div class="row">
-            <span class="st wait"></span>
-            <span class="branch">nucleic/fix-flaky-sync</span>
-            <span class="agent">codex</span>
-            <span class="diff">awaiting input</span>
-          </div>
-          <div class="sect">Running</div>
-          <div class="row">
-            <span class="st run"></span>
-            <span class="branch">nucleic/docs-sweep</span>
-            <span class="agent">grok</span>
-            <span class="diff"><span class="add">+128</span> <span class="del">−34</span></span>
-          </div>
-          <div class="row">
-            <span class="st run"></span>
-            <span class="branch">nucleic/perf-pass</span>
-            <span class="agent">claude</span>
-            <span class="spark" title="Orchestra">♪</span>
-            <span class="diff"><span class="add">+57</span> <span class="del">−12</span></span>
-          </div>
-          <div class="sect">Done · ready to integrate</div>
-          <div class="row">
-            <span class="st done"></span>
-            <span class="branch">nucleic/migrate-grdb</span>
-            <span class="agent">codex</span>
-            <span class="diff"><span class="add">+402</span> <span class="del">−190</span></span>
+          <div class="mpad">
+            <div class="hi">
+              <div>
+                <h4>Hi, Andrew</h4>
+                <p class="greet">21 active of 21 chats across 4 projects.</p>
+              </div>
+              <span class="streak"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg> 15 day streak <span class="fz">❄ 1</span></span>
+            </div>
+            <div class="tiles">
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><div class="n">4</div><div class="l">Projects</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5h16v10H9l-4 4z"/></svg><div class="n">21</div><div class="l">Chats</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg><div class="n">21</div><div class="l">Active</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg><div class="n">749</div><div class="l">Messages</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h16M4 12h16M4 17h11"/></svg><div class="n">1.7B</div><div class="l">Tokens</div></div>
+            </div>
+            <div class="todo">
+              <span class="h">To-Do</span>
+              <span class="act"><span>Triage</span><span class="add">+ Add idea</span></span>
+            </div>
+            <div class="idea">
+              <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
+              <span class="ico"><div class="t">Enable multiaccount support with project-specific locks.</div><div class="d">Lock projects to accounts to prevent accidental edits; sandbox so many agents run across projects in parallel.</div></span>
+              <span class="dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg> Dispatch</span>
+            </div>
+            <div class="idea">
+              <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
+              <span class="ico"><div class="t">Add fade-in swipe animation to LLM elements.</div><div class="d">Add a fade-in swipe animation to any LLM-generated elements — summaries, generated titles, and the like.</div></span>
+              <span class="dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg> Dispatch</span>
+            </div>
           </div>
         </div>
       </div>
     </div>
-    <div class="cta-row" style="justify-content:center;margin-top:16px"><span class="cta-note">Illustrative — every session, sorted by who needs you.</span></div>
+    <div class="cta-row" style="justify-content:center;margin-top:16px"><span class="cta-note">The Nucleic cockpit — illustrative.</span></div>
   </div>
 </section>
 
