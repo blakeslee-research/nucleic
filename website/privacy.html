@@ -247,8 +247,14 @@
     <h3>Coding agents are third parties</h3>
     <p>Nucleic is a conductor for coding agents such as Claude&nbsp;Code, Codex, Grok&nbsp;Build, and any other ACP-compatible agent you connect. When you run one of these agents, <strong>that agent sends your prompts and relevant code to its own provider</strong> (for example, Anthropic, OpenAI, or xAI) under that provider's terms and privacy policy. Those providers — not Nucleic — control and process that data. You configure and authenticate those agents with your own credentials or API keys, which are managed on your device. We encourage you to review the privacy practices of any agent you use.</p>
 
-    <h3>On-device intelligence</h3>
-    <p>Where the app uses Apple&nbsp;Intelligence for local tasks (such as classifying turns, summarizing tool calls, or triaging your idea inbox), that processing happens on your Mac. It is handled by Apple's operating system frameworks and is subject to Apple's privacy practices.</p>
+    <h3>Apple Intelligence</h3>
+    <p>Nucleic uses Apple's Foundation Models for small in-app intelligence tasks such as classifying turns, summarizing tool calls, and triaging your idea inbox. You choose how these run, and the choice has different privacy properties:</p>
+    <ul>
+      <li><strong>Apple On-Device (default).</strong> The on-device Apple Foundation Model runs entirely on your Mac. It is private and works offline; the data stays on your device.</li>
+      <li><strong>Private Cloud Compute.</strong> You may choose to use Apple's Private Cloud Compute Foundation Model, which processes the request on Apple's privacy-preserving cloud infrastructure rather than on your Mac. The relevant prompt is sent to Apple for processing under Apple's Private Cloud Compute model.</li>
+      <li><strong>Energy Aware.</strong> On laptops, you may choose this mode, which uses the on-device model while connected to power and Private Cloud Compute while on battery.</li>
+    </ul>
+    <p>In every case this is handled by Apple's Foundation Models framework and is <strong>subject to Apple's terms and privacy practices</strong>. Nucleic does not receive or store this content. Whenever you select a Private Cloud Compute option (including Energy Aware on battery), the applicable request is sent to Apple rather than kept on your Mac.</p>
   </section>
 
   <section>
