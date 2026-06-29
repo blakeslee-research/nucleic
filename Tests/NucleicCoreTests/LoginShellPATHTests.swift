@@ -56,9 +56,6 @@ import Testing
             seenShell = shell
             seenArgs = args
             // Simulate an rc that prints a banner before the fenced PATH.
-            let body = args.last ?? ""
-            let begin = body.contains("BEGIN") ? "___NUCLEIC_LOGIN_PATH_BEGIN___" : ""
-            _ = begin
             return (
                 0,
                 "Welcome!\n___NUCLEIC_LOGIN_PATH_BEGIN___/opt/homebrew/bin:/usr/bin___NUCLEIC_LOGIN_PATH_END___"
