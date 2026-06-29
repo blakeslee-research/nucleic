@@ -99,18 +99,21 @@
 .nuc-cockpit *{box-sizing:border-box}
 .nuc-cockpit svg{display:block}
 
-/* ---- title bar ---- */
+/* ---- title bar (window toolbar: lights, then the toolbar buttons) ---- */
 .nuc-cockpit .nuc-titlebar{
   display:flex;align-items:center;gap:12px;
-  padding:10px 14px;background:#efe8df;border-bottom:1px solid var(--hair);
+  padding:10px 14px;background:#e9eaef;border-bottom:1px solid var(--hair);
 }
 .nuc-cockpit .nuc-lights{display:flex;gap:8px}
 .nuc-cockpit .nuc-lights i{width:11px;height:11px;border-radius:50%;display:block}
 .nuc-cockpit .nuc-lights i:nth-child(1){background:#ec6a5e}
 .nuc-cockpit .nuc-lights i:nth-child(2){background:#f4bd4f}
 .nuc-cockpit .nuc-lights i:nth-child(3){background:#61c454}
-.nuc-cockpit .nuc-sbtoggle{color:var(--tx3);margin-left:4px}
-.nuc-cockpit .nuc-wtitle{margin-left:2px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
+/* Toggle Sidebar · Home · Add Project — the three window-toolbar buttons */
+.nuc-cockpit .nuc-tbar{display:flex;align-items:center;gap:15px;margin-left:5px}
+.nuc-cockpit .nuc-tbtn{color:#54545d;display:flex}
+.nuc-cockpit .nuc-tbtn svg{width:16px;height:16px}
+.nuc-cockpit .nuc-wtitle{margin-left:22px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
 
 /* ---- two-column body ---- */
 .nuc-cockpit .nuc-body{display:grid;grid-template-columns:286px 1fr;min-height:600px}
