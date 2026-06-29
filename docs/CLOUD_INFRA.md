@@ -48,14 +48,17 @@ daily-active-**user** count (§2.2), since it carries a per-account identity the
 
 | Hostname | Backed by | Purpose |
 |---|---|---|
-| `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain, no Worker in path) | Sparkle appcast XML + DMGs, CDN-cached |
+| `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain) — appcast/DMG paths; tiny `nucleic-updates` Worker on the `/<channel>/latest` paths only (§1.1) | Sparkle appcast XML + DMGs, CDN-cached; `latest` redirect aliases |
 | `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAI); internal APNS sender module |
 | `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger, relay DAU (§2.2) |
 
 One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signing code shared
 between the heartbeat path and the relay's push trigger, and keeps ops to a single deploy. It
-can be split into `nucleic-api` + `nucleic-relay` later if needed. R2 is served directly via
-its custom domain — no Worker on the update path (simpler, cheaper, fully cacheable).
+can be split into `nucleic-api` + `nucleic-relay` later if needed. R2 is served directly via its
+custom domain — no Worker on the bulk update path (appcasts + DMGs stay simple, cheap, fully
+cacheable). The **only** exception is a surgical `nucleic-updates` Worker scoped to the three
+`/<channel>/latest` paths (§1.1): Worker routes take precedence over the R2 custom domain on the
+same host, so those paths redirect while everything else still streams straight from R2.
 
 Suggested repo location for the Worker (when built): `cloud/nucleic-edge/` (wrangler project),
 or a sibling repo if you prefer to decouple deploy cadence from the Swift app.
