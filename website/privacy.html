@@ -237,7 +237,7 @@
     <p>The Nucleic website is a static marketing site served from <a href="https://www.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare</a>'s edge network. It contains no analytics scripts, no tracking pixels, no cookies, and no sign-up forms.</p>
     <ul>
       <li><strong>Server logs.</strong> As with essentially any website, our hosting provider (Cloudflare) processes standard request metadata — such as the requested URL, timestamp, and IP address — to deliver the page and protect the service against abuse. We do not use this for tracking or profiling, and we do not combine it with any other data.</li>
-      <li><strong>Web fonts.</strong> The site loads typefaces from Google Fonts (<code>fonts.googleapis.com</code> / <code>fonts.gstatic.com</code>). When your browser fetches a font, Google receives your IP address and request headers, governed by Google's own privacy policy.</li>
+      <li><strong>Web fonts.</strong> Our typefaces (Space Grotesk and JetBrains Mono, both open-source) are self-hosted — served directly from this site alongside the page. Your browser never contacts Google or any other third party to load them, so loading a font reveals your IP address and request headers to no one beyond our own Cloudflare edge.</li>
       <li><strong>Downloads.</strong> The “Download” button requests the app installer from our update host (<code>updates.nucleic.blakeslee.xyz</code>, backed by Cloudflare R2). This generates standard CDN request logs; we do not require any information from you to download.</li>
     </ul>
   </section>
