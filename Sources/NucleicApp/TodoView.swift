@@ -32,10 +32,18 @@ struct QuickTodoSheet: View {
                 .menuIndicator(.hidden)  // we draw our own chevron in the label
                 .fixedSize()
                 Spacer()
-                Text("⌘↵ to add").font(.caption2).foregroundStyle(.tertiary)
+                Text("⌘↵ add · ⇧⌘↵ run").font(.caption2).foregroundStyle(.tertiary)
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
+                // Capture and immediately fire an agent — same as adding then clicking
+                // Dispatch, in one shot. Needs a tagged project to know where to run.
+                Button { runNow() } label: { Label("Run now", systemImage: "paperplane.fill") }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .disabled(!canRun)
+                    .help(projectID == nil
+                        ? "Tag a project to run this idea now"
+                        : "Add and start an agent on this in \(selectedProjectName)")
                 Button("Add") { save() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
