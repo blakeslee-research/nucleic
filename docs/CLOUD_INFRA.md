@@ -376,6 +376,8 @@ liability on day one.
 
 - **Sparkle:** `scripts/package-app.sh:137`, `scripts/generate-appcast.sh:32`,
   `scripts/release-macos.sh` (add R2 upload), `BUILD.md`, `signing/README.md`.
+- **`latest` redirect Worker (§1.1):** `cloud/nucleic-updates/` (`src/index.ts`, `src/appcast.ts`,
+  `wrangler.jsonc`).
 - **Heartbeat (macOS):** new `Sources/NucleicCore/HeartbeatReporter.swift` + install-ID store
   (modeled on `Sources/NucleicCore/Sync/HostIdentityStore.swift`); toggle in
   `Sources/NucleicApp/SettingsView.swift`; fire from `Sources/NucleicApp/NucleicApp.swift`.
