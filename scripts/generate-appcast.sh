@@ -79,6 +79,6 @@ fi
 cp "$GENERATED" "$OUT"
 echo "✓ $OUT"
 echo "  Upload to the R2 host '$FEED_BASE' (scripts/upload-r2.sh $CHANNEL):"
-echo "    • $(basename "$OUT")"
-echo "    • each ${SLUG}-*.dmg referenced by it"
+echo "    • $(basename "$OUT")            → $FEED_BASE/appcast-$CHANNEL.xml"
+echo "    • each ${SLUG}-*.dmg referenced → $FEED_BASE/$CHANNEL/${SLUG}-<ver>.dmg"
 echo "  (the embedded SUFeedURL points the app at $FEED_BASE/appcast-$CHANNEL.xml)"
