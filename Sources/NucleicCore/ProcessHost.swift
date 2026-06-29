@@ -164,7 +164,12 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
             process.arguments = [spec.executable] + spec.args
         }
         process.currentDirectoryURL = URL(fileURLWithPath: spec.cwd)
-        process.environment = ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new }
+        // Widen PATH to the user's login-shell PATH (+ well-known install dirs) before spawning.
+        // A GUI-launched app inherits launchd's minimal PATH, which omits where `claude`/`codex`/
+        // `grok` install — so resolving a bare name via `/usr/bin/env` would fail with
+        // `env: <name>: No such file or directory` (exit 127). See ``LoginShellPATH``.
+        process.environment = LoginShellPATH.augment(
+            ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new })
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

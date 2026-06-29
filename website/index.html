@@ -594,30 +594,36 @@
       <!-- the brand atom: agents (nodes) orbiting one nucleus of control -->
       <svg class="atom" viewBox="0 0 400 400" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-label="Coding agents orbiting one point of control">
         <defs>
-          <path id="oA" d="M 60,200 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
-          <path id="oB" d="M 60,200 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
-          <path id="oC" d="M 60,200 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+          <!-- Motion paths start at the local origin (0,0); each dot's cx/cy
+               offsets it onto the orbit (200,200 centre, 140×58 ellipse).
+               Keeping the dot's static cx/cy equal to the path's t=0 point
+               means there is no jump before SMIL produces its first sample on
+               load — otherwise a cx/cy-less dot paints at (0,0) and, after the
+               group's rotate() about (200,200), flashes in the upper-right. -->
+          <path id="oA" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+          <path id="oB" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+          <path id="oC" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
         </defs>
 
         <g class="sys">
           <!-- blue orbit -->
           <g transform="rotate(80 200 200)">
             <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#5e9bd8"/>
-            <circle class="node dot" r="8" fill="#5e9bd8">
+            <circle class="node dot" cx="60" cy="200" r="8" fill="#5e9bd8">
               <animateMotion dur="13s" repeatCount="indefinite"><mpath xlink:href="#oA" href="#oA"/></animateMotion>
             </circle>
           </g>
           <!-- pink orbit -->
           <g transform="rotate(20 200 200)">
             <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#db5f97"/>
-            <circle class="node dot" r="8" fill="#db5f97">
+            <circle class="node dot" cx="60" cy="200" r="8" fill="#db5f97">
               <animateMotion dur="17s" begin="-6s" repeatCount="indefinite"><mpath xlink:href="#oB" href="#oB"/></animateMotion>
             </circle>
           </g>
           <!-- rust orbit -->
           <g transform="rotate(140 200 200)">
             <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#c47e69"/>
-            <circle class="node dot" r="8" fill="#c47e69">
+            <circle class="node dot" cx="60" cy="200" r="8" fill="#c47e69">
               <animateMotion dur="21s" begin="-3s" repeatCount="indefinite"><mpath xlink:href="#oC" href="#oC"/></animateMotion>
             </circle>
           </g>
