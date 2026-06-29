@@ -1095,6 +1095,21 @@
   })();
 </script>
 
+<script>
+  // Reveal the top-bar "Download for Apple Silicon" button only once the hero's
+  // own download button has scrolled out of view above the viewport.
+  (function () {
+    var navBtn = document.getElementById("nav-dl");
+    var heroBtn = document.getElementById("hero-dl");
+    if (!navBtn || !heroBtn) return;
+    if (!("IntersectionObserver" in window)) { navBtn.classList.add("show"); return; }
+    var io = new IntersectionObserver(function (entries) {
+      navBtn.classList.toggle("show", !entries[0].isIntersecting);
+    }, { threshold: 0 });
+    io.observe(heroBtn);
+  })();
+</script>
+
 <script data-nuc>
 (function () {
   // Fill each activity grid with as many weekly columns as its column width
