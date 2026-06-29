@@ -128,7 +128,8 @@
    bar; the sidebar is a List). So the cockpit fits a hero slot and adapts to height
    changes instead of growing to its content. On mobile it falls back to natural
    height (the page scrolls — see the media query at the end). */
-.nuc-cockpit{--nuc-h:700px}
+/* Default sized so the selected chat + the one below it stay visible in the sidebar. */
+.nuc-cockpit{--nuc-h:780px}
 .nuc-cockpit .nuc-body{display:grid;grid-template-columns:286px 1fr;height:var(--nuc-h)}
 /* hide the internal scrollbars so the panes read as a clean app window */
 .nuc-cockpit .nuc-side,.nuc-cockpit .nuc-scroll{scrollbar-width:none}
