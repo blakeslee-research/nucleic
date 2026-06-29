@@ -1138,19 +1138,24 @@
 
 <script data-nuc>
 (function () {
-  // Fill each activity grid with as many weekly columns as its column width
-  // allows — mirroring the app's GeometryReader (weeks = width/(cell+gap),
-  // min 16). Deterministic (seeded) so the pattern is stable; recent weeks
-  // (right) trend busier, with two streak-freeze cells in blue.
+  // Fill each activity grid with as many whole weekly columns as its column
+  // width allows — mirroring the app's GeometryReader (weeks = width/(cell+gap)).
+  // Deterministic (seeded) so the pattern is stable; recent weeks (right) trend
+  // busier, with two streak-freeze cells in blue.
   function build(grid) {
+    // Clear prior columns *before* measuring: a stale nowrap flex row can skew
+    // the cell probe, and rebuilding from empty keeps the count honest on resize.
+    grid.textContent = '';
     var probe = document.createElement('i');
     grid.appendChild(probe);
-    var cell = probe.getBoundingClientRect().width || 15;
+    var cell = probe.getBoundingClientRect().width || 14;
     grid.removeChild(probe);
     var gap = 3, rows = 7;
-    var avail = grid.clientWidth || grid.parentElement.clientWidth || 320;
-    var weeks = Math.max(16, Math.floor((avail + gap) / (cell + gap)));
-    grid.textContent = '';
+    // Fit only as many columns as actually fit — never a hard minimum. Forcing a
+    // count wider than the column is what overflowed the dashboard cell, blew out
+    // the 1fr/1fr grid, and cut elements off when narrowing then widening again.
+    var avail = grid.clientWidth || grid.parentElement.clientWidth || 0;
+    var weeks = Math.max(1, Math.floor((avail + gap) / (cell + gap)));
     var seed = 20260629;
     function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
     var frozen = {};
