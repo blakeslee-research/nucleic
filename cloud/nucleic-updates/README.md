@@ -22,7 +22,8 @@ appcast feeds stay at the bucket root (`appcast-<channel>.xml`), where each buil
 
 - **Routing.** Three path-scoped Worker routes (`/<channel>/latest`) sit on the updates hostname.
   Worker routes take precedence over an R2 custom domain on the same host, so *only* those three
-  paths reach the Worker; `appcast-*.xml` and `Nucleic-*.dmg` keep being served straight from R2.
+  paths reach the Worker; the root `appcast-*.xml` and the `<channel>/*.dmg` objects keep being
+  served straight from R2.
 - **Latest resolution.** The Worker reads the channel's appcast (`appcast-<channel>.xml`) from the
   bound R2 bucket and redirects to the enclosure with the highest `sparkle:version` (the monotonic
   build number `release-macos.sh` bumps every release). It's the same XML the in-app updater reads,
