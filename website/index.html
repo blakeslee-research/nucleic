@@ -134,50 +134,55 @@
   .band p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:46ch}
   .band .lede{color:var(--ink)}
 
-  /* ---------- app window mock (faithful dark UI) ---------- */
+  /* ---------- app window mock (light · SF Pro — matches the real UI) ---------- */
   .showcase{padding:60px 0 16px}
   .appwin{
-    --b:#101014;--b2:#0b0b0e;--bar:#1b1b21;--tile:#16161c;--ln:#272730;--ln2:#1d1d24;
-    --tx:#e9e9ec;--tx2:#9a9aa4;--tx3:#67676f;--grn:#57b97b;--tl:#2f857b;--bl:#7088ff;
-    border:1px solid #050506;border-radius:14px;overflow:hidden;background:var(--b);color:var(--tx);
-    box-shadow:0 28px 70px -34px rgba(18,14,28,.6);font-size:13px;line-height:1.45;
+    --b:#fffdfb;--b2:#f6f1ea;--bar:#efe8df;--tile:#faf6f1;--ln:#e6ded4;--ln2:#efe9e1;
+    --tx:#181520;--tx2:#5b5560;--tx3:#8b8590;--grn:#5fa775;--tl:#2d837a;--bl:#5e9bd8;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,monospace;
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;
+    border:1px solid var(--ln);border-radius:14px;overflow:hidden;background:var(--b);color:var(--tx);
+    box-shadow:0 1px 0 #fff inset, 0 26px 64px -36px rgba(40,30,50,.42);font-size:13px;line-height:1.45;
   }
-  .appwin .titlebar{display:flex;align-items:center;gap:11px;padding:10px 14px;background:var(--bar);border-bottom:1px solid #050506}
+  .appwin .titlebar{display:flex;align-items:center;gap:11px;padding:10px 14px;background:var(--bar);border-bottom:1px solid var(--ln)}
   .appwin .lights{display:flex;gap:7px}
   .appwin .lights i{width:11px;height:11px;border-radius:50%;display:block}
-  .appwin .lights i:nth-child(1){background:#e06b60}
-  .appwin .lights i:nth-child(2){background:#e0b94a}
-  .appwin .lights i:nth-child(3){background:#54b86a}
+  .appwin .lights i:nth-child(1){background:#ec6a5e}
+  .appwin .lights i:nth-child(2){background:#f4bd4f}
+  .appwin .lights i:nth-child(3){background:#61c454}
   .appwin .tbtns{display:flex;gap:5px;margin-left:6px}
-  .appwin .tbtns b{width:24px;height:18px;border-radius:6px;background:#2a2a32;display:block}
+  .appwin .tbtns b{width:24px;height:18px;border-radius:6px;background:#fff;border:1px solid var(--ln);display:block}
   .appwin .wm{margin-left:4px;font-weight:600;letter-spacing:-.01em}
 
-  .appwin .body{display:grid;grid-template-columns:210px 1fr;min-height:380px}
-  .appwin .side{background:var(--b2);border-right:1px solid var(--ln2);padding:12px 10px;display:flex;flex-direction:column;gap:2px}
+  .appwin .body{display:grid;grid-template-columns:214px 1fr;min-height:392px}
+  .appwin .side{background:var(--b2);border-right:1px solid var(--ln);padding:12px 10px;display:flex;flex-direction:column;gap:2px}
   .appwin .tabs{display:flex;gap:4px;margin-bottom:8px}
   .appwin .tab{flex:1;text-align:center;font-size:11.5px;color:var(--tx2);padding:6px 4px;border-radius:7px}
-  .appwin .tab.on{background:#2a2a32;color:var(--tx);font-weight:500}
-  .appwin .slbl{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--tx3);padding:8px 6px 3px}
-  .appwin .chat{display:flex;align-items:center;gap:9px;padding:7px 8px;border-radius:8px}
-  .appwin .chat.on{background:#1c1c23}
-  .appwin .chat .dot{width:7px;height:7px;border-radius:50%;background:var(--grn);flex:none}
-  .appwin .chat .ct{min-width:0;flex:1}
-  .appwin .chat .nm{color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px}
-  .appwin .chat .sub{color:var(--tx3);font-size:10.5px;margin-top:1px}
-  .appwin .chat .df{font-family:var(--mono);font-size:10.5px;color:var(--tx3);flex:none}
-  .appwin .chat .df .a{color:var(--grn)} .appwin .chat .df .d{color:#d2685f}
-  .appwin .pg{display:flex;align-items:center;gap:7px;padding:10px 6px 2px;color:var(--tx);font-weight:600;font-size:12.5px}
-  .appwin .pg .mut{color:var(--tx3);font-weight:400;font-family:var(--mono);font-size:11px}
-  .appwin .pg .chk{margin-left:auto;color:var(--tx3);font-size:11px}
-  .appwin .empty{color:var(--tx3);font-size:11px;padding:2px 6px 4px}
+  .appwin .tab.on{background:var(--b);color:var(--tx);font-weight:600;box-shadow:inset 0 0 0 1px var(--ln)}
+  .appwin .slbl{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--tx3);padding:9px 6px 4px}
+  .appwin .cstat{display:flex;align-items:center;gap:8px;color:var(--tx2);font-size:12px;padding:2px 6px}
+  .appwin .cstat .dot{width:7px;height:7px;border-radius:50%;background:var(--grn)}
+  .appwin .crow{display:flex;align-items:center;gap:9px;padding:4px 6px}
+  .appwin .crow .dot{width:7px;height:7px;border-radius:50%;background:var(--grn);flex:none}
+  .appwin .crow .ct{flex:1;min-width:0}
+  .appwin .crow .nm{font-size:12.5px;font-weight:600}
+  .appwin .crow .sub{font-size:10.5px;color:var(--tx3);margin-top:1px}
+  .appwin .crow .ac{font-family:var(--mono);font-size:10.5px;color:var(--tx3)}
+  .appwin .meter{display:flex;align-items:center;gap:8px;padding:3px 6px}
+  .appwin .meter .k{width:30px;color:var(--tx3);font-family:var(--mono);font-size:10px}
+  .appwin .meter .trk{flex:1;height:4px;border-radius:3px;background:var(--ln2);overflow:hidden}
+  .appwin .meter .trk i{display:block;height:100%;background:var(--grn)}
+  .appwin .meter .pct{font-family:var(--mono);font-size:10px;color:var(--tx3)}
+  .appwin .aship{display:flex;align-items:center;gap:9px;padding:6px}
+  .appwin .aship svg{color:var(--tx3);flex:none}
+  .appwin .aship .ct{min-width:0;flex:1}
+  .appwin .aship .nm{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .appwin .aship .sub{font-size:10px;color:var(--tx3);font-family:var(--mono);margin-top:1px}
 
   .appwin .main{overflow:hidden}
-  .appwin .banner{display:flex;align-items:center;gap:8px;padding:9px 16px;background:linear-gradient(90deg,#3a44a0,#323b91);color:#eef0ff;font-weight:500}
-  .appwin .banner .id{margin-left:auto;font-family:var(--mono);font-size:11px;color:#c4ccff}
-  .appwin .banner .xp{font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;background:#dfe3ff;color:#2c3382;border-radius:5px;padding:2px 7px;font-weight:600}
-  .appwin .mpad{padding:18px 20px}
+  .appwin .mpad{padding:20px 22px}
   .appwin .hi{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-  .appwin .hi h4{margin:0;font-size:24px;font-weight:600;letter-spacing:-.02em}
+  .appwin .hi h4{margin:0;font-size:24px;font-weight:700;letter-spacing:-.02em}
   .appwin .hi .greet{margin:5px 0 0;color:var(--tx2);font-size:12.5px}
   .appwin .streak{display:inline-flex;align-items:center;gap:7px;background:var(--tile);border:1px solid var(--ln);border-radius:12px;padding:9px 14px;font-weight:600;white-space:nowrap}
   .appwin .streak svg{color:var(--bl)}
@@ -185,7 +190,7 @@
   .appwin .tiles{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:18px}
   .appwin .tile{background:var(--tile);border:1px solid var(--ln);border-radius:11px;padding:13px 14px}
   .appwin .tile .ic{color:var(--tx3)}
-  .appwin .tile .n{font-size:21px;font-weight:600;margin-top:9px;letter-spacing:-.01em}
+  .appwin .tile .n{font-size:21px;font-weight:700;margin-top:9px;letter-spacing:-.01em}
   .appwin .tile .l{font-size:11px;color:var(--tx3);margin-top:1px}
   .appwin .todo{display:flex;align-items:center;justify-content:space-between;margin-top:20px}
   .appwin .todo .h{font-weight:600}
@@ -196,7 +201,7 @@
   .appwin .idea .ico{min-width:0;flex:1}
   .appwin .idea .t{color:var(--tx);font-size:13px}
   .appwin .idea .d{color:var(--tx3);font-size:11.5px;margin-top:3px}
-  .appwin .dispatch{display:inline-flex;align-items:center;gap:6px;background:var(--tl);color:#eafffb;border-radius:8px;padding:7px 12px;font-size:12px;font-weight:500;flex:none}
+  .appwin .dispatch{display:inline-flex;align-items:center;gap:6px;background:var(--tl);color:#fff;border-radius:8px;padding:7px 12px;font-size:12px;font-weight:500;flex:none}
   @media (max-width:760px){
     .appwin .body{grid-template-columns:1fr}
     .appwin .side{display:none}
