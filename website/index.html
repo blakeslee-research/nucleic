@@ -372,8 +372,9 @@
 .nuc-cockpit .nuc-h{font-size:14px;font-weight:600;color:var(--tx);margin:0 0 8px}
 .nuc-cockpit .nuc-h .ic{color:var(--tx2);margin-right:6px;vertical-align:-2px;display:inline-block}
 
-/* activity grid (GitHub-style) — sized to its column by the scoped script */
-.nuc-cockpit .nuc-grid{display:flex;gap:3px;flex-wrap:nowrap}
+/* activity grid (GitHub-style) — sized to its column by the scoped script.
+   overflow:hidden clips any sub-pixel rounding so the row can't overflow. */
+.nuc-cockpit .nuc-grid{display:flex;gap:3px;flex-wrap:nowrap;overflow:hidden}
 .nuc-cockpit .nuc-grid .col{display:flex;flex-direction:column;gap:3px}
 .nuc-cockpit .nuc-grid i{width:14px;height:14px;border-radius:3px;background:var(--c-l0);display:block}
 .nuc-cockpit .nuc-grid i.l1{background:var(--c-l1)} .nuc-cockpit .nuc-grid i.l2{background:var(--c-l2)}
