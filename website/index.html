@@ -116,8 +116,14 @@
   }
 
   /* atom visual */
-  .atom-wrap{display:flex;justify-content:center;align-items:center}
-  .atom{width:min(420px,86vw);height:auto;overflow:visible}
+  .atom-wrap{display:flex;justify-content:center;align-items:center;min-width:0}
+  .atom{width:100%;max-width:420px;height:auto;overflow:visible}
+  .hero-grid>*{min-width:0}
+  @media (max-width:820px){
+    .hero{padding:48px 0 32px}
+    .hero-grid{grid-template-columns:1fr;gap:30px}
+    .atom{max-width:230px}
+  }
   .ring{fill:none;stroke-width:5;opacity:.92}
   .node{filter:drop-shadow(0 1px 3px rgba(0,0,0,.18))}
   .nucleus{fill:var(--ink)}
