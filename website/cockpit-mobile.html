@@ -15,10 +15,18 @@
 
   FOR THE WEBSITE AGENT
   Self-contained, previewable port of Nucleic's *phone* interface — the iOS
-  app's Home tab inside an iPhone frame. It is the mobile counterpart to
-  website/cockpit.html (the Mac cockpit): where that shows the desktop home +
-  Control sidebar, this shows the phone the app actually ships, so the site can
-  swap the wide Mac window for a phone on small screens.
+  app's Home tab. It is the mobile counterpart to website/cockpit.html (the Mac
+  cockpit): where that shows the desktop home + Control sidebar, this shows the
+  phone the app actually ships, so the site can swap the wide Mac window for the
+  app surface on small screens.
+
+  NO DEVICE FRAME. Because this renders ON a phone, drawing a phone around it
+  would be a phone-in-a-phone. So there is no bezel, no status bar (clock /
+  signal / wifi / battery), no Dynamic Island, no home indicator — only the app's
+  own chrome (the inline "Home" title bar, the tab bar, the connection chip). The
+  app content sits in a clean, borderless surface framed exactly like the desktop
+  cockpit: a rounded card with a hairline border, soft shadow, height-bounded with
+  the content scrolling internally.
 
   GROUNDED IN THE iOS SOURCE (ios/NucleicRemote/NucleicRemote):
     • RootView (NucleicRemoteApp.swift) — the 5-tab bar: Home · Sessions ·
