@@ -122,7 +122,7 @@ struct QuotaIndicator: View {
 
     @ViewBuilder
     private func content(now: Date) -> some View {
-        let metrics = metrics()
+        let metrics = metrics(now: now)
         if !metrics.isEmpty {
             HStack(spacing: 10) {
                 ForEach(metrics) { metric in
