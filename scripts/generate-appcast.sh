@@ -7,8 +7,8 @@
 # Sparkle's `generate_appcast` scans a folder of updates (our signed+notarized DMGs),
 # writes an appcast XML describing them, and EdDSA-signs each entry with the private
 # update key stored in your login keychain (created once by Sparkle's `generate_keys`
-# — see signing/README.md). The enclosure URLs are rewritten to NUCLEIC_FEED_BASE (the R2
-# host), so the emitted appcast can be uploaded as-is.
+# — see signing/README.md). The enclosure (DMG) URLs are rewritten to NUCLEIC_FEED_BASE/<channel>/
+# (the R2 host, channel-foldered for tidy download links), so the emitted appcast uploads as-is.
 #
 # Output: dist/appcast-<channel>.xml  (upload it + the channel's DMG(s) to the R2 bucket
 # whose download base is NUCLEIC_FEED_BASE — scripts/upload-r2.sh does this).
