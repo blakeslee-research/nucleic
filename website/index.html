@@ -633,5 +633,24 @@
   </div>
 </footer>
 
+<!-- Hidden frame: starts the download in the background — no new tab, no navigation.
+     Falls back to target="_blank" on the links if JavaScript is unavailable. -->
+<iframe id="dl-frame" title="Download" aria-hidden="true" tabindex="-1" style="position:absolute;width:0;height:0;border:0;left:-9999px"></iframe>
+<script>
+  (function () {
+    var url = "https://updates.nucleic.blakeslee.xyz/beta/latest";
+    var frame = document.getElementById("dl-frame");
+    Array.prototype.forEach.call(
+      document.querySelectorAll('a[href="' + url + '"]'),
+      function (a) {
+        a.addEventListener("click", function (e) {
+          e.preventDefault();
+          frame.src = url;
+        });
+      }
+    );
+  })();
+</script>
+
 </body>
 </html>
