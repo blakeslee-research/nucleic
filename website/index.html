@@ -81,6 +81,9 @@
   .nav{display:flex;align-items:center;gap:22px;font-size:14px;color:var(--ink-soft)}
   .nav a{text-decoration:none}
   .nav .lk:hover{color:var(--ink)}
+  /* Top-bar download stays hidden until the hero's download scrolls out of view */
+  #nav-dl{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
+  #nav-dl.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
   .btn{
     font-family:var(--sans);font-size:14px;font-weight:500;
     text-decoration:none;cursor:pointer;border:0;
@@ -557,7 +560,7 @@
       <span class="tag">Beta</span>
     </div>
     <nav class="nav">
-      <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
+      <a id="nav-dl" class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
     </nav>
   </div>
 </header>
@@ -570,7 +573,7 @@
       <h1>Run a fleet of<br/>coding agents.<br/><span class="em">Stay in command.</span></h1>
       <p class="sub">Nucleic runs Claude&nbsp;Code, Codex, and Grok&nbsp;Build — or any ACP-compatible agent — in parallel, each isolated and observed down to the edit, with one Mac cockpit to watch, approve, and merge their work.</p>
       <div class="cta-row">
-        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
+        <a id="hero-dl" class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
       </div>
       <div class="cta-row"><span class="cta-note">No account required · private by design · runs offline</span></div>
     </div>
@@ -1089,6 +1092,21 @@
         });
       }
     );
+  })();
+</script>
+
+<script>
+  // Reveal the top-bar "Download for Apple Silicon" button only once the hero's
+  // own download button has scrolled out of view above the viewport.
+  (function () {
+    var navBtn = document.getElementById("nav-dl");
+    var heroBtn = document.getElementById("hero-dl");
+    if (!navBtn || !heroBtn) return;
+    if (!("IntersectionObserver" in window)) { navBtn.classList.add("show"); return; }
+    var io = new IntersectionObserver(function (entries) {
+      navBtn.classList.toggle("show", !entries[0].isIntersecting);
+    }, { threshold: 0 });
+    io.observe(heroBtn);
   })();
 </script>
 
