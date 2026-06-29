@@ -545,6 +545,18 @@
 </head>
 <body>
 
+<script>
+  // Keep refresh anchored to the top. The browser's automatic scroll
+  // restoration can land mid-page on reload (the cockpit mockup's inner
+  // scroll panel + late layout shifts from the grid-building script), and
+  // there are no in-page hash links that need restoration — so disable it
+  // and pin to the top on load (honoring an explicit #hash if one is ever used).
+  if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  window.addEventListener("pageshow", function () {
+    if (!location.hash) window.scrollTo(0, 0);
+  });
+</script>
+
 <!-- ===== top bar ===== -->
 <header>
   <div class="wrap bar">
