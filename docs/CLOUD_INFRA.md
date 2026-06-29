@@ -69,7 +69,7 @@ or a sibling repo if you prefer to decouple deploy cadence from the Swift app.
 
 **What moves:** only the *host*. EdDSA signing is unchanged (signatures live inside the appcast
 XML; `SUPublicEDKey` in the app is the verifier). `generate_appcast` rewrites enclosure
-URLs via `--download-url-prefix "$FEED_BASE/$CHANNEL/"` (`scripts/generate-appcast.sh:64`), so
+URLs via `--download-url-prefix "$FEED_BASE/$CHANNEL/"` (`scripts/generate-appcast.sh:65`), so
 pointing `NUCLEIC_FEED_BASE` at R2 is sufficient for both the baked-in `SUFeedURL` and the
 (channel-foldered) enclosure URLs.
 
