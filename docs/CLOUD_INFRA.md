@@ -332,7 +332,7 @@ liability on day one.
 | Resource | Name | Used by |
 |---|---|---|
 | R2 bucket | `nucleic-updates` (+ custom domain) | Sparkle host |
-| Worker | `nucleic-updates` (routes: `updates.*/​<channel>/latest`; binding `UPDATES` → R2 bucket) | `latest` redirect aliases (§1.1) |
+| Worker | `nucleic-updates` (routes: `updates.*/<channel>/latest`; binding `UPDATES` → R2 bucket) | `latest` redirect aliases (§1.1) |
 | Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, APNS, relay |
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
 | Analytics Engine | dataset `nucleic_dai` (binding `NUCLEIC_DAI`) | DAI — daily active installs |
