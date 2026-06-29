@@ -90,7 +90,11 @@
              0 30px 70px -40px rgba(40,30,50,.40);
   font-size:13px;
   line-height:1.45;
+  /* It's an illustrative chrome, not real content — keep its text unselectable. */
+  -webkit-user-select:none;
+  user-select:none;
 }
+.nuc-cockpit, .nuc-cockpit *{cursor:default}
 .nuc-cockpit *{box-sizing:border-box}
 .nuc-cockpit svg{display:block}
 
