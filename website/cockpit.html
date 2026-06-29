@@ -21,10 +21,11 @@
   SidebarPane, QuotaCard, AppTheme), so layout, sections, colors, and copy
   match what ships.
 
-  It is themed in LIGHT mode against the site's warm-paper palette so it drops
-  into the home page cleanly (the app ships a faithful light appearance too —
-  AppTheme's light surfaces — re-tinted here to the site's warm tokens). The
-  Control-project accent is the app's lavender/violet.
+  It is themed in LIGHT mode using the app's ACTUAL light appearance — the exact
+  AppTheme.swift light sRGB surfaces (#f7f7fa background, #ebecf0 sidebar, white
+  cards, black-10% hairlines) and the vivid light palette (violet Control accent,
+  teal/blue/amber/green status colors). Not the site's warm-paper tokens — these
+  are the app's real values, so the cockpit matches the product, not the page.
 
   HOW TO COPY IT IN (three regions, all scoped under `.nuc-cockpit`, no collisions):
     1. Copy the contents of <style data-nuc> … </style> into the site's <style>.
@@ -46,37 +47,38 @@
 <style data-nuc>
 /* ===== Nucleic cockpit — scoped, light (warm-paper), Control-tab active ==== */
 .nuc-cockpit{
-  /* Surfaces — app light appearance, re-tinted to the site's warm tokens */
-  --bg:#fffdfb;          /* main detail background  */
-  --sidebar:#f4eee6;     /* sidebar column (a touch warmer than the detail) */
-  --surface:#ffffff;     /* cards / pills / switcher (lifted white) */
-  --tile:#faf6f1;        /* rows / stat tiles / fields */
-  --hair:#e6ded4;        /* hairline / dividers */
-  --hair-2:#efe9e1;
-  --sel:#e2dacd;         /* selected-row highlight (neutral warm gray) */
+  /* Surfaces — the app's actual LIGHT appearance (AppTheme.swift sRGB values) */
+  --bg:#f7f7fa;          /* background  srgb(.97,.97,.98) */
+  --sidebar:#ebecf0;     /* sidebar     srgb(.92,.925,.94) */
+  --surface:#ffffff;     /* surface — cards / tiles / pills (white) */
+  --tile:#ffffff;        /* StatCard / QuotaCard / streak all use surface (white) */
+  --field:#eeeef1;       /* composer field — .quaternary fill */
+  --hair:rgba(0,0,0,.10);/* hairline    NSColor(white:0, alpha:.10) */
+  --hair-2:rgba(0,0,0,.06);
+  --sel:#9b9ea5;         /* selected-row highlight  srgb(.60,.61,.64) */
 
-  /* Text — app primaryText light, mapped to the site ink tiers */
-  --tx:#181520;
-  --tx2:#5b5560;
-  --tx3:#8b8590;
+  /* Text — primaryText srgb(.24,.24,.27) + secondary/tertiary label tiers */
+  --tx:#3d3d45;
+  --tx2:#70707a;
+  --tx3:#a2a2ab;
 
-  /* Categorical palette — app standard palette, light (vivid) values */
-  --lav:#6f4fd0;     /* Control-project accent (violet) — ~5.4:1 on white */
-  --teal:#2d837a;    /* default accent */
-  --blue:#5e9bd8;    /* running / active */
-  --amber:#cf9a3a;   /* attention / waiting */
-  --green:#5fa775;   /* success / running container */
-  --red:#c25b5b;     /* danger */
-  --frozen:#5e9bd8;  /* iced streak-freeze blue */
-  --gold:#b9851c;    /* orchestra gold — readable on white */
-  --usagebar:#5f969c;/* AppTheme.usageBar light (muted teal) */
+  /* Categorical palette — app standard palette, LIGHT (vivid base) values */
+  --lav:#7352d1;     /* Control-project accent (violet)  (.45,.32,.82) */
+  --teal:#0a8580;    /* default accent                   (.04,.52,.50) */
+  --blue:#338cf2;    /* running / active                 (.20,.55,.95) */
+  --amber:#ffa626;   /* attention / waiting              (1,.65,.15) */
+  --green:#4dcc73;   /* success / running container      (.30,.80,.45) */
+  --red:#eb5757;     /* danger                           (.92,.34,.34) */
+  --frozen:#42a3f5;  /* iced streak-freeze blue          (.26,.64,.96) */
+  --gold:#cc9117;    /* orchestra gold                   (.80,.57,.09) */
+  --usagebar:#6b99a3;/* AppTheme.usageBar light          (.42,.60,.64) */
 
-  /* Activity grid shades — green at increasing opacity over a warm empty cell */
-  --c-l0:#ece4d9;
-  --c-l1:rgba(95,167,117,.34);
-  --c-l2:rgba(95,167,117,.58);
-  --c-l3:rgba(95,167,117,.82);
-  --c-l4:#5fa775;
+  /* Activity grid shades — activityBase green over a secondary-15% empty cell */
+  --c-l0:#dcdce1;
+  --c-l1:rgba(77,204,115,.4);
+  --c-l2:rgba(77,204,115,.7);
+  --c-l3:rgba(77,204,115,.88);
+  --c-l4:#4dcc73;
 
   --mono:"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 
@@ -98,18 +100,21 @@
 .nuc-cockpit *{box-sizing:border-box}
 .nuc-cockpit svg{display:block}
 
-/* ---- title bar ---- */
+/* ---- title bar (window toolbar: lights, then the toolbar buttons) ---- */
 .nuc-cockpit .nuc-titlebar{
   display:flex;align-items:center;gap:12px;
-  padding:10px 14px;background:#efe8df;border-bottom:1px solid var(--hair);
+  padding:10px 14px;background:#e9eaef;border-bottom:1px solid var(--hair);
 }
 .nuc-cockpit .nuc-lights{display:flex;gap:8px}
 .nuc-cockpit .nuc-lights i{width:11px;height:11px;border-radius:50%;display:block}
 .nuc-cockpit .nuc-lights i:nth-child(1){background:#ec6a5e}
 .nuc-cockpit .nuc-lights i:nth-child(2){background:#f4bd4f}
 .nuc-cockpit .nuc-lights i:nth-child(3){background:#61c454}
-.nuc-cockpit .nuc-sbtoggle{color:var(--tx3);margin-left:4px}
-.nuc-cockpit .nuc-wtitle{margin-left:2px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
+/* Toggle Sidebar · Home · Add Project — the three window-toolbar buttons */
+.nuc-cockpit .nuc-tbar{display:flex;align-items:center;gap:15px;margin-left:5px}
+.nuc-cockpit .nuc-tbtn{color:#54545d;display:flex}
+.nuc-cockpit .nuc-tbtn svg{width:16px;height:16px}
+.nuc-cockpit .nuc-wtitle{margin-left:22px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
 
 /* ---- two-column body ---- */
 .nuc-cockpit .nuc-body{display:grid;grid-template-columns:286px 1fr;min-height:600px}
@@ -133,8 +138,8 @@
   padding:5px 6px;border-radius:6px;font-size:11px;font-weight:600;
   color:var(--tx2);white-space:nowrap;
 }
-.nuc-cockpit .nuc-seg svg{width:11px;height:11px;flex:none}
-.nuc-cockpit .nuc-seg.on{background:rgba(24,21,32,.07);color:var(--tx)}
+.nuc-cockpit .nuc-seg svg{width:13px;height:13px;flex:none}
+.nuc-cockpit .nuc-seg.on{background:rgba(0,0,0,.08);color:var(--tx)}
 
 /* pane header — accent atom glyph + status summary + trailing control + rule */
 .nuc-cockpit .nuc-pane-head{display:flex;flex-direction:column}
@@ -278,18 +283,37 @@
 .nuc-cockpit .nuc-todo-h .h{font-size:14px;font-weight:600;color:var(--tx)}
 .nuc-cockpit .nuc-todo-h .act{display:flex;gap:16px;font-size:12px;color:var(--tx2)}
 .nuc-cockpit .nuc-todo-h .act .add{color:var(--lav)}
-.nuc-cockpit .nuc-idea{display:flex;align-items:flex-start;gap:11px;background:var(--tile);border:1px solid var(--hair);border-radius:12px;padding:13px 14px;margin-top:11px}
-.nuc-cockpit .nuc-idea .bulb{color:var(--tx2);flex:none;margin-top:1px}
-.nuc-cockpit .nuc-idea .ico{flex:1;min-width:0}
-.nuc-cockpit .nuc-idea .t{font-size:13px;color:var(--tx)}
-.nuc-cockpit .nuc-idea .d{font-size:11.5px;color:var(--tx2);margin-top:3px}
-.nuc-cockpit .nuc-idea .badge{
-  display:inline-flex;align-items:center;gap:4px;flex:none;margin-top:1px;
-  font-size:10px;font-weight:600;letter-spacing:.03em;padding:3px 8px;border-radius:999px;
-  color:var(--amber);border:1px solid color-mix(in srgb,var(--amber) 45%,transparent);
-}
+.nuc-cockpit .nuc-todo-h .act .triaged{display:inline-flex;align-items:center;gap:4px;color:var(--lav)}
+.nuc-cockpit .nuc-todo-h .act .triaged svg{width:13px;height:13px}
+
+/* to-do inbox grouped by project: header (folder + name + count) over a card
+   of idea rows; each triaged row leads with a severity badge (TodoGroupView) */
+.nuc-cockpit .nuc-tg{margin-top:14px}
+.nuc-cockpit .nuc-tg-head{display:flex;align-items:center;gap:6px;margin-bottom:7px}
+.nuc-cockpit .nuc-tg-head svg{width:13px;height:13px;color:var(--tx2)}
+.nuc-cockpit .nuc-tg-head .pn{font-size:13px;font-weight:600;color:var(--tx)}
+.nuc-cockpit .nuc-tg-head .cnt{font-size:10px;font-family:var(--mono);color:var(--tx2);background:rgba(0,0,0,.06);border-radius:999px;padding:1px 7px}
+.nuc-cockpit .nuc-tg-card{background:var(--surface);border:1px solid var(--hair);border-radius:12px;overflow:hidden}
+.nuc-cockpit .nuc-todo-row{display:flex;align-items:center;gap:10px;padding:11px 13px}
+.nuc-cockpit .nuc-todo-row .ico{flex:1;min-width:0}
+.nuc-cockpit .nuc-todo-row .ico .t{font-size:13px;color:var(--tx)}
+.nuc-cockpit .nuc-todo-div{height:1px;background:var(--hair);margin:0 13px}
+
+/* triage badge — classic/urgency labels (Critical/High/Medium/Low): a hued
+   dot in a tinted capsule, the word in secondary (TriageBadge, encouraging=off) */
+.nuc-cockpit .tri{display:inline-flex;align-items:center;gap:5px;flex:none;font-size:10.5px;font-weight:600;color:var(--tx2);padding:3px 8px;border-radius:999px;white-space:nowrap}
+.nuc-cockpit .tri .d{width:7px;height:7px;border-radius:50%;flex:none}
+.nuc-cockpit .tri-crit{background:color-mix(in srgb,var(--red) 14%,transparent);border:1px solid color-mix(in srgb,var(--red) 35%,transparent)}
+.nuc-cockpit .tri-crit .d{background:var(--red)}
+.nuc-cockpit .tri-high{background:color-mix(in srgb,#f1872f 14%,transparent);border:1px solid color-mix(in srgb,#f1872f 35%,transparent)}
+.nuc-cockpit .tri-high .d{background:#f1872f}
+.nuc-cockpit .tri-med{background:color-mix(in srgb,#e3b324 16%,transparent);border:1px solid color-mix(in srgb,#e3b324 40%,transparent)}
+.nuc-cockpit .tri-med .d{background:#e3b324}
+.nuc-cockpit .tri-low{background:color-mix(in srgb,#9a9aa2 16%,transparent);border:1px solid color-mix(in srgb,#9a9aa2 40%,transparent)}
+.nuc-cockpit .tri-low .d{background:#9a9aa2}
+
 .nuc-cockpit .nuc-dispatch{
-  display:inline-flex;align-items:center;gap:6px;flex:none;margin-top:1px;
+  display:inline-flex;align-items:center;gap:6px;flex:none;
   background:var(--lav);color:#fff;border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600;
 }
 
@@ -304,7 +328,7 @@
 .nuc-cockpit .nuc-statuspill .dot{width:7px;height:7px;border-radius:50%;background:var(--green)}
 .nuc-cockpit .nuc-field{
   display:flex;align-items:center;gap:10px;
-  background:var(--tile);border-radius:9px;padding:11px 12px;
+  background:var(--field);border-radius:9px;padding:11px 12px;
   /* persistent lavender ring — the Nucleic Control cue (HomeView composer) */
   box-shadow:0 0 0 1px color-mix(in srgb,var(--lav) 55%, transparent);
 }
@@ -341,7 +365,14 @@
   <!-- title bar -->
   <div class="nuc-titlebar">
     <span class="nuc-lights"><i></i><i></i><i></i></span>
-    <svg class="nuc-sbtoggle" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9 4.5v15"/></svg>
+    <span class="nuc-tbar">
+      <!-- Toggle Sidebar (sidebar.leading) -->
+      <span class="nuc-tbtn" title="Toggle Sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9 4.5v15"/></svg></span>
+      <!-- Home (house) — back to the dashboard -->
+      <span class="nuc-tbtn" title="Home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 11.5 12 4l8.5 7.5"/><path d="M5.5 10v9h13v-9"/></svg></span>
+      <!-- Add Project (folder.badge.plus) -->
+      <span class="nuc-tbtn" title="Add Project"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/></svg></span>
+    </span>
     <span class="nuc-wtitle">Nucleic</span>
   </div>
 
@@ -357,7 +388,8 @@
           Recents
         </span>
         <span class="nuc-seg">
-          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l1.7 4.6 4.6 1.7-4.6 1.7L12 15.1l-1.7-4.6L5.7 8.8l4.6-1.7z"/><path d="M18.5 14l.8 2.1 2.1.8-2.1.8-.8 2.1-.8-2.1-2.1-.8 2.1-.8z"/></svg>
+          <!-- sparkles (Apple Intelligence) — enlarged so the stars read clearly -->
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M10.5 1.8c.45 4.3 1.7 5.55 6 6-4.3.45-5.55 1.7-6 6-.45-4.3-1.7-5.55-6-6 4.3-.45 5.55-1.7 6-6z"/><path d="M18.5 12.5c.25 2.35.95 3.05 3.3 3.3-2.35.25-3.05.95-3.3 3.3-.25-2.35-.95-3.05-3.3-3.3 2.35-.25 3.05-.95 3.3-3.3z"/></svg>
           Queue
         </span>
         <span class="nuc-seg on">
@@ -387,7 +419,7 @@
           <div class="nuc-sec-t">Container</div>
           <div class="nuc-crow">
             <span class="nuc-dot green"></span>
-            <span class="nuc-ct"><div class="nm">Control container</div><div class="sub">nucleic-control-a7f3c1</div></span>
+            <span class="nuc-ct"><div class="nm">Shared</div><div class="sub">nucleic-control-shared</div></span>
             <span class="nuc-trail">4 active</span>
           </div>
           <div class="nuc-meter"><span class="k">CPU</span><span class="trk"><i style="width:23%;background:var(--green)"></i></span><span class="pct">23%</span></div>
@@ -572,20 +604,47 @@
           <div class="nuc-tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h16M4 12h16M4 17h11"/></svg><div class="n">1.7B</div><div class="l">Tokens</div></div>
         </div>
 
-        <!-- to-do -->
+        <!-- to-do — grouped by project, triaged (urgency labels) -->
         <div class="nuc-todo-h">
           <span class="h">To-Do</span>
-          <span class="act"><span>Triage</span><span class="add">+ Add idea</span></span>
+          <span class="act">
+            <span class="triaged"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.2l2.4 2.4 4.6-4.8"/></svg>Triaged</span>
+            <span class="add">+ Add idea</span>
+          </span>
         </div>
-        <div class="nuc-idea">
-          <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
-          <span class="ico"><div class="t">Enable multi-account support with project-specific locks.</div><div class="d">Lock projects to accounts to prevent accidental edits; sandbox so many agents run across projects in parallel.</div></span>
-          <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg>Dispatch</span>
+
+        <div class="nuc-tg">
+          <div class="nuc-tg-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="pn">nucleic</span><span class="cnt">2</span>
+          </div>
+          <div class="nuc-tg-card">
+            <div class="nuc-todo-row">
+              <span class="tri tri-crit"><span class="d"></span>Critical</span>
+              <span class="ico"><div class="t">Enable multi-account support with project-specific locks.</div></span>
+              <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3 3 10.5l7 2.5 2.5 7z"/></svg>Dispatch</span>
+            </div>
+            <div class="nuc-todo-div"></div>
+            <div class="nuc-todo-row">
+              <span class="tri tri-high"><span class="d"></span>High</span>
+              <span class="ico"><div class="t">Add fade-in swipe animation to LLM-generated elements.</div></span>
+              <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3 3 10.5l7 2.5 2.5 7z"/></svg>Dispatch</span>
+            </div>
+          </div>
         </div>
-        <div class="nuc-idea">
-          <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
-          <span class="ico"><div class="t">Add fade-in swipe animation to LLM elements.</div><div class="d">Apply it to any model-generated element — summaries, generated titles, and the like.</div></span>
-          <span class="badge">Worthwhile</span>
+
+        <div class="nuc-tg">
+          <div class="nuc-tg-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="pn">website</span><span class="cnt">1</span>
+          </div>
+          <div class="nuc-tg-card">
+            <div class="nuc-todo-row">
+              <span class="tri tri-med"><span class="d"></span>Medium</span>
+              <span class="ico"><div class="t">Tighten hero spacing at the mobile breakpoint.</div></span>
+              <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3 3 10.5l7 2.5 2.5 7z"/></svg>Dispatch</span>
+            </div>
+          </div>
         </div>
 
       </div>
@@ -595,7 +654,7 @@
       <div class="nuc-chatbar">
         <div class="nuc-chiprow">
           <span class="nuc-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>nucleic<span class="chev">▾</span></span>
-          <span class="nuc-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 8v8M8 6h6a4 4 0 0 1 4 4v.5"/></svg>nucleic/trunk<span class="chev">▾</span></span>
+          <span class="nuc-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 8v8M8 6h6a4 4 0 0 1 4 4v.5"/></svg>dev<span class="chev">▾</span></span>
           <span class="nuc-statuspill"><span class="dot"></span>All providers operational</span>
         </div>
         <div class="nuc-field">
@@ -605,7 +664,7 @@
         <div class="nuc-ctrls">
           <!-- Auto is locked on for Control projects (lavender) -->
           <span class="nuc-pill accent"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>Auto</span>
-          <span class="nuc-pill accent"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7l9-4 9 4-9 4-9-4z"/><path d="M3 7v10l9 4 9-4V7"/></svg>Merge</span>
+          <span class="nuc-pill accent"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7l9-4 9 4-9 4-9-4z"/><path d="M3 7v10l9 4 9-4V7"/></svg>Ship</span>
           <span class="nuc-pill right">Model: Opus 4.8 <span style="color:var(--tx3)">1M</span><span class="chev">▾</span></span>
           <span class="nuc-pill">Effort: xhigh<span class="chev">▾</span></span>
         </div>
