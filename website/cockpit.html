@@ -356,14 +356,16 @@
 
 /* ---- responsive ---- */
 @media (max-width:860px){
-  .nuc-cockpit .nuc-body{grid-template-columns:1fr}
+  /* single column: drop the sidebar and let the window grow to its natural height —
+     the page scrolls, so no internal scroll/clip is wanted here */
+  .nuc-cockpit .nuc-body{grid-template-columns:1fr;height:auto}
   .nuc-cockpit .nuc-side{display:none}
+  .nuc-cockpit .nuc-scroll{overflow:visible}
 }
 @media (max-width:680px){
-  .nuc-cockpit .nuc-dash{grid-template-columns:1fr;gap:18px}
+  .nuc-cockpit .nuc-dash{grid-template-columns:1fr;gap:16px}
   .nuc-cockpit .nuc-tiles{grid-template-columns:repeat(3,1fr)}
   .nuc-cockpit .nuc-tile:nth-child(4),.nuc-cockpit .nuc-tile:nth-child(5){display:none}
-  .nuc-cockpit .nuc-idea .d{display:none}
   .nuc-cockpit .nuc-grid i{width:13px;height:13px}
 }
 </style>
