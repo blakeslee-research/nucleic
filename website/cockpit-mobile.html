@@ -183,17 +183,18 @@
 .nuc-ios .ios-streak .fz{display:inline-flex;align-items:center;gap:2px;color:var(--frozen);font-size:12px;font-weight:600}
 .nuc-ios .ios-streak .fz svg{width:12px;height:12px}
 
-/* StatCard row — five across, like HomeView.statCards */
-.nuc-ios .ios-stats{display:flex;gap:8px}
+/* StatCard row — five across, like HomeView.statCards (tight at phone width,
+   exactly as the app is; labels wrap like SwiftUI Text, value never wraps) */
+.nuc-ios .ios-stats{display:flex;gap:7px;align-items:stretch}
 .nuc-ios .ios-stat{
   flex:1 1 0;min-width:0;
   background:var(--card);border:1px solid var(--hair);border-radius:13px;
-  padding:9px 8px;display:flex;flex-direction:column;gap:3px;
+  padding:8px 7px;display:flex;flex-direction:column;gap:3px;
 }
 .nuc-ios .ios-stat .ic{color:var(--accent)}
 .nuc-ios .ios-stat .ic svg{width:15px;height:15px}
-.nuc-ios .ios-stat .n{font-size:16px;font-weight:600;font-family:var(--mono);letter-spacing:-.02em}
-.nuc-ios .ios-stat .l{font-size:10px;color:var(--label2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nuc-ios .ios-stat .n{font-size:15px;font-weight:600;font-family:var(--mono);letter-spacing:-.03em;white-space:nowrap}
+.nuc-ios .ios-stat .l{font-size:9.5px;line-height:1.12;color:var(--label2);overflow-wrap:break-word}
 
 /* a .card() block (CardBackground modifier) */
 .nuc-ios .ios-card{background:var(--card);border:1px solid var(--hair);border-radius:14px;padding:14px}
