@@ -94,6 +94,10 @@ one-time setup (certificates, App Store Connect API key, Sparkle key, App Store 
   R2 bucket served at `updates.nucleic.blakeslee.xyz` (`scripts/upload-r2.sh`; the GitHub release is a
   fallback origin). Each channel ships in-app **Sparkle** auto-update from its own appcast feed (baked
   in as `SUFeedURL` per channel); the dev/local channel embeds no feed, so its updater stays dormant.
+  - **Stable download link:** `https://updates.nucleic.blakeslee.xyz/<channel>/latest` (e.g.
+    `/beta/latest`) 302-redirects to the newest channel DMG — a fixed URL for the website/docs that
+    always points at the current build. Served by the `cloud/nucleic-updates/` Worker (deployed
+    once; self-updating per release). See `docs/CLOUD_INFRA.md` §1.1.
 - **iOS — App Store:** `make ios-release` archives and uploads `NucleicRemote` to App Store Connect;
   betas/RCs are distributed via **TestFlight** and promoted to store releases.
 

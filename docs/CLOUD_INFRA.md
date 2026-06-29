@@ -48,14 +48,17 @@ daily-active-**user** count (§2.2), since it carries a per-account identity the
 
 | Hostname | Backed by | Purpose |
 |---|---|---|
-| `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain, no Worker in path) | Sparkle appcast XML + DMGs, CDN-cached |
+| `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain) — appcast/DMG paths; tiny `nucleic-updates` Worker on the `/<channel>/latest` paths only (§1.1) | Sparkle appcast XML + DMGs, CDN-cached; `latest` redirect aliases |
 | `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAI); internal APNS sender module |
 | `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger, relay DAU (§2.2) |
 
 One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signing code shared
 between the heartbeat path and the relay's push trigger, and keeps ops to a single deploy. It
-can be split into `nucleic-api` + `nucleic-relay` later if needed. R2 is served directly via
-its custom domain — no Worker on the update path (simpler, cheaper, fully cacheable).
+can be split into `nucleic-api` + `nucleic-relay` later if needed. R2 is served directly via its
+custom domain — no Worker on the bulk update path (appcasts + DMGs stay simple, cheap, fully
+cacheable). The **only** exception is a surgical `nucleic-updates` Worker scoped to the three
+`/<channel>/latest` paths (§1.1): Worker routes take precedence over the R2 custom domain on the
+same host, so those paths redirect while everything else still streams straight from R2.
 
 Suggested repo location for the Worker (when built): `cloud/nucleic-edge/` (wrangler project),
 or a sibling repo if you prefer to decouple deploy cadence from the Swift app.
@@ -65,28 +68,67 @@ or a sibling repo if you prefer to decouple deploy cadence from the Swift app.
 ## 1. Sparkle update hosting on R2  *(independent — buildable now)*
 
 **What moves:** only the *host*. EdDSA signing is unchanged (signatures live inside the appcast
-XML; `SUPublicEDKey` in the app is the verifier). `generate_appcast` already rewrites enclosure
-URLs via `--download-url-prefix "$FEED_BASE/"` (`scripts/generate-appcast.sh:63`), so pointing
-`NUCLEIC_FEED_BASE` at R2 is sufficient for both the baked-in `SUFeedURL` and the enclosure URLs.
+XML; `SUPublicEDKey` in the app is the verifier). `generate_appcast` rewrites enclosure
+URLs via `--download-url-prefix "$FEED_BASE/$CHANNEL/"` (`scripts/generate-appcast.sh:65`), so
+pointing `NUCLEIC_FEED_BASE` at R2 is sufficient for both the baked-in `SUFeedURL` and the
+(channel-foldered) enclosure URLs.
+
+**Object layout.** DMGs are foldered by channel for tidy, predictable download links; the appcast
+feeds stay at the bucket root (where each build's permanent `SUFeedURL` points them):
+
+```
+appcast-beta.xml                          ← Sparkle feed (root)   SUFeedURL = …/appcast-beta.xml
+beta/Nucleic-Beta-0.1.0.828.dmg           ← download              …/beta/Nucleic-Beta-0.1.0.828.dmg
+beta/latest                               ← 302 → newest beta DMG (cloud/nucleic-updates Worker, §1.1)
+```
 
 **Provisioning**
 1. Create R2 bucket `nucleic-updates`; attach custom domain `updates.nucleic.blakeslee.xyz`
    (R2 auto-creates the CNAME; objects become public + CDN-cached at that host).
 2. Cache policy: short TTL on `appcast-*.xml` (e.g. `Cache-Control: max-age=300`) so new
-   releases propagate quickly; long/immutable cache on `*.dmg` (content-addressed by version).
-   Set via object metadata on upload and/or a Cache Rule on the hostname.
+   releases propagate quickly; long/immutable cache on `*/*.dmg` (content-addressed by version).
+   Set via object metadata on upload (`scripts/upload-r2.sh` does this) and/or a Cache Rule.
 
-**Code changes (when implemented)**
+**Code changes (done)**
 - Default `NUCLEIC_FEED_BASE` → `https://updates.nucleic.blakeslee.xyz` in
-  `scripts/package-app.sh:137` and `scripts/generate-appcast.sh:32` (env still overridable).
-- Add an upload step to `scripts/release-macos.sh` after appcast generation: push the channel's
-  DMG(s) + `appcast-<channel>.xml` to R2 (`wrangler r2 object put`, or `aws s3 --endpoint-url`
-  against R2's S3 API in CI). Keep the **flat** object layout the current `--download-url-prefix`
-  expects.
-- Update docs: `BUILD.md` "Auto-update" and `signing/README.md` (host is R2, GitHub = fallback).
+  `scripts/package-app.sh` and `scripts/generate-appcast.sh` (env still overridable).
+- `scripts/upload-r2.sh` pushes the channel's DMG(s) to the `<channel>/` key prefix and the
+  `appcast-<channel>.xml` to the root (`wrangler r2 object put`); `scripts/release-macos.sh`
+  calls it after appcast generation.
+- Docs: `BUILD.md` "Distribution & auto-update" and `signing/README.md` (host is R2, GitHub = fallback).
 
 **Caveat:** `SUFeedURL` is baked into each build's Info.plist permanently — the chosen domain
-must be stable forever. `updates.nucleic.blakeslee.xyz` (not a `*.workers.dev`) satisfies this.
+*and feed path* must be stable forever. The feeds therefore stay at the root as `appcast-<channel>.xml`
+(only the DMG downloads are channel-foldered); `updates.nucleic.blakeslee.xyz` (not a
+`*.workers.dev`) satisfies the domain-stability requirement.
+
+### 1.1 `/<channel>/latest` redirect aliases  *(built — `cloud/nucleic-updates/`)*
+
+DMGs are content-addressed by version (`beta/Nucleic-Beta-0.2.0.829.dmg`), so a bare "give me the
+newest beta" link has nowhere stable to point. R2 static serving can't redirect, so a **tiny
+dedicated Worker** (`cloud/nucleic-updates/`) provides three stable aliases for linking elsewhere
+(the website "Download" button, docs, chat):
+
+```
+GET …/beta/latest    → 302 → …/beta/Nucleic-Beta-<ver>.dmg
+GET …/rc/latest      → 302 → …/rc/Nucleic-RC-<ver>.dmg
+GET …/stable/latest  → 302 → …/stable/Nucleic-<ver>.dmg
+```
+
+- **Scoped routes, R2 untouched.** The Worker has path routes on `/<channel>/latest` only. Worker
+  routes win over the R2 custom domain on the same host, so just those three paths hit the Worker;
+  the root `appcast-*.xml` and the `<channel>/*.dmg` objects keep streaming straight from R2 — the
+  "no Worker on the bulk update path" decision holds.
+- **Self-maintaining.** On each hit the Worker reads `appcast-<channel>.xml` from the bound R2
+  bucket and redirects to the enclosure with the highest `sparkle:version` (the monotonic build
+  number) — the enclosure URL already carries the `<channel>/` folder. Same source the in-app
+  updater uses, so the alias and the updater never diverge, and a release needs **no config
+  change** — publish, and `latest` follows.
+- **302, not 301.** The target moves every release, so it must never be cached as permanent; the
+  redirect carries a 5-min `Cache-Control` matching the appcast TTL.
+
+Deploy: `cd cloud/nucleic-updates && npm run deploy` (needs the `blakeslee.xyz` zone + the
+`nucleic-updates` bucket from §1; no secrets/KV). Details in `cloud/nucleic-updates/README.md`.
 
 ---
 
@@ -302,6 +344,7 @@ liability on day one.
 | Resource | Name | Used by |
 |---|---|---|
 | R2 bucket | `nucleic-updates` (+ custom domain) | Sparkle host |
+| Worker | `nucleic-updates` (routes: `updates.*/<channel>/latest`; binding `UPDATES` → R2 bucket) | `latest` redirect aliases (§1.1) |
 | Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, APNS, relay |
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
 | Analytics Engine | dataset `nucleic_dai` (binding `NUCLEIC_DAI`) | DAI — daily active installs |
@@ -327,6 +370,10 @@ liability on day one.
   `generate-appcast.sh` with `NUCLEIC_FEED_BASE=https://updates.nucleic.blakeslee.xyz`, upload to
   R2, `curl` the appcast, install an older build, confirm Sparkle finds + EdDSA-validates the
   update.
+- **`latest` aliases (§1.1):** after a beta is published, `curl -sI
+  https://updates.nucleic.blakeslee.xyz/beta/latest` → `302` whose `location` is the newest
+  `Nucleic-Beta-<ver>.dmg`; `curl -sIL …/beta/latest | tail -1` follows through to the DMG `200`.
+  Publish a newer build and confirm the alias moves with no config change.
 - **Heartbeat (DAI):** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query
   the AE SQL API (`nucleic_dai`) for DAI; flip the Settings toggle and confirm no request is sent;
   confirm dev channel never sends.
@@ -341,6 +388,8 @@ liability on day one.
 
 - **Sparkle:** `scripts/package-app.sh:137`, `scripts/generate-appcast.sh:32`,
   `scripts/release-macos.sh` (add R2 upload), `BUILD.md`, `signing/README.md`.
+- **`latest` redirect Worker (§1.1):** `cloud/nucleic-updates/` (`src/index.ts`, `src/appcast.ts`,
+  `wrangler.jsonc`).
 - **Heartbeat (macOS):** new `Sources/NucleicCore/HeartbeatReporter.swift` + install-ID store
   (modeled on `Sources/NucleicCore/Sync/HostIdentityStore.swift`); toggle in
   `Sources/NucleicApp/SettingsView.swift`; fire from `Sources/NucleicApp/NucleicApp.swift`.

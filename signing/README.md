@@ -89,6 +89,18 @@ publishes each release there via `scripts/upload-r2.sh` (needs `wrangler login` 
 `CLOUDFLARE_API_TOKEN` with R2 write). The GitHub release tagged `appcast` remains a documented
 fallback origin.
 
+Object layout — DMGs are foldered by channel for tidy download links; the appcast feeds stay at
+the root (where each build's baked-in `SUFeedURL` points them):
+
+```
+appcast-beta.xml                  the Sparkle feed (root)
+beta/Nucleic-Beta-<ver>.dmg       the download → updates.nucleic.blakeslee.xyz/beta/Nucleic-Beta-<ver>.dmg
+beta/latest                       302 → newest beta DMG, via the cloud/nucleic-updates Worker
+```
+
+For a stable "always newest" link (website/docs), use `…/<channel>/latest` — deploy
+`cloud/nucleic-updates` once (see `docs/CLOUD_INFRA.md` §1.1).
+
 Override the base anytime with `NUCLEIC_FEED_BASE` — it must match between `package-app.sh`
 (which bakes `SUFeedURL` in) and `generate-appcast.sh` (which writes the enclosure URLs). Because
 `SUFeedURL` is baked into every shipped build permanently, keep this domain stable.

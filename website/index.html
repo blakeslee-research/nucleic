@@ -80,17 +80,18 @@
   }
   .nav{display:flex;align-items:center;gap:22px;font-size:14px;color:var(--ink-soft)}
   .nav a{text-decoration:none}
-  .nav a:hover{color:var(--ink)}
+  .nav .lk:hover{color:var(--ink)}
   .btn{
     font-family:var(--sans);font-size:14px;font-weight:500;
     text-decoration:none;cursor:pointer;border:0;
     padding:9px 16px;border-radius:10px;
     color:#fff;background:var(--ink);
     transition:transform .12s ease, opacity .12s ease;
-    white-space:nowrap;
+    white-space:nowrap;-webkit-tap-highlight-color:transparent;
   }
+  .btn:link,.btn:visited,.btn:hover,.btn:focus,.btn:active{color:#fff}
   .btn:hover{opacity:.9;transform:translateY(-1px)}
-  .btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+  .btn.ghost,.btn.ghost:link,.btn.ghost:visited{background:transparent;color:var(--ink);border:1px solid var(--line)}
   @media (max-width:720px){ .nav .lk{display:none} .brand .tag{display:none} .bar{gap:12px} }
 
   /* ---------- hero ---------- */
@@ -333,7 +334,7 @@
       <a class="lk" href="#how">Premise</a>
       <a class="lk" href="#features">Features</a>
       <a class="lk" href="#native">Apple-native</a>
-      <a class="btn" href="#access">Download for Apple&nbsp;Silicon</a>
+      <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
     </nav>
   </div>
 </header>
@@ -346,7 +347,7 @@
       <h1>Run a fleet of<br/>coding agents.<br/><span class="em">Stay in command.</span></h1>
       <p class="sub">Nucleic runs Claude&nbsp;Code, Codex, and Grok&nbsp;Build — or any ACP-compatible agent — in parallel, each isolated and observed down to the edit, with one Mac cockpit to watch, approve, and merge their work.</p>
       <div class="cta-row">
-        <a class="btn" href="#access">Download for Apple&nbsp;Silicon</a>
+        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
         <a class="btn ghost" href="#features">See what it does</a>
       </div>
       <div class="cta-row"><span class="cta-note">No account required · private by design · runs offline</span></div>
@@ -610,8 +611,7 @@
       <h2>Be first in the cockpit.</h2>
       <p>Nucleic is in open beta. Requires macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
-        <!-- TODO: point href to the macOS beta DMG download -->
-        <a class="btn" href="#">Download for Apple&nbsp;Silicon</a>
+        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
       </div>
     </div>
   </div>
@@ -632,6 +632,25 @@
     <div class="mono">Local-first <span class="dotsep">·</span> end-to-end encrypted <span class="dotsep">·</span> macOS + iPhone <span class="dotsep">·</span> Beta</div>
   </div>
 </footer>
+
+<!-- Hidden frame: starts the download in the background — no new tab, no navigation.
+     Falls back to target="_blank" on the links if JavaScript is unavailable. -->
+<iframe id="dl-frame" title="Download" aria-hidden="true" tabindex="-1" style="position:absolute;width:0;height:0;border:0;left:-9999px"></iframe>
+<script>
+  (function () {
+    var url = "https://updates.nucleic.blakeslee.xyz/beta/latest";
+    var frame = document.getElementById("dl-frame");
+    Array.prototype.forEach.call(
+      document.querySelectorAll('a[href="' + url + '"]'),
+      function (a) {
+        a.addEventListener("click", function (e) {
+          e.preventDefault();
+          frame.src = url;
+        });
+      }
+    );
+  })();
+</script>
 
 </body>
 </html>
