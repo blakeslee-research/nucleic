@@ -237,10 +237,11 @@
 /* Column-edge inset matches the app's safeAreaPadding(5)+row padding(8)=13. */
 .nuc-cockpit .nuc-side{
   background:var(--sidebar);border-right:1px solid var(--hair);
-  padding:10px 13px;display:flex;flex-direction:column;overflow-y:auto;min-height:0;
+  padding:10px 13px;display:flex;flex-direction:column;overflow:hidden;min-height:0;
 }
-/* The sidebar scrolls; its children must NOT flex-shrink, or an overflowing column
-   would squash the switcher/sections (the switcher's overflow:hidden then clips them). */
+/* The sidebar scroll is locked (overflow:hidden) so it reads as a fixed app pane;
+   its children must NOT flex-shrink, or an overflowing column would squash the
+   switcher/sections (the switcher's overflow:hidden then clips them). */
 .nuc-cockpit .nuc-side > *{flex-shrink:0}
 
 /* mode switcher — bordered segmented control spanning the column

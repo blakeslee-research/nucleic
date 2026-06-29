@@ -122,7 +122,7 @@ struct QuotaIndicator: View {
 
     @ViewBuilder
     private func content(now: Date) -> some View {
-        let metrics = metrics()
+        let metrics = metrics(now: now)
         if !metrics.isEmpty {
             HStack(spacing: 10) {
                 ForEach(metrics) { metric in
@@ -138,7 +138,7 @@ struct QuotaIndicator: View {
         }
     }
 
-    private func metrics() -> [Metric] {
+    private func metrics(now: Date) -> [Metric] {
         var result: [Metric] = []
         if let ctx = contextUsage {
             result.append(Metric(
@@ -148,16 +148,18 @@ struct QuotaIndicator: View {
         }
         if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
             if let f = usage.fiveHour {
+                let util = f.utilization(at: now)
                 result.append(Metric(
                     id: "fiveHour", icon: QuotaFormat.fiveHourIcon,
-                    text: QuotaFormat.percent(f.utilization),
-                    color: QuotaFormat.color(forPercent: f.utilization, palette: palette)))
+                    text: QuotaFormat.percent(util),
+                    color: QuotaFormat.color(forPercent: util, palette: palette)))
             }
             if let w = usage.sevenDay {
+                let util = w.utilization(at: now)
                 result.append(Metric(
                     id: "weekly", icon: QuotaFormat.weeklyIcon,
-                    text: QuotaFormat.percent(w.utilization),
-                    color: QuotaFormat.color(forPercent: w.utilization, palette: palette)))
+                    text: QuotaFormat.percent(util),
+                    color: QuotaFormat.color(forPercent: util, palette: palette)))
             }
         } else if let rl = store.latestRateLimit {
             result.append(Metric(
@@ -178,7 +180,7 @@ struct QuotaIndicator: View {
             lines.append("Claude subscription usage")
             func line(_ name: String, _ w: UsageWindow?) {
                 guard let w else { return }
-                var s = "  \(name): \(QuotaFormat.percent(w.utilization)) used"
+                var s = "  \(name): \(QuotaFormat.percent(w.utilization(at: now))) used"
                 if let caption = QuotaFormat.resetCaption(w, now: now) { s += " · \(caption)" }
                 lines.append(s)
             }
@@ -254,17 +256,18 @@ struct QuotaCard: View {
     @ViewBuilder
     private func windowRow(_ label: String, icon: String, _ window: UsageWindow?, now: Date) -> some View {
         if let window {
-            let color = barColor(window.utilization)
+            let utilization = window.utilization(at: now)
+            let color = barColor(utilization)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
                     Text(label).font(.subheadline)
                     Spacer()
-                    Text(QuotaFormat.percent(window.utilization))
+                    Text(QuotaFormat.percent(utilization))
                         .font(.subheadline.monospacedDigit().weight(.semibold))
                         .foregroundStyle(color)
                 }
-                bar(fraction: window.utilization / 100, color: color)
+                bar(fraction: utilization / 100, color: color)
                 if let caption = QuotaFormat.resetCaption(window, now: now) {
                     Text(caption).font(.caption2).foregroundStyle(.secondary)
                 }

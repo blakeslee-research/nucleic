@@ -22,7 +22,7 @@ enum AppTheme {
     /// capsule drowns out the status dot and icons in the row; a gray lets that
     /// per-row iconography read through while still marking the active chat.
     static let selection = dynamic(
-        light: NSColor(srgbRed: 0.60, green: 0.61, blue: 0.64, alpha: 1),
+        light: NSColor(srgbRed: 155.0 / 255.0, green: 158.0 / 255.0, blue: 165.0 / 255.0, alpha: 1),
         dark: NSColor(srgbRed: 0.34, green: 0.35, blue: 0.38, alpha: 1))
     /// Subtle hairline for borders/dividers.
     static let hairline = dynamic(
