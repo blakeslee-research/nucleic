@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Nucleic — mission control for a fleet of coding agents</title>
-<meta name="description" content="Nucleic runs Claude Code, Codex, and Grok Build — or any ACP-compatible agent — in parallel, each sealed in its own git worktree, with one Mac cockpit to watch, approve, and merge their work. Approve from your phone, too." />
+<meta name="description" content="Nucleic runs Claude Code, Codex, and Grok Build — or any ACP-compatible agent — in parallel, each isolated and observed down to the edit, with one Mac cockpit to watch, approve, and merge their work. Approve from your phone, too." />
 <meta property="og:title" content="Nucleic — mission control for a fleet of coding agents" />
 <meta property="og:description" content="Run a fleet of coding agents. Stay in command." />
 <meta name="theme-color" content="#faf7f3" />
@@ -106,6 +106,19 @@
   .sub{margin:22px 0 0;font-size:18px;color:var(--ink-soft);max-width:40ch}
   .cta-row{display:flex;align-items:center;gap:14px;margin-top:30px;flex-wrap:wrap}
   .cta-note{font-family:var(--mono);font-size:12px;color:var(--ink-faint)}
+  .hero-badge{
+    display:inline-flex;align-items:center;gap:9px;text-decoration:none;
+    font-size:12.5px;color:var(--ink-soft);line-height:1.3;
+    background:color-mix(in srgb,var(--amber) 12%, var(--panel));
+    border:1px solid color-mix(in srgb,var(--amber) 42%, var(--line));
+    border-radius:999px;padding:6px 14px 6px 11px;margin:0 0 6px;
+    transition:transform .12s ease;
+  }
+  .hero-badge:hover{transform:translateY(-1px)}
+  .hero-badge b{color:var(--ink);font-weight:600}
+  .hero-badge .hb-dot{width:7px;height:7px;border-radius:50%;background:var(--amber);flex:none;animation:pulseAmber 1.9s ease-out infinite}
+  @keyframes pulseAmber{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--amber) 55%,transparent)}100%{box-shadow:0 0 0 7px transparent}}
+  @media (prefers-reduced-motion:reduce){ .hero-badge .hb-dot{animation:none} }
 
   /* atom visual */
   .atom-wrap{display:flex;justify-content:center;align-items:center}
@@ -196,6 +209,23 @@
   .card .beta{font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--magenta);border:1px solid color-mix(in srgb,var(--magenta) 35%,transparent);border-radius:999px;padding:2px 6px;margin-left:8px;vertical-align:middle}
   .card .gold{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 45%,transparent)}
 
+  /* ---------- native to Apple ---------- */
+  .native{padding:34px 0 10px}
+  .native .head{max-width:52ch;margin:0 0 28px}
+  .native .head h2{font-size:clamp(24px,3.4vw,34px);font-weight:600;letter-spacing:-.025em;margin:8px 0 12px}
+  .native .head h2 .em{
+    background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+  }
+  .native .head p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:50ch}
+  .native-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  @media (max-width:760px){.native-grid{grid-template-columns:1fr}}
+  .ncard{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:22px 20px}
+  .ncard .ic{width:24px;height:24px;display:block;margin-bottom:14px}
+  .ncard h3{font-size:16px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px}
+  .ncard p{margin:0;color:var(--ink-soft);font-size:13.5px;line-height:1.55}
+  .native .foot-note{margin:22px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint);text-align:center}
+
   /* ---------- trust strip ---------- */
   .trust{border-top:1px solid var(--line-2);background:color-mix(in srgb,var(--panel) 60%, transparent)}
   .trust .wrap{padding:22px 24px;display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;text-align:center}
@@ -240,6 +270,7 @@
     <nav class="nav">
       <a class="lk" href="#how">Premise</a>
       <a class="lk" href="#features">Features</a>
+      <a class="lk" href="#native">Apple-native</a>
       <a class="btn" href="#access">Request early access</a>
     </nav>
   </div>
@@ -249,9 +280,13 @@
 <section class="hero">
   <div class="wrap hero-grid">
     <div>
+      <a class="hero-badge" href="#access">
+        <span class="hb-dot"></span>
+        <span><b>Built for macOS&nbsp;27</b> — launching in beta the day its public beta ships</span>
+      </a>
       <div class="kicker">macOS cockpit · iPhone remote</div>
       <h1>Run a fleet of<br/>coding agents.<br/><span class="em">Stay in command.</span></h1>
-      <p class="sub">Nucleic runs Claude&nbsp;Code, Codex, and Grok&nbsp;Build — or any ACP-compatible agent — in parallel, each sealed in its own git worktree, with one Mac cockpit to watch, approve, and merge their work.</p>
+      <p class="sub">Nucleic runs Claude&nbsp;Code, Codex, and Grok&nbsp;Build — or any ACP-compatible agent — in parallel, each isolated and observed down to the edit, with one Mac cockpit to watch, approve, and merge their work.</p>
       <div class="cta-row">
         <a class="btn" href="#access">Request early access</a>
         <a class="btn ghost" href="#features">See what it does</a>
@@ -304,7 +339,7 @@
   <div class="wrap">
     <h2 class="lede">Agents got fast. <em>You</em> became the bottleneck.</h2>
     <p>One agent per terminal means you babysit one task at a time. Run several by hand and they collide — same files, same branch, same working dir.</p>
-    <p>Nucleic gives every session its own real git worktree and branch. <strong>Ten agents, one repo, zero collisions</strong> — each reviewed and merged on its own.</p>
+    <p>Nucleic gives every session its own real git worktree and branch. <strong>Infinite agents, one repo, zero collisions</strong> — each reviewed and merged on its own.</p>
   </div>
 </section>
 
@@ -358,7 +393,7 @@
             <span class="st run"></span>
             <span class="branch">nucleic/perf-pass</span>
             <span class="agent">claude</span>
-            <span class="spark" title="Orchestra">✦</span>
+            <span class="spark" title="Orchestra">♪</span>
             <span class="diff"><span class="add">+57</span> <span class="del">−12</span></span>
           </div>
           <div class="sect">Done · ready to integrate</div>
@@ -396,19 +431,19 @@
       <div class="card">
         <span class="no">02</span>
         <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="2"><rect x="2.5" y="6" width="6" height="12" rx="1.4"/><rect x="9" y="6" width="6" height="12" rx="1.4"/><rect x="15.5" y="6" width="6" height="12" rx="1.4"/></svg>
-        <h3>Three agents — or any ACP agent</h3>
+        <h3>Agent agnostic</h3>
         <p>Claude&nbsp;Code, Codex, and Grok&nbsp;Build behind one approval flow — plus any agent that speaks ACP, the open Agent&nbsp;Client&nbsp;Protocol. Pick one per task; review them the same.</p>
       </div>
       <div class="card">
         <span class="no">03</span>
-        <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--pink)" stroke-width="2"><path d="M5 12.5 10 17l9-10"/></svg>
-        <h3>Real approvals</h3>
-        <p>Every command and edit pauses for a true yes/no — risk-aware, first responder wins. On your Mac, or your phone.</p>
+        <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--pink)" stroke-width="2"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg>
+        <h3>Approve from your phone</h3>
+        <p>An agent blocks while you've stepped away — watch it, answer it, and unblock the fleet from your iPhone, end-to-end encrypted.</p>
       </div>
       <div class="card">
         <span class="no">04</span>
-        <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="2"><path d="M12 3v18M3 12h18M6 6l12 12M18 6 6 18"/></svg>
-        <h3>Orchestra <span class="beta gold">✦ fan-out</span></h3>
+        <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 18.5 16.5 7.5"/><circle cx="4.5" cy="19.5" r="1.8" fill="var(--amber)" stroke="none"/><path d="M18.4 6l1.9-.6M19.2 9.1l1.9.3"/></svg>
+        <h3>Orchestra</h3>
         <p>Grant standing consent and one agent spins up its own parallel subagents — maximum thoroughness, no wall of prompts.</p>
       </div>
       <div class="card">
@@ -424,6 +459,35 @@
         <p>Shared-trunk versioning for agents: one tree, per-file locks, each edit lands as its own commit. No branch juggling.</p>
       </div>
     </div>
+  </div>
+</section>
+
+<!-- ===== native to Apple ===== -->
+<section class="native" id="native">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">Native to Apple platforms</div>
+      <h2>A first-class citizen on <span class="em">Apple platforms</span>.</h2>
+      <p>No Electron. No web wrapper. Nucleic is a real Mac app — 100% Swift and SwiftUI — with a native iPhone remote alongside it. It looks, feels, and performs like it belongs on your machine.</p>
+    </div>
+    <div class="native-grid">
+      <div class="ncard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/></svg>
+        <h3>Pure Swift &amp; SwiftUI</h3>
+        <p>Built in Swift&nbsp;6.4 and SwiftUI, top to bottom — fast, fluid, and at home on Apple&nbsp;Silicon.</p>
+      </div>
+      <div class="ncard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--magenta)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.4 4.4 1.7-4.4 1.7L12 15.7l-1.7-4.4L5.9 9.6l4.4-1.7z"/><path d="M18.6 15.4l.65 1.75 1.75.65-1.75.65-.65 1.75-.65-1.75-1.75-.65 1.75-.65z"/></svg>
+        <h3>On-device intelligence</h3>
+        <p>Apple&nbsp;Intelligence runs local tasks — classifying turns, summarizing tool calls — privately, right on your Mac.</p>
+      </div>
+      <div class="ncard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        <h3>Native sandboxing</h3>
+        <p>Sandboxed agents run in Apple's containerization framework — real, lightweight VMs, with no extra daemons.</p>
+      </div>
+    </div>
+    <p class="foot-note">macOS&nbsp;27 (public beta) on Apple&nbsp;Silicon <span class="dotsep">·</span> native iPhone remote <span class="dotsep">·</span> signed &amp; notarized</p>
   </div>
 </section>
 
