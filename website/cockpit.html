@@ -38,7 +38,7 @@
   Everything is namespaced under `.nuc-cockpit` and uses its own CSS variables,
   so it neither reads from nor pollutes the site's :root tokens.
 
-  HEIGHT: the window is height-bounded (default 700px) and its panes scroll
+  HEIGHT: the window is height-bounded (default 780px) and its panes scroll
   internally — like the real app (a scrolling dashboard with a pinned chat bar,
   a scrolling sidebar). Set it to whatever fits your hero by overriding one var:
       .nuc-cockpit{ --nuc-h: 640px; }   /* or inline style="--nuc-h:640px" */
@@ -123,12 +123,13 @@
 .nuc-cockpit .nuc-wtitle{margin-left:22px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
 
 /* ---- two-column body ----
-   Height is bounded (default 700px, override via `--nuc-h`) and each pane scrolls
+   Height is bounded (default 780px, override via `--nuc-h`) and each pane scrolls
    internally — mirroring the real app (HomeView is a ScrollView with a pinned chat
    bar; the sidebar is a List). So the cockpit fits a hero slot and adapts to height
    changes instead of growing to its content. On mobile it falls back to natural
    height (the page scrolls — see the media query at the end). */
-.nuc-cockpit{--nuc-h:700px}
+/* Default sized so the selected chat + the one below it stay visible in the sidebar. */
+.nuc-cockpit{--nuc-h:780px}
 .nuc-cockpit .nuc-body{display:grid;grid-template-columns:286px 1fr;height:var(--nuc-h)}
 /* hide the internal scrollbars so the panes read as a clean app window */
 .nuc-cockpit .nuc-side,.nuc-cockpit .nuc-scroll{scrollbar-width:none}
