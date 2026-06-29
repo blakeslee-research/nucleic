@@ -46,6 +46,22 @@ struct SubscriptionUsageTests {
         #expect(components.minute == 29)
     }
 
+    @Test func lapsedWindowReadsAsEmptyUntilRefetched() {
+        let reset = Date(timeIntervalSince1970: 1_000_000)
+        let window = UsageWindow(utilization: 73.0, resetsAt: reset)
+        // Before the reset the cached snapshot is current.
+        #expect(window.utilization(at: reset.addingTimeInterval(-60)) == 73.0)
+        // At/after the reset the window has rolled over; the stale 73% reads as 0 until
+        // the next poll refreshes it, instead of sticking at the pre-reset value.
+        #expect(window.utilization(at: reset) == 0)
+        #expect(window.utilization(at: reset.addingTimeInterval(60)) == 0)
+    }
+
+    @Test func windowWithoutResetIsReportedAsIs() {
+        let window = UsageWindow(utilization: 42.0, resetsAt: nil)
+        #expect(window.utilization(at: Date(timeIntervalSince1970: 1_000_000)) == 42.0)
+    }
+
     @Test func malformedBodyThrows() {
         #expect(throws: (any Error).self) {
             try SubscriptionUsageFetcher.parse(Data("not json".utf8))
