@@ -352,70 +352,92 @@
   </div>
 </section>
 
-<!-- ===== cockpit mock ===== -->
+<!-- ===== app window mock (faithful to the real UI) ===== -->
 <section class="showcase">
   <div class="wrap">
-    <div class="window" aria-label="Nucleic dashboard, illustrative">
+    <div class="appwin" aria-label="The Nucleic app, illustrative">
       <div class="titlebar">
         <span class="lights"><i></i><i></i><i></i></span>
-        <span class="t">Nucleic — Dashboard</span>
-        <span class="meta">6 sessions · 2 need you</span>
+        <span class="tbtns"><b></b><b></b><b></b></span>
+        <span class="wm">Nucleic</span>
       </div>
-      <div class="cockpit">
+      <div class="body">
+        <!-- sidebar -->
         <aside class="side">
-          <div class="lbl">Projects</div>
-          <div class="proj on"><span class="c" style="background:var(--blue)"></span>orbital-api<span class="badge">2</span></div>
-          <div class="proj"><span class="c" style="background:var(--rust)"></span>nucleic-edge</div>
-          <div class="proj"><span class="c" style="background:var(--magenta)"></span>ios-remote</div>
-          <div class="lbl" style="margin-top:10px">Backends</div>
-          <div class="proj"><span class="agent">claude</span></div>
-          <div class="proj"><span class="agent">codex</span></div>
-          <div class="proj"><span class="agent">grok</span></div>
-          <div class="proj" style="color:var(--ink-faint);font-size:12px;padding-top:4px">+ any ACP agent</div>
+          <div class="tabs">
+            <span class="tab on">Recents</span>
+            <span class="tab">Queue</span>
+            <span class="tab">Control</span>
+          </div>
+          <div class="slbl">4 recent</div>
+          <div class="chat on">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Image File Review</div><div class="sub">nucleic · Done</div></span>
+          </div>
+          <div class="chat">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Generate Content for NUCLEIC…</div><div class="sub">nucleic · Done</div></span>
+            <span class="df"><span class="a">+0</span> <span class="d">−1</span></span>
+          </div>
+          <div class="chat">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Composer Glow Position</div><div class="sub">nucleic · Done</div></span>
+            <span class="df"><span class="a">+15</span> <span class="d">−2</span></span>
+          </div>
+          <div class="chat">
+            <span class="dot"></span>
+            <span class="ct"><div class="nm">Display Version Info</div><div class="sub">nucleic · Done</div></span>
+            <span class="df"><span class="a">+20</span> <span class="d">−0</span></span>
+          </div>
+          <div class="pg">ivy <span class="mut">›</span></div>
+          <div class="empty">No chats yet</div>
+          <div class="pg">nucleic <span class="mut">⚙ ∞</span> <span class="chk">✓</span></div>
+          <div class="chat"><span class="dot"></span><span class="ct"><div class="nm">Image File Review</div><div class="sub">Done</div></span></div>
+          <div class="pg">nucleic-sandbox <span class="mut">›</span></div>
+          <div class="empty">No chats yet</div>
         </aside>
+        <!-- main -->
         <div class="main">
-          <div class="sect">Needs attention</div>
-          <div class="row live">
-            <span class="st need"></span>
-            <span class="branch">nucleic/auth-refactor</span>
-            <span class="agent">claude</span>
-            <span class="ask">
-              <span class="q">Run <b>`npm test`</b>?</span>
-              <span class="mini">Deny</span>
-              <span class="mini allow">Allow</span>
-            </span>
+          <div class="banner">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8.5" cy="8" r="3"/><circle cx="16" cy="9" r="2.3"/><path d="M2.5 19c0-3.3 2.7-5.6 6-5.6s6 2.3 6 5.6z"/><path d="M14.6 19c0-2.1.8-3.8 2.1-4.8 2.5.2 4.3 2.1 4.3 4.8z"/></svg>
+            Engineering Beta
+            <span class="id">8db160d+</span>
+            <span class="xp">EXPERIMENTAL</span>
           </div>
-          <div class="row">
-            <span class="st wait"></span>
-            <span class="branch">nucleic/fix-flaky-sync</span>
-            <span class="agent">codex</span>
-            <span class="diff">awaiting input</span>
-          </div>
-          <div class="sect">Running</div>
-          <div class="row">
-            <span class="st run"></span>
-            <span class="branch">nucleic/docs-sweep</span>
-            <span class="agent">grok</span>
-            <span class="diff"><span class="add">+128</span> <span class="del">−34</span></span>
-          </div>
-          <div class="row">
-            <span class="st run"></span>
-            <span class="branch">nucleic/perf-pass</span>
-            <span class="agent">claude</span>
-            <span class="spark" title="Orchestra">♪</span>
-            <span class="diff"><span class="add">+57</span> <span class="del">−12</span></span>
-          </div>
-          <div class="sect">Done · ready to integrate</div>
-          <div class="row">
-            <span class="st done"></span>
-            <span class="branch">nucleic/migrate-grdb</span>
-            <span class="agent">codex</span>
-            <span class="diff"><span class="add">+402</span> <span class="del">−190</span></span>
+          <div class="mpad">
+            <div class="hi">
+              <div>
+                <h4>Hi, Andrew</h4>
+                <p class="greet">21 active of 21 chats across 4 projects.</p>
+              </div>
+              <span class="streak"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg> 15 day streak <span class="fz">❄ 1</span></span>
+            </div>
+            <div class="tiles">
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><div class="n">4</div><div class="l">Projects</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5h16v10H9l-4 4z"/></svg><div class="n">21</div><div class="l">Chats</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg><div class="n">21</div><div class="l">Active</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg><div class="n">749</div><div class="l">Messages</div></div>
+              <div class="tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h16M4 12h16M4 17h11"/></svg><div class="n">1.7B</div><div class="l">Tokens</div></div>
+            </div>
+            <div class="todo">
+              <span class="h">To-Do</span>
+              <span class="act"><span>Triage</span><span class="add">+ Add idea</span></span>
+            </div>
+            <div class="idea">
+              <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
+              <span class="ico"><div class="t">Enable multiaccount support with project-specific locks.</div><div class="d">Lock projects to accounts to prevent accidental edits; sandbox so many agents run across projects in parallel.</div></span>
+              <span class="dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg> Dispatch</span>
+            </div>
+            <div class="idea">
+              <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
+              <span class="ico"><div class="t">Add fade-in swipe animation to LLM elements.</div><div class="d">Add a fade-in swipe animation to any LLM-generated elements — summaries, generated titles, and the like.</div></span>
+              <span class="dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg> Dispatch</span>
+            </div>
           </div>
         </div>
       </div>
     </div>
-    <div class="cta-row" style="justify-content:center;margin-top:16px"><span class="cta-note">Illustrative — every session, sorted by who needs you.</span></div>
+    <div class="cta-row" style="justify-content:center;margin-top:16px"><span class="cta-note">The Nucleic cockpit — illustrative.</span></div>
   </div>
 </section>
 
