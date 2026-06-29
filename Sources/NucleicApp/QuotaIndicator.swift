@@ -180,7 +180,7 @@ struct QuotaIndicator: View {
             lines.append("Claude subscription usage")
             func line(_ name: String, _ w: UsageWindow?) {
                 guard let w else { return }
-                var s = "  \(name): \(QuotaFormat.percent(w.utilization)) used"
+                var s = "  \(name): \(QuotaFormat.percent(w.utilization(at: now))) used"
                 if let caption = QuotaFormat.resetCaption(w, now: now) { s += " · \(caption)" }
                 lines.append(s)
             }
