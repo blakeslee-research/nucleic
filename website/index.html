@@ -1535,5 +1535,51 @@
 })();
 </script>
 
+<!-- ===== iPhone app surface: size its activity grid to its column (data-nuc-ios) ===== -->
+<script data-nuc-ios>
+(function () {
+  // Fill the activity grid with as many weekly columns as its width allows —
+  // mirroring the iOS ActivityGrid GeometryReader (weeks = max(8, width/(cell+gap)),
+  // cell 13, gap 3). Deterministic (seeded) so the pattern is stable; recent weeks
+  // (right) trend busier, with two streak-freeze cells in the iced blue.
+  function build(grid) {
+    var probe = document.createElement('i');
+    grid.appendChild(probe);
+    var cell = probe.getBoundingClientRect().width || 13;
+    grid.removeChild(probe);
+    var gap = 3, rows = 7;
+    var avail = grid.clientWidth || grid.parentElement.clientWidth || 280;
+    var weeks = Math.max(8, Math.floor((avail + gap) / (cell + gap)));
+    grid.textContent = '';
+    var seed = 20260629;
+    function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+    var frozen = {};
+    frozen[(weeks - 7) + ',2'] = 1;
+    frozen[(weeks - 3) + ',5'] = 1;
+    for (var c = 0; c < weeks; c++) {
+      var col = document.createElement('div');
+      col.className = 'col';
+      var recency = c / (weeks - 1);
+      for (var r = 0; r < rows; r++) {
+        var i = document.createElement('i');
+        if (frozen[c + ',' + r]) {
+          i.className = 'fz';
+        } else {
+          var p = rnd() * 0.55 + recency * 0.6;
+          var lvl = p < 0.3 ? 0 : p < 0.52 ? 1 : p < 0.73 ? 2 : p < 0.9 ? 3 : 4;
+          if (lvl) i.className = 'l' + lvl;
+        }
+        col.appendChild(i);
+      }
+      grid.appendChild(col);
+    }
+  }
+  function fill() { document.querySelectorAll('.nuc-ios .ios-grid').forEach(build); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fill);
+  else fill();
+  var t; window.addEventListener('resize', function () { clearTimeout(t); t = setTimeout(fill, 150); });
+})();
+</script>
+
 </body>
 </html>
