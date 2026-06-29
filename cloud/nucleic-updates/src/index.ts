@@ -6,13 +6,15 @@
 // versioned DMG, so anything elsewhere (the website download button, docs, a chat link) can point
 // at a single stable URL that never needs updating:
 //
-//   GET https://updates.nucleic.blakeslee.xyz/<channel>/latest  →  302  →  …/Nucleic-…-<ver>.dmg
+//   GET https://updates.nucleic.blakeslee.xyz/<channel>/latest  →  302  →  …/<channel>/Nucleic-….dmg
 //
 // Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the three
-// `/<channel>/latest` paths reach this Worker — appcasts (`appcast-*.xml`) and DMGs keep being
-// served straight from R2 and stay fully cacheable. "Latest" is read from the channel appcast on
-// each request (the same XML the app's updater consumes), so there is no per-release config to
-// touch: ship a release, the alias follows.
+// `/<channel>/latest` paths reach this Worker — the appcasts (`appcast-*.xml` at the bucket root)
+// and the DMGs (`<channel>/*.dmg`) keep being served straight from R2 and stay fully cacheable.
+// "Latest" is read from the channel appcast on each request (the same XML the app's updater
+// consumes), and we redirect to that appcast's newest enclosure URL verbatim — which already
+// carries the `<channel>/` folder — so there is no per-release config to touch: ship a release,
+// the alias follows.
 
 import { latestDmgUrl } from "./appcast";
 
