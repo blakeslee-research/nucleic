@@ -192,11 +192,31 @@
   .appwin .hi{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
   .appwin .hi h4{margin:0;font-size:24px;font-weight:700;letter-spacing:-.02em}
   .appwin .hi .greet{margin:5px 0 0;color:var(--tx2);font-size:12.5px}
-  .appwin .streak{display:inline-flex;align-items:center;gap:7px;background:var(--tile);border:1px solid var(--ln);border-radius:12px;padding:9px 14px;font-weight:600;white-space:nowrap}
+  .appwin .streak{display:inline-flex;align-items:center;gap:7px;background:var(--tile);border:1px solid var(--ln);border-radius:12px;padding:9px 14px;font-weight:600;white-space:nowrap;box-shadow:var(--card-sh)}
   .appwin .streak svg{color:var(--bl)}
   .appwin .streak .fz{color:var(--tx3);font-weight:400}
+  .appwin .arow{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;margin-top:18px;align-items:start}
+  .appwin .arow>*{min-width:0}
+  .appwin .albl{font-weight:600;margin-bottom:9px}
+  .appwin .hm{display:grid;grid-template-columns:repeat(13,1fr);gap:3px}
+  .appwin .hm i{aspect-ratio:1;border-radius:2.5px;background:var(--ln2)}
+  .appwin .hm i.g1{background:#c7e8cd}
+  .appwin .hm i.g2{background:#8fd09c}
+  .appwin .hm i.g3{background:var(--grn)}
+  .appwin .hm i.fz{background:#8fb6e8}
+  .appwin .hleg{display:flex;align-items:center;gap:5px;margin-top:9px;font-size:10px;color:var(--tx3)}
+  .appwin .hleg b{width:9px;height:9px;border-radius:2px;display:inline-block;background:var(--ln2)}
+  .appwin .hleg b.g1{background:#c7e8cd}.appwin .hleg b.g2{background:#8fd09c}.appwin .hleg b.g3{background:var(--grn)}.appwin .hleg b.fz{background:#8fb6e8}
+  .appwin .usage{background:var(--tile);border:1px solid var(--ln);border-radius:12px;padding:14px 16px;box-shadow:var(--card-sh)}
+  .appwin .usage .ut{font-weight:600;margin-bottom:12px}
+  .appwin .urow .top{display:flex;justify-content:space-between;font-size:11.5px}
+  .appwin .urow .top .p{color:var(--tx)}
+  .appwin .ubar{height:5px;border-radius:3px;background:var(--ln2);overflow:hidden;margin:6px 0 3px}
+  .appwin .ubar i{display:block;height:100%;background:var(--slate)}
+  .appwin .urow .rs{font-size:10.5px;color:var(--tx3)}
+  .appwin .urow+.urow{margin-top:12px}
   .appwin .tiles{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:18px}
-  .appwin .tile{background:var(--tile);border:1px solid var(--ln);border-radius:11px;padding:13px 14px}
+  .appwin .tile{background:var(--tile);border:1px solid var(--ln);border-radius:11px;padding:13px 14px;box-shadow:var(--card-sh)}
   .appwin .tile .ic{color:var(--tx3)}
   .appwin .tile .n{font-size:21px;font-weight:700;margin-top:9px;letter-spacing:-.01em}
   .appwin .tile .l{font-size:11px;color:var(--tx3);margin-top:1px}
