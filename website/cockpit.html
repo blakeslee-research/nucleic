@@ -21,10 +21,11 @@
   SidebarPane, QuotaCard, AppTheme), so layout, sections, colors, and copy
   match what ships.
 
-  It is themed in LIGHT mode against the site's warm-paper palette so it drops
-  into the home page cleanly (the app ships a faithful light appearance too —
-  AppTheme's light surfaces — re-tinted here to the site's warm tokens). The
-  Control-project accent is the app's lavender/violet.
+  It is themed in LIGHT mode using the app's ACTUAL light appearance — the exact
+  AppTheme.swift light sRGB surfaces (#f7f7fa background, #ebecf0 sidebar, white
+  cards, black-10% hairlines) and the vivid light palette (violet Control accent,
+  teal/blue/amber/green status colors). Not the site's warm-paper tokens — these
+  are the app's real values, so the cockpit matches the product, not the page.
 
   HOW TO COPY IT IN (three regions, all scoped under `.nuc-cockpit`, no collisions):
     1. Copy the contents of <style data-nuc> … </style> into the site's <style>.
