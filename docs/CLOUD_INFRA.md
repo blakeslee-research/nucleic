@@ -358,6 +358,10 @@ liability on day one.
   `generate-appcast.sh` with `NUCLEIC_FEED_BASE=https://updates.nucleic.blakeslee.xyz`, upload to
   R2, `curl` the appcast, install an older build, confirm Sparkle finds + EdDSA-validates the
   update.
+- **`latest` aliases (§1.1):** after a beta is published, `curl -sI
+  https://updates.nucleic.blakeslee.xyz/beta/latest` → `302` whose `location` is the newest
+  `Nucleic-Beta-<ver>.dmg`; `curl -sIL …/beta/latest | tail -1` follows through to the DMG `200`.
+  Publish a newer build and confirm the alias moves with no config change.
 - **Heartbeat (DAI):** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query
   the AE SQL API (`nucleic_dai`) for DAI; flip the Settings toggle and confirm no request is sent;
   confirm dev channel never sends.
