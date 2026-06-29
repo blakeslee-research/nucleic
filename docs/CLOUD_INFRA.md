@@ -104,25 +104,26 @@ beta/latest                               ← 302 → newest beta DMG (cloud/nuc
 
 ### 1.1 `/<channel>/latest` redirect aliases  *(built — `cloud/nucleic-updates/`)*
 
-DMGs are content-addressed by version (`Nucleic-Beta-0.2.0.829.dmg`), so a bare "give me the
+DMGs are content-addressed by version (`beta/Nucleic-Beta-0.2.0.829.dmg`), so a bare "give me the
 newest beta" link has nowhere stable to point. R2 static serving can't redirect, so a **tiny
 dedicated Worker** (`cloud/nucleic-updates/`) provides three stable aliases for linking elsewhere
 (the website "Download" button, docs, chat):
 
 ```
-GET …/beta/latest    → 302 → …/Nucleic-Beta-<ver>.dmg
-GET …/rc/latest      → 302 → …/Nucleic-RC-<ver>.dmg
-GET …/stable/latest  → 302 → …/Nucleic-<ver>.dmg
+GET …/beta/latest    → 302 → …/beta/Nucleic-Beta-<ver>.dmg
+GET …/rc/latest      → 302 → …/rc/Nucleic-RC-<ver>.dmg
+GET …/stable/latest  → 302 → …/stable/Nucleic-<ver>.dmg
 ```
 
 - **Scoped routes, R2 untouched.** The Worker has path routes on `/<channel>/latest` only. Worker
   routes win over the R2 custom domain on the same host, so just those three paths hit the Worker;
-  `appcast-*.xml` and `*.dmg` keep streaming straight from R2 — the "no Worker on the bulk update
-  path" decision holds.
+  the root `appcast-*.xml` and the `<channel>/*.dmg` objects keep streaming straight from R2 — the
+  "no Worker on the bulk update path" decision holds.
 - **Self-maintaining.** On each hit the Worker reads `appcast-<channel>.xml` from the bound R2
   bucket and redirects to the enclosure with the highest `sparkle:version` (the monotonic build
-  number). Same source the in-app updater uses, so the alias and the updater never diverge, and a
-  release needs **no config change** — publish, and `latest` follows.
+  number) — the enclosure URL already carries the `<channel>/` folder. Same source the in-app
+  updater uses, so the alias and the updater never diverge, and a release needs **no config
+  change** — publish, and `latest` follows.
 - **302, not 301.** The target moves every release, so it must never be cached as permanent; the
   redirect carries a 5-min `Cache-Control` matching the appcast TTL.
 
