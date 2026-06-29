@@ -138,7 +138,7 @@ struct QuotaIndicator: View {
         }
     }
 
-    private func metrics() -> [Metric] {
+    private func metrics(now: Date) -> [Metric] {
         var result: [Metric] = []
         if let ctx = contextUsage {
             result.append(Metric(
@@ -148,16 +148,18 @@ struct QuotaIndicator: View {
         }
         if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
             if let f = usage.fiveHour {
+                let util = f.utilization(at: now)
                 result.append(Metric(
                     id: "fiveHour", icon: QuotaFormat.fiveHourIcon,
-                    text: QuotaFormat.percent(f.utilization),
-                    color: QuotaFormat.color(forPercent: f.utilization, palette: palette)))
+                    text: QuotaFormat.percent(util),
+                    color: QuotaFormat.color(forPercent: util, palette: palette)))
             }
             if let w = usage.sevenDay {
+                let util = w.utilization(at: now)
                 result.append(Metric(
                     id: "weekly", icon: QuotaFormat.weeklyIcon,
-                    text: QuotaFormat.percent(w.utilization),
-                    color: QuotaFormat.color(forPercent: w.utilization, palette: palette)))
+                    text: QuotaFormat.percent(util),
+                    color: QuotaFormat.color(forPercent: util, palette: palette)))
             }
         } else if let rl = store.latestRateLimit {
             result.append(Metric(
