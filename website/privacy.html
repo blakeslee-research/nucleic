@@ -287,7 +287,7 @@
     <p>The connection between your phone and your Mac is <strong>end-to-end encrypted</strong> using the Noise protocol. When the two are on the same network, they connect directly over your LAN, with no cloud involved. When they are not, the connection is carried by our <strong>relay</strong> (<code>relay.nucleic.blakeslee.xyz</code>, a Cloudflare Worker and Durable Object).</p>
     <p><strong>The relay cannot read your data.</strong> It forwards the encrypted frames between your devices byte-for-byte and never decrypts them. To route and secure those connections, the relay handles a small amount of non-secret metadata:</p>
     <ul>
-      <li><strong>Room identifier</strong> — a pseudonymous value derived from a hash of your Mac's public key. It identifies an account-like "room," not a person, and is not an email or name.</li>
+      <li><strong>Room identifier</strong> — a pseudonymous value derived from a hash of your Mac's public key. It identifies an account-like “room,” not a person, and is not an email or name.</li>
       <li><strong>Device identifiers and presence</strong> — so paired devices can find each other and so the relay can tell whether a device is currently connected.</li>
       <li><strong>Admission tokens</strong> — short-lived, hashed credentials that gate who may join a room. They grant no ability to read traffic, and they are revoked when you unpair a device.</li>
       <li><strong>A daily-active-user count</strong> — one aggregate, auto-expiring event (indexed by the pseudonymous room identifier) is recorded per admitted connection, stored in Cloudflare Analytics Engine (~90-day retention, no IP).</li>
