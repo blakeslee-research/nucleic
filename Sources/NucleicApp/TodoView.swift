@@ -32,10 +32,18 @@ struct QuickTodoSheet: View {
                 .menuIndicator(.hidden)  // we draw our own chevron in the label
                 .fixedSize()
                 Spacer()
-                Text("⌘↵ to add").font(.caption2).foregroundStyle(.tertiary)
+                Text("⌘↵ add · ⇧⌘↵ run").font(.caption2).foregroundStyle(.tertiary)
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
+                // Capture and immediately fire an agent — same as adding then clicking
+                // Dispatch, in one shot. Needs a tagged project to know where to run.
+                Button { runNow() } label: { Label("Run now", systemImage: "paperplane.fill") }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .disabled(!canRun)
+                    .help(projectID == nil
+                        ? "Tag a project to run this idea now"
+                        : "Add and start an agent on this in \(selectedProjectName)")
                 Button("Add") { save() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
@@ -56,11 +64,28 @@ struct QuickTodoSheet: View {
         return project.name
     }
 
+    /// "Run now" needs both some text and a project to dispatch into.
+    private var canRun: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && projectID != nil
+    }
+
     private func save() {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
         let pid = projectID
         Task { await store.addTodo(value, projectID: pid) }
+        dismiss()
+    }
+
+    /// Capture the idea and immediately dispatch it in one shot. Same end state as
+    /// adding it then clicking Dispatch on the row, so it reuses both store calls.
+    private func runNow() {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, let pid = projectID, let project = store.project(pid) else { return }
+        Task {
+            guard let todo = await store.addTodo(value, projectID: pid) else { return }
+            _ = await store.dispatchTodo(todo.id, in: project)
+        }
         dismiss()
     }
 }

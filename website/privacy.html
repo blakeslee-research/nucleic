@@ -214,7 +214,7 @@
 
   <section>
     <p class="lede">This Privacy Policy explains what information Nucleic processes, why, and the choices you have. Nucleic is built to be private by design: it runs on your own hardware, and we deliberately avoid collecting anything we don't need.</p>
-    <p>Nucleic is provided by <strong>Andrew Blakeslee Moore</strong> ("Nucleic," "we," "us," or "our"). This policy covers the Nucleic website at <code>nucleic.blakeslee.xyz</code>, the Nucleic macOS app, the Nucleic iPhone remote app, and the supporting cloud services described below. If you have any questions, contact us at <a href="mailto:hello@nucleic.blakeslee.xyz">hello@nucleic.blakeslee.xyz</a>.</p>
+    <p>Nucleic is provided by <strong>Andrew Blakeslee Moore</strong> (“Nucleic,” “we,” “us,” or “our”). This policy covers the Nucleic website at <code>nucleic.blakeslee.xyz</code>, the Nucleic macOS app, the Nucleic iPhone remote app, and the supporting cloud services described below. If you have any questions, contact us at <a href="mailto:hello@nucleic.blakeslee.xyz">hello@nucleic.blakeslee.xyz</a>.</p>
   </section>
 
   <section>
@@ -236,7 +236,7 @@
     <ul>
       <li><strong>Server logs.</strong> As with essentially any website, our hosting provider (Cloudflare) processes standard request metadata — such as the requested URL, timestamp, and IP address — to deliver the page and protect the service against abuse. We do not use this for tracking or profiling, and we do not combine it with any other data.</li>
       <li><strong>Web fonts.</strong> The site loads typefaces from Google Fonts (<code>fonts.googleapis.com</code> / <code>fonts.gstatic.com</code>). When your browser fetches a font, Google receives your IP address and request headers, governed by Google's own privacy policy.</li>
-      <li><strong>Downloads.</strong> The "Download" button requests the app installer from our update host (<code>updates.nucleic.blakeslee.xyz</code>, backed by Cloudflare R2). This generates standard CDN request logs; we do not require any information from you to download.</li>
+      <li><strong>Downloads.</strong> The “Download” button requests the app installer from our update host (<code>updates.nucleic.blakeslee.xyz</code>, backed by Cloudflare R2). This generates standard CDN request logs; we do not require any information from you to download.</li>
     </ul>
   </section>
 
@@ -259,7 +259,7 @@
 
   <section>
     <h2><span class="n">04</span>Anonymous usage analytics (opt-out)</h2>
-    <p>To understand roughly how many people are actively using Nucleic, the app sends an <strong>anonymous "heartbeat"</strong> at most once per day. This is the only usage telemetry Nucleic sends, and you can turn it off at any time.</p>
+    <p>To understand roughly how many people are actively using Nucleic, the app sends an <strong>anonymous “heartbeat”</strong> at most once per day. This is the only usage telemetry Nucleic sends, and you can turn it off at any time.</p>
     <p>The heartbeat is identified by a <strong>random install ID</strong> — a UUID generated on your device and stored only in your local Keychain. It is deliberately kept separate from any cryptographic identity, contains no personal information, and lets us count <em>installs</em>, not people. The full payload is:</p>
 
     <table class="ftable">
@@ -278,7 +278,7 @@
 
     <p>The receiving endpoint (<code>api.nucleic.blakeslee.xyz</code>, a Cloudflare Worker) is built to <strong>not read or store your IP address</strong>, and the heartbeat carries no account, no project content, and no file or prompt data. The data is stored in Cloudflare Analytics Engine as aggregate, auto-expiring time-series events (retained roughly 90 days) and is used only to count active installs and to slice them by platform, channel, and version.</p>
 
-    <div class="note"><strong>Your choice.</strong> This is opt-out and on by default. To turn it off completely, open <strong>Settings → Privacy</strong> in the app and switch off <strong>"Share anonymous usage."</strong> When it is off, nothing is sent. Local development builds never send a heartbeat.</div>
+    <div class="note"><strong>Your choice.</strong> This is opt-out and on by default. To turn it off completely, open <strong>Settings → Privacy</strong> in the app and switch off <strong>“Share anonymous usage.”</strong> When it is off, nothing is sent. Local development builds never send a heartbeat.</div>
   </section>
 
   <section>
@@ -287,7 +287,7 @@
     <p>The connection between your phone and your Mac is <strong>end-to-end encrypted</strong> using the Noise protocol. When the two are on the same network, they connect directly over your LAN, with no cloud involved. When they are not, the connection is carried by our <strong>relay</strong> (<code>relay.nucleic.blakeslee.xyz</code>, a Cloudflare Worker and Durable Object).</p>
     <p><strong>The relay cannot read your data.</strong> It forwards the encrypted frames between your devices byte-for-byte and never decrypts them. To route and secure those connections, the relay handles a small amount of non-secret metadata:</p>
     <ul>
-      <li><strong>Room identifier</strong> — a pseudonymous value derived from a hash of your Mac's public key. It identifies an account-like "room," not a person, and is not an email or name.</li>
+      <li><strong>Room identifier</strong> — a pseudonymous value derived from a hash of your Mac's public key. It identifies an account-like “room,” not a person, and is not an email or name.</li>
       <li><strong>Device identifiers and presence</strong> — so paired devices can find each other and so the relay can tell whether a device is currently connected.</li>
       <li><strong>Admission tokens</strong> — short-lived, hashed credentials that gate who may join a room. They grant no ability to read traffic, and they are revoked when you unpair a device.</li>
       <li><strong>A daily-active-user count</strong> — one aggregate, auto-expiring event (indexed by the pseudonymous room identifier) is recorded per admitted connection, stored in Cloudflare Analytics Engine (~90-day retention, no IP).</li>
@@ -297,7 +297,7 @@
   <section>
     <h2><span class="n">06</span>Push notifications</h2>
     <p>So your phone can alert you when an agent needs your approval, the iPhone app registers for Apple Push Notification service (APNs). Your device's APNs push token is stored by our relay in Cloudflare KV with a rolling 90-day expiry, solely to deliver these wake notifications, and is removed when a device is unpaired or revoked.</p>
-    <p>The push notifications themselves are <strong>content-free</strong>. They are a "tickle" that says an approval is waiting — they carry no code, no transcript, and no approval detail. Your phone then wakes and pulls the actual content over the end-to-end encrypted channel. Delivery is handled by Apple under Apple's privacy practices.</p>
+    <p>The push notifications themselves are <strong>content-free</strong>. They are a “tickle” that says an approval is waiting — they carry no code, no transcript, and no approval detail. Your phone then wakes and pulls the actual content over the end-to-end encrypted channel. Delivery is handled by Apple under Apple's privacy practices.</p>
   </section>
 
   <section>
@@ -339,7 +339,7 @@
       <li><strong>Unpair devices</strong> to revoke their access to the relay and delete their stored push token.</li>
       <li><strong>Uninstall</strong> the app to remove all locally stored data, including your anonymous install ID.</li>
     </ul>
-    <p>Depending on where you live, you may have rights under laws such as the EU/UK GDPR or the California Consumer Privacy Act (CCPA/CPRA) — including the right to access, correct, or delete personal information, and to not be discriminated against for exercising those rights. Because Nucleic is designed to be anonymous and local-first, in most cases we do not hold data that can identify you, and our analytics data is not reasonably linkable to an individual. We do not sell or "share" personal information, and we do not use it for targeted advertising. If you would like to make a request, contact us at <a href="mailto:hello@nucleic.blakeslee.xyz">hello@nucleic.blakeslee.xyz</a> and we will respond as required by applicable law.</p>
+    <p>Depending on where you live, you may have rights under laws such as the EU/UK GDPR or the California Consumer Privacy Act (CCPA/CPRA) — including the right to access, correct, or delete personal information, and to not be discriminated against for exercising those rights. Because Nucleic is designed to be anonymous and local-first, in most cases we do not hold data that can identify you, and our analytics data is not reasonably linkable to an individual. We do not sell or “share” personal information, and we do not use it for targeted advertising. If you would like to make a request, contact us at <a href="mailto:hello@nucleic.blakeslee.xyz">hello@nucleic.blakeslee.xyz</a> and we will respond as required by applicable law.</p>
   </section>
 
   <section>
@@ -354,7 +354,7 @@
 
   <section>
     <h2><span class="n">14</span>Changes to this policy</h2>
-    <p>We may update this Privacy Policy from time to time. When we do, we will revise the "Last updated" date at the top of this page, and significant changes will be reflected here. Your continued use of Nucleic after an update means you accept the revised policy.</p>
+    <p>We may update this Privacy Policy from time to time. When we do, we will revise the “Last updated” date at the top of this page, and significant changes will be reflected here. Your continued use of Nucleic after an update means you accept the revised policy.</p>
   </section>
 
   <section>
