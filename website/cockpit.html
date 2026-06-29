@@ -46,37 +46,38 @@
 <style data-nuc>
 /* ===== Nucleic cockpit — scoped, light (warm-paper), Control-tab active ==== */
 .nuc-cockpit{
-  /* Surfaces — app light appearance, re-tinted to the site's warm tokens */
-  --bg:#fffdfb;          /* main detail background  */
-  --sidebar:#f4eee6;     /* sidebar column (a touch warmer than the detail) */
-  --surface:#ffffff;     /* cards / pills / switcher (lifted white) */
-  --tile:#faf6f1;        /* rows / stat tiles / fields */
-  --hair:#e6ded4;        /* hairline / dividers */
-  --hair-2:#efe9e1;
-  --sel:#e2dacd;         /* selected-row highlight (neutral warm gray) */
+  /* Surfaces — the app's actual LIGHT appearance (AppTheme.swift sRGB values) */
+  --bg:#f7f7fa;          /* background  srgb(.97,.97,.98) */
+  --sidebar:#ebecf0;     /* sidebar     srgb(.92,.925,.94) */
+  --surface:#ffffff;     /* surface — cards / tiles / pills (white) */
+  --tile:#ffffff;        /* StatCard / QuotaCard / streak all use surface (white) */
+  --field:#eeeef1;       /* composer field — .quaternary fill */
+  --hair:rgba(0,0,0,.10);/* hairline    NSColor(white:0, alpha:.10) */
+  --hair-2:rgba(0,0,0,.06);
+  --sel:#9b9ea5;         /* selected-row highlight  srgb(.60,.61,.64) */
 
-  /* Text — app primaryText light, mapped to the site ink tiers */
-  --tx:#181520;
-  --tx2:#5b5560;
-  --tx3:#8b8590;
+  /* Text — primaryText srgb(.24,.24,.27) + secondary/tertiary label tiers */
+  --tx:#3d3d45;
+  --tx2:#70707a;
+  --tx3:#a2a2ab;
 
-  /* Categorical palette — app standard palette, light (vivid) values */
-  --lav:#6f4fd0;     /* Control-project accent (violet) — ~5.4:1 on white */
-  --teal:#2d837a;    /* default accent */
-  --blue:#5e9bd8;    /* running / active */
-  --amber:#cf9a3a;   /* attention / waiting */
-  --green:#5fa775;   /* success / running container */
-  --red:#c25b5b;     /* danger */
-  --frozen:#5e9bd8;  /* iced streak-freeze blue */
-  --gold:#b9851c;    /* orchestra gold — readable on white */
-  --usagebar:#5f969c;/* AppTheme.usageBar light (muted teal) */
+  /* Categorical palette — app standard palette, LIGHT (vivid base) values */
+  --lav:#7352d1;     /* Control-project accent (violet)  (.45,.32,.82) */
+  --teal:#0a8580;    /* default accent                   (.04,.52,.50) */
+  --blue:#338cf2;    /* running / active                 (.20,.55,.95) */
+  --amber:#ffa626;   /* attention / waiting              (1,.65,.15) */
+  --green:#4dcc73;   /* success / running container      (.30,.80,.45) */
+  --red:#eb5757;     /* danger                           (.92,.34,.34) */
+  --frozen:#42a3f5;  /* iced streak-freeze blue          (.26,.64,.96) */
+  --gold:#cc9117;    /* orchestra gold                   (.80,.57,.09) */
+  --usagebar:#6b99a3;/* AppTheme.usageBar light          (.42,.60,.64) */
 
-  /* Activity grid shades — green at increasing opacity over a warm empty cell */
-  --c-l0:#ece4d9;
-  --c-l1:rgba(95,167,117,.34);
-  --c-l2:rgba(95,167,117,.58);
-  --c-l3:rgba(95,167,117,.82);
-  --c-l4:#5fa775;
+  /* Activity grid shades — activityBase green over a secondary-15% empty cell */
+  --c-l0:#dcdce1;
+  --c-l1:rgba(77,204,115,.4);
+  --c-l2:rgba(77,204,115,.7);
+  --c-l3:rgba(77,204,115,.88);
+  --c-l4:#4dcc73;
 
   --mono:"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 
