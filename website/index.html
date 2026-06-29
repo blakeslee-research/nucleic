@@ -594,9 +594,15 @@
       <!-- the brand atom: agents (nodes) orbiting one nucleus of control -->
       <svg class="atom" viewBox="0 0 400 400" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-label="Coding agents orbiting one point of control">
         <defs>
-          <path id="oA" d="M 60,200 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
-          <path id="oB" d="M 60,200 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
-          <path id="oC" d="M 60,200 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+          <!-- Motion paths start at the local origin (0,0); each dot's cx/cy
+               offsets it onto the orbit (200,200 centre, 140×58 ellipse).
+               Keeping the dot's static cx/cy equal to the path's t=0 point
+               means there is no jump before SMIL produces its first sample on
+               load — otherwise a cx/cy-less dot paints at (0,0) and, after the
+               group's rotate() about (200,200), flashes in the upper-right. -->
+          <path id="oA" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+          <path id="oB" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+          <path id="oC" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
         </defs>
 
         <g class="sys">
