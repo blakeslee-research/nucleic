@@ -1,7 +1,7 @@
 // Pick the newest DMG enclosure URL out of a Sparkle appcast.
 //
 // `generate_appcast` emits one `<item>` per release, each carrying a self-closing
-//   <enclosure url="…/Nucleic-Beta-0.2.0.829.dmg" sparkle:version="829" …/>
+//   <enclosure url="…/beta/Nucleic-Beta-0.2.0.829.dmg" sparkle:version="829" …/>
 // where `sparkle:version` is the app's CFBundleVersion — the monotonic build number that
 // scripts/release-macos.sh bumps by exactly 1 on every release. The largest build number is
 // therefore unambiguously the latest, so we rank by it rather than trusting document order
