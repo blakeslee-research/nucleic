@@ -239,6 +239,17 @@
     .appwin .idea .d{display:none}
   }
 
+  /* ---------- supported agents ---------- */
+  .agents{padding:6px 0 40px}
+  .agents .ak{text-align:center}
+  .agent-chips{display:flex;flex-wrap:wrap;justify-content:center;gap:9px;margin-top:16px}
+  .ach{font-size:14px;border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:7px 14px;color:var(--ink);white-space:nowrap}
+  .ach.soon{color:var(--ink-soft);border-style:dashed}
+  .ach.soon::after{content:"soon";font-family:var(--mono);font-size:8.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--magenta);margin-left:7px}
+  .ach.any{background:transparent;color:var(--ink-faint);border-style:dashed}
+  .agents-note{text-align:center;color:var(--ink-soft);font-size:14px;max-width:62ch;margin:16px auto 0}
+  .agents-note b{color:var(--ink);font-weight:600}
+
   /* ---------- features ---------- */
   .features{padding:74px 0 24px}
   .sechead{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin-bottom:30px;flex-wrap:wrap}
