@@ -297,7 +297,7 @@
   <section>
     <h2><span class="n">06</span>Push notifications</h2>
     <p>So your phone can alert you when an agent needs your approval, the iPhone app registers for Apple Push Notification service (APNs). Your device's APNs push token is stored by our relay in Cloudflare KV with a rolling 90-day expiry, solely to deliver these wake notifications, and is removed when a device is unpaired or revoked.</p>
-    <p>The push notifications themselves are <strong>content-free</strong>. They are a "tickle" that says an approval is waiting — they carry no code, no transcript, and no approval detail. Your phone then wakes and pulls the actual content over the end-to-end encrypted channel. Delivery is handled by Apple under Apple's privacy practices.</p>
+    <p>The push notifications themselves are <strong>content-free</strong>. They are a “tickle” that says an approval is waiting — they carry no code, no transcript, and no approval detail. Your phone then wakes and pulls the actual content over the end-to-end encrypted channel. Delivery is handled by Apple under Apple's privacy practices.</p>
   </section>
 
   <section>
