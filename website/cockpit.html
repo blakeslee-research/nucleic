@@ -603,20 +603,47 @@
           <div class="nuc-tile"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h16M4 12h16M4 17h11"/></svg><div class="n">1.7B</div><div class="l">Tokens</div></div>
         </div>
 
-        <!-- to-do -->
+        <!-- to-do — grouped by project, triaged (urgency labels) -->
         <div class="nuc-todo-h">
           <span class="h">To-Do</span>
-          <span class="act"><span>Triage</span><span class="add">+ Add idea</span></span>
+          <span class="act">
+            <span class="triaged"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.2l2.4 2.4 4.6-4.8"/></svg>Triaged</span>
+            <span class="add">+ Add idea</span>
+          </span>
         </div>
-        <div class="nuc-idea">
-          <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
-          <span class="ico"><div class="t">Enable multi-account support with project-specific locks.</div><div class="d">Lock projects to accounts to prevent accidental edits; sandbox so many agents run across projects in parallel.</div></span>
-          <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg>Dispatch</span>
+
+        <div class="nuc-tg">
+          <div class="nuc-tg-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="pn">nucleic</span><span class="cnt">2</span>
+          </div>
+          <div class="nuc-tg-card">
+            <div class="nuc-todo-row">
+              <span class="tri tri-crit"><span class="d"></span>Critical</span>
+              <span class="ico"><div class="t">Enable multi-account support with project-specific locks.</div></span>
+              <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3 3 10.5l7 2.5 2.5 7z"/></svg>Dispatch</span>
+            </div>
+            <div class="nuc-todo-div"></div>
+            <div class="nuc-todo-row">
+              <span class="tri tri-high"><span class="d"></span>High</span>
+              <span class="ico"><div class="t">Add fade-in swipe animation to LLM-generated elements.</div></span>
+              <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3 3 10.5l7 2.5 2.5 7z"/></svg>Dispatch</span>
+            </div>
+          </div>
         </div>
-        <div class="nuc-idea">
-          <svg class="bulb" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.8 10.6c.6.5.8 1 .8 1.4h6c0-.4.2-.9.8-1.4A6 6 0 0 0 12 3z"/></svg>
-          <span class="ico"><div class="t">Add fade-in swipe animation to LLM elements.</div><div class="d">Apply it to any model-generated element — summaries, generated titles, and the like.</div></span>
-          <span class="badge">Worthwhile</span>
+
+        <div class="nuc-tg">
+          <div class="nuc-tg-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="pn">website</span><span class="cnt">1</span>
+          </div>
+          <div class="nuc-tg-card">
+            <div class="nuc-todo-row">
+              <span class="tri tri-med"><span class="d"></span>Medium</span>
+              <span class="ico"><div class="t">Tighten hero spacing at the mobile breakpoint.</div></span>
+              <span class="nuc-dispatch"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3 3 10.5l7 2.5 2.5 7z"/></svg>Dispatch</span>
+            </div>
+          </div>
         </div>
 
       </div>
