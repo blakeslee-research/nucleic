@@ -346,7 +346,9 @@
 
 /* =========================== MAIN / HOME ================================= */
 .nuc-cockpit .nuc-main{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
-.nuc-cockpit .nuc-scroll{flex:1;min-height:0;overflow-y:auto;padding:18px 24px}
+/* overflow-x:hidden (not just overflow-y:auto, which the browser promotes to
+   overflow-x:auto) so a child can never raise a stray horizontal scrollbar. */
+.nuc-cockpit .nuc-scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:18px 24px}
 
 /* greeting + streak */
 .nuc-cockpit .nuc-hi{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
@@ -363,11 +365,16 @@
 
 /* activity + usage row (side-by-side, equal columns like the dashboard HStack) */
 .nuc-cockpit .nuc-dash{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:16px;align-items:start}
+/* min-width:0 lets each track honour its 1fr share. Without it the activity
+   grid (a nowrap flex row) imposes its full content as the column's min-content,
+   blowing the track wide on narrow widths and squashing the usage card. */
+.nuc-cockpit .nuc-dash>*{min-width:0}
 .nuc-cockpit .nuc-h{font-size:14px;font-weight:600;color:var(--tx);margin:0 0 8px}
 .nuc-cockpit .nuc-h .ic{color:var(--tx2);margin-right:6px;vertical-align:-2px;display:inline-block}
 
-/* activity grid (GitHub-style) — sized to its column by the scoped script */
-.nuc-cockpit .nuc-grid{display:flex;gap:3px;flex-wrap:nowrap}
+/* activity grid (GitHub-style) — sized to its column by the scoped script.
+   overflow:hidden clips any sub-pixel rounding so the row can't overflow. */
+.nuc-cockpit .nuc-grid{display:flex;gap:3px;flex-wrap:nowrap;overflow:hidden}
 .nuc-cockpit .nuc-grid .col{display:flex;flex-direction:column;gap:3px}
 .nuc-cockpit .nuc-grid i{width:14px;height:14px;border-radius:3px;background:var(--c-l0);display:block}
 .nuc-cockpit .nuc-grid i.l1{background:var(--c-l1)} .nuc-cockpit .nuc-grid i.l2{background:var(--c-l2)}
@@ -438,7 +445,8 @@
 /* ---- chat bar (composer) ---- */
 .nuc-cockpit .nuc-divider{height:1px;background:var(--hair)}
 .nuc-cockpit .nuc-chatbar{padding:9px 14px 10px;display:flex;flex-direction:column;gap:7px;flex:none}
-.nuc-cockpit .nuc-chiprow{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--tx2)}
+/* wrap (not clip) the chip/status row when the composer narrows */
+.nuc-cockpit .nuc-chiprow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12.5px;color:var(--tx2)}
 .nuc-cockpit .nuc-chip{display:inline-flex;align-items:center;gap:5px;background:var(--surface);border:1px solid var(--hair);border-radius:7px;padding:4px 9px;color:var(--tx)}
 .nuc-cockpit .nuc-chip svg{width:12px;height:12px;color:var(--tx2)}
 .nuc-cockpit .nuc-chip .chev{color:var(--tx3)}
@@ -452,7 +460,7 @@
 }
 .nuc-cockpit .nuc-field .ph{flex:1;color:var(--tx3);font-size:13px}
 .nuc-cockpit .nuc-field .send{color:var(--tx2)}
-.nuc-cockpit .nuc-ctrls{display:flex;align-items:center;gap:8px}
+.nuc-cockpit .nuc-ctrls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .nuc-cockpit .nuc-pill{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--hair);border-radius:7px;padding:4px 9px;font-size:12px;color:var(--tx2)}
 .nuc-cockpit .nuc-pill svg{width:12px;height:12px}
 .nuc-cockpit .nuc-pill.accent{color:var(--lav);border-color:color-mix(in srgb,var(--lav) 45%,transparent)}
@@ -1091,7 +1099,7 @@
       </svg>
       Nucleic
     </div>
-    <div class="mono">© 2026 Andrew Blakeslee&nbsp;Moore</div>
+    <div class="mono">© 2026 Andrew Blakeslee&nbsp;Moore · Made with Nucleic</div>
   </div>
 </footer>
 
@@ -1131,19 +1139,24 @@
 
 <script data-nuc>
 (function () {
-  // Fill each activity grid with as many weekly columns as its column width
-  // allows — mirroring the app's GeometryReader (weeks = width/(cell+gap),
-  // min 16). Deterministic (seeded) so the pattern is stable; recent weeks
-  // (right) trend busier, with two streak-freeze cells in blue.
+  // Fill each activity grid with as many whole weekly columns as its column
+  // width allows — mirroring the app's GeometryReader (weeks = width/(cell+gap)).
+  // Deterministic (seeded) so the pattern is stable; recent weeks (right) trend
+  // busier, with two streak-freeze cells in blue.
   function build(grid) {
+    // Clear prior columns *before* measuring: a stale nowrap flex row can skew
+    // the cell probe, and rebuilding from empty keeps the count honest on resize.
+    grid.textContent = '';
     var probe = document.createElement('i');
     grid.appendChild(probe);
-    var cell = probe.getBoundingClientRect().width || 15;
+    var cell = probe.getBoundingClientRect().width || 14;
     grid.removeChild(probe);
     var gap = 3, rows = 7;
-    var avail = grid.clientWidth || grid.parentElement.clientWidth || 320;
-    var weeks = Math.max(16, Math.floor((avail + gap) / (cell + gap)));
-    grid.textContent = '';
+    // Fit only as many columns as actually fit — never a hard minimum. Forcing a
+    // count wider than the column is what overflowed the dashboard cell, blew out
+    // the 1fr/1fr grid, and cut elements off when narrowing then widening again.
+    var avail = grid.clientWidth || grid.parentElement.clientWidth || 0;
+    var weeks = Math.max(1, Math.floor((avail + gap) / (cell + gap)));
     var seed = 20260629;
     function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
     var frozen = {};
