@@ -4,6 +4,12 @@
 # appcast) to the R2 bucket served at updates.nucleic.blakeslee.xyz. The appcast already
 # carries the update signatures, so this is plain static hosting — a bucket object PUT.
 #
+# Object layout:
+#   <channel>/<file>.dmg      DMGs, foldered by channel for tidy download links
+#                             (e.g. beta/Nucleic-Beta-0.1.0.828.dmg)
+#   appcast-<channel>.xml     Sparkle feed at the bucket root (build's baked-in SUFeedURL)
+#   <channel>/latest          302 → newest DMG, served by the cloud/nucleic-updates Worker
+#
 #   scripts/upload-r2.sh {beta|rc|stable}
 #
 # Env:
