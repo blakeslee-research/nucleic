@@ -247,6 +247,10 @@
   .ach{font-size:14px;border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:7px 14px;color:var(--ink);white-space:nowrap;text-align:center}
   .ach.any{background:transparent;color:var(--ink-faint);border-style:dashed}
   .agent-any{text-align:center;margin-top:14px}
+  /* On phones, stack pills one per line so each line's text is centered on a common axis. */
+  @media (max-width:600px){
+    .agent-chips{flex-direction:column;align-items:center;gap:8px}
+  }
 
   /* ---------- features ---------- */
   .features{padding:74px 0 24px}
