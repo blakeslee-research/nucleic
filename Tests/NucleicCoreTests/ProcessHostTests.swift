@@ -61,6 +61,29 @@ import Testing
         #expect(ClaudeCodeBackend.mcpTimeoutEnv["MCP_TIMEOUT"] == "60000")
         #expect(ClaudeCodeBackend.mcpTimeoutEnv["MCP_TOOL_TIMEOUT"] == "2147483647")
     }
+
+    /// `claude -p` abandons still-running background subagents after a 10-minute default ceiling,
+    /// losing their work. We pin the ceiling to 0 (wait indefinitely) on every spawn, and the pinned
+    /// env must carry the MCP timeouts too so neither pin is dropped when the dictionaries are merged.
+    @Test func backgroundWaitCeilingIsPinnedToWaitIndefinitely() {
+        #expect(ClaudeCodeBackend.printBackgroundWaitEnv["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "0")
+        let pinned = ClaudeCodeBackend.pinnedChildEnv
+        #expect(pinned["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "0")
+        #expect(pinned["MCP_TIMEOUT"] == "60000")
+        #expect(pinned["MCP_TOOL_TIMEOUT"] == "2147483647")
+    }
+
+    /// The background-wait cutoff detector matches the CLI's actual warning (so the loss is surfaced)
+    /// but not unrelated stderr chatter that merely mentions one of the words.
+    @Test func detectsBackgroundWaitCutoffWarning() {
+        #expect(
+            ClaudeCodeBackend.isBackgroundWaitCutoff(
+                "Background tasks still running after 600s; terminating. "
+                    + "Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely."))
+        #expect(!ClaudeCodeBackend.isBackgroundWaitCutoff("Background tasks still running"))
+        #expect(!ClaudeCodeBackend.isBackgroundWaitCutoff("terminating the process"))
+        #expect(!ClaudeCodeBackend.isBackgroundWaitCutoff("npm warn deprecated foo@1.0.0"))
+    }
 }
 
 /// A `ProcessHandle` whose `wait()` never resolves (unless told to exit on the first signal), used to
