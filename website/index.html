@@ -1192,7 +1192,146 @@
 
   </div>
 </div>
-    <div class="cta-row" style="justify-content:center;margin-top:16px"><span class="cta-note">The Nucleic cockpit — Control panel open over the project's chats. Illustrative.</span></div>
+    <!-- ===== iPhone app surface — shown in place of the Mac cockpit on mobile (data-nuc-ios) ===== -->
+    <div class="nuc-ios" aria-label="The Nucleic iPhone app — Home tab">
+      <div class="ios-phone">
+
+        <!-- Home content (HomeView) -->
+        <div class="ios-content">
+
+          <!-- greeting + StreakBadge -->
+          <div class="ios-hi">
+            <div>
+              <h1>Good morning</h1>
+              <p class="sub">2 active of 5 chats · 2 projects</p>
+            </div>
+            <span class="ios-streak">
+              <svg class="bolt" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>
+              <span class="col"><span class="n">15</span><span class="lbl">day streak</span></span>
+              <span class="fz">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v20M3.5 7l17 10M20.5 7l-17 10"/><path d="M12 6l2.2-2.2M12 6 9.8 3.8M12 18l2.2 2.2M12 18l-2.2 2.2"/></svg>
+                1
+              </span>
+            </span>
+          </div>
+
+          <!-- five StatCards -->
+          <div class="ios-stats">
+            <div class="ios-stat">
+              <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+              <span class="n">2</span><span class="l">Projects</span>
+            </div>
+            <div class="ios-stat">
+              <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg></span>
+              <span class="n">1</span><span class="l">In progress</span>
+            </div>
+            <div class="ios-stat">
+              <span class="ic"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></span>
+              <span class="n">2</span><span class="l">Active</span>
+            </div>
+            <div class="ios-stat">
+              <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg></span>
+              <span class="n">142</span><span class="l">Messages</span>
+            </div>
+            <div class="ios-stat">
+              <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 8h7M4 12h11M4 16h6"/></svg></span>
+              <span class="n">1.3M</span><span class="l">Tokens</span>
+            </div>
+          </div>
+
+          <!-- Activity card -->
+          <div class="ios-card">
+            <div class="ios-card-h"><span class="h">Activity</span></div>
+            <div class="ios-grid" aria-hidden="true"><!-- cells injected by the scoped script --></div>
+          </div>
+
+          <!-- In progress card -->
+          <div class="ios-card">
+            <div class="ios-card-h"><span class="h">In progress</span><span class="cnt">1</span></div>
+            <div class="ios-srow">
+              <span class="sym" style="color:var(--active)">
+                <!-- circle.lefthalf.filled (running) -->
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>
+              </span>
+              <span class="sc"><div class="st">flaky-tests</div><div class="sp">nucleic</div></span>
+              <span class="diff">+88/−12</span>
+            </div>
+          </div>
+
+          <!-- To-dos card (QuickTodos) -->
+          <div class="ios-card">
+            <div class="ios-card-h"><span class="h">To-dos</span><span class="cnt">3</span></div>
+            <div class="ios-capture">
+              <span class="ios-input">Capture an idea…</span>
+              <span class="ios-addbtn"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="10"/><path d="M12 8v8M8 12h8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+            </div>
+            <div class="ios-todo">
+              <span class="box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/></svg></span>
+              <span class="tt">Dark mode in settings</span>
+              <span class="pn">website</span>
+            </div>
+            <div class="ios-todo">
+              <span class="box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/></svg></span>
+              <span class="tt">Sync server memory leak</span>
+              <span class="pn">nucleic</span>
+            </div>
+            <div class="ios-todo">
+              <span class="box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/></svg></span>
+              <span class="tt">Write release notes</span>
+            </div>
+          </div>
+
+          <!-- New chat composer (StartChatComposer) -->
+          <div class="ios-card">
+            <div class="ios-card-h"><span class="h">New chat</span></div>
+            <div class="ios-comp-row">
+              <span class="ios-menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>nucleic</span>
+              <span class="ios-auto"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/><path d="M3 3l18 18"/></svg>Auto</span>
+            </div>
+            <div class="ios-comp-row">
+              <span class="ios-tint"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/><path d="M9 1.5v2.5M15 1.5v2.5M9 20v2.5M15 20v2.5M1.5 9H4M1.5 15H4M20 9h2.5M20 15h2.5"/></svg>Default model</span>
+              <span class="ios-tint"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h8M16 18h4"/><circle cx="16" cy="6" r="2.2" fill="#fff"/><circle cx="8" cy="12" r="2.2" fill="#fff"/><circle cx="14" cy="18" r="2.2" fill="#fff"/></svg>high</span>
+            </div>
+            <div class="ios-comp-field">
+              <span class="ios-input">Describe a task…</span>
+              <span class="ios-send"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="11"/><path d="M12 17V8M8 11l4-4 4 4" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- ConnectionChip -->
+        <span class="ios-chip"><span class="dot"></span>Connected · LAN</span>
+
+        <!-- tab bar -->
+        <nav class="ios-tabbar">
+          <span class="ios-tab on">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 11.2 12 4l9 7.2V20a1.4 1.4 0 0 1-1.4 1.4h-4.1V15h-3v6.4H4.4A1.4 1.4 0 0 1 3 20z"/></svg>
+            <span class="tl">Home</span>
+          </span>
+          <span class="ios-tab">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M4 9.5 12 6l8 3.5-8 3.5z"/><path d="M5 13l7 3 7-3M5 16.5l7 3 7-3"/></svg>
+            <span class="tl">Sessions</span>
+            <span class="tbadge">2</span>
+          </span>
+          <span class="ios-tab">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="tl">Projects</span>
+          </span>
+          <span class="ios-tab">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l1.6 1.6L8.5 4.7M11 6h9M4 12l1.6 1.6L8.5 10.7M11 12h9M4 18l1.6 1.6L8.5 16.7M11 18h9"/></svg>
+            <span class="tl">To-dos</span>
+          </span>
+          <span class="ios-tab">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.2 5.2l2.1 2.1M16.7 16.7l2.1 2.1M18.8 5.2l-2.1 2.1M7.3 16.7l-2.1 2.1"/></svg>
+            <span class="tl">Settings</span>
+          </span>
+        </nav>
+      </div>
+    </div>
+    <!-- ===== end iPhone app surface ===== -->
+
+    <div class="cta-row" style="justify-content:center;margin-top:16px"><span class="cta-note cap-desktop">The Nucleic cockpit — Control panel open over the project's chats. Illustrative.</span><span class="cta-note cap-mobile">Nucleic on your iPhone — watch, steer, and ship from anywhere. Illustrative.</span></div>
   </div>
 </section>
 
