@@ -68,28 +68,39 @@ or a sibling repo if you prefer to decouple deploy cadence from the Swift app.
 ## 1. Sparkle update hosting on R2  *(independent — buildable now)*
 
 **What moves:** only the *host*. EdDSA signing is unchanged (signatures live inside the appcast
-XML; `SUPublicEDKey` in the app is the verifier). `generate_appcast` already rewrites enclosure
-URLs via `--download-url-prefix "$FEED_BASE/"` (`scripts/generate-appcast.sh:63`), so pointing
-`NUCLEIC_FEED_BASE` at R2 is sufficient for both the baked-in `SUFeedURL` and the enclosure URLs.
+XML; `SUPublicEDKey` in the app is the verifier). `generate_appcast` rewrites enclosure
+URLs via `--download-url-prefix "$FEED_BASE/$CHANNEL/"` (`scripts/generate-appcast.sh:64`), so
+pointing `NUCLEIC_FEED_BASE` at R2 is sufficient for both the baked-in `SUFeedURL` and the
+(channel-foldered) enclosure URLs.
+
+**Object layout.** DMGs are foldered by channel for tidy, predictable download links; the appcast
+feeds stay at the bucket root (where each build's permanent `SUFeedURL` points them):
+
+```
+appcast-beta.xml                          ← Sparkle feed (root)   SUFeedURL = …/appcast-beta.xml
+beta/Nucleic-Beta-0.1.0.828.dmg           ← download              …/beta/Nucleic-Beta-0.1.0.828.dmg
+beta/latest                               ← 302 → newest beta DMG (cloud/nucleic-updates Worker, §1.1)
+```
 
 **Provisioning**
 1. Create R2 bucket `nucleic-updates`; attach custom domain `updates.nucleic.blakeslee.xyz`
    (R2 auto-creates the CNAME; objects become public + CDN-cached at that host).
 2. Cache policy: short TTL on `appcast-*.xml` (e.g. `Cache-Control: max-age=300`) so new
-   releases propagate quickly; long/immutable cache on `*.dmg` (content-addressed by version).
-   Set via object metadata on upload and/or a Cache Rule on the hostname.
+   releases propagate quickly; long/immutable cache on `*/*.dmg` (content-addressed by version).
+   Set via object metadata on upload (`scripts/upload-r2.sh` does this) and/or a Cache Rule.
 
-**Code changes (when implemented)**
+**Code changes (done)**
 - Default `NUCLEIC_FEED_BASE` → `https://updates.nucleic.blakeslee.xyz` in
-  `scripts/package-app.sh:137` and `scripts/generate-appcast.sh:32` (env still overridable).
-- Add an upload step to `scripts/release-macos.sh` after appcast generation: push the channel's
-  DMG(s) + `appcast-<channel>.xml` to R2 (`wrangler r2 object put`, or `aws s3 --endpoint-url`
-  against R2's S3 API in CI). Keep the **flat** object layout the current `--download-url-prefix`
-  expects.
-- Update docs: `BUILD.md` "Auto-update" and `signing/README.md` (host is R2, GitHub = fallback).
+  `scripts/package-app.sh` and `scripts/generate-appcast.sh` (env still overridable).
+- `scripts/upload-r2.sh` pushes the channel's DMG(s) to the `<channel>/` key prefix and the
+  `appcast-<channel>.xml` to the root (`wrangler r2 object put`); `scripts/release-macos.sh`
+  calls it after appcast generation.
+- Docs: `BUILD.md` "Distribution & auto-update" and `signing/README.md` (host is R2, GitHub = fallback).
 
 **Caveat:** `SUFeedURL` is baked into each build's Info.plist permanently — the chosen domain
-must be stable forever. `updates.nucleic.blakeslee.xyz` (not a `*.workers.dev`) satisfies this.
+*and feed path* must be stable forever. The feeds therefore stay at the root as `appcast-<channel>.xml`
+(only the DMG downloads are channel-foldered); `updates.nucleic.blakeslee.xyz` (not a
+`*.workers.dev`) satisfies the domain-stability requirement.
 
 ### 1.1 `/<channel>/latest` redirect aliases  *(built — `cloud/nucleic-updates/`)*
 
