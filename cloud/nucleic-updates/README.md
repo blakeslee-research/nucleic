@@ -62,7 +62,7 @@ After deploy, verify (a published beta release must exist in the bucket):
 
 ```sh
 curl -sI https://updates.nucleic.blakeslee.xyz/beta/latest
-# HTTP/2 302 ; location: https://updates.nucleic.blakeslee.xyz/Nucleic-Beta-<ver>.dmg
+# HTTP/2 302 ; location: https://updates.nucleic.blakeslee.xyz/beta/Nucleic-Beta-<ver>.dmg
 curl -sIL https://updates.nucleic.blakeslee.xyz/beta/latest | tail -1   # follows → 200 DMG
 ```
 
