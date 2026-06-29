@@ -256,17 +256,18 @@ struct QuotaCard: View {
     @ViewBuilder
     private func windowRow(_ label: String, icon: String, _ window: UsageWindow?, now: Date) -> some View {
         if let window {
-            let color = barColor(window.utilization)
+            let utilization = window.utilization(at: now)
+            let color = barColor(utilization)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
                     Text(label).font(.subheadline)
                     Spacer()
-                    Text(QuotaFormat.percent(window.utilization))
+                    Text(QuotaFormat.percent(utilization))
                         .font(.subheadline.monospacedDigit().weight(.semibold))
                         .foregroundStyle(color)
                 }
-                bar(fraction: window.utilization / 100, color: color)
+                bar(fraction: utilization / 100, color: color)
                 if let caption = QuotaFormat.resetCaption(window, now: now) {
                     Text(caption).font(.caption2).foregroundStyle(.secondary)
                 }
