@@ -14,74 +14,80 @@
   ============================================================================
 
   FOR THE WEBSITE AGENT
-  This is a self-contained, previewable port of Nucleic's actual interface —
-  the home dashboard plus the sidebar with the CONTROL tab active. It is built
-  straight from the SwiftUI source (HomeView, RootView/SessionRow,
-  ControlPanelView, SidebarModeSwitcher, QuotaCard, AppTheme), so the layout,
-  sections, colors, and copy match what ships.
+  Self-contained, previewable port of Nucleic's actual interface — the home
+  dashboard plus the sidebar with the CONTROL tab active and the per-project
+  chat tree below it. Built straight from the SwiftUI source (HomeView,
+  RootView/SessionRow/projectHeader, ControlPanelView, SidebarModeSwitcher,
+  SidebarPane, QuotaCard, AppTheme), so layout, sections, colors, and copy
+  match what ships.
 
-  It renders in the app's TRUE default appearance: DARK mode, with the lavender
-  accent that Nucleic Control projects use. That is what the real product looks
-  like — the previous light `.appwin` mock was an approximation. A dark product
-  window sits well inside the warm-paper site with the shadow already applied
-  (think Linear / Raycast on a light marketing page). If you want a light
-  variant instead, ask and one can be produced.
+  It is themed in LIGHT mode against the site's warm-paper palette so it drops
+  into the home page cleanly (the app ships a faithful light appearance too —
+  AppTheme's light surfaces — re-tinted here to the site's warm tokens). The
+  Control-project accent is the app's lavender/violet.
 
   HOW TO COPY IT IN (three regions, all scoped under `.nuc-cockpit`, no collisions):
     1. Copy the contents of <style data-nuc> … </style> into the site's <style>.
     2. Replace the existing `.showcase` window markup (the `.appwin` block) with
        the <div class="nuc-cockpit"> … </div> markup below.
-    3. Copy the <script data-nuc> … </script> block (builds the activity grid)
-       before </body>. It is idempotent and guarded; safe to drop anywhere.
+    3. Copy the <script data-nuc> … </script> block (sizes the activity grid to
+       its column, like the app's GeometryReader) before </body>. It is
+       idempotent, guarded, and re-fits on resize.
 
   Everything is namespaced under `.nuc-cockpit` and uses its own CSS variables,
   so it neither reads from nor pollutes the site's :root tokens.
 
-  A verified reference render of this file sits beside it at
-  website/cockpit-preview.png (captured headless with a DejaVu fallback font;
-  the live site's Space Grotesk / SF Pro will look crisper — layout and colors
-  are identical).
+  A verified reference render sits beside it at website/cockpit-preview.png
+  (captured headless with a DejaVu fallback font; the live site's Space Grotesk
+  will look crisper — layout and colors are identical).
   ============================================================================
 -->
 
 <style data-nuc>
-/* ===== Nucleic cockpit — scoped, dark, Control-tab-active ================== */
+/* ===== Nucleic cockpit — scoped, light (warm-paper), Control-tab active ==== */
 .nuc-cockpit{
-  /* Surfaces — converted from AppTheme.swift dark sRGB values */
-  --bg:#0a0b0e;          /* main detail background      srgb(.04,.045,.055) */
-  --sidebar:#16171b;     /* sidebar column              srgb(.085,.09,.105) */
-  --surface:#1f2127;     /* cards / rows / pills        srgb(.12,.13,.15)   */
-  --surface-2:#262931;   /* hover / lifted              */
-  --hair:rgba(255,255,255,.10);   /* hairline white a.12-ish */
-  --hair-2:rgba(255,255,255,.06);
-  --sel:#4a4d56;         /* selected-row highlight (neutral gray) */
+  /* Surfaces — app light appearance, re-tinted to the site's warm tokens */
+  --bg:#fffdfb;          /* main detail background  */
+  --sidebar:#f4eee6;     /* sidebar column (a touch warmer than the detail) */
+  --surface:#ffffff;     /* cards / pills / switcher (lifted white) */
+  --tile:#faf6f1;        /* rows / stat tiles / fields */
+  --hair:#e6ded4;        /* hairline / dividers */
+  --hair-2:#efe9e1;
+  --sel:#e2dacd;         /* selected-row highlight (neutral warm gray) */
 
-  /* Text — primaryText dark srgb(.80,.81,.83) + dimmer tiers */
-  --tx:#ccd0d6;
-  --tx2:#8b8f99;
-  --tx3:#5f636d;
+  /* Text — app primaryText light, mapped to the site ink tiers */
+  --tx:#181520;
+  --tx2:#5b5560;
+  --tx3:#8b8590;
 
-  /* Categorical palette — night-softened standard palette (AppTheme) */
-  --lav:#9685d6;     /* Control-project accent (lavender) */
-  --teal:#46a39a;    /* default accent */
-  --blue:#5e92c8;    /* running / active */
-  --amber:#d4a046;   /* attention / waiting */
-  --green:#5cae77;   /* success / running container */
-  --red:#cf6363;     /* danger */
-  --frozen:#5e93cc;  /* iced streak-freeze blue */
-  --gold:#ffd157;    /* orchestra gold — AppTheme.orchestra dark */
-  --usagebar:#7fb8c2;/* AppTheme.usageBar dark srgb(.52,.74,.78) */
+  /* Categorical palette — app standard palette, light (vivid) values */
+  --lav:#6f4fd0;     /* Control-project accent (violet) — ~5.4:1 on white */
+  --teal:#2d837a;    /* default accent */
+  --blue:#5e9bd8;    /* running / active */
+  --amber:#cf9a3a;   /* attention / waiting */
+  --green:#5fa775;   /* success / running container */
+  --red:#c25b5b;     /* danger */
+  --frozen:#5e9bd8;  /* iced streak-freeze blue */
+  --gold:#b9851c;    /* orchestra gold — readable on white */
+  --usagebar:#5f969c;/* AppTheme.usageBar light (muted teal) */
+
+  /* Activity grid shades — green at increasing opacity over a warm empty cell */
+  --c-l0:#ece4d9;
+  --c-l1:rgba(95,167,117,.34);
+  --c-l2:rgba(95,167,117,.58);
+  --c-l3:rgba(95,167,117,.82);
+  --c-l4:#5fa775;
 
   --mono:"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 
   font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Space Grotesk", Arial, sans-serif;
   color:var(--tx);
   background:var(--bg);
-  border:1px solid var(--hair-2);
+  border:1px solid var(--hair);
   border-radius:14px;
   overflow:hidden;
-  box-shadow:0 1px 0 rgba(255,255,255,.04) inset,
-             0 34px 90px -44px rgba(18,14,30,.62);
+  box-shadow:0 1px 0 rgba(255,255,255,.7) inset,
+             0 30px 70px -40px rgba(40,30,50,.40);
   font-size:13px;
   line-height:1.45;
 }
@@ -91,7 +97,7 @@
 /* ---- title bar ---- */
 .nuc-cockpit .nuc-titlebar{
   display:flex;align-items:center;gap:12px;
-  padding:10px 14px;background:#101216;border-bottom:1px solid var(--hair-2);
+  padding:10px 14px;background:#efe8df;border-bottom:1px solid var(--hair);
 }
 .nuc-cockpit .nuc-lights{display:flex;gap:8px}
 .nuc-cockpit .nuc-lights i{width:11px;height:11px;border-radius:50%;display:block}
@@ -102,40 +108,43 @@
 .nuc-cockpit .nuc-wtitle{margin-left:2px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
 
 /* ---- two-column body ---- */
-.nuc-cockpit .nuc-body{display:grid;grid-template-columns:244px 1fr;min-height:548px}
+.nuc-cockpit .nuc-body{display:grid;grid-template-columns:286px 1fr;min-height:600px}
 
 /* =========================== SIDEBAR ===================================== */
+/* Column-edge inset matches the app's safeAreaPadding(5)+row padding(8)=13. */
 .nuc-cockpit .nuc-side{
-  background:var(--sidebar);border-right:1px solid var(--hair-2);
-  padding:10px 9px;display:flex;flex-direction:column;overflow:hidden;
+  background:var(--sidebar);border-right:1px solid var(--hair);
+  padding:10px 13px;display:flex;flex-direction:column;overflow:hidden;
 }
 
-/* mode switcher — bordered segmented control (SidebarModeSwitcher) */
+/* mode switcher — bordered segmented control spanning the column
+   (SidebarModeSwitcher: equal maxWidth-infinity segments, 3pt inset pill) */
 .nuc-cockpit .nuc-switch{
-  display:flex;gap:2px;padding:3px;
+  display:flex;gap:2px;padding:3px;overflow:hidden;
   background:var(--surface);border:1px solid var(--hair);border-radius:9px;margin-bottom:6px;
 }
 .nuc-cockpit .nuc-seg{
-  flex:1;display:flex;align-items:center;justify-content:center;gap:5px;
-  padding:5px 8px;border-radius:6px;font-size:11.5px;font-weight:600;
+  flex:1 1 0;min-width:0;overflow:hidden;
+  display:flex;align-items:center;justify-content:center;gap:4px;
+  padding:5px 6px;border-radius:6px;font-size:11px;font-weight:600;
   color:var(--tx2);white-space:nowrap;
 }
-.nuc-cockpit .nuc-seg svg{width:12px;height:12px}
-.nuc-cockpit .nuc-seg.on{background:rgba(255,255,255,.10);color:var(--tx)}
+.nuc-cockpit .nuc-seg svg{width:11px;height:11px;flex:none}
+.nuc-cockpit .nuc-seg.on{background:rgba(24,21,32,.07);color:var(--tx)}
 
 /* pane header — accent atom glyph + status summary + trailing control + rule */
 .nuc-cockpit .nuc-pane-head{display:flex;flex-direction:column}
-.nuc-cockpit .nuc-pane-row{display:flex;align-items:center;gap:8px;padding:9px 6px}
-.nuc-cockpit .nuc-pane-row .nuc-acc{color:var(--lav);flex:none}
+.nuc-cockpit .nuc-pane-row{display:flex;align-items:flex-start;gap:8px;padding:9px 0}
+.nuc-cockpit .nuc-pane-row .nuc-acc{color:var(--lav);flex:none;margin-top:1px}
 .nuc-cockpit .nuc-pane-row .nuc-sum{font-size:11px;color:var(--tx2);flex:1;min-width:0;line-height:1.35}
 .nuc-cockpit .nuc-relall{
   font-size:10.5px;color:var(--tx2);display:inline-flex;align-items:center;gap:4px;
-  flex:none;white-space:nowrap;
+  flex:none;white-space:nowrap;margin-top:1px;
 }
-.nuc-cockpit .nuc-rule{height:1px;background:var(--hair);margin:0 0 8px}
+.nuc-cockpit .nuc-rule{height:1px;background:var(--hair);margin:0 0 10px}
 
-/* section titles + scrollable pane body */
-.nuc-cockpit .nuc-pane-body{overflow:hidden;display:flex;flex-direction:column;gap:14px;padding:0 2px 4px}
+/* section titles + pane body */
+.nuc-cockpit .nuc-pane-body{display:flex;flex-direction:column;gap:14px;padding:0 0 4px}
 .nuc-cockpit .nuc-sec-t{
   font-size:9.5px;letter-spacing:.09em;text-transform:uppercase;font-weight:700;color:var(--tx2);
   margin-bottom:3px;
@@ -151,12 +160,11 @@
 .nuc-cockpit .nuc-ct .nm{font-size:12.5px;color:var(--tx);line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .nuc-cockpit .nuc-ct .sub{font-size:10px;color:var(--tx2);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
 .nuc-cockpit .nuc-trail{font-size:10px;color:var(--tx2);flex:none;white-space:nowrap}
-.nuc-cockpit .nuc-trail.mono{font-family:var(--mono)}
 
 /* resource meters (CPU / RAM) */
 .nuc-cockpit .nuc-meter{display:flex;align-items:center;gap:8px;padding:2px 0}
 .nuc-cockpit .nuc-meter .k{width:28px;font-size:10px;color:var(--tx2)}
-.nuc-cockpit .nuc-meter .trk{flex:1;height:5px;border-radius:3px;background:rgba(255,255,255,.10);overflow:hidden}
+.nuc-cockpit .nuc-meter .trk{flex:1;height:5px;border-radius:3px;background:rgba(24,21,32,.10);overflow:hidden}
 .nuc-cockpit .nuc-meter .trk i{display:block;height:100%;border-radius:3px}
 .nuc-cockpit .nuc-meter .pct{width:34px;text-align:right;font-size:10px;color:var(--tx2);font-family:var(--mono)}
 
@@ -183,6 +191,32 @@
 .nuc-cockpit .tint-green{color:var(--green)} .nuc-cockpit .tint-blue{color:var(--blue)}
 .nuc-cockpit .tint-tx2{color:var(--tx2)} .nuc-cockpit .tint-red{color:var(--red)}
 
+/* ---- project tree below the Control pane (always-present session list) ---- */
+.nuc-cockpit .nuc-tree{margin-top:16px;display:flex;flex-direction:column}
+.nuc-cockpit .nuc-proj{display:flex;align-items:center;gap:5px;padding:6px 0 5px}
+.nuc-cockpit .nuc-proj .pname{font-size:15px;font-weight:600;letter-spacing:-.01em;color:var(--tx)}
+.nuc-cockpit .nuc-proj svg{width:12px;height:12px;flex:none}
+.nuc-cockpit .nuc-proj .lav{color:var(--lav)}
+.nuc-cockpit .nuc-proj .chev{color:var(--tx3)}
+.nuc-cockpit .nuc-proj .sp{flex:1}
+.nuc-cockpit .nuc-proj .integrate{color:var(--lav);width:15px;height:15px}
+
+/* session row (SessionRow): leading status dot, title + status line, trailing meta */
+.nuc-cockpit .nuc-srow{display:flex;align-items:center;gap:7px;margin:0 -7px;padding:6px 7px;border-radius:6px}
+.nuc-cockpit .nuc-srow.sel{background:var(--sel)}
+.nuc-cockpit .nuc-srow .sdot{width:8px;height:8px;border-radius:50%;flex:none}
+.nuc-cockpit .nuc-srow .sglyph{width:9px;flex:none;display:flex;justify-content:center}
+.nuc-cockpit .nuc-srow .sglyph svg{width:10px;height:10px}
+.nuc-cockpit .nuc-srow .sc{flex:1;min-width:0}
+.nuc-cockpit .nuc-srow .st{font-size:12.5px;color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nuc-cockpit .nuc-srow .st.unseen{font-weight:600}
+.nuc-cockpit .nuc-srow .ss{display:flex;align-items:center;gap:4px;margin-top:1px;font-size:10.5px;color:var(--tx2)}
+.nuc-cockpit .nuc-srow .ss .b{display:inline-flex}
+.nuc-cockpit .nuc-srow .ss svg{width:9px;height:9px}
+.nuc-cockpit .nuc-srow .diff{font-size:10px;font-family:var(--mono);color:var(--tx2);flex:none}
+.nuc-cockpit .nuc-srow .udot{width:7px;height:7px;border-radius:50%;background:var(--lav);flex:none}
+.nuc-cockpit .nuc-srow .pause{flex:none;color:var(--amber)}
+
 /* =========================== MAIN / HOME ================================= */
 .nuc-cockpit .nuc-main{display:flex;flex-direction:column;min-width:0;background:var(--bg)}
 .nuc-cockpit .nuc-scroll{flex:1;overflow:hidden;padding:24px 26px}
@@ -200,20 +234,19 @@
 .nuc-cockpit .nuc-streak .lbl{font-size:17px;font-weight:600;color:var(--tx2)}
 .nuc-cockpit .nuc-streak .fz{display:inline-flex;align-items:center;gap:3px;color:var(--frozen);font-size:12.5px;font-weight:600}
 
-/* activity + usage row */
+/* activity + usage row (side-by-side, equal columns like the dashboard HStack) */
 .nuc-cockpit .nuc-dash{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:24px;align-items:start}
 .nuc-cockpit .nuc-h{font-size:14px;font-weight:600;color:var(--tx);margin:0 0 11px}
-.nuc-cockpit .nuc-h .ic{color:var(--tx2);margin-right:6px;vertical-align:-2px}
+.nuc-cockpit .nuc-h .ic{color:var(--tx2);margin-right:6px;vertical-align:-2px;display:inline-block}
 
-/* activity grid (GitHub-style) */
-.nuc-cockpit .nuc-grid{display:flex;gap:3px}
+/* activity grid (GitHub-style) — sized to its column by the scoped script */
+.nuc-cockpit .nuc-grid{display:flex;gap:3px;flex-wrap:nowrap}
 .nuc-cockpit .nuc-grid .col{display:flex;flex-direction:column;gap:3px}
-.nuc-cockpit .nuc-grid i{width:13px;height:13px;border-radius:2px;background:var(--c-l0);display:block}
-.nuc-cockpit{--c-l0:#191c22;--c-l1:rgba(92,174,119,.34);--c-l2:rgba(92,174,119,.58);--c-l3:rgba(92,174,119,.8);--c-l4:#5cae77}
+.nuc-cockpit .nuc-grid i{width:15px;height:15px;border-radius:3px;background:var(--c-l0);display:block}
 .nuc-cockpit .nuc-grid i.l1{background:var(--c-l1)} .nuc-cockpit .nuc-grid i.l2{background:var(--c-l2)}
 .nuc-cockpit .nuc-grid i.l3{background:var(--c-l3)} .nuc-cockpit .nuc-grid i.l4{background:var(--c-l4)}
 .nuc-cockpit .nuc-grid i.fz{background:var(--frozen)}
-.nuc-cockpit .nuc-legend{display:flex;align-items:center;gap:5px;margin-top:11px;font-size:10.5px;color:var(--tx2)}
+.nuc-cockpit .nuc-legend{display:flex;align-items:center;gap:5px;margin-top:12px;font-size:10.5px;color:var(--tx2)}
 .nuc-cockpit .nuc-legend i{width:11px;height:11px;border-radius:2px;display:block}
 .nuc-cockpit .nuc-legend .gap{width:8px}
 
@@ -225,13 +258,13 @@
 .nuc-cockpit .nuc-uwin .top .ulbl{font-size:13px;color:var(--tx);flex:1}
 .nuc-cockpit .nuc-uwin .top .ic{color:var(--tx2)}
 .nuc-cockpit .nuc-uwin .top .up{font-size:13px;font-weight:600;font-family:var(--mono)}
-.nuc-cockpit .nuc-ubar{height:6px;border-radius:4px;background:rgba(255,255,255,.12);overflow:hidden;margin-top:6px}
+.nuc-cockpit .nuc-ubar{height:6px;border-radius:4px;background:rgba(24,21,32,.10);overflow:hidden;margin-top:6px}
 .nuc-cockpit .nuc-ubar i{display:block;height:100%;border-radius:4px}
 .nuc-cockpit .nuc-ucap{font-size:10.5px;color:var(--tx2);margin-top:5px}
 
 /* stat cards */
 .nuc-cockpit .nuc-tiles{display:grid;grid-template-columns:repeat(5,1fr);gap:11px;margin-top:24px}
-.nuc-cockpit .nuc-tile{background:var(--surface);border:1px solid var(--hair);border-radius:12px;padding:13px 14px}
+.nuc-cockpit .nuc-tile{background:var(--tile);border:1px solid var(--hair);border-radius:12px;padding:13px 14px}
 .nuc-cockpit .nuc-tile .ic{color:var(--tx2)}
 .nuc-cockpit .nuc-tile .n{font-size:22px;font-weight:600;letter-spacing:-.01em;margin-top:9px;color:var(--tx);font-variant-numeric:tabular-nums}
 .nuc-cockpit .nuc-tile .l{font-size:11px;color:var(--tx2);margin-top:1px}
@@ -241,7 +274,7 @@
 .nuc-cockpit .nuc-todo-h .h{font-size:14px;font-weight:600;color:var(--tx)}
 .nuc-cockpit .nuc-todo-h .act{display:flex;gap:16px;font-size:12px;color:var(--tx2)}
 .nuc-cockpit .nuc-todo-h .act .add{color:var(--lav)}
-.nuc-cockpit .nuc-idea{display:flex;align-items:flex-start;gap:11px;background:var(--surface);border:1px solid var(--hair);border-radius:12px;padding:13px 14px;margin-top:11px}
+.nuc-cockpit .nuc-idea{display:flex;align-items:flex-start;gap:11px;background:var(--tile);border:1px solid var(--hair);border-radius:12px;padding:13px 14px;margin-top:11px}
 .nuc-cockpit .nuc-idea .bulb{color:var(--tx2);flex:none;margin-top:1px}
 .nuc-cockpit .nuc-idea .ico{flex:1;min-width:0}
 .nuc-cockpit .nuc-idea .t{font-size:13px;color:var(--tx)}
@@ -249,11 +282,11 @@
 .nuc-cockpit .nuc-idea .badge{
   display:inline-flex;align-items:center;gap:4px;flex:none;margin-top:1px;
   font-size:10px;font-weight:600;letter-spacing:.03em;padding:3px 8px;border-radius:999px;
-  color:var(--amber);border:1px solid color-mix(in srgb,var(--amber) 40%,transparent);
+  color:var(--amber);border:1px solid color-mix(in srgb,var(--amber) 45%,transparent);
 }
 .nuc-cockpit .nuc-dispatch{
   display:inline-flex;align-items:center;gap:6px;flex:none;margin-top:1px;
-  background:var(--lav);color:#0c0a16;border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600;
+  background:var(--lav);color:#fff;border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600;
 }
 
 /* ---- chat bar (composer) ---- */
@@ -263,14 +296,11 @@
 .nuc-cockpit .nuc-chip{display:inline-flex;align-items:center;gap:5px;background:var(--surface);border:1px solid var(--hair);border-radius:7px;padding:4px 9px;color:var(--tx)}
 .nuc-cockpit .nuc-chip svg{width:12px;height:12px;color:var(--tx2)}
 .nuc-cockpit .nuc-chip .chev{color:var(--tx3)}
-.nuc-cockpit .nuc-check{display:inline-flex;align-items:center;gap:5px;color:var(--tx2)}
-.nuc-cockpit .nuc-check .box{width:13px;height:13px;border-radius:3px;border:1.5px solid var(--tx3);display:inline-flex;align-items:center;justify-content:center}
-.nuc-cockpit .nuc-check .box.on{background:var(--lav);border-color:var(--lav)}
 .nuc-cockpit .nuc-statuspill{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--tx2)}
 .nuc-cockpit .nuc-statuspill .dot{width:7px;height:7px;border-radius:50%;background:var(--green)}
 .nuc-cockpit .nuc-field{
   display:flex;align-items:center;gap:10px;
-  background:rgba(255,255,255,.05);border-radius:9px;padding:11px 12px;
+  background:var(--tile);border-radius:9px;padding:11px 12px;
   /* persistent lavender ring — the Nucleic Control cue (HomeView composer) */
   box-shadow:0 0 0 1px color-mix(in srgb,var(--lav) 55%, transparent);
 }
@@ -284,7 +314,7 @@
 .nuc-cockpit .nuc-pill .chev{color:var(--tx3)}
 
 /* ---- responsive ---- */
-@media (max-width:820px){
+@media (max-width:860px){
   .nuc-cockpit .nuc-body{grid-template-columns:1fr}
   .nuc-cockpit .nuc-side{display:none}
 }
@@ -293,13 +323,13 @@
   .nuc-cockpit .nuc-tiles{grid-template-columns:repeat(3,1fr)}
   .nuc-cockpit .nuc-tile:nth-child(4),.nuc-cockpit .nuc-tile:nth-child(5){display:none}
   .nuc-cockpit .nuc-idea .d{display:none}
-  .nuc-cockpit .nuc-grid i{width:11px;height:11px}
+  .nuc-cockpit .nuc-grid i{width:13px;height:13px}
 }
 </style>
 </head>
 
 <body style="margin:0;background:#faf7f3;background-image:radial-gradient(#e6ded4 1px,transparent 1px);background-size:26px 26px;background-position:-13px -13px;padding:40px 24px;font-family:'Space Grotesk',-apple-system,sans-serif;">
-<div style="max-width:1080px;margin:0 auto;">
+<div style="max-width:1120px;margin:0 auto;">
 
 <!-- ===== COPY FROM HERE: cockpit markup ====================================== -->
 <div class="nuc-cockpit" aria-label="The Nucleic cockpit — home dashboard with the Control panel open">
@@ -376,7 +406,7 @@
             <span class="it"><div class="t">Generate concept content</div><div class="s">Merging → nucleic/trunk…</div></span>
           </div>
           <div class="nuc-irow">
-            <span class="gl tint-green"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.3 1.8 2.9.1.9 2.8 2.4 1.7-1 2.8 1 2.8-2.4 1.7-.9 2.8-2.9.1L12 22l-2.3-1.8-2.9-.1-.9-2.8L3.5 15.8l1-2.8-1-2.8 2.4-1.7.9-2.8 2.9-.1z"/><path d="M8.5 12l2.4 2.4 4.6-4.8" fill="none" stroke="#0a0b0e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            <span class="gl tint-green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2.6l2.1 1.6 2.6.1.8 2.5 2.2 1.5-.9 2.5.9 2.5-2.2 1.5-.8 2.5-2.6.1L12 21.4l-2.1-1.6-2.6-.1-.8-2.5-2.2-1.5.9-2.5-.9-2.5 2.2-1.5.8-2.5 2.6-.1z"/><path d="M9 12l2 2 4-4"/></svg></span>
             <span class="it"><div class="t">Image file review</div><div class="s">Shipped → nucleic/trunk · 4f3bf3e</div></span>
           </div>
         </div>
@@ -410,6 +440,65 @@
           </div>
         </div>
 
+      </div>
+
+      <!-- project tree: the always-present per-project chat list below the pane -->
+      <div class="nuc-tree">
+        <div class="nuc-proj">
+          <span class="pname">nucleic</span>
+          <!-- atom (Control) + infinity (nvrsion) badges + open chevron -->
+          <svg class="lav" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><ellipse cx="12" cy="12" rx="10" ry="4.2"/><ellipse cx="12" cy="12" rx="10" ry="4.2" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4.2" transform="rotate(120 12 12)"/></svg>
+          <svg class="lav" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M6 9a3 3 0 1 1 0 6c-2 0-3-3-6-3M18 9a3 3 0 1 0 0 6c2 0 3-3 6-3" transform="scale(0.8) translate(3 3)"/></svg>
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 6l6 6-6 6"/></svg>
+          <span class="sp"></span>
+          <!-- nvrsion "Integrate" (promote trunk → branch) -->
+          <svg class="integrate" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 4h14M12 8v12M12 8l-4 4M12 8l4 4"/></svg>
+        </div>
+
+        <div class="nuc-srow sel">
+          <span class="sdot" style="background:var(--blue)"></span>
+          <span class="sc">
+            <div class="st">Refine composer glow</div>
+            <div class="ss">Working<span class="b" style="color:var(--lav)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></span></div>
+          </span>
+          <span class="diff">+124 −18</span>
+        </div>
+
+        <div class="nuc-srow">
+          <span class="sdot" style="background:var(--blue)"></span>
+          <span class="sc">
+            <div class="st">Generate concept content</div>
+            <div class="ss">Working<span class="b" style="color:var(--lav)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></span><span class="b" style="color:var(--gold)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 17.5V6l9-1.8v10" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="15.5" cy="15.7" r="2.5"/></svg></span></div>
+          </span>
+          <span class="diff">+312 −87</span>
+        </div>
+
+        <div class="nuc-srow">
+          <span class="sdot" style="background:var(--amber)"></span>
+          <span class="sc">
+            <div class="st">Display version info</div>
+            <div class="ss">Awaiting approval</div>
+          </span>
+          <span class="pause"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M10 9.5v5M14 9.5v5"/></svg></span>
+        </div>
+
+        <div class="nuc-srow">
+          <span class="sdot" style="background:var(--green)"></span>
+          <span class="sc">
+            <div class="st unseen">Image file review</div>
+            <div class="ss">Done<span class="b" style="color:var(--lav)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></span></div>
+          </span>
+          <span class="diff">+40 −5</span>
+          <span class="udot"></span>
+        </div>
+
+        <div class="nuc-srow">
+          <span class="sglyph" style="color:var(--amber)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h12M6 21h12"/><path d="M8 3c0 4 8 5.5 8 9s-8 5-8 9M16 3c0 4-8 5.5-8 9s8 5 8 9"/></svg></span>
+          <span class="sc">
+            <div class="st">Tune sidebar accents</div>
+            <div class="ss">Waiting for access</div>
+          </span>
+        </div>
       </div>
     </aside>
 
@@ -448,7 +537,7 @@
           </div>
 
           <div class="nuc-card">
-            <div class="nuc-h"><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" style="display:inline-block"><path d="M4 15a8 8 0 1 1 16 0"/><path d="M12 14l4-3.5"/></svg>Usage</div>
+            <div class="nuc-h"><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 15a8 8 0 1 1 16 0"/><path d="M12 14l4-3.5"/></svg>Usage</div>
             <div class="nuc-uwin">
               <div class="top">
                 <svg class="ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></svg>
@@ -523,40 +612,52 @@
 </div>
 <!-- ===== COPY TO HERE ======================================================= -->
 
-<p style="text-align:center;margin:16px 0 0;font-family:'JetBrains Mono',monospace;font-size:12px;color:#8b8590">The Nucleic cockpit — dark mode, Control panel open. Illustrative.</p>
+<p style="text-align:center;margin:16px 0 0;font-family:'JetBrains Mono',monospace;font-size:12px;color:#8b8590">The Nucleic cockpit — Control panel open over the project's chats. Illustrative.</p>
 </div>
 
-<!-- ===== COPY: scoped script that fills the activity grid =================== -->
+<!-- ===== COPY: scoped script that sizes the activity grid to its column ===== -->
 <script data-nuc>
 (function () {
-  // Build the GitHub-style activity grid for every cockpit on the page.
-  // Deterministic (seeded) so the pattern is stable across loads; recent
-  // weeks (right side) trend more active, with two streak-freeze cells.
-  document.querySelectorAll('.nuc-cockpit .nuc-grid').forEach(function (grid) {
-    if (grid.dataset.filled) return;
-    grid.dataset.filled = '1';
-    var weeks = 15, rows = 7, seed = 20260629;
+  // Fill each activity grid with as many weekly columns as its column width
+  // allows — mirroring the app's GeometryReader (weeks = width/(cell+gap),
+  // min 16). Deterministic (seeded) so the pattern is stable; recent weeks
+  // (right) trend busier, with two streak-freeze cells in blue.
+  function build(grid) {
+    var probe = document.createElement('i');
+    grid.appendChild(probe);
+    var cell = probe.getBoundingClientRect().width || 15;
+    grid.removeChild(probe);
+    var gap = 3, rows = 7;
+    var avail = grid.clientWidth || grid.parentElement.clientWidth || 320;
+    var weeks = Math.max(16, Math.floor((avail + gap) / (cell + gap)));
+    grid.textContent = '';
+    var seed = 20260629;
     function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
-    // (column,row) pairs drawn in the frozen blue
-    var frozen = { '5,2': 1, '10,4': 1 };
+    var frozen = {};
+    frozen[(weeks - 9) + ',2'] = 1;
+    frozen[(weeks - 4) + ',4'] = 1;
     for (var c = 0; c < weeks; c++) {
       var col = document.createElement('div');
       col.className = 'col';
-      var recency = c / (weeks - 1);            // 0 oldest → 1 newest
+      var recency = c / (weeks - 1);
       for (var r = 0; r < rows; r++) {
-        var cell = document.createElement('i');
+        var i = document.createElement('i');
         if (frozen[c + ',' + r]) {
-          cell.className = 'fz';
+          i.className = 'fz';
         } else {
-          var p = rnd() * 0.55 + recency * 0.6; // busier toward "now"
+          var p = rnd() * 0.55 + recency * 0.6;
           var lvl = p < 0.28 ? 0 : p < 0.5 ? 1 : p < 0.72 ? 2 : p < 0.9 ? 3 : 4;
-          if (lvl) cell.className = 'l' + lvl;
+          if (lvl) i.className = 'l' + lvl;
         }
-        col.appendChild(cell);
+        col.appendChild(i);
       }
       grid.appendChild(col);
     }
-  });
+  }
+  function fill() { document.querySelectorAll('.nuc-cockpit .nuc-grid').forEach(build); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fill);
+  else fill();
+  var t; window.addEventListener('resize', function () { clearTimeout(t); t = setTimeout(fill, 150); });
 })();
 </script>
 </body>
