@@ -38,6 +38,12 @@
   Everything is namespaced under `.nuc-cockpit` and uses its own CSS variables,
   so it neither reads from nor pollutes the site's :root tokens.
 
+  HEIGHT: the window is height-bounded (default 700px) and its panes scroll
+  internally — like the real app (a scrolling dashboard with a pinned chat bar,
+  a scrolling sidebar). Set it to whatever fits your hero by overriding one var:
+      .nuc-cockpit{ --nuc-h: 640px; }   /* or inline style="--nuc-h:640px" */
+  Below 860px it drops the sidebar and grows to natural height (the page scrolls).
+
   A verified reference render sits beside it at website/cockpit-preview.png
   (captured headless with a DejaVu fallback font; the live site's Space Grotesk
   will look crisper — layout and colors are identical).
