@@ -60,7 +60,9 @@ shopt -u nullglob
 [ "$found" -gt 0 ] || { echo "generate-appcast: no ${SLUG}-*.dmg in dist/ — build a release first" >&2; exit 1; }
 
 echo "▸ Generating appcast for $CHANNEL from $found DMG(s)"
-"$GEN" --download-url-prefix "$FEED_BASE/" "$STAGE"
+# Enclosure URLs land under the channel folder → updates.nucleic.blakeslee.xyz/<channel>/<dmg>
+# (scripts/upload-r2.sh uploads the DMGs to that same key prefix). Trailing slash is required.
+"$GEN" --download-url-prefix "$FEED_BASE/$CHANNEL/" "$STAGE"
 
 OUT="$ROOT/dist/appcast-$CHANNEL.xml"
 # generate_appcast names its output after the app's embedded SUFeedURL basename — here
