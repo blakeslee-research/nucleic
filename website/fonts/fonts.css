@@ -1,5 +1,0 @@
-/* DEPRECATED — not referenced by any page.
-   Fonts are now self-hosted as external woff2 in this directory
-   (space-grotesk.woff2, jetbrains-mono.woff2), preloaded in each page's <head>
-   with the @font-face rules inlined there (avoids a render-blocking stylesheet).
-   Safe to delete this file (`git rm website/fonts/fonts.css`). */
