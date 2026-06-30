@@ -758,6 +758,12 @@
   .foot-links{display:flex;gap:18px;flex-wrap:wrap}
   .foot-links a{text-decoration:none;color:var(--ink-soft)}
   .foot-links a:hover{color:var(--ink)}
+  @media (max-width:720px){
+    /* Left-align the footer: Nucleic + Privacy/Terms stay on one line,
+       the copyright/Made-with stack drops to its own line under the brand. */
+    .foot{justify-content:flex-start}
+    .foot-end{flex-basis:100%;align-items:flex-start;text-align:left}
+  }
   .dotsep{color:var(--line)}
 </style>
 </head>
