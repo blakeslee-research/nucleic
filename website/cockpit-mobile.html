@@ -413,32 +413,27 @@
 <p style="text-align:center;margin:22px 0 0;font-family:'JetBrains Mono',monospace;font-size:12px;color:#8b8590">The Nucleic iPhone app — Home tab. Mobile counterpart to the Mac cockpit. Illustrative.</p>
 </div>
 
-<!-- ===== COPY: scoped script that sizes the activity grid to its column ===== -->
+<!-- ===== COPY: scoped script that paints the activity grid (once, fixed width) ===== -->
 <script data-nuc-ios>
 (function () {
-  // Fill the activity grid with as many weekly columns as its width allows —
-  // mirroring the iOS ActivityGrid GeometryReader (weeks = max(8, width/(cell+gap)),
-  // cell 13, gap 3). Deterministic (seeded) so the pattern is stable; recent weeks
-  // (right) trend busier, with two streak-freeze cells in the iced blue.
+  // Paint the activity grid ONCE with a fixed column count sized to the 360px
+  // card — no live width measuring and no resize rebuild, so it never reflows or
+  // "jumps" on load. Deterministic (seeded); recent weeks (right) trend busier,
+  // with two streak-freeze cells in the iced blue. The grid's overflow:hidden
+  // clips the rightmost column gracefully on phones narrower than the card.
+  var COLS = 19, ROWS = 7;
   function build(grid) {
-    var probe = document.createElement('i');
-    grid.appendChild(probe);
-    var cell = probe.getBoundingClientRect().width || 13;
-    grid.removeChild(probe);
-    var gap = 3, rows = 7;
-    var avail = grid.clientWidth || grid.parentElement.clientWidth || 280;
-    var weeks = Math.max(8, Math.floor((avail + gap) / (cell + gap)));
     grid.textContent = '';
     var seed = 20260629;
     function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
     var frozen = {};
-    frozen[(weeks - 7) + ',2'] = 1;
-    frozen[(weeks - 3) + ',5'] = 1;
-    for (var c = 0; c < weeks; c++) {
+    frozen[(COLS - 7) + ',2'] = 1;
+    frozen[(COLS - 3) + ',5'] = 1;
+    for (var c = 0; c < COLS; c++) {
       var col = document.createElement('div');
       col.className = 'col';
-      var recency = c / (weeks - 1);
-      for (var r = 0; r < rows; r++) {
+      var recency = c / (COLS - 1);
+      for (var r = 0; r < ROWS; r++) {
         var i = document.createElement('i');
         if (frozen[c + ',' + r]) {
           i.className = 'fz';
@@ -455,7 +450,6 @@
   function fill() { document.querySelectorAll('.nuc-ios .ios-grid').forEach(build); }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fill);
   else fill();
-  var t; window.addEventListener('resize', function () { clearTimeout(t); t = setTimeout(fill, 150); });
 })();
 </script>
 </body>
