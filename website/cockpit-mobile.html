@@ -4,10 +4,8 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Nucleic — iPhone cockpit mock (faithful web port of the iOS app)</title>
-<!-- Self-hosted fonts: served from this origin, so the browser never contacts Google
-     (no IP/User-Agent sent to fonts.googleapis.com or fonts.gstatic.com). -->
-<link rel="preload" href="fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin />
+<!-- Self-hosted fonts, inlined in fonts.css (base64 woff2): the browser never
+     contacts Google or any third party, and makes no separate font request. -->
 <link rel="stylesheet" href="fonts/fonts.css" />
 
 <!--
@@ -25,10 +23,10 @@
   NO DEVICE FRAME. Because this renders ON a phone, drawing a phone around it
   would be a phone-in-a-phone. So there is no bezel, no status bar (clock /
   signal / wifi / battery), no Dynamic Island, no home indicator — only the app's
-  own chrome (the inline "Home" title bar, the tab bar, the connection chip). The
-  app content sits in a clean, borderless surface framed exactly like the desktop
-  cockpit: a rounded card with a hairline border, soft shadow, height-bounded with
-  the content scrolling internally.
+  own chrome (the tab bar and the connection chip). The app content sits in a
+  clean, borderless surface framed like the desktop cockpit: a rounded card with a
+  hairline border and soft shadow. Internal scrolling is locked — the card sizes to
+  its content and the page scrolls.
 
   GROUNDED IN THE iOS SOURCE (ios/NucleicRemote/NucleicRemote):
     • RootView (NucleicRemoteApp.swift) — the 5-tab bar: Home · Sessions ·
@@ -116,10 +114,9 @@
 
   --mono:"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 
-  /* surface geometry — a borderless app card (no device frame), height-bounded
-     with internal scroll like the desktop cockpit; scales to fit (max-width:100%) */
+  /* surface geometry — a borderless app card (no device frame); sizes to its
+     content with scrolling locked (the page scrolls); fits any viewport (max-width:100%) */
   --w:360px;
-  --h:720px;
 
   font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, "Space Grotesk", Arial, sans-serif;
   color:var(--label);
@@ -135,7 +132,7 @@
    on a phone) ------------------------------------------------------------- */
 .nuc-ios .ios-phone{
   position:relative;
-  width:var(--w);max-width:100%;height:var(--h);
+  width:var(--w);max-width:100%;             /* height: natural (content-sized) */
   display:flex;flex-direction:column;
   background:var(--bg);
   border:1px solid var(--hair);
@@ -144,14 +141,12 @@
              0 30px 70px -40px rgba(40,30,50,.40);
 }
 
-/* ---- scrolling Home content (no title bar — content starts at the top) ----- */
+/* ---- Home content (no title bar — content starts at the top; scrolling locked,
+   the surface sizes to its content and the page scrolls) --------------------- */
 .nuc-ios .ios-content{
-  flex:1;min-height:0;overflow-y:auto;
   padding:22px 16px 120px;           /* bottom room for the chip + tab bar */
   display:flex;flex-direction:column;gap:22px;
-  scrollbar-width:none;
 }
-.nuc-ios .ios-content::-webkit-scrollbar{width:0;height:0}
 
 /* greeting + streak (HomeView header HStack) */
 .nuc-ios .ios-hi{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
@@ -416,32 +411,27 @@
 <p style="text-align:center;margin:22px 0 0;font-family:'JetBrains Mono',monospace;font-size:12px;color:#8b8590">The Nucleic iPhone app — Home tab. Mobile counterpart to the Mac cockpit. Illustrative.</p>
 </div>
 
-<!-- ===== COPY: scoped script that sizes the activity grid to its column ===== -->
+<!-- ===== COPY: scoped script that paints the activity grid (once, fixed width) ===== -->
 <script data-nuc-ios>
 (function () {
-  // Fill the activity grid with as many weekly columns as its width allows —
-  // mirroring the iOS ActivityGrid GeometryReader (weeks = max(8, width/(cell+gap)),
-  // cell 13, gap 3). Deterministic (seeded) so the pattern is stable; recent weeks
-  // (right) trend busier, with two streak-freeze cells in the iced blue.
+  // Paint the activity grid ONCE with a fixed column count sized to the 360px
+  // card — no live width measuring and no resize rebuild, so it never reflows or
+  // "jumps" on load. Deterministic (seeded); recent weeks (right) trend busier,
+  // with two streak-freeze cells in the iced blue. The grid's overflow:hidden
+  // clips the rightmost column gracefully on phones narrower than the card.
+  var COLS = 19, ROWS = 7;
   function build(grid) {
-    var probe = document.createElement('i');
-    grid.appendChild(probe);
-    var cell = probe.getBoundingClientRect().width || 13;
-    grid.removeChild(probe);
-    var gap = 3, rows = 7;
-    var avail = grid.clientWidth || grid.parentElement.clientWidth || 280;
-    var weeks = Math.max(8, Math.floor((avail + gap) / (cell + gap)));
     grid.textContent = '';
     var seed = 20260629;
     function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
     var frozen = {};
-    frozen[(weeks - 7) + ',2'] = 1;
-    frozen[(weeks - 3) + ',5'] = 1;
-    for (var c = 0; c < weeks; c++) {
+    frozen[(COLS - 7) + ',2'] = 1;
+    frozen[(COLS - 3) + ',5'] = 1;
+    for (var c = 0; c < COLS; c++) {
       var col = document.createElement('div');
       col.className = 'col';
-      var recency = c / (weeks - 1);
-      for (var r = 0; r < rows; r++) {
+      var recency = c / (COLS - 1);
+      for (var r = 0; r < ROWS; r++) {
         var i = document.createElement('i');
         if (frozen[c + ',' + r]) {
           i.className = 'fz';
@@ -458,7 +448,6 @@
   function fill() { document.querySelectorAll('.nuc-ios .ios-grid').forEach(build); }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fill);
   else fill();
-  var t; window.addEventListener('resize', function () { clearTimeout(t); t = setTimeout(fill, 150); });
 })();
 </script>
 </body>
