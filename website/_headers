@@ -1,0 +1,6 @@
+# Cloudflare Workers static-assets headers.
+# Font binaries are content-stable (rename the file if a face ever changes), so
+# let browsers cache them for a year and skip revalidation on repeat visits.
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
