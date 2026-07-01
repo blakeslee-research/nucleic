@@ -1332,6 +1332,10 @@ public actor SessionController {
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
         // starts, so a stale approval can't bleed into the next turn.
         await resolveOrphanedApprovals(reason: "The run ended before this request was answered.")
+        // The turn just ended; the containerized `claude` may have refreshed (and rotated) its OAuth
+        // login while it ran. Write the newer credential back to the Keychain now — the single choke
+        // point every run passes through, and it runs on every return path below (LOGIN SYNC).
+        syncClaudeLoginBack()
         if conversational {
             // A follow-up that arrived mid-close runs now — never dropped. (Guarded on
             // non-terminal so a message queued just as the session is shutting down or
