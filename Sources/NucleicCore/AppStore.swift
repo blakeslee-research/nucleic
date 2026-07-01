@@ -3567,7 +3567,9 @@ public final class AppStore: ConflictArbiter {
         // first prompt — done before the turn starts so the opening message references them. A
         // prompt that was empty becomes non-empty here, so an attachment-only first message still
         // kicks off a turn (status below keys off `trimmedPrompt`).
-        let trimmedPrompt = await augmentWithAttachments(
+        // The opening message starts a turn immediately (never queued), so only the augmented
+        // text is needed here — the per-file references matter only for a queued message.
+        let (trimmedPrompt, _) = await augmentWithAttachments(
             prompt.trimmingCharacters(in: .whitespacesAndNewlines), attachments, worktree: worktreePath)
         // Ship implies auto: a session that ships must run autonomously.
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
