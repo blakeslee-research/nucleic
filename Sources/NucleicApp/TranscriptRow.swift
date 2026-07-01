@@ -362,6 +362,7 @@ struct TranscriptRow: View {
             // the rest, since the user turn is also non-response text.)
             UserMessageBubble(
                 text: chunk.text,
+                worktreeRoot: store.openSession?.worktreePath,
                 onRevert: onRevert.map { revert in { revert(event.seq) } })
                 .padding(.vertical, 4)
         case .assistantText(let chunk) where !chunk.isPartial:
