@@ -16,6 +16,45 @@ public struct PendingAttachment: Sendable, Equatable {
     }
 }
 
+/// One message the user queued while a turn was in flight, retained as a discrete item so the
+/// composer can show and cancel each queued message individually (rather than as one merged
+/// blob). Purely transient live state — like `Session.queuedMessage`, never persisted; it resets
+/// on reload. The queue still *sends* as a single combined turn (see `SessionController`), but is
+/// tracked per-message so the UI can display and remove each one.
+public struct QueuedMessage: Sendable, Codable, Equatable, Identifiable {
+    public let id: UUID
+    /// The user's original text, *before* attachment path references are folded in — what the
+    /// composer refills when this item is cancelled for editing.
+    public var text: String
+    /// Files attached to this queued message, already materialized into the working tree (so the
+    /// held turn can reference them). Kept so the queued item can show attachment chips and
+    /// restore real chips — not raw `- path` text — when it's cancelled.
+    public var attachments: [QueuedAttachment]
+
+    public init(id: UUID = UUID(), text: String, attachments: [QueuedAttachment] = []) {
+        self.id = id
+        self.text = text
+        self.attachments = attachments
+    }
+}
+
+/// An attachment on a queued message. The bytes already live on disk under the working tree
+/// (materialized when the message was queued); this just carries enough to render the chip and
+/// reconstruct a composer attachment on cancel.
+public struct QueuedAttachment: Sendable, Codable, Equatable, Identifiable {
+    public let id: UUID
+    /// Original display name, e.g. `screenshot.png`.
+    public var filename: String
+    /// Path to the materialized file, relative to the working-tree root.
+    public var relativePath: String
+
+    public init(id: UUID = UUID(), filename: String, relativePath: String) {
+        self.id = id
+        self.filename = filename
+        self.relativePath = relativePath
+    }
+}
+
 /// Materializes composer attachments into a session's working tree and builds the message
 /// reference block that points the agent at them.
 ///
