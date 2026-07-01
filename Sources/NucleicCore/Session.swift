@@ -184,6 +184,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         summary: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
         queuedMessage: String? = nil,
+        queuedMessages: [QueuedMessage] = [],
         lastUserMessageAt: Date? = nil,
         createdAt: Date,
         updatedAt: Date
