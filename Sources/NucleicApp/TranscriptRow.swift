@@ -510,10 +510,26 @@ private struct AuthErrorRow: View {
 /// `AppStore.revertOpenSession`). The arrow is absent (`onRevert == nil`) while a turn runs.
 private struct UserMessageBubble: View {
     @Environment(\.appPalette) private var palette
+    /// The user's own text, with any attachment reference block split back out (see
+    /// `AttachmentMaterializer.split`) so it renders as previews rather than a raw path list.
     let text: String
+    /// Attachment paths (relative to `worktreeRoot`) pulled out of the raw message, rendered
+    /// as inline image previews / file cards beneath the bubble. Empty for an ordinary message.
+    let attachmentPaths: [String]
+    /// Session worktree the attachment paths resolve against, so the actual image can be shown.
+    /// `nil` (or a since-cleaned file) degrades to a name/type card rather than a broken image.
+    let worktreeRoot: String?
     let onRevert: (() -> Void)?
     @State private var hovering = false
     @State private var expanded = false
+
+    init(text rawText: String, worktreeRoot: String?, onRevert: (() -> Void)?) {
+        let split = AttachmentMaterializer.split(augmentedMessage: rawText)
+        self.text = split.text
+        self.attachmentPaths = split.attachmentPaths
+        self.worktreeRoot = worktreeRoot
+        self.onRevert = onRevert
+    }
 
     /// Collapsed bubbles show at most this many lines before a "Show more". A message
     /// only counts as "long" (and gets the toggle) once it would overflow this.
@@ -534,17 +550,31 @@ private struct UserMessageBubble: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
-            HStack {
-                Spacer(minLength: 40)
-                Text(text)
-                    .lineSpacing(4)
-                    .foregroundStyle(AppTheme.primaryText)
-                    .textSelection(.enabled)
-                    .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
-                    .background { if isLong { truncationProbe } }
-                    .frame(alignment: .trailing)
+            if !attachmentPaths.isEmpty {
+                // Attachments read above the caption, mirroring how a screenshot + question is
+                // usually posed. Each resolves against the worktree for a live image preview.
+                VStack(alignment: .trailing, spacing: 6) {
+                    ForEach(attachmentPaths, id: \.self) { path in
+                        AttachmentPreview(relativePath: path, worktreeRoot: worktreeRoot)
+                    }
+                }
+                .padding(.bottom, text.isEmpty ? 0 : 3)
+            }
+            // An attachment-only message (files dropped in with no prose) shows just the
+            // previews above — no empty bubble.
+            if !text.isEmpty {
+                HStack {
+                    Spacer(minLength: 40)
+                    Text(text)
+                        .lineSpacing(4)
+                        .foregroundStyle(AppTheme.primaryText)
+                        .textSelection(.enabled)
+                        .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
+                        .background { if isLong { truncationProbe } }
+                        .frame(alignment: .trailing)
+                }
             }
             if isTruncated {
                 Button {
