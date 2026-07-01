@@ -3625,10 +3625,14 @@ public final class AppStore: ConflictArbiter {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
-        let text = await augmentWithAttachments(text, attachments, worktree: openSession?.worktreePath)
+        // Keep the original text and per-file references separately so a message that ends up
+        // *queued* can show and restore its attachments as chips rather than raw path text.
+        let (augmented, queuedAttachments) = await augmentWithAttachments(
+            text, attachments, worktree: openSession?.worktreePath)
+        let display = QueuedMessage(text: text, attachments: queuedAttachments)
         do {
-            try await controller.sendInput(AgentInput(text: text))
-            maybeNameSession(sessionID, firstMessage: text)  // first send names the session
+            try await controller.sendInput(AgentInput(text: augmented), display: display)
+            maybeNameSession(sessionID, firstMessage: augmented)  // first send names the session
             // A message queued mid-turn produces no event, so the event observer won't
             // refresh the open snapshot — pull it directly so the "queued" indicator appears
             // right away. (When the send started a turn instead, the snapshot still reflects
