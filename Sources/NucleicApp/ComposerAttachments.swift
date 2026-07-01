@@ -60,6 +60,18 @@ struct ComposerAttachment: Identifiable, Equatable, Sendable {
 // MARK: - Ingestion
 
 extension ComposerAttachment {
+    /// Reconstruct a composer attachment from a queued message's on-disk reference (relative to
+    /// the working-tree root). Used when a queued message is cancelled for editing, so its
+    /// attachments come back as real chips — thumbnail and type — rather than raw path text.
+    static func fromQueued(_ ref: QueuedAttachment, worktreeRoot: String) -> ComposerAttachment {
+        let url = URL(fileURLWithPath: worktreeRoot, isDirectory: true)
+            .appendingPathComponent(ref.relativePath)
+        return ComposerAttachment(
+            filename: ref.filename,
+            payload: .fileURL(url),
+            utType: UTType(filenameExtension: url.pathExtension))
+    }
+
     /// Wrap file URLs (from the attach panel, a dropped file, or a copied Finder item).
     static func fromFileURLs(_ urls: [URL]) -> [ComposerAttachment] {
         urls.filter(\.isFileURL).map { url in
