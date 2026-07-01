@@ -446,6 +446,30 @@ public actor SessionController {
             controlSocketHostPath: controlSocketHostPath)
     }
 
+    /// The per-session writable claude-home (sibling of the transcript), canonicalized to the same
+    /// path the container mounts it at. The single definition both ``containerSpec()`` (which seeds
+    /// and exports credentials into it) and the post-turn login write-back use, so they can never
+    /// disagree on where this session's `.credentials.json` lives.
+    private func claudeHomePath() -> String {
+        let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
+        return GitWorktreeManager.canonical(
+            (sessionDir as NSString).appendingPathComponent("claude-home"))
+    }
+
+    /// After a containerized Claude turn, propagate the sandbox's login back into the Keychain when
+    /// it's newer than what the Keychain holds. The containerized `claude` refreshes its OAuth token
+    /// when the short-lived access token expires (~daily), rotating the shared refresh token; without
+    /// this the rotated token stayed trapped in the container file and the Keychain kept an
+    /// invalidated one, stranding the sandbox at the next expiry ("Not logged in") even though the
+    /// host — sharing the one Keychain item — stayed logged in. Gated to sandboxed Claude sessions
+    /// (host runs use the Keychain directly, so there's nothing to reconcile); a no-op off OAuth. See
+    /// ``ClaudeLoginKeychain``.
+    private func syncClaudeLoginBack() {
+        guard session.backend == .claudeCode, isSandboxed else { return }
+        let path = (claudeHomePath() as NSString).appendingPathComponent(".credentials.json")
+        ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
+    }
+
     /// Seed a per-session agent home for Codex/Grok: copy the host's `~/<dirName>` (`.codex` /
     /// `.grok` — plain-file auth dirs holding the login + config, unlike Claude's Keychain) into
     /// `<writableHome>/<dirName>`, so the containerized agent — whose `$HOME` is `writableHome` —
