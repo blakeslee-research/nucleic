@@ -558,8 +558,13 @@ public actor SessionController {
     /// host-side only — the secret is written into the bind-mounted per-session claude-home,
     /// never passed on a command line, and the host Keychain is only read, never modified.
     private static func exportLoginCredentials(into claudeHome: String) {
-        guard let json = readKeychainCredentials(), !json.isEmpty else { return }
         let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
+        // Reconcile first: if a prior turn's containerized `claude` refreshed this file to a newer
+        // login than the Keychain holds (e.g. the app was killed before the post-turn write-back
+        // ran), push it back so the export below re-hydrates from the freshest lineage instead of
+        // clobbering it with a stale snapshot. No-op when the file is absent/older (LOGIN SYNC).
+        ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
+        guard let json = readKeychainCredentials(), !json.isEmpty else { return }
         guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
     }
