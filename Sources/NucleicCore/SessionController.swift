@@ -293,8 +293,7 @@ public actor SessionController {
         // Keychain, not a file, so it must be exported as `.credentials.json` (the file claude
         // reads on Linux) or the containerized claude reports "Not logged in". Never touches
         // the host's real ~/.claude.
-        let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
-        let writableHost = canon((sessionDir as NSString).appendingPathComponent("claude-home"))
+        let writableHost = claudeHomePath()
         let isNewHome = !FileManager.default.fileExists(atPath: writableHost)
         try? FileManager.default.createDirectory(
             atPath: writableHost, withIntermediateDirectories: true)
