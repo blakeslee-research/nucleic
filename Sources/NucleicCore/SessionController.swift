@@ -33,11 +33,14 @@ public actor SessionController {
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
     private var userTurnCount = 0
-    /// A conversational follow-up that arrived while the previous turn's run was still
+    /// Conversational follow-ups that arrived while the previous turn's run was still
     /// closing (its terminal event already flipped us to `awaitingInput`, but the backend
-    /// stream hadn't finished, so `runTask` was still set). Held here and started the
-    /// instant the current run finishes — never dropped.
-    private var pendingInput: AgentInput?
+    /// stream hadn't finished, so `runTask` was still set). Held here and sent — coalesced
+    /// into a single combined turn — the instant the current run finishes; never dropped.
+    /// Kept as discrete items (not one merged input) so the composer can show and cancel each
+    /// queued message individually. `input` is the agent-facing text (attachment paths already
+    /// folded in); `display` is the original text + attachments for the composer's indicator.
+    private var pendingQueue: [(input: AgentInput, display: QueuedMessage)] = []
 
     public init(
         session: Session,
