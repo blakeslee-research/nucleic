@@ -646,6 +646,146 @@ private struct FullHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
+/// One attachment shown beneath a user message: an inline thumbnail when it's an image whose
+/// bytes are reachable in the session worktree, otherwise a file-type card (icon · name · type).
+/// The card doubles as the fallback when an image can't be loaded — the file was cleaned up, or
+/// we're viewing without the worktree — so a past message still records what was attached. When
+/// the file is on disk the preview opens it in the default app on click.
+private struct AttachmentPreview: View {
+    /// Path relative to `worktreeRoot`, e.g. `.nucleic/attachments/<token>-shot.png`.
+    let relativePath: String
+    let worktreeRoot: String?
+
+    /// Longest edge of an image preview; small images render at their natural size (never upscaled).
+    private static let maxImageWidth: CGFloat = 260
+    private static let maxImageHeight: CGFloat = 200
+
+    @State private var image: NSImage?
+    @State private var didAttemptLoad = false
+
+    /// Original file name (materializer collision token stripped) for display.
+    private var name: String { AttachmentMaterializer.displayName(forStoredPath: relativePath) }
+    private var utType: UTType? { UTType(filenameExtension: (name as NSString).pathExtension) }
+    private var isImage: Bool { utType?.conforms(to: .image) ?? false }
+    /// Absolute file URL, when we know where the worktree is.
+    private var fileURL: URL? {
+        worktreeRoot.map { URL(fileURLWithPath: $0).appendingPathComponent(relativePath) }
+    }
+    private var fileExists: Bool {
+        fileURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    }
+    /// A friendly type label — "PNG image", "PDF document", … — falling back to the uppercased
+    /// extension (or plain "File") when the system has no description for the type.
+    private var typeLabel: String {
+        if let description = utType?.localizedDescription, !description.isEmpty { return description }
+        let ext = (name as NSString).pathExtension
+        return ext.isEmpty ? "File" : "\(ext.uppercased()) file"
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                imagePreview(image)
+            } else {
+                fileCard
+            }
+        }
+        .modifier(OpenAttachmentOnTap(url: fileExists ? fileURL : nil, name: name))
+        .onAppear(perform: loadImageIfNeeded)
+    }
+
+    /// Load the image once, lazily, when the row scrolls in — and only if it's actually an
+    /// image whose bytes are on disk. Anything else stays on the card path.
+    private func loadImageIfNeeded() {
+        guard !didAttemptLoad else { return }
+        didAttemptLoad = true
+        guard isImage, fileExists, let fileURL else { return }
+        image = NSImage(contentsOf: fileURL)
+    }
+
+    private func imagePreview(_ image: NSImage) -> some View {
+        let size = displaySize(for: image)
+        return VStack(alignment: .leading, spacing: 3) {
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size.width, height: size.height)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            nameAndType.frame(maxWidth: size.width, alignment: .leading)
+        }
+    }
+
+    private var fileCard: some View {
+        HStack(spacing: 9) {
+            Image(nsImage: fileIcon)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 30, height: 30)
+            nameAndType
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+    }
+
+    /// File name over a smaller, dimmer type line — the "name and type in subtext" pairing used
+    /// by both the card and the image caption.
+    private var nameAndType: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(name)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(AppTheme.primaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(typeLabel)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: 190, alignment: .leading)
+    }
+
+    /// The icon for a non-image file: the real Finder icon when the file is on disk, else a
+    /// generic icon derived from the file's type.
+    private var fileIcon: NSImage {
+        if let fileURL, fileExists { return NSWorkspace.shared.icon(forFile: fileURL.path) }
+        return NSWorkspace.shared.icon(for: utType ?? .data)
+    }
+
+    /// Fit the image within the preview bounds, preserving aspect ratio and never upscaling past
+    /// its natural size, so the frame hugs the picture instead of letterboxing it.
+    private func displaySize(for image: NSImage) -> CGSize {
+        let natural = image.size
+        guard natural.width > 0, natural.height > 0 else {
+            return CGSize(width: Self.maxImageWidth, height: Self.maxImageHeight)
+        }
+        let scale = min(Self.maxImageWidth / natural.width, Self.maxImageHeight / natural.height, 1)
+        return CGSize(width: natural.width * scale, height: natural.height * scale)
+    }
+}
+
+/// Makes an attachment preview open its file in the default app on click — with a link cursor
+/// and an "Open …" tooltip — but only when the file is actually reachable; a stale reference
+/// stays inert (and just shows its name) rather than offering a dead click.
+private struct OpenAttachmentOnTap: ViewModifier {
+    let url: URL?
+    let name: String
+
+    func body(content: Content) -> some View {
+        if let url {
+            content
+                .contentShape(Rectangle())
+                .onTapGesture { NSWorkspace.shared.open(url) }
+                .pointerStyle(.link)
+                .help("Open \(name)")
+        } else {
+            content.help(name)
+        }
+    }
+}
+
 /// A tool call rendered as a self-contained rounded "card". The header (icon,
 /// tool name, and the most informative argument) is always visible; the tool's
 /// output is tucked inside and revealed on tap. Collapsed by default to keep the
