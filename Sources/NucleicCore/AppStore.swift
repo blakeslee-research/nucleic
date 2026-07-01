@@ -3648,34 +3648,43 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Write `attachments` into `worktree` (off the main actor — they may be large media) and
-    /// append their reference block to `text`. Best-effort: on any write failure the message is
-    /// sent without the references rather than dropped, with the reason surfaced in `lastError`.
-    /// A no-op (returns `text` unchanged) when there are no attachments or no working tree.
+    /// append their reference block to `text`, returning both the augmented text (what the agent
+    /// reads) and a per-file reference list (so a queued message can show and restore them as
+    /// chips). Best-effort: on any write failure the message is sent without the references
+    /// rather than dropped, with the reason surfaced in `lastError`. A no-op (returns `text`
+    /// unchanged, no references) when there are no attachments or no working tree.
     private func augmentWithAttachments(
         _ text: String, _ attachments: [PendingAttachment], worktree: String?
-    ) async -> String {
-        guard !attachments.isEmpty, let worktree else { return text }
+    ) async -> (text: String, attachments: [QueuedAttachment]) {
+        guard !attachments.isEmpty, let worktree else { return (text, []) }
         do {
             let paths = try await Task.detached(priority: .userInitiated) {
                 try AttachmentMaterializer.materialize(attachments, intoWorktree: worktree)
             }.value
-            return AttachmentMaterializer.augment(message: text, withReferencePaths: paths)
+            let augmented = AttachmentMaterializer.augment(message: text, withReferencePaths: paths)
+            // `materialize` returns paths in attachment order, so zip pairs each file's original
+            // name with where it landed.
+            let refs = zip(attachments, paths).map {
+                QueuedAttachment(filename: $0.0.filename, relativePath: $0.1)
+            }
+            return (augmented, refs)
         } catch {
             lastError = "Attaching files failed: \(error.localizedDescription)"
-            return text
+            return (text, [])
         }
     }
 
-    /// Cancel the open chat's queued (not-yet-sent) follow-up, returning its text so the
-    /// composer can refill it for editing. Returns `nil` if nothing was queued.
+    /// Cancel one of the open chat's queued (not-yet-sent) follow-ups by id, returning the
+    /// removed message so the composer can refill its text and restore its attachment chips.
+    /// Returns `nil` if nothing matched.
     @discardableResult
-    public func cancelOpenQueuedMessage() async -> String? {
+    public func cancelOpenQueuedMessage(id: QueuedMessage.ID) async -> QueuedMessage? {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
-        let text = await controller.cancelQueuedInput()
+        let removed = await controller.cancelQueuedMessage(id: id)
         let snapshot = await controller.snapshot
         if sessionID == openSessionID { openSession = snapshot.session }
         broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
-        return text
+        return removed
     }
 
     /// Revert the open chat to just before the user message at `seq`: wipe the transcript
