@@ -698,20 +698,55 @@ public actor SessionController {
         }
     }
 
-    /// Drop a queued (not-yet-sent) follow-up, returning its text so the UI can refill the
-    /// composer for editing. Returns `nil` if nothing is queued. If the queued message was
-    /// only holding the session `running` past a finished turn (the run already closed),
-    /// settle back to `awaitingInput`; if a turn is genuinely still in flight, leave the
-    /// status alone — the agent is still working.
+    /// Recompute the session's queued indicators from `pendingQueue`: the per-message list the
+    /// composer renders, and the newline-joined text summary kept for the wire summary / iOS
+    /// remote (which still shows the queue as a single string).
+    private func refreshQueuedState() {
+        session.queuedMessages = pendingQueue.map(\.display)
+        let joined = pendingQueue.map { summaryLine(for: $0.display) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        session.queuedMessage = joined.isEmpty ? nil : joined
+    }
+
+    /// A one-line summary of a queued message for the plain-text indicator: its text, or — for
+    /// an attachment-only message — the attachment names, so the indicator is never blank.
+    private func summaryLine(for message: QueuedMessage) -> String {
+        if !message.text.isEmpty { return message.text }
+        return message.attachments.map(\.filename).joined(separator: ", ")
+    }
+
+    /// Drop every queued (not-yet-sent) follow-up, returning the joined text so the UI can refill
+    /// the composer for editing. Returns `nil` if nothing is queued.
+    @discardableResult
     public func cancelQueuedInput() -> String? {
-        guard let pending = pendingInput else { return nil }
-        pendingInput = nil
-        session.queuedMessage = nil
-        if runTask == nil, !session.status.isTerminal {
+        guard !pendingQueue.isEmpty else { return nil }
+        let text = session.queuedMessage
+        pendingQueue.removeAll()
+        settleAfterQueueChange()
+        return text
+    }
+
+    /// Drop a single queued follow-up by id, returning the removed item so the composer can
+    /// refill its text and restore its attachment chips. Returns `nil` if no queued message has
+    /// that id.
+    @discardableResult
+    public func cancelQueuedMessage(id: QueuedMessage.ID) -> QueuedMessage? {
+        guard let index = pendingQueue.firstIndex(where: { $0.display.id == id }) else { return nil }
+        let removed = pendingQueue.remove(at: index).display
+        settleAfterQueueChange()
+        return removed
+    }
+
+    /// Shared tail of a queue removal: refresh the indicators and, if the queue is now empty and
+    /// no turn is actually in flight (the queue was only holding the session `running` past a
+    /// finished run), settle back to `awaitingInput`. A genuinely in-flight turn is left alone.
+    private func settleAfterQueueChange() {
+        refreshQueuedState()
+        if pendingQueue.isEmpty, runTask == nil, !session.status.isTerminal {
             session.status = .awaitingInput
         }
         session.updatedAt = now()
-        return pending.plainText
     }
 
     /// Start one conversational turn carrying `input`: resume the backend's native session
