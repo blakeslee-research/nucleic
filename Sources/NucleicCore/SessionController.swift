@@ -654,7 +654,12 @@ public actor SessionController {
     /// chat history stays complete. In conversational mode each message is its own
     /// single-shot run: the first starts the session, later ones `resume` it (which
     /// also carries the message), so context is retained across turns.
-    public func sendInput(_ input: AgentInput) async throws {
+    ///
+    /// `display` carries the composer-facing form of the message (original text, before
+    /// attachment path references are folded into `input`, plus its attachments) — used only
+    /// when the message is queued, so the composer can show and cancel it individually. When the
+    /// message sends immediately it's ignored; when omitted, a text-only item is synthesized.
+    public func sendInput(_ input: AgentInput, display: QueuedMessage? = nil) async throws {
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
         if input.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
 
@@ -662,15 +667,16 @@ public actor SessionController {
             // A turn is still in flight (or wrapping up). The backend emits the turn's
             // terminal `runFinished` — which flips us to `awaitingInput` and re-enables the
             // composer — *before* its event stream actually closes and `runTask` clears. A
-            // follow-up sent while a turn runs must NOT be dropped: queue it (coalescing if
-            // several arrive) and keep the session `running` so it starts the instant the
-            // current run finishes (see `finishRun`). The queued text is deliberately NOT
-            // injected into the transcript yet — it's held as `session.queuedMessage` and
-            // injected only when it actually sends, so a queued message never interleaves
-            // with the in-flight turn's streaming output.
+            // follow-up sent while a turn runs must NOT be dropped: queue it (as its own item,
+            // alongside any already waiting) and keep the session `running` so it starts the
+            // instant the current run finishes (see `finishRun`, which coalesces the queue into
+            // one turn). The queued text is deliberately NOT injected into the transcript yet —
+            // it's held in `pendingQueue` and injected only when it actually sends, so a queued
+            // message never interleaves with the in-flight turn's streaming output.
             if runTask != nil {
-                pendingInput = pendingInput.map { AgentInput(parts: $0.parts + input.parts) } ?? input
-                session.queuedMessage = pendingInput?.plainText
+                let item = display ?? QueuedMessage(text: input.plainText ?? "")
+                pendingQueue.append((input: input, display: item))
+                refreshQueuedState()
                 session.status = .running
                 session.updatedAt = now()
                 return
