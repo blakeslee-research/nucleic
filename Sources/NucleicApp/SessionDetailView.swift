@@ -1255,10 +1255,16 @@ struct SessionDetailView: View {
                 QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
-            // A follow-up the user submitted while the agent is still working, held to send
-            // the instant the current turn finishes. Shows the queued text with a cancel ✕.
-            if let queued = session?.queuedMessage, !queued.isEmpty {
-                queuedMessageBar(queued)
+            // Follow-ups the user submitted while the agent is still working, held to send the
+            // instant the current turn finishes. Each is shown as its own pill (with its
+            // attachments) and can be cancelled individually; they still send as one combined turn.
+            if let queued = session?.queuedMessages, !queued.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(queued) { message in
+                        queuedMessageBar(message)
+                    }
+                }
+                .padding(.trailing, sendButtonWidth + 8)
             }
             // Staged attachments (attach button / paste / drag), shown above the field. Hidden in
             // an archived chat, where the composer is inert.
