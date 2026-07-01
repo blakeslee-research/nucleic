@@ -86,4 +86,55 @@ import Testing
         // No paths ⇒ message is returned unchanged.
         #expect(AttachmentMaterializer.augment(message: "hi", withReferencePaths: []) == "hi")
     }
+
+    @Test func splitRecoversTextAndPaths() {
+        let paths = [".nucleic/attachments/aa11bb22-a.png", ".nucleic/attachments/cc33dd44-b.pdf"]
+        let augmented = AttachmentMaterializer.augment(message: "look here", withReferencePaths: paths)
+        let (text, recovered) = AttachmentMaterializer.split(augmentedMessage: augmented)
+        #expect(text == "look here")
+        #expect(recovered == paths)
+    }
+
+    @Test func splitRecoversAttachmentOnlyMessage() {
+        let paths = [".nucleic/attachments/aa11bb22-a.png"]
+        let augmented = AttachmentMaterializer.augment(message: "", withReferencePaths: paths)
+        let (text, recovered) = AttachmentMaterializer.split(augmentedMessage: augmented)
+        #expect(text == "")
+        #expect(recovered == paths)
+    }
+
+    @Test func splitPreservesMultilineUserText() {
+        // A user message with its own blank line survives the round trip intact.
+        let message = "line one\n\nline three"
+        let paths = [".nucleic/attachments/aa11bb22-a.png"]
+        let augmented = AttachmentMaterializer.augment(message: message, withReferencePaths: paths)
+        let (text, recovered) = AttachmentMaterializer.split(augmentedMessage: augmented)
+        #expect(text == message)
+        #expect(recovered == paths)
+    }
+
+    @Test func splitLeavesUnaugmentedMessageUntouched() {
+        let plain = "just a message\nwith two lines"
+        let (text, paths) = AttachmentMaterializer.split(augmentedMessage: plain)
+        #expect(text == plain)
+        #expect(paths.isEmpty)
+    }
+
+    @Test func splitIgnoresBulletListThatIsntOurs() {
+        // A bullet list not pointing into the attachments dir (and with no header) is left be.
+        let message = "todo:\n- .nucleic/other/x\n- something"
+        let (text, paths) = AttachmentMaterializer.split(augmentedMessage: message)
+        #expect(text == message)
+        #expect(paths.isEmpty)
+    }
+
+    @Test func displayNameStripsCollisionToken() {
+        #expect(AttachmentMaterializer.displayName(
+            forStoredPath: ".nucleic/attachments/aa11bb22-screenshot.png") == "screenshot.png")
+        // A hyphenated original name past the token is preserved whole.
+        #expect(AttachmentMaterializer.displayName(
+            forStoredPath: ".nucleic/attachments/aa11bb22-my-report-v2.pdf") == "my-report-v2.pdf")
+        // A name carrying no token is returned as-is.
+        #expect(AttachmentMaterializer.displayName(forStoredPath: "notes.txt") == "notes.txt")
+    }
 }
