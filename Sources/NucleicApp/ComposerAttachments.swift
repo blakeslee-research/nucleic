@@ -147,10 +147,12 @@ struct ComposerAttachmentBar: View {
     }
 }
 
-/// A single attachment chip: a thumbnail, the (truncated) name, and a remove button.
+/// A single attachment chip: a thumbnail, the (truncated) name, and — when it's removable — a
+/// remove button. Pass `onRemove: nil` for a display-only chip (e.g. on a queued message, where
+/// the whole message is cancelled as a unit rather than per-attachment).
 struct ComposerAttachmentChip: View {
     let attachment: ComposerAttachment
-    var onRemove: () -> Void
+    var onRemove: (() -> Void)?
     @State private var hovering = false
 
     var body: some View {
@@ -166,12 +168,14 @@ struct ComposerAttachmentChip: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: 130, alignment: .leading)
-            Button(action: onRemove) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Remove attachment")
             }
-            .buttonStyle(.plain)
-            .help("Remove attachment")
         }
         .padding(.leading, 5)
         .padding(.trailing, 6)
