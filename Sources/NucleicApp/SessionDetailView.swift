@@ -501,7 +501,7 @@ struct SessionDetailView: View {
             Button {
                 Task { await store.setOpenSessionAutoShip(!on) }
             } label: {
-                Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
+                Label("Ship", systemImage: on ? "shippingbox.fill" : "shippingbox")
                     .foregroundStyle(on ? composerAccent : Color.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
