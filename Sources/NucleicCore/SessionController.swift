@@ -33,11 +33,14 @@ public actor SessionController {
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
     private var userTurnCount = 0
-    /// A conversational follow-up that arrived while the previous turn's run was still
+    /// Conversational follow-ups that arrived while the previous turn's run was still
     /// closing (its terminal event already flipped us to `awaitingInput`, but the backend
-    /// stream hadn't finished, so `runTask` was still set). Held here and started the
-    /// instant the current run finishes — never dropped.
-    private var pendingInput: AgentInput?
+    /// stream hadn't finished, so `runTask` was still set). Held here and sent — coalesced
+    /// into a single combined turn — the instant the current run finishes; never dropped.
+    /// Kept as discrete items (not one merged input) so the composer can show and cancel each
+    /// queued message individually. `input` is the agent-facing text (attachment paths already
+    /// folded in); `display` is the original text + attachments for the composer's indicator.
+    private var pendingQueue: [(input: AgentInput, display: QueuedMessage)] = []
 
     public init(
         session: Session,
@@ -294,7 +297,7 @@ public actor SessionController {
         // reads on Linux) or the containerized claude reports "Not logged in". Never touches
         // the host's real ~/.claude.
         let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
-        let writableHost = canon((sessionDir as NSString).appendingPathComponent("claude-home"))
+        let writableHost = claudeHomePath()
         let isNewHome = !FileManager.default.fileExists(atPath: writableHost)
         try? FileManager.default.createDirectory(
             atPath: writableHost, withIntermediateDirectories: true)
@@ -447,6 +450,30 @@ public actor SessionController {
             controlSocketHostPath: controlSocketHostPath)
     }
 
+    /// The per-session writable claude-home (sibling of the transcript), canonicalized to the same
+    /// path the container mounts it at. The single definition both ``containerSpec()`` (which seeds
+    /// and exports credentials into it) and the post-turn login write-back use, so they can never
+    /// disagree on where this session's `.credentials.json` lives.
+    private func claudeHomePath() -> String {
+        let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
+        return GitWorktreeManager.canonical(
+            (sessionDir as NSString).appendingPathComponent("claude-home"))
+    }
+
+    /// After a containerized Claude turn, propagate the sandbox's login back into the Keychain when
+    /// it's newer than what the Keychain holds. The containerized `claude` refreshes its OAuth token
+    /// when the short-lived access token expires (~daily), rotating the shared refresh token; without
+    /// this the rotated token stayed trapped in the container file and the Keychain kept an
+    /// invalidated one, stranding the sandbox at the next expiry ("Not logged in") even though the
+    /// host — sharing the one Keychain item — stayed logged in. Gated to sandboxed Claude sessions
+    /// (host runs use the Keychain directly, so there's nothing to reconcile); a no-op off OAuth. See
+    /// ``ClaudeLoginKeychain``.
+    private func syncClaudeLoginBack() {
+        guard session.backend == .claudeCode, isSandboxed else { return }
+        let path = (claudeHomePath() as NSString).appendingPathComponent(".credentials.json")
+        ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
+    }
+
     /// Seed a per-session agent home for Codex/Grok: copy the host's `~/<dirName>` (`.codex` /
     /// `.grok` — plain-file auth dirs holding the login + config, unlike Claude's Keychain) into
     /// `<writableHome>/<dirName>`, so the containerized agent — whose `$HOME` is `writableHome` —
@@ -535,8 +562,13 @@ public actor SessionController {
     /// host-side only — the secret is written into the bind-mounted per-session claude-home,
     /// never passed on a command line, and the host Keychain is only read, never modified.
     private static func exportLoginCredentials(into claudeHome: String) {
-        guard let json = readKeychainCredentials(), !json.isEmpty else { return }
         let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
+        // Reconcile first: if a prior turn's containerized `claude` refreshed this file to a newer
+        // login than the Keychain holds (e.g. the app was killed before the post-turn write-back
+        // ran), push it back so the export below re-hydrates from the freshest lineage instead of
+        // clobbering it with a stale snapshot. No-op when the file is absent/older (LOGIN SYNC).
+        ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
+        guard let json = readKeychainCredentials(), !json.isEmpty else { return }
         guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
     }
@@ -623,7 +655,12 @@ public actor SessionController {
     /// chat history stays complete. In conversational mode each message is its own
     /// single-shot run: the first starts the session, later ones `resume` it (which
     /// also carries the message), so context is retained across turns.
-    public func sendInput(_ input: AgentInput) async throws {
+    ///
+    /// `display` carries the composer-facing form of the message (original text, before
+    /// attachment path references are folded into `input`, plus its attachments) — used only
+    /// when the message is queued, so the composer can show and cancel it individually. When the
+    /// message sends immediately it's ignored; when omitted, a text-only item is synthesized.
+    public func sendInput(_ input: AgentInput, display: QueuedMessage? = nil) async throws {
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
         if input.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
 
@@ -631,15 +668,16 @@ public actor SessionController {
             // A turn is still in flight (or wrapping up). The backend emits the turn's
             // terminal `runFinished` — which flips us to `awaitingInput` and re-enables the
             // composer — *before* its event stream actually closes and `runTask` clears. A
-            // follow-up sent while a turn runs must NOT be dropped: queue it (coalescing if
-            // several arrive) and keep the session `running` so it starts the instant the
-            // current run finishes (see `finishRun`). The queued text is deliberately NOT
-            // injected into the transcript yet — it's held as `session.queuedMessage` and
-            // injected only when it actually sends, so a queued message never interleaves
-            // with the in-flight turn's streaming output.
+            // follow-up sent while a turn runs must NOT be dropped: queue it (as its own item,
+            // alongside any already waiting) and keep the session `running` so it starts the
+            // instant the current run finishes (see `finishRun`, which coalesces the queue into
+            // one turn). The queued text is deliberately NOT injected into the transcript yet —
+            // it's held in `pendingQueue` and injected only when it actually sends, so a queued
+            // message never interleaves with the in-flight turn's streaming output.
             if runTask != nil {
-                pendingInput = pendingInput.map { AgentInput(parts: $0.parts + input.parts) } ?? input
-                session.queuedMessage = pendingInput?.plainText
+                let item = display ?? QueuedMessage(text: input.plainText ?? "")
+                pendingQueue.append((input: input, display: item))
+                refreshQueuedState()
                 session.status = .running
                 session.updatedAt = now()
                 return
@@ -661,20 +699,55 @@ public actor SessionController {
         }
     }
 
-    /// Drop a queued (not-yet-sent) follow-up, returning its text so the UI can refill the
-    /// composer for editing. Returns `nil` if nothing is queued. If the queued message was
-    /// only holding the session `running` past a finished turn (the run already closed),
-    /// settle back to `awaitingInput`; if a turn is genuinely still in flight, leave the
-    /// status alone — the agent is still working.
+    /// Recompute the session's queued indicators from `pendingQueue`: the per-message list the
+    /// composer renders, and the newline-joined text summary kept for the wire summary / iOS
+    /// remote (which still shows the queue as a single string).
+    private func refreshQueuedState() {
+        session.queuedMessages = pendingQueue.map(\.display)
+        let joined = pendingQueue.map { summaryLine(for: $0.display) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        session.queuedMessage = joined.isEmpty ? nil : joined
+    }
+
+    /// A one-line summary of a queued message for the plain-text indicator: its text, or — for
+    /// an attachment-only message — the attachment names, so the indicator is never blank.
+    private func summaryLine(for message: QueuedMessage) -> String {
+        if !message.text.isEmpty { return message.text }
+        return message.attachments.map(\.filename).joined(separator: ", ")
+    }
+
+    /// Drop every queued (not-yet-sent) follow-up, returning the joined text so the UI can refill
+    /// the composer for editing. Returns `nil` if nothing is queued.
+    @discardableResult
     public func cancelQueuedInput() -> String? {
-        guard let pending = pendingInput else { return nil }
-        pendingInput = nil
-        session.queuedMessage = nil
-        if runTask == nil, !session.status.isTerminal {
+        guard !pendingQueue.isEmpty else { return nil }
+        let text = session.queuedMessage
+        pendingQueue.removeAll()
+        settleAfterQueueChange()
+        return text
+    }
+
+    /// Drop a single queued follow-up by id, returning the removed item so the composer can
+    /// refill its text and restore its attachment chips. Returns `nil` if no queued message has
+    /// that id.
+    @discardableResult
+    public func cancelQueuedMessage(id: QueuedMessage.ID) -> QueuedMessage? {
+        guard let index = pendingQueue.firstIndex(where: { $0.display.id == id }) else { return nil }
+        let removed = pendingQueue.remove(at: index).display
+        settleAfterQueueChange()
+        return removed
+    }
+
+    /// Shared tail of a queue removal: refresh the indicators and, if the queue is now empty and
+    /// no turn is actually in flight (the queue was only holding the session `running` past a
+    /// finished run), settle back to `awaitingInput`. A genuinely in-flight turn is left alone.
+    private func settleAfterQueueChange() {
+        refreshQueuedState()
+        if pendingQueue.isEmpty, runTask == nil, !session.status.isTerminal {
             session.status = .awaitingInput
         }
         session.updatedAt = now()
-        return pending.plainText
     }
 
     /// Start one conversational turn carrying `input`: resume the backend's native session
@@ -1304,24 +1377,31 @@ public actor SessionController {
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
         // starts, so a stale approval can't bleed into the next turn.
         await resolveOrphanedApprovals(reason: "The run ended before this request was answered.")
+        // The turn just ended; the containerized `claude` may have refreshed (and rotated) its OAuth
+        // login while it ran. Write the newer credential back to the Keychain now — the single choke
+        // point every run passes through, and it runs on every return path below (LOGIN SYNC).
+        syncClaudeLoginBack()
         if conversational {
-            // A follow-up that arrived mid-close runs now — never dropped. (Guarded on
-            // non-terminal so a message queued just as the session is shutting down or
-            // erroring out is discarded rather than resurrecting a dead session.)
-            if let pending = pendingInput, !session.status.isTerminal {
-                pendingInput = nil
-                session.queuedMessage = nil
-                // The queued message wasn't injected when it arrived (so it wouldn't
-                // interleave with the just-finished turn). Inject it now, as the turn it
-                // actually drives begins.
-                if let text = pending.plainText, !text.isEmpty {
+            // Follow-ups that arrived mid-close run now — never dropped. (Guarded on
+            // non-terminal so messages queued just as the session is shutting down or
+            // erroring out are discarded rather than resurrecting a dead session.) The whole
+            // queue coalesces into one combined turn: the discrete items exist for the
+            // composer's per-message display; the agent still sees a single follow-up.
+            if !pendingQueue.isEmpty, !session.status.isTerminal {
+                let combined = AgentInput(parts: pendingQueue.flatMap { $0.input.parts })
+                pendingQueue.removeAll()
+                refreshQueuedState()
+                // The queued messages weren't injected when they arrived (so they wouldn't
+                // interleave with the just-finished turn). Inject the combined text now, as the
+                // turn it actually drives begins.
+                if let text = combined.plainText, !text.isEmpty {
                     await ingest(synthetic(.userText(makeUserChunk(text))))
                 }
-                startConversationalTurn(pending)
+                startConversationalTurn(combined)
                 return
             }
-            pendingInput = nil
-            session.queuedMessage = nil
+            pendingQueue.removeAll()
+            refreshQueuedState()
             // A turn ended; the session stays alive for the next message. Keep
             // subscribers attached. Status was set to awaitingInput/error by the
             // turn's runFinished; if the stream died without one, settle to awaiting.

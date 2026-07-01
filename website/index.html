@@ -70,6 +70,16 @@
     color:var(--ink-faint);
   }
 
+  /* ---------- selection ----------
+     Chrome that isn't prose — buttons, the brand lockup, eyebrow labels,
+     badges/pills, agent chips, decorative index numbers, and ornamental
+     separators — has no text worth selecting; only the page's actual copy
+     (headlines, paragraphs, captions) stays selectable. The cockpit and
+     iPhone mocks scope their own user-select:none below. */
+  .btn,.brand,.kicker,.hero-badge,.ach,.card .no,.beta,.dotsep{
+    -webkit-user-select:none;user-select:none;
+  }
+
   /* ---------- top bar ---------- */
   header{
     position:sticky;top:0;z-index:20;

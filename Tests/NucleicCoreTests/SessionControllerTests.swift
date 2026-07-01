@@ -837,6 +837,75 @@ struct SessionControllerTests {
         await controller.shutdown()
     }
 
+    @Test func queuedMessagesAreTrackedIndividuallyWithTheirAttachments() async throws {
+        // Follow-ups queued mid-turn are held as discrete items (each with its own attachments)
+        // so the composer can show and cancel them individually — but they still coalesce into a
+        // single combined turn when the current one finishes.
+        let backend = GatedTurnBackend()
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .awaitingInput)  // turn 1 done, stream held open
+
+        try await controller.sendInput(
+            AgentInput(text: "look at this"),
+            display: QueuedMessage(
+                text: "look at this",
+                attachments: [QueuedAttachment(
+                    filename: "shot.png", relativePath: ".nucleic/attachments/ab-shot.png")]))
+        try await controller.sendInput(
+            AgentInput(text: "and this"), display: QueuedMessage(text: "and this"))
+
+        let snap = await controller.snapshot
+        #expect(snap.session.queuedMessages.count == 2)
+        #expect(snap.session.queuedMessages.first?.text == "look at this")
+        #expect(snap.session.queuedMessages.first?.attachments.first?.filename == "shot.png")
+        #expect(snap.session.queuedMessages.last?.text == "and this")
+        // The wire summary still exposes the queue as one joined string for the iOS remote.
+        #expect(snap.session.queuedMessage == "look at this\nand this")
+
+        // Release turn 1 → both queued messages coalesce into the single follow-up turn.
+        backend.release(turn: 1)
+        await waitFor { await self.assistantTexts(controller).contains("answer 2") }
+        #expect(await self.userTexts(controller) == ["q1", "look at this\nand this"])
+        #expect(await controller.snapshot.session.queuedMessages.isEmpty)
+        #expect(await controller.snapshot.session.queuedMessage == nil)
+        backend.release(turn: 2)
+
+        await controller.shutdown()
+    }
+
+    @Test func cancelQueuedMessageByIdRemovesOnlyThatOne() async throws {
+        let backend = GatedTurnBackend()
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .awaitingInput)
+
+        try await controller.sendInput(AgentInput(text: "a"), display: QueuedMessage(text: "a"))
+        try await controller.sendInput(AgentInput(text: "b"), display: QueuedMessage(text: "b"))
+        try await controller.sendInput(AgentInput(text: "c"), display: QueuedMessage(text: "c"))
+
+        let queued = await controller.snapshot.session.queuedMessages
+        #expect(queued.map(\.text) == ["a", "b", "c"])
+
+        // Cancel just the middle one; it's returned, and the others stay in order.
+        let removed = await controller.cancelQueuedMessage(id: queued[1].id)
+        #expect(removed?.text == "b")
+        #expect(await controller.snapshot.session.queuedMessages.map(\.text) == ["a", "c"])
+        #expect(await controller.snapshot.session.queuedMessage == "a\nc")
+
+        // The surviving two still coalesce into the follow-up turn.
+        backend.release(turn: 1)
+        await waitFor { await self.assistantTexts(controller).contains("answer 2") }
+        #expect(await self.userTexts(controller) == ["q1", "a\nc"])
+        backend.release(turn: 2)
+
+        await controller.shutdown()
+    }
+
     private func waitFor(timeoutMs: Int = 3000, _ predicate: @Sendable () async -> Bool) async {
         var elapsed = 0
         while await predicate() == false && elapsed < timeoutMs {

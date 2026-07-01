@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import NucleicCore
 
 /// Transcript display preferences.
@@ -362,6 +364,7 @@ struct TranscriptRow: View {
             // the rest, since the user turn is also non-response text.)
             UserMessageBubble(
                 text: chunk.text,
+                worktreeRoot: store.openSession?.worktreePath,
                 onRevert: onRevert.map { revert in { revert(event.seq) } })
                 .padding(.vertical, 4)
         case .assistantText(let chunk) where !chunk.isPartial:
@@ -509,10 +512,26 @@ private struct AuthErrorRow: View {
 /// `AppStore.revertOpenSession`). The arrow is absent (`onRevert == nil`) while a turn runs.
 private struct UserMessageBubble: View {
     @Environment(\.appPalette) private var palette
+    /// The user's own text, with any attachment reference block split back out (see
+    /// `AttachmentMaterializer.split`) so it renders as previews rather than a raw path list.
     let text: String
+    /// Attachment paths (relative to `worktreeRoot`) pulled out of the raw message, rendered
+    /// as inline image previews / file cards beneath the bubble. Empty for an ordinary message.
+    let attachmentPaths: [String]
+    /// Session worktree the attachment paths resolve against, so the actual image can be shown.
+    /// `nil` (or a since-cleaned file) degrades to a name/type card rather than a broken image.
+    let worktreeRoot: String?
     let onRevert: (() -> Void)?
     @State private var hovering = false
     @State private var expanded = false
+
+    init(text rawText: String, worktreeRoot: String?, onRevert: (() -> Void)?) {
+        let split = AttachmentMaterializer.split(augmentedMessage: rawText)
+        self.text = split.text
+        self.attachmentPaths = split.attachmentPaths
+        self.worktreeRoot = worktreeRoot
+        self.onRevert = onRevert
+    }
 
     /// Collapsed bubbles show at most this many lines before a "Show more". A message
     /// only counts as "long" (and gets the toggle) once it would overflow this.
@@ -533,17 +552,31 @@ private struct UserMessageBubble: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
-            HStack {
-                Spacer(minLength: 40)
-                Text(text)
-                    .lineSpacing(4)
-                    .foregroundStyle(AppTheme.primaryText)
-                    .textSelection(.enabled)
-                    .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
-                    .background { if isLong { truncationProbe } }
-                    .frame(alignment: .trailing)
+            if !attachmentPaths.isEmpty {
+                // Attachments read above the caption, mirroring how a screenshot + question is
+                // usually posed. Each resolves against the worktree for a live image preview.
+                VStack(alignment: .trailing, spacing: 6) {
+                    ForEach(attachmentPaths, id: \.self) { path in
+                        AttachmentPreview(relativePath: path, worktreeRoot: worktreeRoot)
+                    }
+                }
+                .padding(.bottom, text.isEmpty ? 0 : 3)
+            }
+            // An attachment-only message (files dropped in with no prose) shows just the
+            // previews above — no empty bubble.
+            if !text.isEmpty {
+                HStack {
+                    Spacer(minLength: 40)
+                    Text(text)
+                        .lineSpacing(4)
+                        .foregroundStyle(AppTheme.primaryText)
+                        .textSelection(.enabled)
+                        .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
+                        .background { if isLong { truncationProbe } }
+                        .frame(alignment: .trailing)
+                }
             }
             if isTruncated {
                 Button {
@@ -611,6 +644,146 @@ private struct CollapsedHeightKey: PreferenceKey {
 private struct FullHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// One attachment shown beneath a user message: an inline thumbnail when it's an image whose
+/// bytes are reachable in the session worktree, otherwise a file-type card (icon · name · type).
+/// The card doubles as the fallback when an image can't be loaded — the file was cleaned up, or
+/// we're viewing without the worktree — so a past message still records what was attached. When
+/// the file is on disk the preview opens it in the default app on click.
+private struct AttachmentPreview: View {
+    /// Path relative to `worktreeRoot`, e.g. `.nucleic/attachments/<token>-shot.png`.
+    let relativePath: String
+    let worktreeRoot: String?
+
+    /// Longest edge of an image preview; small images render at their natural size (never upscaled).
+    private static let maxImageWidth: CGFloat = 260
+    private static let maxImageHeight: CGFloat = 200
+
+    @State private var image: NSImage?
+    @State private var didAttemptLoad = false
+
+    /// Original file name (materializer collision token stripped) for display.
+    private var name: String { AttachmentMaterializer.displayName(forStoredPath: relativePath) }
+    private var utType: UTType? { UTType(filenameExtension: (name as NSString).pathExtension) }
+    private var isImage: Bool { utType?.conforms(to: .image) ?? false }
+    /// Absolute file URL, when we know where the worktree is.
+    private var fileURL: URL? {
+        worktreeRoot.map { URL(fileURLWithPath: $0).appendingPathComponent(relativePath) }
+    }
+    private var fileExists: Bool {
+        fileURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    }
+    /// A friendly type label — "PNG image", "PDF document", … — falling back to the uppercased
+    /// extension (or plain "File") when the system has no description for the type.
+    private var typeLabel: String {
+        if let description = utType?.localizedDescription, !description.isEmpty { return description }
+        let ext = (name as NSString).pathExtension
+        return ext.isEmpty ? "File" : "\(ext.uppercased()) file"
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                imagePreview(image)
+            } else {
+                fileCard
+            }
+        }
+        .modifier(OpenAttachmentOnTap(url: fileExists ? fileURL : nil, name: name))
+        .onAppear(perform: loadImageIfNeeded)
+    }
+
+    /// Load the image once, lazily, when the row scrolls in — and only if it's actually an
+    /// image whose bytes are on disk. Anything else stays on the card path.
+    private func loadImageIfNeeded() {
+        guard !didAttemptLoad else { return }
+        didAttemptLoad = true
+        guard isImage, fileExists, let fileURL else { return }
+        image = NSImage(contentsOf: fileURL)
+    }
+
+    private func imagePreview(_ image: NSImage) -> some View {
+        let size = displaySize(for: image)
+        return VStack(alignment: .leading, spacing: 3) {
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size.width, height: size.height)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            nameAndType.frame(maxWidth: size.width, alignment: .leading)
+        }
+    }
+
+    private var fileCard: some View {
+        HStack(spacing: 9) {
+            Image(nsImage: fileIcon)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 30, height: 30)
+            nameAndType
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 1))
+    }
+
+    /// File name over a smaller, dimmer type line — the "name and type in subtext" pairing used
+    /// by both the card and the image caption.
+    private var nameAndType: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(name)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(AppTheme.primaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(typeLabel)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: 190, alignment: .leading)
+    }
+
+    /// The icon for a non-image file: the real Finder icon when the file is on disk, else a
+    /// generic icon derived from the file's type.
+    private var fileIcon: NSImage {
+        if let fileURL, fileExists { return NSWorkspace.shared.icon(forFile: fileURL.path) }
+        return NSWorkspace.shared.icon(for: utType ?? .data)
+    }
+
+    /// Fit the image within the preview bounds, preserving aspect ratio and never upscaling past
+    /// its natural size, so the frame hugs the picture instead of letterboxing it.
+    private func displaySize(for image: NSImage) -> CGSize {
+        let natural = image.size
+        guard natural.width > 0, natural.height > 0 else {
+            return CGSize(width: Self.maxImageWidth, height: Self.maxImageHeight)
+        }
+        let scale = min(Self.maxImageWidth / natural.width, Self.maxImageHeight / natural.height, 1)
+        return CGSize(width: natural.width * scale, height: natural.height * scale)
+    }
+}
+
+/// Makes an attachment preview open its file in the default app on click — with a link cursor
+/// and an "Open …" tooltip — but only when the file is actually reachable; a stale reference
+/// stays inert (and just shows its name) rather than offering a dead click.
+private struct OpenAttachmentOnTap: ViewModifier {
+    let url: URL?
+    let name: String
+
+    func body(content: Content) -> some View {
+        if let url {
+            content
+                .contentShape(Rectangle())
+                .onTapGesture { NSWorkspace.shared.open(url) }
+                .pointerStyle(.link)
+                .help("Open \(name)")
+        } else {
+            content.help(name)
+        }
+    }
 }
 
 /// A tool call rendered as a self-contained rounded "card". The header (icon,
