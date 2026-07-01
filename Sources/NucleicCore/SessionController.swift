@@ -1381,23 +1381,26 @@ public actor SessionController {
         // point every run passes through, and it runs on every return path below (LOGIN SYNC).
         syncClaudeLoginBack()
         if conversational {
-            // A follow-up that arrived mid-close runs now — never dropped. (Guarded on
-            // non-terminal so a message queued just as the session is shutting down or
-            // erroring out is discarded rather than resurrecting a dead session.)
-            if let pending = pendingInput, !session.status.isTerminal {
-                pendingInput = nil
-                session.queuedMessage = nil
-                // The queued message wasn't injected when it arrived (so it wouldn't
-                // interleave with the just-finished turn). Inject it now, as the turn it
-                // actually drives begins.
-                if let text = pending.plainText, !text.isEmpty {
+            // Follow-ups that arrived mid-close run now — never dropped. (Guarded on
+            // non-terminal so messages queued just as the session is shutting down or
+            // erroring out are discarded rather than resurrecting a dead session.) The whole
+            // queue coalesces into one combined turn: the discrete items exist for the
+            // composer's per-message display; the agent still sees a single follow-up.
+            if !pendingQueue.isEmpty, !session.status.isTerminal {
+                let combined = AgentInput(parts: pendingQueue.flatMap { $0.input.parts })
+                pendingQueue.removeAll()
+                refreshQueuedState()
+                // The queued messages weren't injected when they arrived (so they wouldn't
+                // interleave with the just-finished turn). Inject the combined text now, as the
+                // turn it actually drives begins.
+                if let text = combined.plainText, !text.isEmpty {
                     await ingest(synthetic(.userText(makeUserChunk(text))))
                 }
-                startConversationalTurn(pending)
+                startConversationalTurn(combined)
                 return
             }
-            pendingInput = nil
-            session.queuedMessage = nil
+            pendingQueue.removeAll()
+            refreshQueuedState()
             // A turn ended; the session stays alive for the next message. Keep
             // subscribers attached. Status was set to awaitingInput/error by the
             // turn's runFinished; if the stream died without one, settle to awaiting.
