@@ -222,6 +222,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.summary = summary
         self.lastTurnDisposition = lastTurnDisposition
         self.queuedMessage = queuedMessage
+        self.queuedMessages = queuedMessages
         self.lastUserMessageAt = lastUserMessageAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
