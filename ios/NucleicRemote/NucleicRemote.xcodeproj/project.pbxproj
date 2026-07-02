@@ -230,6 +230,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E7D43FF12FF0806800BF2407 /* app-logo-file.icon in Resources */,
+				E7D43FF12FF0806800BF2408 /* app-logo-canary.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
