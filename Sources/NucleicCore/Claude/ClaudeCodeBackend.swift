@@ -544,6 +544,11 @@ public actor ClaudeCodeBackend: AgentBackend {
 
             // 6. Decode loop — the single consuming task of the native stream.
             let decoder = ClaudeStreamDecoder()
+            // The exact host directory a `host_exec` command runs in for this run — the same
+            // `workdir` the host-exec handler uses. Recorded onto each host_exec tool call below so
+            // the transcript's in-chat host card resolves `$PWD` to precisely the directory the
+            // command ran in, identically to the approval card. Nil when host_exec isn't exposed.
+            let hostExecWorkdir = run.allowHostExec ? (run.container?.workdir ?? run.worktree) : nil
             for try await line in handle.stdoutLines {
                 if !sawFirstOutput {
                     sawFirstOutput = true
@@ -554,7 +559,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
-                    var kind = decoded.kind
+                    var kind = Self.recordingHostExecCwd(decoded.kind, workdir: hostExecWorkdir)
                     if case .runFinished(let finished) = kind {
                         sawRunFinished = true
                         // A SIGINT (manual Stop) makes the CLI emit an `is_error`
@@ -1104,6 +1109,29 @@ public actor ClaudeCodeBackend: AgentBackend {
         var text = String(decoding: data, as: UTF8.self)
         if truncated { text += "\n…(output truncated)" }
         return text
+    }
+
+    /// Records the run's host `cwd` onto a `host_exec` tool call event, so the transcript's in-chat
+    /// host card resolves `$PWD`-style substitutions to the exact directory the command ran in — the
+    /// same value the approval card uses (the agent's raw tool call carries only `command`/`reason`).
+    /// A no-op for every other event/tool, when host_exec isn't exposed (`workdir == nil`), or when a
+    /// `cwd` is already present — so it's idempotent across the started/completed pair for one call.
+    static func recordingHostExecCwd(_ kind: AgentEvent.Kind, workdir: String?) -> AgentEvent.Kind {
+        guard let workdir else { return kind }
+        func enrich(_ call: ToolCall) -> ToolCall {
+            guard call.name == MCPApprovalServer.qualifiedHostExecToolName,
+                  var fields = call.input.objectValue, fields["cwd"] == nil
+            else { return call }
+            fields["cwd"] = .string(workdir)
+            return ToolCall(
+                toolCallID: call.toolCallID, name: call.name,
+                input: .object(fields), parentToolCallID: call.parentToolCallID)
+        }
+        switch kind {
+        case .toolCallStarted(let call): return .toolCallStarted(enrich(call))
+        case .toolCallCompleted(let call): return .toolCallCompleted(enrich(call))
+        default: return kind
+        }
     }
 
     private static func oneLine(_ command: String, max: Int = 80) -> String {
