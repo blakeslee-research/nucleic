@@ -7,7 +7,7 @@ import SwiftUI
 enum BuildChannel {
     /// The `dev` channel — process `nucleic-local`, red "Local Development Build" banner.
     case local
-    /// The `canary` channel — process `nucleic-canary`, orange "Canary" banner. The
+    /// The `canary` channel — process `nucleic-canary`, canary-yellow "Canary" banner. The
     /// bleeding-edge distributed channel, cut before beta (see BUILD.md).
     case canary
     /// The `beta` channel — process `nucleic-beta`, blue "Beta" banner.
