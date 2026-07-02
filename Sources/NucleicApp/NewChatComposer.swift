@@ -503,5 +503,11 @@ struct NewChatComposerSheet: View {
             // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
             // around the floating panel instead of a full-window sheet fill.
             .presentationBackground(.clear)
+            // Ignore the sheet's top safe-area inset. Without this the composer's content is
+            // pushed below that inset while its rounded material background (backgrounds ignore
+            // the safe area by default) still fills up into it — painting a blank card-colored
+            // band above the "New chat" header. Ignoring it keeps material and content aligned so
+            // the card hugs its header, and `.padding(.top, 40)` alone controls where it sits.
+            .ignoresSafeArea()
     }
 }

@@ -850,6 +850,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 input: .object([
                     "command": .string(call.command),
                     "reason": .string(call.reason),
+                    // The host cwd this command runs in, so the approval card can resolve `$PWD`.
+                    "cwd": .string(workdir),
                 ]),
                 title: "Run on host: \(Self.oneLine(call.command))",
                 risk: .hostExec,
