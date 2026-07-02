@@ -268,7 +268,10 @@ private struct SandboxSettingsTab: View {
     var body: some View {
         Form {
             Section("Sandbox containers") {
+                // A Nucleic Control project pins the service on — it can't run without it — so the
+                // toggle is forced on and locked while one exists (reconcileContainerService).
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
+                    .disabled(store.containerServiceLockedOn)
                 Text("Lets sessions run inside an isolated Linux VM (built directly on Apple's "
                      + "containerization framework) instead of on the host. This doesn't sandbox "
                      + "anything by itself — it makes the option available, and is required for "
@@ -276,6 +279,16 @@ private struct SandboxSettingsTab: View {
                      + "automatically the first time it's used (no setup). Note: each VM adds 2+ GB "
                      + "of memory overhead, and sandboxes are torn down when Nucleic quits.")
                     .settingsCaption()
+
+                if store.containerServiceLockedOn {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "lock.fill")
+                            .foregroundStyle(.secondary)
+                        Text("Required by your Nucleic Control projects, so it stays on. Remove or "
+                             + "convert every Control project to turn it off.")
+                            .font(.caption)
+                    }
+                }
 
                 if let unsupportedReason {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
