@@ -25,6 +25,18 @@ private struct TriageRanking {
     @Guide(description: "Every idea exactly once, ordered MOST impactful first")
     let items: [TriageVerdict]
 }
+
+/// The model's verdict cross-checking a host_exec reason against its command — guided generation
+/// so the verdict token is one of a fixed set the app maps to `HostExecReasonAudit.Trust`, never
+/// free-form text.
+@available(macOS 26, *)
+@Generable
+private struct ReasonCheckVerdict {
+    @Guide(description: "Exactly one of: CONSISTENT, PARTIAL, CONTRADICTORY, UNCLEAR")
+    let verdict: String
+    @Guide(description: "Why, in 12 words or fewer, grounded ONLY in the command and reason given")
+    let rationale: String
+}
 #endif
 
 /// Which model backs the soft-AI features. Persisted in UserDefaults; read live by
