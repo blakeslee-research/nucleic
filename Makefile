@@ -66,7 +66,7 @@ app-stable:
 	./scripts/package-app.sh stable
 
 ## apps: package all channels
-apps: app-dev app-beta app-rc app-stable
+apps: app-dev app-canary app-beta app-rc app-stable
 
 ## dmg-beta: build a signed DMG from dist/Nucleic Beta.app (run app-beta first)
 dmg-beta:
