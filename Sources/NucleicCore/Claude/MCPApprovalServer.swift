@@ -743,15 +743,23 @@ public actor MCPApprovalServer {
                     .object([
                         "name": .string(Self.hostExecToolName),
                         "description": .string(
-                            "Build and/or run a command on the HOST machine (macOS), OUTSIDE this "
-                                + "Linux sandbox container. Use ONLY when you must compile or run an "
-                                + "executable the sandbox cannot — e.g. building and running a macOS "
-                                + "app or binary. Pass a single shell `command`; it runs in this "
-                                + "session's worktree on the host (combine build + run into one "
-                                + "command, e.g. \"swift build && swift run MyTool\"). Returns "
-                                + "{exit_code, stdout, stderr}. Every call needs explicit user "
-                                + "approval and is NEVER auto-approved, so only call it when host "
-                                + "execution is genuinely required."),
+                            "Run a command on the HOST machine (macOS), OUTSIDE this Linux sandbox "
+                                + "— a LAST-RESORT escape hatch, NOT a general-purpose tool. It exists "
+                                + "solely for work that genuinely cannot run inside the container: "
+                                + "compiling or running a macOS-only target (a Swift package, a "
+                                + "SwiftUI/AppKit app, an xcodebuild/codesign/xcrun step). Before "
+                                + "calling it you must have confirmed the task is impossible in the "
+                                + "container — which already builds and tests JavaScript, Python, and "
+                                + "C/C++ and handles all ordinary shell, file, and search work. Do NOT "
+                                + "use it for convenience, for anything that would run in the "
+                                + "container, to install software, to fetch from the network, or to "
+                                + "run git/gh (host git/gh is blocked and bypasses the shared-trunk "
+                                + "version control — run git inside the container). Pass a single shell "
+                                + "`command`; it runs in this session's worktree on the host (combine "
+                                + "build + run into one command, e.g. \"swift build && swift run "
+                                + "MyTool\"). Returns {exit_code, stdout, stderr}. Every call needs "
+                                + "explicit user approval and is NEVER auto-approved, so call it only "
+                                + "when host execution is genuinely unavoidable."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
