@@ -101,6 +101,17 @@ struct ConflictCoordinatorTests {
         #expect(clearance == .clear)
         await coordinator.endHostCommand(sessionID: SessionID(rawValue: "s"))  // no-op, must not crash
     }
+
+    @Test func queuedHostCommandFailsOpenWithoutArbiter() async {
+        // No arbiter attached → a queued waiter must never be trapped: claim fails open to .clear,
+        // and enqueue/dequeue are harmless no-ops (HOST_EXEC §concurrency).
+        let coordinator = ConflictCoordinator()
+        let s = SessionID(rawValue: "s")
+        await coordinator.enqueueHostCommandWait(sessionID: s, command: "swift build")  // no-op
+        let clearance = await coordinator.claimQueuedHostCommand(sessionID: s, command: "swift build")
+        #expect(clearance == .clear)
+        await coordinator.dequeueHostCommandWait(sessionID: s)  // no-op, must not crash
+    }
 }
 
 /// Minimal arbiter for the coordinator forwarding test.
@@ -118,4 +129,9 @@ private final class StubArbiter: ConflictArbiter {
         .clear
     }
     func endHostCommand(sessionID: SessionID) async {}
+    func enqueueHostCommandWait(sessionID: SessionID, command: String) async {}
+    func claimQueuedHostCommand(sessionID: SessionID, command: String) async -> HostCommandClearance {
+        .clear
+    }
+    func dequeueHostCommandWait(sessionID: SessionID) async {}
 }
