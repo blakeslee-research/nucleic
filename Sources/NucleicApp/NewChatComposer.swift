@@ -62,7 +62,8 @@ struct NewChatComposer: View {
                 HStack {
                     Text("New chat").font(.headline)
                     Spacer()
-                    Text("\(startHint) to start").font(.caption2).foregroundStyle(.tertiary)
+                    Text("\(startHint) \(background ? "to start in background" : "to start & open")")
+                        .font(.caption2).foregroundStyle(.tertiary)
                     Button("Cancel", role: .cancel) { dismiss() }
                         .keyboardShortcut(.cancelAction)
                         .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
