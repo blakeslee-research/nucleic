@@ -71,16 +71,17 @@ a proper macOS `.app` (Info.plist, the SwiftPM resource bundles inside
 `Contents/Resources`, ad-hoc code-signed so it launches locally). Output lands in
 `dist/` (gitignored). The channels produce distinct, coexisting apps:
 
-| Channel | Make target      | App bundle         | Bundle ID                             |
-| ------- | ---------------- | ------------------ | ------------------------------------- |
-| dev     | `make app-dev`   | `Nucleic Dev.app`  | `xyz.blakeslee.nucleic.desktop.dev`     |
-| beta    | `make app-beta`  | `Nucleic Beta.app` | `xyz.blakeslee.nucleic.desktop.beta`    |
-| rc      | `make app-rc`    | `Nucleic RC.app`   | `xyz.blakeslee.nucleic.desktop.rc`      |
-| stable  | `make app-stable`| `Nucleic.app`      | `xyz.blakeslee.nucleic.desktop.release` |
+| Channel | Make target       | App bundle           | Bundle ID                               |
+| ------- | ----------------- | -------------------- | --------------------------------------- |
+| dev     | `make app-dev`    | `Nucleic Dev.app`    | `xyz.blakeslee.nucleic.desktop.dev`     |
+| canary  | `make app-canary` | `Nucleic Canary.app` | `xyz.blakeslee.nucleic.desktop.canary`  |
+| beta    | `make app-beta`   | `Nucleic Beta.app`   | `xyz.blakeslee.nucleic.desktop.beta`    |
+| rc      | `make app-rc`     | `Nucleic RC.app`     | `xyz.blakeslee.nucleic.desktop.rc`      |
+| stable  | `make app-stable` | `Nucleic.app`        | `xyz.blakeslee.nucleic.desktop.release` |
 
-`make apps` builds all four. The executable inside `Contents/MacOS` keeps the channel's
+`make apps` builds all five. The executable inside `Contents/MacOS` keeps the channel's
 product name, so the process name (`nucleic` / `nucleic-rc` / `nucleic-beta` /
-`nucleic-local`) is preserved when launched from the bundle.
+`nucleic-canary` / `nucleic-local`) is preserved when launched from the bundle.
 
 Env overrides: `NUCLEIC_VERSION` sets `CFBundleShortVersionString` (default `0.1.0`);
 `CFBundleVersion` is the commit count (`git rev-list --count HEAD`); `NUCLEIC_SIGN_ID`
