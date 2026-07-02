@@ -196,7 +196,7 @@ elif [ -n "$ICON_ICNS" ]; then
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>"
 else
-  echo "  • no app icon found (Resources/AppIcon.icon or AppIcon.icns) — using system default"
+  echo "  • no app icon found (./app-logo-$CHANNEL.icon, Resources/AppIcon-$CHANNEL.icon, or Resources/AppIcon.icon) — using system default"
 fi
 
 # Sparkle auto-update keys. Embedded only for the distribution channels (beta/rc/stable) and
