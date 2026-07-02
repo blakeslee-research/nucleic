@@ -87,7 +87,14 @@ public actor MCPApprovalServer {
     /// command finishes, then returns its output. Always gated; never auto-approved.
     public struct HostExecCall: Sendable {
         public let command: String
-        public init(command: String) { self.command = command }
+        /// The agent's stated justification for why this cannot run in the container. Required by
+        /// the tool schema and enforced (non-empty, non-boilerplate) at the choke point; surfaced
+        /// on the approval card as an *unverified claim* beside the command-derived summary.
+        public let reason: String
+        public init(command: String, reason: String = "") {
+            self.command = command
+            self.reason = reason
+        }
     }
 
     public enum HostExecReply: Sendable {
