@@ -7,12 +7,13 @@
 #   channel  process name     banner                  built from   how
 #   -------  ---------------  ----------------------  -----------  ----------------
 #   dev      nucleic-local    red "Local Build"       dev          make dev / run
+#   canary   nucleic-canary   orange "Canary"         canary       make canary
 #   beta     nucleic-beta     blue "Beta"             staging      make beta
 #   rc       nucleic-rc       gold "Release Candidate"  rc         make rc
 #   stable   nucleic          none                    main         make stable
 #
 # `--build-system native` is required in this repo (iCloud + SwiftBuild codesign
-# workaround). dev is a debug build; beta/rc/stable are release-optimized.
+# workaround). dev is a debug build; canary/beta/rc/stable are release-optimized.
 
 BUILDSYS := --build-system native
 
