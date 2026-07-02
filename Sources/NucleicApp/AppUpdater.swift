@@ -44,7 +44,7 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
     /// (which carry no `userInitiated` flag) update the right published state.
     private enum Surface { case sidebar, settings }
 
-    /// True when this build embeds an appcast feed (a packaged beta/rc/stable). Gates starting the
+    /// True when this build embeds an appcast feed (a packaged canary/beta/rc/stable). Gates starting the
     /// updater and showing either surface.
     let isConfigured: Bool
 
