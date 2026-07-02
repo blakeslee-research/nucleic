@@ -156,5 +156,8 @@ near-identical / reads / empties / own-session exclusion / multi-session naming)
 2. **Project scope.** Contention is per-project (§3); two projects' builds running at once aren't
    flagged, since they have independent build dirs and only share host CPU. Revisit if cross-project
    CPU thrash becomes a real complaint (would relax the `projectID` filter to host-wide). 🟡
-3. **Queue instead of prompt?** v0 prompts (Run anyway / Cancel). A "wait until it finishes, then
-   run" option (à la LOCKING's Wait-for-Access) is a natural follow-up. 🟡
+3. **Queue instead of prompt?** ✅ Built. The prompt now offers **Wait** alongside Run-anyway /
+   Cancel: the session joins a per-project FIFO queue and auto-runs once the twin finishes (§4,
+   §4.1), à la LOCKING's Wait-for-Access. Remaining polish: surfacing "N waiting" in the UI
+   (`hostCommandWaitQueue` is already observable), and a transcript breadcrumb while a session
+   waits. 🟡
