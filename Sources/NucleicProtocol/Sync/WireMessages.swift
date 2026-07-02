@@ -151,8 +151,13 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public let archived: Bool
     /// A follow-up the user submitted while the agent was mid-turn, held to send the moment
     /// the current turn finishes. `nil` = nothing queued. (Optional so older hosts/clients
-    /// that omit the key decode it as "no queued message".)
+    /// that omit the key decode it as "no queued message".) A newline-joined summary of
+    /// `queuedMessages`, kept for backward compatibility.
     public let queuedMessage: String?
+    /// The queued follow-ups as discrete items (each with its text and attachments), so the
+    /// phone can show and cancel each one individually — matching the Mac composer. Empty when
+    /// nothing is queued. (Tolerates summaries from a host that predates the field.)
+    public let queuedMessages: [QueuedMessage]
     /// The session's current model SKU / effort level — what the phone's header pickers show as
     /// selected and mutate via `setSessionModel` / `setSessionEffort`. `nil` = host/app default.
     public let model: String?
@@ -173,6 +178,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
         lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
         favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
+        queuedMessages: [QueuedMessage] = [],
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
         shipBranch: String? = nil, contextInputTokens: Int? = nil,
         updatedAt: Date
@@ -191,6 +197,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.favorite = favorite
         self.archived = archived
         self.queuedMessage = queuedMessage
+        self.queuedMessages = queuedMessages
         self.model = model
         self.effort = effort
         self.auto = auto
@@ -203,6 +210,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case sessionID, projectID, projectName, backend, status, disposition, title, branch
         case lastSeq, diffStat, pendingApprovalCount, favorite, archived, queuedMessage
+        case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
     }
 
@@ -222,6 +230,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         self.queuedMessage = try c.decodeIfPresent(String.self, forKey: .queuedMessage)
+        self.queuedMessages = try c.decodeIfPresent([QueuedMessage].self, forKey: .queuedMessages) ?? []
         // New fields — tolerate summaries from a host that predates them.
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
         self.effort = try c.decodeIfPresent(String.self, forKey: .effort)

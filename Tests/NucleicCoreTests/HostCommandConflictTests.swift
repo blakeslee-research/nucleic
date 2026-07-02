@@ -101,4 +101,59 @@ struct HostCommandConflictTests {
             against: running)
         #expect(hits.isEmpty)
     }
+
+    // MARK: - queuedWaiterMayClaim() (FIFO wait)
+
+    private func queued(_ id: String, _ command: String, project: String = "p") -> QueuedHostCommand {
+        QueuedHostCommand(
+            sessionID: SessionID(rawValue: id), projectID: ProjectID(rawValue: project),
+            command: command, enqueuedAt: Date(timeIntervalSince1970: 0))
+    }
+
+    private func mayClaim(
+        _ id: String, _ command: String,
+        running: [RunningHostCommand], queue: [QueuedHostCommand], project: String = "p"
+    ) -> Bool {
+        HostCommandConflictDetector.queuedWaiterMayClaim(
+            sessionID: SessionID(rawValue: id), command: command,
+            projectID: ProjectID(rawValue: project), running: running, queue: queue)
+    }
+
+    @Test func waiterBlockedWhileTwinStillRunning() {
+        // The whole point of Wait: don't claim while the conflicting command is still on the host.
+        let running = [running("a", "swift build")]
+        let queue = [queued("me", "swift test")]
+        #expect(!mayClaim("me", "swift test", running: running, queue: queue))
+    }
+
+    @Test func waiterClaimsOnceTwinFinishes() {
+        // Twin gone from the running set → the sole waiter may claim.
+        let queue = [queued("me", "swift test")]
+        #expect(mayClaim("me", "swift test", running: [], queue: queue))
+    }
+
+    @Test func waitersProceedInFifoOrder() {
+        // Two contending builds both waiting, nothing running: only the front of the queue may claim;
+        // the one behind holds until the leader has taken (and later released) the slot.
+        let queue = [queued("first", "swift build"), queued("second", "cargo build")]
+        #expect(mayClaim("first", "swift build", running: [], queue: queue))
+        #expect(!mayClaim("second", "cargo build", running: [], queue: queue))
+    }
+
+    @Test func independentWaiterNotHeldBehindContendingLeader() {
+        // A non-contending waiter (a plain read) behind a queued build isn't blocked by it — it
+        // contends with neither the running set nor the earlier waiter, so it may claim right away.
+        let queue = [queued("builder", "swift build"), queued("reader", "cat notes.md")]
+        #expect(mayClaim("reader", "cat notes.md", running: [], queue: queue))
+    }
+
+    @Test func waiterIgnoresEarlierWaiterInOtherProject() {
+        // FIFO fairness is per-project: an earlier waiter building in project q doesn't gate a
+        // waiter in project p (their build dirs are independent — only host CPU is shared).
+        let queue = [
+            queued("other", "swift build", project: "q"),
+            queued("me", "swift build", project: "p"),
+        ]
+        #expect(mayClaim("me", "swift build", running: [], queue: queue, project: "p"))
+    }
 }

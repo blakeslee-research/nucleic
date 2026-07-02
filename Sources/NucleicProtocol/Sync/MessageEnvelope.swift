@@ -32,6 +32,9 @@ public enum ClientMsg: Sendable, Equatable {
     case setSessionAuto(SessionID, Bool)
     case setSessionAutoShip(SessionID, Bool)
     case setSessionShipBranch(SessionID, String?)
+    /// Cancel one queued (not-yet-sent) follow-up by id — matches the Mac composer's per-message
+    /// ✕. The `UUID` is the `QueuedMessage.id` from the session summary.
+    case cancelQueuedMessage(SessionID, UUID)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -57,7 +60,7 @@ public enum HostMsg: Sendable, Equatable {
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
     case request, todoID, projectID, todoStatus, title, flag, mode
-    case model, effort, branch
+    case model, effort, branch, messageID
 }
 
 extension ClientMsg: Codable {
@@ -128,6 +131,10 @@ extension ClientMsg: Codable {
             self = .setSessionShipBranch(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decodeIfPresent(String.self, forKey: .branch))
+        case "cancelQueuedMessage":
+            self = .cancelQueuedMessage(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(UUID.self, forKey: .messageID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -213,6 +220,10 @@ extension ClientMsg: Codable {
             try c.encode("setSessionShipBranch", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encodeIfPresent(branch, forKey: .branch)
+        case .cancelQueuedMessage(let id, let messageID):
+            try c.encode("cancelQueuedMessage", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(messageID, forKey: .messageID)
         }
     }
 }

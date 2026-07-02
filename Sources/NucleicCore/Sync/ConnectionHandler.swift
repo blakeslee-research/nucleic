@@ -260,6 +260,9 @@ actor ConnectionHandler {
         case .setSessionShipBranch(let id, let branch):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.setSessionShipBranch(id, branch) }
+        case .cancelQueuedMessage(let id, let messageID):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.cancelQueuedMessage(id, messageID) }
         }
     }
 

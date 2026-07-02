@@ -515,8 +515,8 @@ struct HostCommandConflictCard: View {
                 .padding(.top, 2)
             }
             Text("Running both on the host at once can collide — e.g. two builds contending for the "
-                + "toolchain, or sharing one trunk's build directory. Run anyway if this isn't a real "
-                + "conflict.")
+                + "toolchain, or sharing one trunk's build directory. Choose Wait to queue behind it "
+                + "and run automatically once it finishes, or Run anyway if this isn't a real conflict.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

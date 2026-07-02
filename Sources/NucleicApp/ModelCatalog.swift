@@ -9,6 +9,7 @@ enum ModelCatalog {
     /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
     /// on Codex (`codex app-server`), and the `grok-*` SKUs on Grok over ACP (`grok agent stdio`).
     static let models: [String] = [
+        "claude-fable-5",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-4-6",
@@ -144,6 +145,7 @@ enum ModelCatalog {
     /// best-effort prettifier for unknown SKUs.
     static func displayName(_ sku: String) -> String {
         switch sku {
+        case "claude-fable-5": return "Fable 5"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
@@ -191,6 +193,7 @@ enum ModelCatalog {
     /// GPT-5.5, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-5.4 Mini). Nil for an unrecognized SKU.
     static func crossProviderAlternative(for sku: String) -> String? {
         switch sku {
+        case "claude-fable-5": return "gpt-5.5"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
         case "claude-sonnet-4-6": return "gpt-5.4"
         case "claude-haiku-4-5": return "gpt-5.4-mini"
@@ -206,6 +209,7 @@ enum ModelCatalog {
     /// window; standard Opus 4.8 gets 256K; every other Claude model uses 200K.
     static func contextWindow(for sku: String) -> Int {
         if sku.contains("[1m]") { return 1_000_000 }
+        if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5: 1M (max and default)
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)

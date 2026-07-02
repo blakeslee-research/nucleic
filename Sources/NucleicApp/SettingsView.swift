@@ -85,6 +85,7 @@ private struct GeneralSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
+    @AppStorage(DockBounce.enabledKey) private var bounceDock = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
@@ -130,6 +131,15 @@ private struct GeneralSettingsTab: View {
                         if !isOn { ChatAlarm.shared.setActive(false) }  // silence any alarm in progress
                     }
                 Text("Instead of a single cue, repeats the “Submarine” system sound until you open the chat that needs you. Off by default.")
+                    .settingsCaption()
+            }
+
+            Section("Dock") {
+                Toggle("Bounce the Dock icon until you return", isOn: $bounceDock)
+                    .onChange(of: bounceDock) { _, isOn in
+                        if !isOn { DockBounce.shared.setPending(false) }  // stop any bounce in progress
+                    }
+                Text("If a chat has needed you — an approval, a question, a reply — for more than a minute while Nucleic is in the background, its Dock icon bounces until you switch back to it. On by default.")
                     .settingsCaption()
             }
 

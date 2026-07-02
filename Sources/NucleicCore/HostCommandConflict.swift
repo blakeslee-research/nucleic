@@ -65,6 +65,37 @@ public enum HostCommandClearance: Sendable, Equatable {
     case conflict([HostCommandConflict])
 }
 
+/// One session parked in the FIFO wait queue (HOST_EXEC §concurrency). When the user chooses
+/// **Wait** on a conflict prompt instead of "Run anyway"/"Cancel", the session enters this queue
+/// and polls until its turn: the running twin has finished and no earlier waiter still contends.
+/// `command` + `projectID` let the queue decide *who's next* the same way `conflicts` decides *is
+/// there a clash* — fuzzy and per-project. Array order in the queue is the FIFO order (front runs
+/// first), so `enqueuedAt` is captured only for display/diagnostics, never for ordering.
+public struct QueuedHostCommand: Sendable, Equatable, Identifiable {
+    public let sessionID: SessionID
+    public let projectID: ProjectID
+    public let command: String
+    public let enqueuedAt: Date
+    public var id: String { sessionID.rawValue }
+    public init(sessionID: SessionID, projectID: ProjectID, command: String, enqueuedAt: Date) {
+        self.sessionID = sessionID
+        self.projectID = projectID
+        self.command = command
+        self.enqueuedAt = enqueuedAt
+    }
+}
+
+/// Signalling constants shared between the conflict prompt's UI and the host-exec gate that reads
+/// its decision (HOST_EXEC §concurrency).
+public enum HostCommandConflictSignal {
+    /// Key placed in an approval decision's `updatedInput` to mark the user's choice as **Wait**
+    /// (join the FIFO queue and poll) rather than "Run anyway". Both are non-deny `.allow`
+    /// decisions, so the gate (`ClaudeCodeBackend.surfaceHostCommandConflict`) tells them apart by
+    /// this flag. Kept off the generic `Decision` enum on purpose: "wait" is meaningless for every
+    /// other approval, so it stays a scoped, host-exec-only signal.
+    public static let waitInputKey = "host_command_wait"
+}
+
 /// Pure, deterministic fuzzy comparison of host commands — the model-free core (mirrors
 /// `ConflictDetector`). Reuses `CommandSummary.classify` for the command word + coarse category,
 /// then layers a token-similarity net so near-identical commands match even outside the modelled
@@ -87,6 +118,37 @@ public enum HostCommandConflictDetector {
                 command: entry.command, reason: reason))
         }
         return out
+    }
+
+    /// Whether the queued waiter `sessionID` may claim the host slot *now* (HOST_EXEC §concurrency
+    /// FIFO). Pure and deterministic like `conflicts`; the caller (`AppStore.claimQueuedHostCommand`)
+    /// registers the slot and prunes dead sessions around it. A waiter proceeds only when **both**:
+    ///
+    /// 1. **No running twin.** Nothing currently running (`running`, excluding itself) conflicts
+    ///    with its command — the slot it's contending for is actually free.
+    /// 2. **No earlier waiter in the way.** No session ahead of it in the FIFO `queue` (same project)
+    ///    holds a *contending* command. So two `swift build`s that both chose Wait run in the order
+    ///    they queued, while an independent `cat file` waiting behind them isn't held back — it
+    ///    contends with neither, so it may claim immediately.
+    ///
+    /// `sessionID` must appear in `queue`; entries before it are the "earlier" waiters. Conservative:
+    /// if it's somehow absent, every entry counts as earlier, so it simply waits rather than jumping.
+    public static func queuedWaiterMayClaim(
+        sessionID: SessionID, command: String, projectID: ProjectID,
+        running: [RunningHostCommand], queue: [QueuedHostCommand]
+    ) -> Bool {
+        if !conflicts(command: command, sessionID: sessionID, projectID: projectID, against: running)
+            .isEmpty
+        {
+            return false
+        }
+        for earlier in queue {
+            if earlier.sessionID == sessionID { break }  // reached self; only entries before it gate us
+            if earlier.projectID == projectID, similarity(command, earlier.command) != nil {
+                return false
+            }
+        }
+        return true
     }
 
     /// Whether two host commands are similar enough that running them concurrently would contend,

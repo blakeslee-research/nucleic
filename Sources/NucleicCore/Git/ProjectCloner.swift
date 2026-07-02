@@ -82,6 +82,39 @@ public struct ProjectCloner: Sendable {
         try await git.checked(["clone", url, destination], in: parent, env: env)
     }
 
+    /// Initialize a brand-new git repo at `destination` (which must already exist) on `branch`
+    /// and seed an empty initial commit, so the repo has a base commit for `git worktree add`
+    /// and autoship to branch from. Used when a *new* project is created on disk — a Nucleic
+    /// Control project, or a local project with "Create git repo" checked — so it's a working
+    /// repo immediately rather than only on its first session. This is the same setup
+    /// `GitWorktreeManager.create` applies lazily to a directory that isn't yet a repo (which
+    /// delegates here), just run eagerly at creation time.
+    ///
+    /// The seed commit is authored with the host's configured git identity, falling back to a
+    /// Nucleic placeholder so a machine with no global identity still succeeds, and with
+    /// `commit.gpgsign=false` so a configured-but-unusable signing key can't block it either.
+    public func initRepo(at destination: String, branch: GitRef = GitRef("main")) async throws {
+        let b = branch.value
+        let initResult = try await git.run(["init", "-b", b], in: destination)
+        guard initResult.ok else {
+            throw GitError.commandFailed(
+                command: "git init -b \(b)", status: initResult.status, stderr: initResult.stderr)
+        }
+
+        var commit = ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial commit"]
+        let haveName = try await git.run(["config", "user.name"], in: destination).ok
+        let haveEmail = try await git.run(["config", "user.email"], in: destination).ok
+        if !haveName || !haveEmail {
+            commit = ["-c", "user.name=Nucleic", "-c", "user.email=nucleic@blakeslee.xyz"] + commit
+        }
+        let commitResult = try await git.run(commit, in: destination)
+        guard commitResult.ok else {
+            throw GitError.commandFailed(
+                command: "git commit --allow-empty -m 'Initial commit'",
+                status: commitResult.status, stderr: commitResult.stderr)
+        }
+    }
+
     /// The branch a fresh clone checked out (the remote's default branch), e.g. `main` or
     /// `master`. Falls back to `main` if it can't be determined (e.g. a detached HEAD).
     public func detectDefaultBranch(at path: String) async -> GitRef {
