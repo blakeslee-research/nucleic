@@ -1829,6 +1829,12 @@ public final class AppStore: ConflictArbiter {
         quickTodoPresented = true
     }
 
+    /// Open the floating new-chat composer (⌘⇧N) over the window — the home chat bar as a
+    /// quick-launch panel, reachable from anywhere (a session, a project page, or home).
+    public func presentNewChatComposer() {
+        newChatComposerPresented = true
+    }
+
     public func todo(_ id: TodoID) -> Todo? { todos.first { $0.id == id } }
 
     public func loadTodos() async {
