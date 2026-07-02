@@ -34,7 +34,7 @@ identity + warning banner.
 | Channel | `NUCLEIC_CHANNEL` | Process name     | Banner                   | Build from | Command       |
 | ------- | ----------------- | ---------------- | ------------------------ | ---------- | ------------- |
 | dev     | `dev` (default)   | `nucleic-local`  | red "Local Build"        | `dev`      | `make dev` / `make run` |
-| canary  | `canary`          | `nucleic-canary` | orange "Canary"          | `canary`   | `make canary` |
+| canary  | `canary`          | `nucleic-canary` | yellow "Canary"          | `canary`   | `make canary` |
 | beta    | `beta`            | `nucleic-beta`   | blue "Beta"              | `staging`  | `make beta`   |
 | rc      | `rc`              | `nucleic-rc`     | gold "Release Candidate" | `rc`       | `make rc`     |
 | stable  | `stable`          | `nucleic`        | none                     | `main`     | `make stable` |

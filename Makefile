@@ -7,7 +7,7 @@
 #   channel  process name     banner                  built from   how
 #   -------  ---------------  ----------------------  -----------  ----------------
 #   dev      nucleic-local    red "Local Build"       dev          make dev / run
-#   canary   nucleic-canary   orange "Canary"         canary       make canary
+#   canary   nucleic-canary   yellow "Canary"         canary       make canary
 #   beta     nucleic-beta     blue "Beta"             staging      make beta
 #   rc       nucleic-rc       gold "Release Candidate"  rc         make rc
 #   stable   nucleic          none                    main         make stable
