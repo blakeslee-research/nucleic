@@ -764,15 +764,26 @@ public actor MCPApprovalServer {
                                 + "version control — run git inside the container). Pass a single shell "
                                 + "`command`; it runs in this session's worktree on the host (combine "
                                 + "build + run into one command, e.g. \"swift build && swift run "
-                                + "MyTool\"). Returns {exit_code, stdout, stderr}. Every call needs "
-                                + "explicit user approval and is NEVER auto-approved, so call it only "
-                                + "when host execution is genuinely unavoidable."),
+                                + "MyTool\"). Also pass `reason`: a specific justification for why "
+                                + "this cannot run in the container (a container-runnable command is "
+                                + "rejected, and an empty/vague reason is rejected). Returns "
+                                + "{exit_code, stdout, stderr}. Every call needs explicit user "
+                                + "approval and is NEVER auto-approved, so call it only when host "
+                                + "execution is genuinely unavoidable."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
-                                "command": .object(["type": .string("string")])
+                                "command": .object(["type": .string("string")]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why this command cannot run inside the sandbox container "
+                                            + "(e.g. \"builds a SwiftUI app that only compiles with "
+                                            + "Xcode on macOS\"). Required; empty or vague reasons "
+                                            + "are rejected."),
+                                ]),
                             ]),
-                            "required": .array([.string("command")]),
+                            "required": .array([.string("command"), .string("reason")]),
                         ]),
                     ]))
             }
