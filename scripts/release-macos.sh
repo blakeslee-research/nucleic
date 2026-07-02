@@ -69,7 +69,11 @@ echo "▸ Releasing $CHANNEL with identity: $SIGN_ID"
 #    committed (step 7); SUCCEEDED gates the trap so the bump survives.
 SUCCEEDED=0
 trap '[ "$SUCCEEDED" = 1 ] || git checkout -- VERSION 2>/dev/null || true' EXIT
-BUMP="${NUCLEIC_BUMP:-minor}"
+# Default bump is channel-aware: canary iterates fast so it defaults to a patch; the promotion
+# channels (beta/rc/stable) default to a minor (we're pre-1.0). NUCLEIC_BUMP overrides either —
+# e.g. `make release-canary BUMP=minor`.
+DEFAULT_BUMP="minor"; [ "$CHANNEL" = "canary" ] && DEFAULT_BUMP="patch"
+BUMP="${NUCLEIC_BUMP:-$DEFAULT_BUMP}"
 read -r REL_VERSION REL_BUILD <<EOF
 $(scripts/bump-version.sh "$BUMP")
 EOF
