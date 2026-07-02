@@ -149,7 +149,7 @@ public actor ContainerManager {
 
     /// Dictionary of fun / curious / odd words the random sandbox suffix is drawn from. Lowercase,
     /// single tokens (container names are lowercase, hyphen-delimited), and deliberately free of the
-    /// channel tags (`local`/`beta`/`rc`) so a suffix can never look like a `channelSuffix` and
+    /// channel tags (`local`/`canary`/`beta`/`rc`) so a suffix can never look like a `channelSuffix` and
     /// confuse the disk-GC's channel scoping.
     public nonisolated static let funWords: [String] = [
         "wobble", "kerfuffle", "noodle", "quokka", "zephyr", "pickle", "bumble", "gizmo",
