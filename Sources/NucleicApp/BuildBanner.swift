@@ -75,7 +75,7 @@ struct BuildBanner: View {
         if let style = Style(channel: info.channel) {
             HStack(spacing: 8) {
                 Image(systemName: style.icon)
-                    .font(.system(size: 17, weight: .heavy))
+                    .font(.system(size: style.iconSize, weight: .heavy))
                 Text(style.label)
                     .font(.body.weight(.semibold))
                 Spacer(minLength: 12)
@@ -108,6 +108,9 @@ struct BuildBanner: View {
         var tint: Color
         var label: String
         var icon: String
+        // Most channels share the default glyph size; the canary bell-with-waves
+        // glyph is unusually wide, so it's shrunk to sit in line with its label.
+        var iconSize: CGFloat = 17
 
         init?(channel: BuildChannel) {
             switch channel {
@@ -119,6 +122,7 @@ struct BuildBanner: View {
                 tint = Color(red: 1.00, green: 0.87, blue: 0.00)   // bright canary yellow
                 label = "Canary Build"
                 icon = "bell.and.waves.left.and.right.fill"
+                iconSize = 13
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "Engineering Beta"
