@@ -54,6 +54,8 @@ struct BuildInfo {
         return .releaseCandidate
         #elseif NUCLEIC_BETA
         return .beta
+        #elseif NUCLEIC_CANARY
+        return .canary
         #else
         return .local
         #endif
