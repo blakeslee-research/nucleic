@@ -212,6 +212,18 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// Release the host-run slot claimed by `beginHostCommand` once the command finishes (or the
     /// claim is abandoned), so later commands stop conflicting with it. Idempotent.
     @MainActor func endHostCommand(sessionID: SessionID) async
+    /// Join the FIFO wait queue for a host-run slot (HOST_EXEC §concurrency) — the user chose
+    /// **Wait** on a conflict prompt rather than "Run anyway"/"Cancel". Idempotent: re-enqueuing a
+    /// session already waiting keeps its original place, so a re-poll never loses FIFO position.
+    @MainActor func enqueueHostCommandWait(sessionID: SessionID, command: String) async
+    /// Poll for a queued waiter's turn (HOST_EXEC §concurrency). Returns `.clear` — atomically
+    /// registering the command as running and leaving the queue — once no running twin conflicts and
+    /// no earlier waiter is still in the way; otherwise `.conflict` (keep polling). Enqueues the
+    /// session if it isn't already queued, so a first poll establishes its place.
+    @MainActor func claimQueuedHostCommand(sessionID: SessionID, command: String) async -> HostCommandClearance
+    /// Leave the wait queue without claiming (HOST_EXEC §concurrency) — the waiter gave up (Stop /
+    /// teardown). Idempotent.
+    @MainActor func dequeueHostCommandWait(sessionID: SessionID) async
 }
 
 /// Pure, deterministic conflict detection — the model-free core (mirrors
