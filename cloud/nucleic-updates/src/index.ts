@@ -8,7 +8,7 @@
 //
 //   GET https://updates.nucleic.blakeslee.xyz/<channel>/latest  →  302  →  …/<channel>/Nucleic-….dmg
 //
-// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the three
+// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the four
 // `/<channel>/latest` paths reach this Worker — the appcasts (`appcast-*.xml` at the bucket root)
 // and the DMGs (`<channel>/*.dmg`) keep being served straight from R2 and stay fully cacheable.
 // "Latest" is read from the channel appcast on each request (the same XML the app's updater
