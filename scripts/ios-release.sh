@@ -37,6 +37,10 @@ EXPORT_DIR="$ROOT/dist/ios/export"
 
 MARKETING_VERSION="${NUCLEIC_VERSION:-1.0}"
 BUILD_NUMBER="${NUCLEIC_IOS_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+# The channel stamp drives the in-app build banner (BuildBanner.swift) — the same channel
+# names as the Mac's NUCLEIC_CHANNEL (dev/canary/beta/rc/stable). TestFlight uploads default
+# to beta; pass NUCLEIC_CHANNEL=canary (etc.) to cut another channel's build.
+CHANNEL="${NUCLEIC_CHANNEL:-beta}"
 
 # App Store Connect API-key flags for xcodebuild (provisioning updates + upload).
 AUTH=()
@@ -69,6 +73,7 @@ xcodebuild \
   "${AUTH[@]}" \
   MARKETING_VERSION="$MARKETING_VERSION" \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+  NUCLEIC_CHANNEL="$CHANNEL" \
   clean archive
 
 if [ "$ARCHIVE_ONLY" -eq 1 ]; then

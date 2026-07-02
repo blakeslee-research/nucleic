@@ -54,10 +54,18 @@ struct HomeView: View {
                             Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if streak.streak > 0 { StreakBadge(days: streak.streak, freezes: streak.availableFreezes) }
+                        VStack(alignment: .trailing, spacing: 8) {
+                            if streak.streak > 0 { StreakBadge(days: streak.streak, freezes: streak.availableFreezes) }
+                            // The Mac's service-status pill, fed by the dashboard projection.
+                            StatusFeedPill(feeds: store.dashboard.statusFeeds)
+                        }
                     }
 
                     statCards
+
+                    // The Mac's usage gauges (5-hour / weekly windows); hidden when the host
+                    // doesn't project usage.
+                    QuotaCard(usage: store.dashboard.usage)
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Activity").font(.headline)

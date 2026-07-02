@@ -49,6 +49,83 @@ final class RemoteStore: ObservableObject {
     @Published private(set) var openSessionID: SessionID?
     @Published private(set) var openEvents: [AgentEvent] = []
     @Published private(set) var openApprovals: [ApprovalRequest] = []
+    /// The open session's full diff (the Mac Diff tab's patch), fetched on demand when the
+    /// user opens the Diff tab and the host advertises `canFetchDiff`. Nil until it arrives.
+    @Published private(set) var openDiff: WireSessionDiff?
+    @Published private(set) var diffLoading = false
+
+    /// A transient host-reported error (the mobile echo of the Mac's last-error bubble):
+    /// shown as a red bubble at the bottom of the screen, auto-dismissed after a few seconds.
+    struct LastError: Equatable, Identifiable {
+        let id = UUID()
+        let message: String
+        let sessionID: SessionID?
+    }
+    @Published var lastError: LastError?
+    private var errorDismissTask: Task<Void, Never>?
+
+    /// When each session was last opened on this device, for the green "finished while you
+    /// weren't looking" wash on the session list (the Mac's unseen-completion marker; the wire
+    /// doesn't carry the host's flag, so the phone tracks its own view locally).
+    @Published private(set) var lastOpenedAt: [SessionID: Date] = RemoteStore.loadLastOpened()
+
+    /// A navigation request from outside the view hierarchy (notification tap → this session).
+    /// `RootView` switches to the Sessions tab; `SessionsView` pushes it and clears.
+    @Published var pendingRoute: SessionID?
+
+    /// Whether the app is foreground-active (scene phase), mirrored here so the store can
+    /// decide which transitions deserve a notification.
+    private(set) var isActive = true
+
+    func setScenePhaseActive(_ active: Bool) { isActive = active }
+
+    /// Route to a session from a notification tap (deep link).
+    func route(to sessionID: SessionID) { pendingRoute = sessionID }
+
+    /// An Allow/Deny straight from a notification action (UX_IOS §5.1). Requires a live
+    /// channel; if the socket dropped while backgrounded, reconnect and send once ready —
+    /// but only briefly (a stale queued approval must never fire minutes later; see
+    /// UX_IOS §11.5, and the host dedupes/`alreadyResolved`s a lost race anyway).
+    func respondFromNotification(_ id: ApprovalID, allow: Bool) {
+        let decision: Decision = allow ? .allow(updatedInput: nil) : .deny(reason: nil)
+        if connectivity.isLive {
+            send(.approvalRespond(id, decision))
+        } else {
+            pendingNotificationDecision = (id, decision, Date())
+            reconnect()
+        }
+    }
+
+    /// At most one decision waits for reconnect, and it expires after 30s.
+    private var pendingNotificationDecision: (ApprovalID, Decision, Date)?
+
+    private func flushPendingNotificationDecision() {
+        guard let (id, decision, at) = pendingNotificationDecision else { return }
+        pendingNotificationDecision = nil
+        guard Date().timeIntervalSince(at) < 30 else { return }  // stale — require the app
+        send(.approvalRespond(id, decision))
+    }
+
+    private static let lastOpenedKey = "nucleic.lastOpenedAt"
+    private static func loadLastOpened() -> [SessionID: Date] {
+        guard let raw = UserDefaults.standard.dictionary(forKey: lastOpenedKey) else { return [:] }
+        return raw.reduce(into: [:]) { result, entry in
+            if let date = entry.value as? Date { result[SessionID(rawValue: entry.key)] = date }
+        }
+    }
+    private func persistLastOpened() {
+        let raw = lastOpenedAt.reduce(into: [String: Date]()) { $0[$1.key.rawValue] = $1.value }
+        UserDefaults.standard.set(raw, forKey: Self.lastOpenedKey)
+    }
+
+    /// Whether `summary` completed its work after the user last looked at it on this device.
+    func unseenCompletion(_ summary: WireSessionSummary) -> Bool {
+        let done = summary.status == .finished
+            || (summary.status == .awaitingInput && summary.disposition == .completed)
+        guard done, summary.sessionID != openSessionID else { return false }
+        guard let opened = lastOpenedAt[summary.sessionID] else { return true }
+        return summary.updatedAt > opened
+    }
 
     /// Non-archived sessions (archived chats are hidden, matching the Mac sidebar).
     var liveSessions: [WireSessionSummary] { sessions.filter { !$0.archived } }
@@ -87,7 +164,8 @@ final class RemoteStore: ObservableObject {
         connectivity = .connected
         hostName = "Andrew's Mac"
         grantedScope = .control
-        capabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName])
+        capabilities = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName], canFetchDiff: true)
         modelCatalog = WireModelCatalog(
             groups: [
                 [WireModelCatalog.Model(sku: "claude-opus-4-8[1m]", displayName: "Opus 4.8", backend: .claudeCode,
@@ -143,12 +221,51 @@ final class RemoteStore: ObservableObject {
             ],
             todos: [
                 WireTodo(id: TodoID(rawValue: "t1"), text: "Add dark mode to settings", summary: "Dark mode in settings",
-                         projectID: p2, projectName: "website", status: .open, dispatchedSessionID: nil, updatedAt: Date()),
+                         projectID: p2, projectName: "website", status: .open, dispatchedSessionID: nil,
+                         triage: "high", updatedAt: Date()),
                 WireTodo(id: TodoID(rawValue: "t2"), text: "Investigate the memory leak in the sync server", summary: "Sync server memory leak",
-                         projectID: p1, projectName: "nucleic", status: .open, dispatchedSessionID: nil, updatedAt: Date()),
+                         projectID: p1, projectName: "nucleic", status: .open, dispatchedSessionID: nil,
+                         triage: "critical", updatedAt: Date()),
                 WireTodo(id: TodoID(rawValue: "t3"), text: "Write release notes", summary: nil,
-                         projectID: nil, projectName: nil, status: .open, dispatchedSessionID: nil, updatedAt: Date()),
+                         projectID: nil, projectName: nil, status: .open, dispatchedSessionID: nil,
+                         triage: "low", updatedAt: Date()),
+            ],
+            usage: WireSubscriptionUsage(
+                fiveHour: WireUsageWindow(utilization: 42, resetsAt: Date().addingTimeInterval(3 * 3600)),
+                sevenDay: WireUsageWindow(utilization: 78, resetsAt: Date().addingTimeInterval(2.4 * 86_400))),
+            statusFeeds: [
+                WireStatusFeed(provider: "claude", providerName: "Claude", incidents: []),
+                WireStatusFeed(provider: "openai", providerName: "OpenAI", incidents: [
+                    WireStatusIncident(
+                        id: "i1", title: "Elevated errors on Codex", url: URL(string: "https://status.openai.com"),
+                        updatedAt: Date(), state: "Monitoring", isResolved: false, components: ["Codex"]),
+                ]),
+                WireStatusFeed(provider: "xai", providerName: "xAI", incidents: []),
             ])
+        LiveActivityManager.shared.sync(hostName: hostName, sessions: sessions)
+    }
+
+    /// Offline diff fixture (NUCLEIC_DEMO) so the full-patch Diff tab renders without a host.
+    private func demoDiff(_ sessionID: SessionID) -> WireSessionDiff {
+        WireSessionDiff(
+            sessionID: sessionID,
+            stat: DiffStat(filesChanged: 2, added: 312, removed: 40),
+            files: [
+                WireFileDiff(path: "auth/middleware.ts", oldPath: nil, status: "modified", added: 290, removed: 38),
+                WireFileDiff(path: "auth/session.ts", oldPath: nil, status: "added", added: 22, removed: 2),
+            ],
+            patch: """
+            diff --git a/auth/middleware.ts b/auth/middleware.ts
+            --- a/auth/middleware.ts
+            +++ b/auth/middleware.ts
+            @@ -10,7 +10,9 @@ export function requireSession(req: Request) {
+            -  const token = req.headers.get("x-auth")
+            +  const header = req.headers.get("authorization") ?? ""
+            +  const token = header.replace(/^Bearer /, "")
+            +  if (!token) throw new AuthError("missing bearer token")
+               return verify(token)
+             }
+            """)
     }
 
     /// Pair from a scanned QR (SYNC §4.2): connect (LAN hint first, else Bonjour), run XXpsk0,
@@ -196,6 +313,8 @@ final class RemoteStore: ObservableObject {
         IdentityStore.clearPairedHost()
         connectivity = .unpaired
         sessions = []
+        LiveActivityManager.shared.end()
+        NotificationRouter.shared.updateBadge(0)
     }
 
     // MARK: - Intents (UX_IOS §9)
@@ -204,9 +323,27 @@ final class RemoteStore: ObservableObject {
         openSessionID = sessionID
         openEvents = []
         openApprovals = []
+        openDiff = nil
+        diffLoading = false
         seenSeq.removeAll()
+        markOpened(sessionID)
         if demoMode { seedDemoTranscript(sessionID); return }
         send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: nil, verbosity: .full)))
+    }
+
+    /// Ask the host for the open session's full patch (Diff tab). No-op when the host
+    /// doesn't advertise the capability — the view falls back to the diffstat summary.
+    func fetchDiff(_ sessionID: SessionID) {
+        if demoMode { openDiff = demoDiff(sessionID); return }
+        guard capabilities.canFetchDiff else { return }
+        diffLoading = openDiff == nil
+        send(.fetchDiff(sessionID))
+    }
+
+    /// Record that the user looked at this session now (clears its unseen-completion wash).
+    func markOpened(_ sessionID: SessionID) {
+        lastOpenedAt[sessionID] = Date()
+        persistLastOpened()
     }
 
     /// Offline transcript fixture (NUCLEIC_DEMO) so the richer transcript surfaces — grouped
@@ -237,10 +374,15 @@ final class RemoteStore: ObservableObject {
     }
 
     func closeOpen() {
-        if let id = openSessionID { send(.unsubscribe(id)) }
+        if let id = openSessionID {
+            send(.unsubscribe(id))
+            markOpened(id)  // everything up to now has been seen
+        }
         openSessionID = nil
         openEvents = []
         openApprovals = []
+        openDiff = nil
+        diffLoading = false
     }
 
     func respond(_ approval: ApprovalRequest, _ decision: Decision) {
@@ -290,6 +432,8 @@ final class RemoteStore: ObservableObject {
         if id == openSessionID { closeOpen() }
     }
     func integrate(_ id: SessionID, _ mode: IntegrationMode) { send(.integrate(id, mode)) }
+    /// Throw away the session's branch/worktree without landing it (the Mac's Discard…).
+    func discard(_ id: SessionID) { send(.discard(id)) }
     func interrupt(_ id: SessionID) { send(.interrupt(id)) }
     /// Cancel one queued (not-yet-sent) follow-up by id — the phone's per-message ✕.
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) { send(.cancelQueuedMessage(id, messageID)) }
@@ -346,11 +490,29 @@ final class RemoteStore: ObservableObject {
             send(.listSessions)
             send(.listDashboard)
             if let id = openSessionID { send(.subscribe(Subscribe(sessionID: id, sinceSeq: nil, verbosity: .full))) }
+            flushPendingNotificationDecision()
         case .sessionList(let list):
             sessions = list
+            NotificationRouter.shared.updateBadge(needsYouCount)
+            LiveActivityManager.shared.sync(hostName: hostName, sessions: sessions)
         case .sessionUpdated(let summary):
-            if let i = sessions.firstIndex(where: { $0.sessionID == summary.sessionID }) { sessions[i] = summary }
-            else { sessions.append(summary) }
+            let previous: WireSessionSummary?
+            if let i = sessions.firstIndex(where: { $0.sessionID == summary.sessionID }) {
+                previous = sessions[i]
+                sessions[i] = summary
+            } else {
+                previous = nil
+                sessions.append(summary)
+            }
+            // Notify on the transition into "waiting on you" / "finished" — only when the
+            // app isn't foreground-active (in-app, the list's washes and badges carry it).
+            let becameWaiting = summary.status == .awaitingInput
+                && previous?.status != .awaitingInput
+            if becameWaiting, !isActive, !summary.archived {
+                NotificationRouter.shared.postSessionUpdate(summary)
+            }
+            NotificationRouter.shared.updateBadge(needsYouCount)
+            LiveActivityManager.shared.sync(hostName: hostName, sessions: sessions)
         case .dashboard(let snapshot):
             dashboard = snapshot
         case .snapshot(let snapshot):
@@ -368,10 +530,23 @@ final class RemoteStore: ObservableObject {
             if req.sessionID == openSessionID, !openApprovals.contains(where: { $0.id == req.id }) {
                 openApprovals.append(req)
             }
+            // Always post; the router suppresses the banner when the user is already
+            // looking at this session, and resolution (any device) withdraws it.
+            let title = sessions.first { $0.sessionID == req.sessionID }?.title ?? "Approval"
+            NotificationRouter.shared.postApproval(req, sessionTitle: title)
         case .approvalResolved(let resolved):
             openApprovals.removeAll { $0.id == resolved.id }
-        case .wireError:
-            break  // surfaced contextually by callers; not fatal
+            NotificationRouter.shared.withdrawApproval(resolved.id)
+        case .sessionDiff(let diff):
+            guard diff.sessionID == openSessionID else { break }
+            openDiff = diff
+            diffLoading = false
+        case .wireError(let error):
+            // Not fatal — surface as a transient bubble (the Mac's last-error overlay).
+            // Losing an approval race isn't an error worth interrupting for; the card
+            // collapses on the matching `approvalResolved`.
+            guard error.code != .alreadyResolved else { break }
+            showError(error.message, sessionID: error.sessionID)
         case .failed(let message):
             connectivity = .failed(message)
             scheduleRetry()
@@ -379,6 +554,24 @@ final class RemoteStore: ObservableObject {
             if connectivity == .connected { connectivity = .reconnecting }
             scheduleRetry()
         }
+    }
+
+    /// Show a transient error bubble, replacing any current one; auto-dismisses after 6s
+    /// (matching the Mac's last-error overlay cadence).
+    private func showError(_ message: String, sessionID: SessionID?) {
+        let error = LastError(message: message, sessionID: sessionID)
+        lastError = error
+        errorDismissTask?.cancel()
+        errorDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard let self, self.lastError == error else { return }
+            self.lastError = nil
+        }
+    }
+
+    func dismissError() {
+        errorDismissTask?.cancel()
+        lastError = nil
     }
 
     private func scheduleRetry() {

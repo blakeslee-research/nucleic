@@ -76,10 +76,27 @@ public struct HostInfo: Sendable, Codable, Equatable {
 public struct WireCapabilities: Sendable, Codable, Equatable {
     public let canModifyToolInput: Bool
     public let allowAlwaysScopes: [AlwaysScope]
+    /// Whether the host answers `ClientMsg.fetchDiff` with a full patch. The phone only
+    /// offers the full-diff view when set; an older host that omits the key decodes as
+    /// `false` and the phone keeps its summary fallback.
+    public let canFetchDiff: Bool
 
-    public init(canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope]) {
+    public init(canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope], canFetchDiff: Bool = false) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
+        self.canFetchDiff = canFetchDiff
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case canModifyToolInput, allowAlwaysScopes, canFetchDiff
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.canModifyToolInput = try c.decode(Bool.self, forKey: .canModifyToolInput)
+        self.allowAlwaysScopes = try c.decode([AlwaysScope].self, forKey: .allowAlwaysScopes)
+        // Tolerate a host that predates on-demand diff fetch.
+        self.canFetchDiff = try c.decodeIfPresent(Bool.self, forKey: .canFetchDiff) ?? false
     }
 }
 

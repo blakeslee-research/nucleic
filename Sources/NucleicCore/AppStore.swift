@@ -4209,10 +4209,14 @@ public final class AppStore: ConflictArbiter {
                 if let feed { fetched[feed.provider] = feed }
             }
         }
+        let before = statusFeeds
         statusFeeds = providers.compactMap { provider in
             fetched[provider] ?? statusFeeds.first { $0.provider == provider }
         }
         revertModelFailoverIfRecovered()
+        // Paired phones mirror the status pill off the dashboard; re-push on change only,
+        // so the 30s poll doesn't re-send an identical snapshot each tick.
+        if statusFeeds != before { broadcast(.dashboard(await dashboardSnapshot())) }
     }
 
     /// Force-refresh a single provider's feed because one of its agents just errored — an agent
@@ -4380,8 +4384,12 @@ public final class AppStore: ConflictArbiter {
         if let last = lastUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
         lastUsageFetchAt = now
         do {
+            let before = subscriptionUsage
             subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
             usageBackoffUntil = nil
+            // Paired phones mirror these gauges off the dashboard; re-push on change only,
+            // so the steady-state poll doesn't re-send an identical snapshot every 2 min.
+            if subscriptionUsage != before { broadcast(.dashboard(await dashboardSnapshot())) }
         } catch {
             if case SubscriptionUsageError.http(429) = error {
                 usageBackoffUntil = now.addingTimeInterval(300)
@@ -5107,7 +5115,10 @@ public final class AppStore: ConflictArbiter {
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
         let identity = HostIdentityStore.loadOrCreate()
         let store = InMemoryPairedDeviceStore()
-        let host = SyncHost(identity: identity, bridge: self, store: store)
+        // Out-of-band approval push, active only when the relay is configured
+        // (NUCLEIC_RELAY_URL + NUCLEIC_RELAY_ADMIN_SECRET; docs/CLOUD_INFRA.md §3).
+        let pushRelay = PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
+        let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: pushRelay)
         let listener = LANListener(identityFingerprint: identity.fingerprint)
         do {
             try await host.start(listener: listener)
@@ -5206,10 +5217,12 @@ extension AppStore: SyncHostBridge {
 
     public var capabilities: WireCapabilities {
         // Mirrors ClaudeCodeBackend (BACKEND_PROTOCOL §2.1): modify-and-allow + the
-        // always-rule scopes the Mac offers.
+        // always-rule scopes the Mac offers. `canFetchDiff` advertises the on-demand
+        // full-diff fetch (the phone's Diff tab).
         WireCapabilities(
             canModifyToolInput: true,
-            allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern])
+            allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],
+            canFetchDiff: true)
     }
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }
@@ -5266,9 +5279,64 @@ extension AppStore: SyncHostBridge {
                 projectID: todo.projectID,
                 projectName: todo.projectID.flatMap { projectsByID[$0]?.name },
                 status: todo.status, dispatchedSessionID: todo.dispatchedSessionID,
+                triage: todo.triageLevel?.rawValue,
                 updatedAt: todo.updatedAt)
         }
-        return DashboardSnapshot(counts: counts, activity: activity, projects: projects, todos: todos)
+        return DashboardSnapshot(
+            counts: counts, activity: activity, projects: projects, todos: todos,
+            usage: wireUsage(), statusFeeds: wireStatusFeeds())
+    }
+
+    /// The account quota windows for the phone's gauges — the same `subscriptionUsage`
+    /// the Mac's `QuotaIndicator` reads, already polled by `startQuotaPolling`.
+    private func wireUsage() -> WireSubscriptionUsage? {
+        guard let usage = subscriptionUsage else { return nil }
+        func window(_ w: UsageWindow?) -> WireUsageWindow? {
+            w.map { WireUsageWindow(utilization: $0.utilization, resetsAt: $0.resetsAt) }
+        }
+        return WireSubscriptionUsage(
+            fiveHour: window(usage.fiveHour), sevenDay: window(usage.sevenDay),
+            sevenDayOpus: window(usage.sevenDayOpus), sevenDaySonnet: window(usage.sevenDaySonnet))
+    }
+
+    /// The provider status feeds for the phone's status pill — the same `statusFeeds` the
+    /// Mac's `StatusFeedIndicator` reads. Only active (unresolved) incidents ride the wire;
+    /// resolved history is noise at phone scale.
+    private func wireStatusFeeds() -> [WireStatusFeed] {
+        statusFeeds.map { feed in
+            WireStatusFeed(
+                provider: feed.provider.rawValue,
+                providerName: feed.provider.displayName,
+                incidents: feed.activeIncidents.map { incident in
+                    WireStatusIncident(
+                        id: incident.id, title: incident.title, url: incident.url,
+                        updatedAt: incident.updatedAt, state: incident.state,
+                        isResolved: incident.isResolved, components: incident.components)
+                })
+        }
+    }
+
+    /// The phone Diff tab's on-demand patch. Caps the patch text to protect the encrypted
+    /// LAN channel — the file list and stat always arrive complete.
+    public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? {
+        guard let controller = controllers[id] else { return nil }
+        guard let diff = try? await controller.diff() else { return nil }
+        let cap = 512_000  // ~0.5 MB of patch text; plenty for phone review
+        var patch = diff.patch
+        var truncated = false
+        if patch.count > cap {
+            patch = String(patch.prefix(cap))
+            truncated = true
+        }
+        return WireSessionDiff(
+            sessionID: id,
+            stat: diff.stat,
+            files: diff.files.map {
+                WireFileDiff(path: $0.path, oldPath: $0.oldPath, status: $0.status.rawValue,
+                             added: $0.added, removed: $0.removed)
+            },
+            patch: patch,
+            truncated: truncated)
     }
 
     public func startChat(_ request: StartChatRequest) async throws {

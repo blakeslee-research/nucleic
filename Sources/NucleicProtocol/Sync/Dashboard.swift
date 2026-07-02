@@ -113,11 +113,15 @@ public struct WireTodo: Sendable, Codable, Equatable, Identifiable {
     public let projectName: String?
     public let status: TodoStatus
     public let dispatchedSessionID: SessionID?
+    /// AI-triage level as its raw name ("critical"/"high"/"medium"/"low"), nil when
+    /// untriaged or from a host that predates the field. A string (not an enum) so a
+    /// future level doesn't break older phones — unknown values render as no badge.
+    public let triage: String?
     public let updatedAt: Date
 
     public init(
         id: TodoID, text: String, summary: String?, projectID: ProjectID?, projectName: String?,
-        status: TodoStatus, dispatchedSessionID: SessionID?, updatedAt: Date
+        status: TodoStatus, dispatchedSessionID: SessionID?, triage: String? = nil, updatedAt: Date
     ) {
         self.id = id
         self.text = text
@@ -126,6 +130,7 @@ public struct WireTodo: Sendable, Codable, Equatable, Identifiable {
         self.projectName = projectName
         self.status = status
         self.dispatchedSessionID = dispatchedSessionID
+        self.triage = triage
         self.updatedAt = updatedAt
     }
 }
@@ -135,14 +140,40 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
     public let activity: [ActivityDay]
     public let projects: [WireProject]
     public let todos: [WireTodo]
+    /// Account-wide subscription usage for the phone's quota gauges (nil when the host
+    /// can't fetch it — logged out, API-key auth, or a host that predates the field).
+    public let usage: WireSubscriptionUsage?
+    /// Provider status feeds for the phone's status pill (empty before the host's first
+    /// poll, or from a host that predates the field).
+    public let statusFeeds: [WireStatusFeed]
 
-    public init(counts: DashboardCounts, activity: [ActivityDay], projects: [WireProject], todos: [WireTodo]) {
+    public init(
+        counts: DashboardCounts, activity: [ActivityDay], projects: [WireProject],
+        todos: [WireTodo], usage: WireSubscriptionUsage? = nil, statusFeeds: [WireStatusFeed] = []
+    ) {
         self.counts = counts
         self.activity = activity
         self.projects = projects
         self.todos = todos
+        self.usage = usage
+        self.statusFeeds = statusFeeds
     }
     public static let empty = DashboardSnapshot(counts: .empty, activity: [], projects: [], todos: [])
+
+    private enum CodingKeys: String, CodingKey {
+        case counts, activity, projects, todos, usage, statusFeeds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.counts = try c.decode(DashboardCounts.self, forKey: .counts)
+        self.activity = try c.decode([ActivityDay].self, forKey: .activity)
+        self.projects = try c.decode([WireProject].self, forKey: .projects)
+        self.todos = try c.decode([WireTodo].self, forKey: .todos)
+        // Tolerate dashboards from a host that predates usage/status projection.
+        self.usage = try c.decodeIfPresent(WireSubscriptionUsage.self, forKey: .usage)
+        self.statusFeeds = try c.decodeIfPresent([WireStatusFeed].self, forKey: .statusFeeds) ?? []
+    }
 }
 
 // MARK: - Control request payloads (control scope)

@@ -9,6 +9,7 @@
 import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
 import { apnsConfig, approvalPayload, sendApns } from "./apns";
+import { registerPushToken, type PushRegisterBody } from "./push";
 import {
   CONNECTION_TTL,
   MEMBERSHIP_TTL,
@@ -36,6 +37,7 @@ export default {
     if (pathname === "/v1/relay/revoke") return method(request, "POST", () => revoke(request, env));
 
     // --- push (out-of-band wake; the in-band path is the Room "wake" control frame) ---
+    if (pathname === "/v1/push/register") return method(request, "POST", () => pushRegister(request, env));
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
 
     return new Response("not found", { status: 404 });
@@ -159,6 +161,13 @@ async function revoke(request: Request, env: Env): Promise<Response> {
 }
 
 // MARK: - Push (Phase C, out-of-band)
+
+/** Register a phone's APNS token (admin — the host uploads it after the sync Hello). */
+async function pushRegister(request: Request, env: Env): Promise<Response> {
+  if (!adminOk(request, env)) return unauthorized();
+  const body = (await safeJson(request)) as PushRegisterBody | null;
+  return registerPushToken(env.NUCLEIC_PUSH_TOKENS, body);
+}
 
 async function pushNotify(request: Request, env: Env): Promise<Response> {
   if (!adminOk(request, env)) return unauthorized();

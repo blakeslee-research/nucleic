@@ -65,8 +65,13 @@ private struct TodoRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(todo.summary?.isEmpty == false ? todo.summary! : todo.text)
                     .font(.subheadline).lineLimit(2)
-                if todo.status == .dispatched {
-                    Text("Dispatched").font(.caption2).foregroundStyle(Palette.active)
+                HStack(spacing: 6) {
+                    if let triage = todo.triage {
+                        TriageBadge(rawLevel: triage)
+                    }
+                    if todo.status == .dispatched {
+                        Text("Dispatched").font(.caption2).foregroundStyle(Palette.active)
+                    }
                 }
             }
             Spacer()
@@ -96,6 +101,59 @@ private struct TodoRow: View {
                     Image(systemName: "play.circle").foregroundStyle(Palette.accent)
                 }
             }
+        }
+    }
+}
+
+/// A small colored badge showing an idea's triage level — the Mac's `TriageBadge`, fed by
+/// the wire's raw level name. Honors the encouraging/classic labeling setting (same storage
+/// key as the Mac); an unrecognized level from a newer host renders no badge.
+struct TriageBadge: View {
+    let rawLevel: String
+    @AppStorage("nucleic.triageEncouragingLabels") private var encouraging = true
+
+    private var label: String? {
+        switch (rawLevel, encouraging) {
+        case ("critical", true): "Max Impact"
+        case ("high", true): "High Impact"
+        case ("medium", true): "Worthwhile"
+        case ("low", true): "Someday"
+        case ("critical", false): "Critical"
+        case ("high", false): "High"
+        case ("medium", false): "Medium"
+        case ("low", false): "Low"
+        default: nil
+        }
+    }
+
+    /// The Mac's badge hues: a red→orange→yellow→gray urgency scale for classic labels, a
+    /// magenta→blue→green→slate reward scale for the encouraging framing.
+    private var tint: Color? {
+        switch (rawLevel, encouraging) {
+        case ("critical", false): .red
+        case ("high", false): .orange
+        case ("medium", false): .yellow
+        case ("low", false): .gray
+        case ("critical", true): Color(red: 0.95, green: 0.33, blue: 0.78)  // vivid magenta
+        case ("high", true): Color(red: 0.26, green: 0.54, blue: 1.00)      // bright blue
+        case ("medium", true): Color(red: 0.18, green: 0.78, blue: 0.45)    // green
+        case ("low", true): Color(red: 0.56, green: 0.60, blue: 0.67)       // calm slate
+        default: nil
+        }
+    }
+
+    var body: some View {
+        if let label, let tint {
+            HStack(spacing: 4) {
+                Circle().fill(tint).frame(width: 7, height: 7)
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(tint.opacity(0.14), in: .capsule)
+            .overlay(Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.5))
+            .fixedSize()
         }
     }
 }
