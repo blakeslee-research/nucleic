@@ -63,7 +63,8 @@ export NUCLEIC_SIGN_ID="$SIGN_ID"
 echo "▸ Releasing $CHANNEL with identity: $SIGN_ID"
 
 # 0. Bump the version: build number always +1, plus a semver bump (NUCLEIC_BUMP, default minor —
-#    we're pre-1.0, so each release is a minor; major stays 0 until an explicit BUMP=major).
+#    we're pre-1.0, so each release is a minor, except canary which defaults to a patch; major stays
+#    0 until an explicit BUMP=major).
 #    bump-version.sh rewrites ./VERSION; package-app.sh reads it on the very next line. If the
 #    release fails before the artifact exists, an EXIT trap restores ./VERSION to its committed
 #    value so a retry reuses the same number instead of skipping one. On success the bump is
