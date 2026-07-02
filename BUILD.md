@@ -1,26 +1,28 @@
 # Build & deploy strategy
 
-Nucleic ships on four **channels**, each fed by a dedicated **branch**. Code flows in
-one direction only — `feature → dev → staging → rc → main` — so nothing reaches a more
-stable channel without passing through the one below it.
+Nucleic ships on five **channels**, each fed by a dedicated **branch**. Code flows in
+one direction only — `feature → dev → canary → staging → rc → main` — so nothing reaches a
+more stable channel without passing through the one below it.
 
 ## Branches
 
 | Branch    | Channel | Merges **in** only from | Purpose                              |
 | --------- | ------- | ----------------------- | ------------------------------------ |
 | `dev`     | dev     | feature branches        | Day-to-day integration. Default target for all feature work. |
-| `staging` | beta    | `dev`                   | Stabilized candidates for beta.      |
+| `canary`  | canary  | `dev`                   | Bleeding-edge distributed builds for early adopters. |
+| `staging` | beta    | `canary`                | Stabilized candidates for beta.      |
 | `rc`      | rc      | `staging`               | Release candidates — final validation before shipping. |
 | `main`    | stable  | `rc`                    | Shipping / production.               |
 
 Rules:
 
 - **Always merge feature work into `dev`** — never directly into a more stable branch.
-- **`staging` only ever merges from `dev`.**
+- **`canary` only ever merges from `dev`.**
+- **`staging` only ever merges from `canary`.**
 - **`rc` only ever merges from `staging`.**
 - **`main` only ever merges from `rc`.**
 
-A change therefore reaches production as: `feature → dev → staging → rc → main`.
+A change therefore reaches production as: `feature → dev → canary → staging → rc → main`.
 
 ## Channels & builds
 
