@@ -93,7 +93,7 @@ sets the codesign identity (default `-`, ad-hoc). Drop an icon at
 The full distribution pipeline is wired — see [`signing/README.md`](signing/README.md) for the
 one-time setup (certificates, App Store Connect API key, Sparkle key, App Store record).
 
-- **macOS — direct (not App Store):** `make release-{beta,rc,stable}` builds → Developer-ID-signs
+- **macOS — direct (not App Store):** `make release-{canary,beta,rc,stable}` builds → Developer-ID-signs
   the `.app` → notarizes + staples → builds + signs the DMG → notarizes + staples → regenerates the
   channel's Sparkle appcast, then publishes the DMG + `dist/appcast-<channel>.xml` to the Cloudflare
   R2 bucket served at `updates.nucleic.blakeslee.xyz` (`scripts/upload-r2.sh`; the GitHub release is a
