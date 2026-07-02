@@ -458,15 +458,19 @@ struct NewChatComposer: View {
         let worktree = useWorktree
         let auto = effectiveAuto
         let ship = effectiveShip
+        // The inline home bar always reveals the new chat; the floating panel reveals only in
+        // ⌘⇧N mode, and stays put (background) under ⌘N.
+        let reveal = !floating || !background
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,
-                base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending)
+                base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending,
+                reveal: reveal)
         }
-        // Starting navigates to the new chat (store.startChat sets the open session); close the
-        // floating panel so that chat is revealed underneath. The inline home bar just clears.
+        // Close the floating panel once started. In reveal mode startChat opens the new chat so
+        // it's revealed underneath; in background mode it stays on the current view.
         if floating { dismiss() }
     }
 }
