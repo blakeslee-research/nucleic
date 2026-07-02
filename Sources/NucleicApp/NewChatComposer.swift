@@ -488,13 +488,12 @@ struct NewChatComposerSheet: View {
             // The panel keeps its own rounded card chrome; the sheet's own background is
             // cleared below so the window shows through the empty space around it.
             .background(.regularMaterial, in: .rect(cornerRadius: 16))
-            // Fill the window and pin the panel near the top (where the sheet used to sit), so a
-            // click in the empty space around it lands on the dismiss backdrop below — the
-            // click-outside-to-close feel of a popover, which a plain modal sheet doesn't offer.
-            // The panel's own material intercepts its clicks, so only the surrounding space
-            // dismisses.
-            .padding(.top, 40)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            // Fill the window so a click in the empty space around the panel lands on the dismiss
+            // backdrop below — the click-outside-to-close feel of a popover, which a plain modal
+            // sheet doesn't offer. The panel's own material intercepts its clicks, so only the
+            // surrounding space dismisses. Center it (no top padding) — an added top inset renders
+            // as a blank "forehead" band above the header once the sheet dims the window behind it.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 Rectangle().fill(.black.opacity(0.001))
                     .contentShape(Rectangle())
@@ -503,11 +502,5 @@ struct NewChatComposerSheet: View {
             // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
             // around the floating panel instead of a full-window sheet fill.
             .presentationBackground(.clear)
-            // Ignore the sheet's top safe-area inset. Without this the composer's content is
-            // pushed below that inset while its rounded material background (backgrounds ignore
-            // the safe area by default) still fills up into it — painting a blank card-colored
-            // band above the "New chat" header. Ignoring it keeps material and content aligned so
-            // the card hugs its header, and `.padding(.top, 40)` alone controls where it sits.
-            .ignoresSafeArea()
     }
 }
