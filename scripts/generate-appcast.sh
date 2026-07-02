@@ -2,7 +2,7 @@
 #
 # Generate (or refresh) the Sparkle appcast for a channel from the DMGs in dist/.
 #
-#   scripts/generate-appcast.sh {beta|rc|stable}
+#   scripts/generate-appcast.sh {canary|beta|rc|stable}
 #
 # Sparkle's `generate_appcast` scans a folder of updates (our signed+notarized DMGs),
 # writes an appcast XML describing them, and EdDSA-signs each entry with the private
