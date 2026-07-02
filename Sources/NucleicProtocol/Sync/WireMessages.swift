@@ -230,6 +230,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         self.queuedMessage = try c.decodeIfPresent(String.self, forKey: .queuedMessage)
+        self.queuedMessages = try c.decodeIfPresent([QueuedMessage].self, forKey: .queuedMessages) ?? []
         // New fields — tolerate summaries from a host that predates them.
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
         self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
