@@ -20,7 +20,7 @@
 #
 # Env:
 #   NUCLEIC_SIGN_ID         signing identity (default: auto-detect Developer ID Application)
-#   NUCLEIC_BUMP            semver bump: minor (default) | major | patch | build (build = build number only)
+#   NUCLEIC_BUMP            semver bump: minor (default; patch on canary) | major | patch | build (build = build number only)
 #   NUCLEIC_VERSION_COMMIT  commit the ./VERSION bump on success (default 1; 0 leaves it unstaged)
 #   NUCLEIC_VERSION         pin the marketing version (overrides ./VERSION; forwarded to package-app.sh)
 #   NUCLEIC_NOTARIZE_APP    notarize+staple the .app too (default 1; the DMG is always done)
