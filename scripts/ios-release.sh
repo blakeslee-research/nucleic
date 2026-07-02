@@ -43,8 +43,30 @@ SCHEME="NucleicRemote"
 ARCHIVE="$ROOT/dist/ios/NucleicRemote.xcarchive"
 EXPORT_DIR="$ROOT/dist/ios/export"
 
-MARKETING_VERSION="${NUCLEIC_VERSION:-1.0}"
-BUILD_NUMBER="${NUCLEIC_IOS_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+IOS_VERSION_FILE="$ROOT/ios/VERSION"
+
+# Resolve the version. Default path: bump ios/VERSION (same mechanism as the Mac release) and,
+# unless it succeeds, restore it on exit so a failed upload doesn't spend the build number. If
+# NUCLEIC_VERSION or NUCLEIC_IOS_BUILD is set, treat it as an explicit pin and leave the file alone.
+BUMP="${NUCLEIC_BUMP:-build}"   # iOS iterates builds under one marketing version; bump marketing explicitly
+BUMPED=0
+SUCCEEDED=0
+if [ -n "${NUCLEIC_VERSION:-}" ] || [ -n "${NUCLEIC_IOS_BUILD:-}" ]; then
+  NUCLEIC_MARKETING_VERSION=0.1.0; NUCLEIC_BUILD_NUMBER=0
+  # shellcheck source=/dev/null
+  [ -f "$IOS_VERSION_FILE" ] && . "$IOS_VERSION_FILE"
+  MARKETING_VERSION="${NUCLEIC_VERSION:-$NUCLEIC_MARKETING_VERSION}"
+  BUILD_NUMBER="${NUCLEIC_IOS_BUILD:-$NUCLEIC_BUILD_NUMBER}"
+  echo "▸ Version (pinned): $MARKETING_VERSION (build $BUILD_NUMBER)"
+else
+  trap '[ "$SUCCEEDED" = 1 ] || git checkout -- ios/VERSION 2>/dev/null || true' EXIT
+  read -r MARKETING_VERSION BUILD_NUMBER <<EOF
+$(NUCLEIC_VERSION_FILE="$IOS_VERSION_FILE" scripts/bump-version.sh "$BUMP")
+EOF
+  BUMPED=1
+  echo "▸ Version: $MARKETING_VERSION (build $BUILD_NUMBER)   [bump=$BUMP]"
+fi
+
 # The channel stamp drives the in-app build banner (BuildBanner.swift) — the same channel
 # names as the Mac's NUCLEIC_CHANNEL (dev/canary/beta/rc/stable). TestFlight uploads default
 # to beta; pass NUCLEIC_CHANNEL=canary (etc.) to cut another channel's build.
