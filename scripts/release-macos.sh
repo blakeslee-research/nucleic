@@ -26,6 +26,8 @@
 #   NUCLEIC_NOTARIZE_APP    notarize+staple the .app too (default 1; the DMG is always done)
 #   NUCLEIC_APPCAST         regenerate the Sparkle appcast afterwards (default 1)
 #   NUCLEIC_R2_UPLOAD       publish the DMG + appcast to R2 afterwards (default 1; needs wrangler)
+#   NUCLEIC_SYNC_LOWER      after committing the bump, fast-forward VERSION on less-stable
+#                           branches that now trail this release (default 1; see scripts/sync-version.sh)
 
 set -euo pipefail
 
