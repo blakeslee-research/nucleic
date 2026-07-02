@@ -89,15 +89,42 @@ public final class ClaudeStreamDecoder {
                 nativeTranscriptPath: nil)
             return [Decoded(nativeType: nativeType, kind: .sessionStarted(started))]
         case "api_retry":
-            let message = root["message"]?.stringValue ?? "API retry"
             return [
                 Decoded(
                     nativeType: nativeType,
-                    kind: .error(AgentError(recoverable: true, message: message, native: root)))
+                    kind: .error(
+                        AgentError(
+                            recoverable: true, message: Self.apiRetryMessage(root), native: root)))
             ]
         default:
             return [Decoded(nativeType: nativeType, kind: .raw(Raw(native: root)))]
         }
+    }
+
+    /// Human-readable text for an `api_retry` system event. The CLI's payload carries no `message`
+    /// field — only `error` ("overloaded"), `error_status` (e.g. 529), `attempt`, and `max_retries` —
+    /// so the old `root["message"] ?? "API retry"` always rendered the opaque generic. Compose the
+    /// real cause instead, e.g. "Anthropic API overloaded (529) — retrying 2/10", so the transcript
+    /// says WHY the model is stalling (an Anthropic-side overload/rate-limit vs. a local fault). Falls
+    /// back to any explicit `message`, then to "API retry", so an unknown future shape never crashes.
+    static func apiRetryMessage(_ root: JSONValue) -> String {
+        if let explicit = root["message"]?.stringValue, !explicit.isEmpty { return explicit }
+        let status = root["error_status"]?.intValue
+        let error = root["error"]?.stringValue
+        let head: String
+        switch (error, status) {
+        case let (err?, code?) where !err.isEmpty: head = "Anthropic API \(err) (\(code))"
+        case let (err?, nil) where !err.isEmpty: head = "Anthropic API \(err)"
+        case let (_, code?): head = "Anthropic API error \(code)"
+        default: head = "Anthropic API retry"
+        }
+        if let attempt = root["attempt"]?.intValue {
+            if let max = root["max_retries"]?.intValue {
+                return "\(head) — retrying \(attempt)/\(max)"
+            }
+            return "\(head) — retry \(attempt)"
+        }
+        return head
     }
 
     // MARK: assistant / user (whole messages)
