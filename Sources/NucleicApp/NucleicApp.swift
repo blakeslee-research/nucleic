@@ -183,6 +183,12 @@ struct NucleicApp: App {
                     store.goHome()
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                // Cmd-Shift-N floats that same chat composer over the window from anywhere,
+                // so a new chat can be started without first navigating home.
+                Button("New Chat…") {
+                    store.presentNewChatComposer()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
                 // Cmd-T captures a quick idea into the home to-do inbox from anywhere.
                 Button("New To-Do") {
                     store.presentQuickTodo()
