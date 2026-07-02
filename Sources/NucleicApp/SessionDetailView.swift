@@ -1763,7 +1763,8 @@ struct ApprovalBar: View {
                 // A `host_exec` call: name the tool being invoked and show the command it wants
                 // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
                 HostExecCard(
-                    command: hostExecCommand, toolName: request.toolName, tint: palette.attention)
+                    command: hostExecCommand, toolName: request.toolName,
+                    reason: hostExecReason, tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
