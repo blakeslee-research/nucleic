@@ -212,6 +212,13 @@ actor ConnectionHandler {
             await guardedCall(sessionID: id) { try await self.bridge.interrupt(id) }
         case .listDashboard:
             send(.dashboard(await bridge.dashboardSnapshot()))
+        case .fetchDiff(let id):
+            // Read-only (every scope may read diffs — DeviceScope.view's charter).
+            if let diff = await bridge.sessionDiff(id) {
+                send(.sessionDiff(diff))
+            } else {
+                send(.error(WireError(code: .unknownSession, message: "no diff for session", sessionID: id)))
+            }
         case .startChat(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.startChat(request) }

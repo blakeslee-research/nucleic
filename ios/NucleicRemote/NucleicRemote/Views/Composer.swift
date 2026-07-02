@@ -138,6 +138,7 @@ struct QuickTodos: View {
                     }.buttonStyle(.plain)
                     Text(todo.summary?.isEmpty == false ? todo.summary! : todo.text)
                         .font(.subheadline).lineLimit(1)
+                    if let triage = todo.triage { TriageBadge(rawLevel: triage) }
                     Spacer()
                     if let name = todo.projectName {
                         Text(name).font(.caption2).foregroundStyle(.secondary)

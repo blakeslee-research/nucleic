@@ -53,9 +53,19 @@ public protocol SyncHostBridge: Sendable {
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws
 
+    /// The session's full worktree diff for the phone's Diff tab (`ClientMsg.fetchDiff`).
+    /// Nil for an unknown session or one whose diff can't be computed. Defaulted so
+    /// bridges that don't serve diffs (fakes, minimal hosts) keep compiling — they just
+    /// shouldn't advertise `canFetchDiff`.
+    func sessionDiff(_ id: SessionID) async -> WireSessionDiff?
+
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
+}
+
+extension SyncHostBridge {
+    public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's
