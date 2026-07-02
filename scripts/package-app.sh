@@ -33,7 +33,10 @@
 #   • Resources/AppIcon.icon  — Icon Composer package (macOS 26 Liquid Glass). Carries the
 #     themed appearances (default/dark/clear/tinted); actool compiles it to Assets.car.
 #   • Resources/AppIcon.icns  — legacy flat icon, no themed variants.
-# Per-channel overrides (AppIcon-<channel>.{icon,icns}) take precedence over the generic names.
+# Per-channel overrides take precedence over the generic names so each channel can ship a
+# visually distinct icon. Two override locations, root wins over Resources/:
+#   • ./app-logo-<channel>.{icon,icns}          (repo root — e.g. ./app-logo-canary.icon)
+#   • Resources/AppIcon-<channel>.{icon,icns}   (Resources/)
 
 set -euo pipefail
 
