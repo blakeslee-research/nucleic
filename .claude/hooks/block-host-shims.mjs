@@ -54,8 +54,8 @@ const OPERAND_WRAPPERS = { timeout: 1, flock: 1, taskset: 1, chrt: 1 };
 // Options that consume a following value token (conservative; excludes -n on
 // purpose because its meaning varies by tool — the ambiguity net catches those).
 const VALUE_OPTS = new Set([
-  '-u', '-g', '-s', '-k', '-c', '-p', '-C', '-o', '-e', '-a', '-I', '-P',
-  '-d', '-x', '-l', '-L', '-t', '-w', '-i',
+  '-u', '-g', '-s', '-k', '-c', '-p', '-C', '-o', '-a', '-P',
+  '-d', '-x', '-L', '-t', '-w',
 ]);
 
 const DECODER = /\b(base64|base32|basenc|xxd|uudecode|openssl)\b/;
