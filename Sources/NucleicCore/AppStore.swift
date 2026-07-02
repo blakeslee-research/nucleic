@@ -1807,13 +1807,14 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Start a new chat in `project` seeded with `message` (the first turn begins
-    /// immediately) and open it. Used by the home dashboard's chat bar. An empty
-    /// message just opens a fresh idle chat.
+    /// immediately). Used by the home dashboard's chat bar. An empty message just opens a
+    /// fresh idle chat. `reveal` navigates to the new session (the default); pass `false` to
+    /// start it in the background and leave the user on their current view.
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
-        attachments: [PendingAttachment] = []
+        attachments: [PendingAttachment] = [], reveal: Bool = true
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -1821,7 +1822,7 @@ public final class AppStore: ConflictArbiter {
                 in: project, title: RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
                 attachments: attachments)
-            openSessionID = id
+            if reveal { openSessionID = id }
             return id
         } catch {
             lastError = "New chat failed: \(error)"
