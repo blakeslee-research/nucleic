@@ -134,6 +134,15 @@ private struct GeneralSettingsTab: View {
                     .settingsCaption()
             }
 
+            Section("Dock") {
+                Toggle("Bounce the Dock icon until you return", isOn: $bounceDock)
+                    .onChange(of: bounceDock) { _, isOn in
+                        if !isOn { DockBounce.shared.setPending(false) }  // stop any bounce in progress
+                    }
+                Text("If a chat has needed you — an approval, a question, a reply — for more than a minute while Nucleic is in the background, its Dock icon bounces until you switch back to it. On by default.")
+                    .settingsCaption()
+            }
+
             Section("To-dos") {
                 Toggle("Encouraging to-do labels", isOn: $encouragingTriageLabels)
                 Text(encouragingTriageLabels
