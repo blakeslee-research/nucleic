@@ -90,6 +90,10 @@ dmg-stable:
 #   make release-beta BUMP=patch      # -> 0.1.1 (828)
 #   make release-beta BUMP=build      # -> 0.1.0 (828): build number only
 
+## release-canary: signed + notarized + stapled DMG release (canary channel). BUMP=major|minor|patch
+release-canary:
+	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh canary
+
 ## release-beta: signed + notarized + stapled DMG release (beta channel). BUMP=major|minor|patch
 release-beta:
 	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh beta
