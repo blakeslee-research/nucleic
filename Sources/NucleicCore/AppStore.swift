@@ -1048,6 +1048,100 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Create a brand-new project on disk from just a name — no existing repo, no clone. Two
+    /// placements:
+    ///   • **Nucleic Control** (`nucleicControl == true`): a new managed repo under
+    ///     `~/.nucleic/control/<slug>` (uniquified against existing controlled repos), always
+    ///     `git init`'d with a seed commit and fully set up to run sandboxed, autoship-eligible
+    ///     sessions (its `effectiveSandbox`/nvrsion defaults follow from the control path).
+    ///     `parentDir` is ignored and the container service must be enabled.
+    ///   • **Plain** (`nucleicControl == false`): creates `<parentDir>/<slug>` and registers it.
+    ///     When `initGitRepo` is true it's `git init`'d with a seed commit so it's usable
+    ///     immediately; otherwise it's left an empty directory (a session's first run lazily
+    ///     initializes a repo — see `GitWorktreeManager.create`).
+    ///
+    /// The typed `name` is kept as the display name; the on-disk folder is a filesystem-safe
+    /// slug of it. On any failure nothing is registered and a directory this call created is
+    /// removed. New projects always start on `main`.
+    @discardableResult
+    public func createProject(
+        name: String, parentDir: String?, nucleicControl: Bool, initGitRepo: Bool
+    ) async -> Project? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { lastError = "Enter a name for the project."; return nil }
+        let folder = Slug.sanitize(trimmedName, fallback: "project")
+
+        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        if nucleicControl, !ContainerServiceSettings.serviceEnabled {
+            lastError = "Nucleic Control needs the container service — enable it in "
+                + "Settings → Sandbox first."
+            return nil
+        }
+
+        // Resolve where the new project directory lands.
+        let destination: String
+        if nucleicControl {
+            try? FileManager.default.createDirectory(
+                atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
+            destination = ProjectCloner.uniqueDestination(
+                parent: ProjectCloner.controlBase, folder: folder)
+        } else {
+            guard let parent = parentDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !parent.isEmpty else {
+                lastError = "Choose a parent folder for the new project."
+                return nil
+            }
+            destination = (parent as NSString).appendingPathComponent(folder)
+            if FileManager.default.fileExists(atPath: destination) {
+                lastError = "Can't create: “\(destination)” already exists."
+                return nil
+            }
+        }
+
+        // Don't register the same working copy twice (symlinks resolved).
+        let canonical = GitWorktreeManager.canonical(destination)
+        if let existing = projects.first(where: { GitWorktreeManager.canonical($0.rootPath) == canonical }) {
+            lastError = "“\(existing.name)” already uses that location."
+            return nil
+        }
+
+        do {
+            try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
+        } catch {
+            lastError = "Couldn't create the project folder: \(error)"
+            return nil
+        }
+
+        // A Control project must be a real git repo to function (worktrees, autoship, nvrsion);
+        // a plain project is initialized only when the user asked for it.
+        let branch = GitRef("main")
+        if nucleicControl || initGitRepo {
+            do {
+                try await ProjectCloner().initRepo(at: destination, branch: branch)
+            } catch {
+                try? FileManager.default.removeItem(atPath: destination)
+                lastError = "Couldn't initialize a git repo: \(error)"
+                return nil
+            }
+        }
+
+        var project = Project(name: trimmedName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Seed nvrsion on a new Control project when it's the app-wide default (NVRSION §10).
+        if ContainerServiceSettings.nvrsionByDefault, project.isNucleicControlled {
+            project.nvrsion = ProjectNvrsion(enabled: true)
+        }
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+            return project
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Add project failed: \(error)"
+            return nil
+        }
+    }
+
     /// Persist edits to a project's configuration (e.g. sandbox settings) and refresh the
     /// in-memory list. Sandbox changes take effect on the next turn started in the project.
     public func updateProject(_ project: Project) async {
