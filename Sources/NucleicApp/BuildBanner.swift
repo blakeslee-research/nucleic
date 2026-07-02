@@ -115,6 +115,10 @@ struct BuildBanner: View {
                 tint = Color(red: 0.78, green: 0.18, blue: 0.18)   // red
                 label = "Local Development Build"
                 icon = "hammer.fill"
+            case .canary:
+                tint = Color(red: 0.95, green: 0.45, blue: 0.10)   // orange
+                label = "Canary Build"
+                icon = "bird.fill"
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "Engineering Beta"
