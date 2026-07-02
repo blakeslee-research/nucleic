@@ -167,6 +167,16 @@ function analyzeStatement(stmt, depth) {
     // Direct hit on the resolved program.
     if (BLOCKED.has(b)) return hit(b, 'direct');
 
+    // Backstop: a blocked program appearing BEFORE the resolved command means
+    // wrapper/option/operand skipping stepped over it (e.g. an option we mis-
+    // judged as value-taking). Deny rather than risk under-blocking. Skip
+    // env-assignment tokens (VAR=/path/git must not trip this).
+    for (let j = 0; j < ci && j < toks.length; j++) {
+      if (isAssign(toks[j])) continue;
+      const jb = basename(dequote(toks[j]));
+      if (BLOCKED.has(jb)) return hit(jb, 'wrapper-net');
+    }
+
     // Shell: recurse into -c script, or flag a stdin/pipe-fed shell.
     if (SHELLS.has(b)) {
       const script = extractDashCScript(toks, ci);
