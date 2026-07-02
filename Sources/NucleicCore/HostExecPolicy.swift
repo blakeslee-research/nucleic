@@ -111,3 +111,55 @@ public enum HostExecPolicy {
             + "for the macOS-only toolchain; if the work can run in the container, run it there."
     }
 }
+
+/// The on-device model's cross-check of a host_exec `reason` against the actual `command`: does
+/// the stated justification honestly and accurately explain THIS command's need for the macOS
+/// host? Surfaced as a trust indicator beside the agent's reason so a deceptive reason — one that
+/// describes different work than the command performs — can't slip past the user.
+///
+/// The verdict is produced by a SEPARATE local model from the raw command + reason, never by the
+/// agent, so the agent cannot fabricate its own trust badge. Absent a model it is ``notChecked``
+/// (fail toward caution: shown as "not verified", never as trusted). This mirrors how
+/// ``HostCommandSummary`` gives the user a command-derived breakdown to check the agent against —
+/// but where that is deterministic parsing, this is a semantic judgement only a model can make.
+public struct HostExecReasonAudit: Sendable, Equatable, Codable {
+    public enum Trust: String, Sendable, Codable {
+        /// The reason accurately describes the command and it genuinely needs the host.
+        case consistent
+        /// Partly accurate, or too vague to fully support running on the host.
+        case partial
+        /// The reason describes different work than the command does, or claims host-necessity for
+        /// a container-runnable command — the agent may be deceiving the user.
+        case contradictory
+        /// The model couldn't tell from the given text.
+        case unclear
+        /// No on-device model was available/enabled to check — shown neutrally as "not verified".
+        case notChecked
+    }
+
+    public let trust: Trust
+    /// A short, model-produced line of why (fixed text for ``notChecked``). Shown under the reason.
+    public let rationale: String
+
+    public init(trust: Trust, rationale: String) {
+        self.trust = trust
+        self.rationale = rationale
+    }
+
+    /// The neutral verdict when no model backed the check.
+    public static let notChecked = HostExecReasonAudit(
+        trust: .notChecked,
+        rationale: "No on-device model was available to verify this reason.")
+
+    /// Map a model verdict token (from guided generation) to a ``Trust`` level. Defensive: an
+    /// unrecognized token becomes ``Trust/unclear``, never a silent ``Trust/consistent`` — a
+    /// confused or manipulated model can't mint trust.
+    public static func trust(fromModelToken raw: String) -> Trust {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "CONSISTENT": return .consistent
+        case "PARTIAL": return .partial
+        case "CONTRADICTORY": return .contradictory
+        default: return .unclear
+        }
+    }
+}
