@@ -106,17 +106,18 @@ beta/latest                               ← 302 → newest beta DMG (cloud/nuc
 
 DMGs are content-addressed by version (`beta/Nucleic-Beta-0.2.0.829.dmg`), so a bare "give me the
 newest beta" link has nowhere stable to point. R2 static serving can't redirect, so a **tiny
-dedicated Worker** (`cloud/nucleic-updates/`) provides three stable aliases for linking elsewhere
+dedicated Worker** (`cloud/nucleic-updates/`) provides four stable aliases for linking elsewhere
 (the website "Download" button, docs, chat):
 
 ```
+GET …/canary/latest  → 302 → …/canary/Nucleic-Canary-<ver>.dmg
 GET …/beta/latest    → 302 → …/beta/Nucleic-Beta-<ver>.dmg
 GET …/rc/latest      → 302 → …/rc/Nucleic-RC-<ver>.dmg
 GET …/stable/latest  → 302 → …/stable/Nucleic-<ver>.dmg
 ```
 
 - **Scoped routes, R2 untouched.** The Worker has path routes on `/<channel>/latest` only. Worker
-  routes win over the R2 custom domain on the same host, so just those three paths hit the Worker;
+  routes win over the R2 custom domain on the same host, so just those four paths hit the Worker;
   the root `appcast-*.xml` and the `<channel>/*.dmg` objects keep streaming straight from R2 — the
   "no Worker on the bulk update path" decision holds.
 - **Self-maintaining.** On each hit the Worker reads `appcast-<channel>.xml` from the bound R2
