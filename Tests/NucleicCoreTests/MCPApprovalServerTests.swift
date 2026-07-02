@@ -292,6 +292,8 @@ import Testing
         await server.register(token: "host") { _ in .deny(message: "n/a") }
         await server.registerHostExec(token: "host") { call in
             #expect(call.command == "swift build && swift run Tool")
+            // The required `reason` argument threads through to the handler untouched.
+            #expect(call.reason == "builds a macOS binary the Linux sandbox can't")
             return .ran(exitCode: 0, stdout: "built\n", stderr: "")
         }
         let hostList = try await post(
