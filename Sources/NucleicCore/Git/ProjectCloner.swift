@@ -62,6 +62,25 @@ public struct ProjectCloner: Sendable {
         }
     }
 
+    /// Leftover controlled repos sitting under the control base with no live registration —
+    /// "remnants" a prior install cloned before its metadata DB was wiped/lost. Each returned
+    /// path is a directory directly under `controlBase` that carries a `.git` entry (so it's a
+    /// real checkout, not a stray file). Empty when the base doesn't exist. Used on a fresh
+    /// install to auto-enable the container service so those repos can be adopted again rather
+    /// than looking broken. Pure filesystem scan — no git invocation, safe to call on launch.
+    public static func controlledRemnants() -> [String] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: controlBase) else { return [] }
+        return names.compactMap { name in
+            let path = (controlBase as NSString).appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            // A cloned repo has a `.git` (a dir for a normal clone, a file for a worktree/submodule).
+            let git = (path as NSString).appendingPathComponent(".git")
+            return fm.fileExists(atPath: git) ? path : nil
+        }
+    }
+
     // MARK: - Clone / inspect
 
     /// Clone `url` into `destination` (which must not already exist). Creates the parent

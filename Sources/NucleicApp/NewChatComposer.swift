@@ -20,9 +20,12 @@ struct NewChatComposer: View {
     /// The first-message draft. The home bar binds this to `store.homeDraft` (persists across
     /// navigation); the floating panel binds a transient local draft that clears on dismiss.
     @Binding var draft: String
-    /// Floated over the window (⌘⇧N) rather than pinned inline: adds a titled header with a
+    /// Floated over the window (⌘N / ⌘⇧N) rather than pinned inline: adds a titled header with a
     /// Cancel action, sizes to a fixed panel width, and dismisses itself once a chat starts.
     var floating = false
+    /// When floating, whether starting the chat leaves the user on their current view (⌘N)
+    /// rather than jumping to the new session (⌘⇧N). Ignored for the inline home bar.
+    var background = false
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
@@ -59,7 +62,8 @@ struct NewChatComposer: View {
                 HStack {
                     Text("New chat").font(.headline)
                     Spacer()
-                    Text("\(startHint) to start").font(.caption2).foregroundStyle(.tertiary)
+                    Text("\(startHint) \(background ? "to start in background" : "to start & open")")
+                        .font(.caption2).foregroundStyle(.tertiary)
                     Button("Cancel", role: .cancel) { dismiss() }
                         .keyboardShortcut(.cancelAction)
                         .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
@@ -454,15 +458,19 @@ struct NewChatComposer: View {
         let worktree = useWorktree
         let auto = effectiveAuto
         let ship = effectiveShip
+        // The inline home bar always reveals the new chat; the floating panel reveals only in
+        // ⌘⇧N mode, and stays put (background) under ⌘N.
+        let reveal = !floating || !background
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
             await store.startChat(
                 in: project, message: text, model: effectiveModel, effort: effectiveEffort,
-                base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending)
+                base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending,
+                reveal: reveal)
         }
-        // Starting navigates to the new chat (store.startChat sets the open session); close the
-        // floating panel so that chat is revealed underneath. The inline home bar just clears.
+        // Close the floating panel once started. In reveal mode startChat opens the new chat so
+        // it's revealed underneath; in background mode it stays on the current view.
         if floating { dismiss() }
     }
 }
@@ -471,9 +479,29 @@ struct NewChatComposer: View {
 /// quick-launch message never bleeds into the home bar's persisted draft) and hands
 /// `NewChatComposer` the `floating` flag that adds its titled header and self-dismiss.
 struct NewChatComposerSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
 
     var body: some View {
-        NewChatComposer(draft: $draft, floating: true)
+        NewChatComposer(draft: $draft, floating: true, background: store.newChatComposerStartsInBackground)
+            // The panel keeps its own rounded card chrome; the sheet's own background is
+            // cleared below so the window shows through the empty space around it.
+            .background(.regularMaterial, in: .rect(cornerRadius: 16))
+            // Fill the window and pin the panel near the top (where the sheet used to sit), so a
+            // click in the empty space around it lands on the dismiss backdrop below — the
+            // click-outside-to-close feel of a popover, which a plain modal sheet doesn't offer.
+            // The panel's own material intercepts its clicks, so only the surrounding space
+            // dismisses.
+            .padding(.top, 40)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background {
+                Rectangle().fill(.black.opacity(0.001))
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismiss() }
+            }
+            // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
+            // around the floating panel instead of a full-window sheet fill.
+            .presentationBackground(.clear)
     }
 }

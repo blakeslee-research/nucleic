@@ -232,14 +232,23 @@ public final class AppStore: ConflictArbiter {
     public private(set) var projects: [Project] = []
     /// Archived projects (hidden from the active list), most-recently-archived first.
     public private(set) var archivedProjects: [Project] = []
+    /// Whether a Nucleic Control project exists, which *pins* the container-service master
+    /// switch on (Control can't function without it). While true, Settings forces the
+    /// "Enable container service" toggle on and disables it so the user can't strand a
+    /// control project by turning the service off underneath it. Maintained by
+    /// `reconcileContainerService()`; read by the Sandbox/Control settings tabs.
+    public private(set) var containerServiceLockedOn: Bool = false
     public private(set) var summaries: [SessionSummary] = []
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
     /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
     public var quickTodoPresented: Bool = false
-    /// Drives the global floating new-chat composer (toggled by the ⌘⇧N command) — a
+    /// Drives the global floating new-chat composer (toggled by the ⌘N / ⌘⇧N commands) — a
     /// quick-launch version of the home chat bar, presented over the window from anywhere.
     public var newChatComposerPresented: Bool = false
+    /// Whether the floating composer, when its chat starts, should leave the user on their
+    /// current view (⌘N, background) rather than jumping to the new session (⌘⇧N, reveal).
+    public var newChatComposerStartsInBackground: Bool = false
     /// Project to pre-select in the quick-add sheet (set when capturing from a
     /// project page; nil for a global Cmd-T capture).
     public var quickTodoProjectID: ProjectID?
@@ -789,6 +798,40 @@ public final class AppStore: ConflictArbiter {
         archivedProjects = loaded.filter { $0.isArchived }
             .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Keep the service lock current after every reload (create/convert/delete all reload
+        // here), and run the one-shot first-install remnant adopt on the first launch pass.
+        reconcileContainerService()
+    }
+
+    /// Reconcile the container-service master switch against the presence of Nucleic Control
+    /// projects — the switch is subordinate to Control (Control's whole point is the shared
+    /// sandbox + git interceptor, so it can't run with the service off). Two rules, both here so
+    /// the launch path has one call:
+    ///   • **First-install remnant adopt** (one-shot, gated on `didCompleteFirstLaunchKey`): on a
+    ///     genuinely fresh install, if `~/.nucleic/control/` still holds leftover controlled repos
+    ///     from a prior install (whose metadata DB is gone), auto-enable the service so those repos
+    ///     work again once re-added instead of looking broken.
+    ///   • **Lock-on:** if any registered project is Nucleic-controlled, force the service on and
+    ///     publish `containerServiceLockedOn = true` so Settings pins the toggle on and disables it.
+    ///
+    /// Called at the end of `loadProjects()`, so it re-runs after every project create/convert/
+    /// delete (all of which reload). Idempotent — safe to run repeatedly.
+    public func reconcileContainerService() {
+        let defaults = UserDefaults.standard
+        // First-install remnant scan runs exactly once, before the marker is set.
+        if !defaults.bool(forKey: ContainerServiceSettings.didCompleteFirstLaunchKey) {
+            if !ProjectCloner.controlledRemnants().isEmpty {
+                ContainerServiceSettings.enableService()
+            }
+            defaults.set(true, forKey: ContainerServiceSettings.didCompleteFirstLaunchKey)
+        }
+        // A controlled project (active or archived — its repo is still Nucleic's to manage) pins
+        // the service on for as long as it exists.
+        let hasControlProject = projectsByID.values.contains(where: \.isNucleicControlled)
+        if hasControlProject {
+            ContainerServiceSettings.enableService()
+        }
+        containerServiceLockedOn = hasControlProject
     }
 
     /// Reload persisted sessions into the sidebar on launch and rebuild a resumable
@@ -1764,13 +1807,14 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Start a new chat in `project` seeded with `message` (the first turn begins
-    /// immediately) and open it. Used by the home dashboard's chat bar. An empty
-    /// message just opens a fresh idle chat.
+    /// immediately). Used by the home dashboard's chat bar. An empty message just opens a
+    /// fresh idle chat. `reveal` navigates to the new session (the default); pass `false` to
+    /// start it in the background and leave the user on their current view.
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
-        attachments: [PendingAttachment] = []
+        attachments: [PendingAttachment] = [], reveal: Bool = true
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -1778,7 +1822,7 @@ public final class AppStore: ConflictArbiter {
                 in: project, title: RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
                 attachments: attachments)
-            openSessionID = id
+            if reveal { openSessionID = id }
             return id
         } catch {
             lastError = "New chat failed: \(error)"
@@ -1838,9 +1882,11 @@ public final class AppStore: ConflictArbiter {
         quickTodoPresented = true
     }
 
-    /// Open the floating new-chat composer (⌘⇧N) over the window — the home chat bar as a
-    /// quick-launch panel, reachable from anywhere (a session, a project page, or home).
-    public func presentNewChatComposer() {
+    /// Open the floating new-chat composer over the window — the home chat bar as a quick-launch
+    /// panel, reachable from anywhere (a session, a project page, or home). `background` (⌘N)
+    /// starts the chat without navigating to it; the default (⌘⇧N) jumps to the new session.
+    public func presentNewChatComposer(background: Bool = false) {
+        newChatComposerStartsInBackground = background
         newChatComposerPresented = true
     }
 

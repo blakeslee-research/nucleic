@@ -203,14 +203,24 @@ SPARKLE_PUB="${NUCLEIC_SPARKLE_PUB:-}"
   SPARKLE_PUB="$(tr -d '[:space:]' < "$ROOT/signing/sparkle_public_ed_key")"
 SPARKLE_PLIST=""
 if [ "$CHANNEL" != "dev" ] && [ -n "$SPARKLE_PUB" ]; then
+  # Background poll cadence. Sparkle defaults to 86400s (once a day) when SUScheduledCheckInterval
+  # is absent, which is what every channel but canary uses. Canary ships fast-moving builds, so it
+  # checks every 3 hours (10800s) to pull fixes sooner; only canary overrides the default.
+  INTERVAL_PLIST=""
+  if [ "$CHANNEL" = "canary" ]; then
+    INTERVAL_PLIST="
+	<key>SUScheduledCheckInterval</key>
+	<integer>10800</integer>"
+  fi
   SPARKLE_PLIST="
 	<key>SUFeedURL</key>
 	<string>$FEED_BASE/appcast-$CHANNEL.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>$SPARKLE_PUB</string>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>"
+	<true/>$INTERVAL_PLIST"
   echo "  • Sparkle feed: $FEED_BASE/appcast-$CHANNEL.xml"
+  [ "$CHANNEL" = "canary" ] && echo "  • Sparkle check interval: 10800s (3h, canary)"
 else
   echo "  • Sparkle feed: not embedded for this build (updater dormant)"
 fi
