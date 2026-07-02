@@ -4,7 +4,7 @@
 # staple the .app → build + sign the DMG → notarize + staple the DMG → (optionally)
 # regenerate the Sparkle appcast.
 #
-#   scripts/release-macos.sh {beta|rc|stable}        # dev isn't a distribution channel
+#   scripts/release-macos.sh {canary|beta|rc|stable}   # dev isn't a distribution channel
 #
 # Prerequisites (one-time — see signing/README.md):
 #   • A "Developer ID Application" certificate in the keychain (auto-detected, or set
