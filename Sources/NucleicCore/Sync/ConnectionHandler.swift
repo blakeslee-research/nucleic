@@ -61,6 +61,10 @@ actor ConnectionHandler {
 
     var peerDescription: String { connection.peerDescription }
 
+    /// The authenticated device id (set during the handshake preamble) — the host uses it
+    /// to skip pushing to phones that already hold a live socket.
+    func connectedDeviceID() -> String { deviceID }
+
     // MARK: - Lifecycle
 
     func run() async {
@@ -159,6 +163,12 @@ actor ConnectionHandler {
                 staticPublicKey: session!.remoteStaticKey, scope: grantedScope,
                 pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now))
             await host?.didPair()  // pairing consumed; host can drop the QR
+        }
+
+        // Mirror a fresh APNS token to the relay's out-of-band wake path (no-op when the
+        // relay isn't configured).
+        if let token = hello.pushToken, !token.isEmpty {
+            await host?.didReceivePushToken(deviceID: deviceID, token: token)
         }
 
         let welcome = Welcome(

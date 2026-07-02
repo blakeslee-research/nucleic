@@ -74,7 +74,10 @@ struct SessionsView: View {
                     !raw.isEmpty, path.isEmpty {
                     path.append(SessionID(rawValue: raw))
                 }
+                consumeRoute()
             }
+            // A notification tap while this tab is already up.
+            .onChange(of: store.pendingRoute) { consumeRoute() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -86,6 +89,13 @@ struct SessionsView: View {
             }
             .safeAreaInset(edge: .bottom) { ConnectionChip().padding(.bottom, 8) }
         }
+    }
+
+    /// Push the session a notification tap asked for, then clear the request.
+    private func consumeRoute() {
+        guard let route = store.pendingRoute else { return }
+        store.pendingRoute = nil
+        path.append(route)
     }
 }
 

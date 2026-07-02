@@ -12,6 +12,9 @@ struct NucleicRemoteApp: App {
                 .environmentObject(store)
                 .onAppear {
                     store.onAppear()
+                    // Notification categories + delegate must be in place before any
+                    // notification can arrive, so actions/taps always route.
+                    NotificationRouter.shared.install(store: store)
                     // Surface the notifications prompt + register for APNS. The token rides along
                     // in the sync Hello; the relay uses it to wake the phone for approvals (§3).
                     // Skipped in demo mode so offline UI previews aren't blocked by the system dialog.
@@ -21,8 +24,10 @@ struct NucleicRemoteApp: App {
                     // Anonymous, opt-out, once-a-day DAI heartbeat (docs/CLOUD_INFRA.md §4).
                     Task { await HeartbeatReporter.reportIfDue() }
                 }
-                // Re-check on every foreground so a new active day is counted.
+                // Re-check on every foreground so a new active day is counted; keep the store's
+                // activity flag current so it only notifies for background transitions.
                 .onChange(of: scenePhase) { _, phase in
+                    store.setScenePhaseActive(phase == .active)
                     if phase == .active { Task { await HeartbeatReporter.reportIfDue() } }
                 }
         }
@@ -64,6 +69,11 @@ struct RootView: View {
             }
         }
         .overlay(alignment: .bottom) { ErrorBubble() }
+        // A notification tap routes to its session: jump to the Sessions tab, where
+        // `SessionsView` consumes `pendingRoute` and pushes the detail.
+        .onChange(of: store.pendingRoute) { _, route in
+            if route != nil { tab = 1 }
+        }
         .tint(Palette.accent)
         .preferredColorScheme((AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme)
         .dynamicTypeSize((AppTextSize(rawValue: textSizeRaw) ?? .medium).dynamicTypeSize)
