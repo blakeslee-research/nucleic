@@ -420,8 +420,9 @@ import Testing
 
     @Test func unixSocketTransportServesMCPAndInterceptorRoutes() async throws {
         // AF_UNIX paths are capped (~104 bytes on macOS), so the control socket must live at a short
-        // path — the long Application Support session path would overflow `sun_path`. (NB for the
-        // real wiring: bind the per-session socket under a short dir like /tmp, not under ~/Library.)
+        // path — the full Application Support *session* path would overflow `sun_path`. (The real
+        // wiring binds under a short app-owned runtime dir, `…/Nucleic/run/<name>.sock`; this test
+        // uses a short throwaway path.)
         let socket = "/tmp/nuc-mcp-\(UUID().uuidString.prefix(8)).sock"
 
         let server = MCPApprovalServer()
@@ -474,6 +475,42 @@ import Testing
         #expect(await captured.argv == ["merge", "feature/x"])
     }
 
+    @Test func unixSocketStartSelfHealsAfterFileRemoved() async throws {
+        // The core self-heal: the shared control server is long-lived, so if its socket file is
+        // unlinked out from under it (a `/tmp`-style reaper, a container teardown), the next session's
+        // `start(unixSocketPath:)` must REBIND rather than trust the dead first bind forever — the
+        // sticky early-return used to brick every session in the container until an app restart.
+        let socket = "/tmp/nuc-heal-\(UUID().uuidString.prefix(8)).sock"
+        let server = MCPApprovalServer()
+        defer { Task { await server.stop() } }
+
+        _ = try await server.start(unixSocketPath: socket)
+        #expect(await server.isUnixSocketListening(atPath: socket))
+        var st0 = stat()
+        #expect(stat(socket, &st0) == 0)
+
+        // Unlink the socket, mimicking the desync that used to be permanent.
+        try FileManager.default.removeItem(atPath: socket)
+        #expect(!(await server.isUnixSocketListening(atPath: socket)))  // desync is detected
+
+        // Re-calling start (what the next session's ensureRunning→start does) rebinds a fresh node.
+        let rebound = try await server.start(unixSocketPath: socket)
+        #expect(rebound == socket)
+        #expect(await server.isUnixSocketListening(atPath: socket))
+        #expect(FileManager.default.fileExists(atPath: socket))
+        var st1 = stat()
+        #expect(stat(socket, &st1) == 0)
+        #expect(st1.st_ino != st0.st_ino)  // a fresh socket node, not the removed one
+
+        // And it actually serves MCP again over the rebound socket.
+        await server.register(token: "htok") { _ in .deny(message: "n/a") }
+        let resp = try await unixRequest(
+            socketPath: socket, route: "/mcp", token: "htok",
+            body: ["jsonrpc": "2.0", "id": 1, "method": "initialize"])
+        #expect(resp.status == 200)
+        #expect(resp.body?["result"]?["serverInfo"]?["name"]?.stringValue == "nucleic-approval")
+    }
+
     // MARK: - ApprovalServerRegistry (container-scoped shared server)
 
     @Test func registrySharesOneServerPerContainer() async {
@@ -488,10 +525,15 @@ import Testing
         #expect(a3 !== a1)  // torn down → a fresh server next time
     }
 
-    @Test func controlSocketPathIsShortAndStable() {
+    @Test func controlSocketPathIsShortStableAndOffTmp() {
         let path = ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude")
-        #expect(path == "/tmp/nucleic/nucleic-control-claude.sock")
+        // App-owned runtime dir, NOT `/tmp` — the OS can reap `/tmp` out from under a long-lived
+        // listener, which used to permanently brick the shared control server.
+        #expect(path.hasSuffix("/Nucleic/run/nucleic-control-claude.sock"))
+        #expect(!path.hasPrefix("/tmp/"))
         #expect(path.utf8.count < 104)  // AF_UNIX sun_path cap
+        // Stable per logical container name, so the server and the relay always agree where to meet.
+        #expect(path == ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude"))
     }
 
     /// Concurrent `start(host:)` calls on the SAME shared server (the default once sessions share a

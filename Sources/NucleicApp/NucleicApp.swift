@@ -39,17 +39,24 @@ struct NucleicApp: App {
                 path: support.appendingPathComponent("nucleic.sqlite").path)
             let worktrees = GitWorktreeManager()
             let transcriptsDir = support.appendingPathComponent("sessions", isDirectory: true)
-            // Shared sandbox orchestrator: opt-in per project, dormant unless a session's
-            // project enables it. The same instance is handed to every backend so container
-            // lifecycle (idle stop, teardown, reconcile) stays consistent.
-            let containerManager = ContainerManager()
-            // Shared conflict coordinator: every backend consults it from the `check_conflict`
-            // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
-            let conflictCoordinator = ConflictCoordinator()
             // Shared approval-server registry: sessions that share a Nucleic Control container share
             // one token-multiplexed approval server (so they share that container's single relayed
             // control socket). Handed to every Claude backend; host/per-session runs ignore it.
+            // Created before the container manager so the latter can release a container's server the
+            // moment that container is permanently removed.
             let approvalServerRegistry = ApprovalServerRegistry()
+            // Shared sandbox orchestrator: opt-in per project, dormant unless a session's
+            // project enables it. The same instance is handed to every backend so container
+            // lifecycle (idle stop, teardown, reconcile) stays consistent. When a shared control
+            // container is permanently removed, drop its approval server + control socket so the next
+            // session in a freshly-created container binds a clean one.
+            let containerManager = ContainerManager(
+                onSharedContainerRemoved: { name in
+                    await approvalServerRegistry.teardown(containerName: name)
+                })
+            // Shared conflict coordinator: every backend consults it from the `check_conflict`
+            // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
+            let conflictCoordinator = ConflictCoordinator()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager, conflictCoordinator: conflictCoordinator
