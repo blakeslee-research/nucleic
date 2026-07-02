@@ -190,3 +190,11 @@ cover the fail-open seam for both the claim and the wait-queue methods.
    §4.1), à la LOCKING's Wait-for-Access. Remaining polish: surfacing "N waiting" in the UI
    (`hostCommandWaitQueue` is already observable), and a transcript breadcrumb while a session
    waits. 🟡
+4. **Waiter vs. fresh command ordering.** The FIFO queue orders *waiters* against each other. A
+   brand-new `host_exec` still goes through `beginHostCommand`, which only consults *running*
+   commands — so in the sub-second window after a twin finishes but before a parked waiter's next
+   1 s poll, a freshly-arriving command could claim the just-freed host ahead of the waiter. The
+   waiter isn't starved (it takes the slot the moment that command ends and it's at the head), but
+   strict global FIFO would require `beginHostCommand` to also yield to queued waiters. Deferred:
+   the fix needs a conflict payload that can name a *queued* (not yet running) blocker, and the race
+   is narrow. 🟡
