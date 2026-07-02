@@ -118,4 +118,34 @@ struct ProjectClonerTests {
         #expect(FileManager.default.fileExists(
             atPath: (clone as NSString).appendingPathComponent("README.md")))
     }
+
+    // MARK: - initRepo (real git init on an empty dir)
+
+    @Test func initRepoCreatesRepoWithSeedCommitOnBranch() async throws {
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-initrepo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let git = GitRunner()
+        try await ProjectCloner(git: git).initRepo(at: dir, branch: GitRef("trunk"))
+
+        // It's a git repo whose HEAD points at a real commit on the requested branch, with
+        // exactly one (seed) commit — a base `git worktree add` / autoship can branch from.
+        #expect(try await git.checked(["rev-parse", "--abbrev-ref", "HEAD"], in: dir) == "trunk")
+        #expect(try await git.checked(["rev-list", "--count", "HEAD"], in: dir) == "1")
+        // The seed commit is empty: no tracked files were added.
+        #expect(try await git.checked(["ls-files"], in: dir).isEmpty)
+    }
+
+    @Test func initRepoDefaultsToMain() async throws {
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-initrepo-main-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        try await ProjectCloner().initRepo(at: dir)
+        let branch = await ProjectCloner().detectDefaultBranch(at: dir)
+        #expect(branch.value == "main")
+    }
 }
