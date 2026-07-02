@@ -141,6 +141,7 @@ import Testing
         #expect(decoded.autoShip == false)
         #expect(decoded.shipBranch == nil)
         #expect(decoded.contextInputTokens == nil)
+        #expect(decoded.queuedMessages.isEmpty)
         // Pre-existing non-optional fields also fall back rather than throwing.
         #expect(decoded.favorite == false)
         #expect(decoded.pendingApprovalCount == 0)
