@@ -253,6 +253,7 @@ private struct GeneralSettingsTab: View {
 /// Sandbox containers: the app-wide container service and per-session sandbox containers (for
 /// non-control projects). Nucleic Control settings live in their own tab.
 private struct SandboxSettingsTab: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
