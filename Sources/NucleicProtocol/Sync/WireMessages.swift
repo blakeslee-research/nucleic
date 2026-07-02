@@ -151,8 +151,13 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public let archived: Bool
     /// A follow-up the user submitted while the agent was mid-turn, held to send the moment
     /// the current turn finishes. `nil` = nothing queued. (Optional so older hosts/clients
-    /// that omit the key decode it as "no queued message".)
+    /// that omit the key decode it as "no queued message".) A newline-joined summary of
+    /// `queuedMessages`, kept for backward compatibility.
     public let queuedMessage: String?
+    /// The queued follow-ups as discrete items (each with its text and attachments), so the
+    /// phone can show and cancel each one individually — matching the Mac composer. Empty when
+    /// nothing is queued. (Tolerates summaries from a host that predates the field.)
+    public let queuedMessages: [QueuedMessage]
     /// The session's current model SKU / effort level — what the phone's header pickers show as
     /// selected and mutate via `setSessionModel` / `setSessionEffort`. `nil` = host/app default.
     public let model: String?
