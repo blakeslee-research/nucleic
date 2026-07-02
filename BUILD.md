@@ -85,8 +85,11 @@ product name, so the process name (`nucleic` / `nucleic-rc` / `nucleic-beta` /
 
 Env overrides: `NUCLEIC_VERSION` sets `CFBundleShortVersionString` (default `0.1.0`);
 `CFBundleVersion` is the commit count (`git rev-list --count HEAD`); `NUCLEIC_SIGN_ID`
-sets the codesign identity (default `-`, ad-hoc). Drop an icon at
-`Resources/AppIcon.icns` (or `Resources/AppIcon-<channel>.icns`) to have it bundled.
+sets the codesign identity (default `-`, ad-hoc). Drop an icon at `Resources/AppIcon.icon`
+(themed Icon Composer package) or `Resources/AppIcon.icns` (legacy flat) to have it bundled.
+A channel can override the generic icon so its build is visually distinct — highest priority
+first: `./app-logo-<channel>.{icon,icns}` (repo root) → `Resources/AppIcon-<channel>.{icon,icns}`.
+The canary build ships `./app-logo-canary.icon` (yellow background, matching its banner).
 
 ## Distribution & auto-update
 
