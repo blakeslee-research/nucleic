@@ -453,6 +453,13 @@ public final class AppStore: ConflictArbiter {
     /// `false` once none remain (see `alarmingSessions`). Off by default; the app layer
     /// owns the repeating timer and the Settings switch. Left `nil` in tests/headless.
     public var chatAlarmHook: (@MainActor (Bool) -> Void)?
+    /// Installed by NucleicApp to drive the Dock-icon bounce. Fired with the *same* edge as
+    /// `chatAlarmHook`: `true` the moment a chat becomes blocked-and-unviewed, `false` once
+    /// none remain (see `alarmingSessions`). The app layer adds the "for more than a minute"
+    /// delay — only if a chat is *still* blocked-and-unviewed a minute later does the Dock icon
+    /// begin bouncing (until the app is foregrounded). It also owns the on-by-default Settings
+    /// switch. Left `nil` in tests/headless.
+    public var chatDockBounceHook: (@MainActor (Bool) -> Void)?
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
     /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
