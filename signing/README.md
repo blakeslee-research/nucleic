@@ -65,7 +65,7 @@ generate_keys                                   # prints the public key; private
 echo '<the-printed-public-key>' > signing/sparkle_public_ed_key
 ```
 
-`scripts/package-app.sh` reads `signing/sparkle_public_ed_key` and bakes it into beta/rc/stable
+`scripts/package-app.sh` reads `signing/sparkle_public_ed_key` and bakes it into canary/beta/rc/stable
 builds as `SUPublicEDKey`. (Override per-build with `NUCLEIC_SPARKLE_PUB`.) The private key never
 leaves the keychain; `generate_appcast` uses it to sign each update.
 
