@@ -38,7 +38,7 @@ struct QuickTodoSheet: View {
                     .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
                 // Capture and immediately fire an agent — same as adding then clicking
                 // Dispatch, in one shot. Needs a tagged project to know where to run.
-                Button { runNow() } label: { Label("Run now", systemImage: "paperplane.fill") }
+                Button("Run now") { runNow() }
                     .keyboardShortcut(.return, modifiers: [.command, .shift])
                     .disabled(!canRun)
                     .help(projectID == nil
