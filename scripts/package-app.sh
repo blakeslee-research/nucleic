@@ -145,11 +145,17 @@ fi
 # Optional icon. Prefer a themed Icon Composer package (.icon → Assets.car via actool);
 # fall back to a flat .icns. Per-channel files win over the generic names.
 ICON_PLIST=""
-ICON_SET=""   # Resources/AppIcon[-<channel>].icon  (Icon Composer, themed)
-[ -d "$ROOT/Resources/AppIcon-$CHANNEL.icon" ] && ICON_SET="$ROOT/Resources/AppIcon-$CHANNEL.icon"
+# Icon Composer package (themed). Priority: root per-channel override → Resources/ per-channel
+# override → generic. The root ./app-logo-<channel>.icon lets a channel ship a distinct icon
+# (e.g. the canary build's ./app-logo-canary.icon) without touching Resources/.
+ICON_SET=""
+[ -d "$ROOT/app-logo-$CHANNEL.icon" ] && ICON_SET="$ROOT/app-logo-$CHANNEL.icon"
+[ -z "$ICON_SET" ] && [ -d "$ROOT/Resources/AppIcon-$CHANNEL.icon" ] && ICON_SET="$ROOT/Resources/AppIcon-$CHANNEL.icon"
 [ -z "$ICON_SET" ] && [ -d "$ROOT/Resources/AppIcon.icon" ] && ICON_SET="$ROOT/Resources/AppIcon.icon"
-ICON_ICNS=""  # Resources/AppIcon[-<channel>].icns  (legacy flat fallback)
-[ -f "$ROOT/Resources/AppIcon-$CHANNEL.icns" ] && ICON_ICNS="$ROOT/Resources/AppIcon-$CHANNEL.icns"
+# Legacy flat .icns fallback, same priority order.
+ICON_ICNS=""
+[ -f "$ROOT/app-logo-$CHANNEL.icns" ] && ICON_ICNS="$ROOT/app-logo-$CHANNEL.icns"
+[ -z "$ICON_ICNS" ] && [ -f "$ROOT/Resources/AppIcon-$CHANNEL.icns" ] && ICON_ICNS="$ROOT/Resources/AppIcon-$CHANNEL.icns"
 [ -z "$ICON_ICNS" ] && [ -f "$ROOT/Resources/AppIcon.icns" ] && ICON_ICNS="$ROOT/Resources/AppIcon.icns"
 
 if [ -n "$ICON_SET" ]; then
