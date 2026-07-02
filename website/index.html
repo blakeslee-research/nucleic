@@ -111,6 +111,40 @@
   .btn:link,.btn:visited,.btn:hover,.btn:focus,.btn:active{color:#fff}
   .btn:hover{opacity:.9;transform:translateY(-1px)}
   .btn.ghost,.btn.ghost:link,.btn.ghost:visited{background:transparent;color:var(--ink);border:1px solid var(--line)}
+
+  /* ---------- download split button ----------
+     Primary half downloads the default (beta) build; the chevron opens a small
+     menu to pick a channel — canary lives here, obvious but a notch down the
+     hierarchy from the headline "Download" action. */
+  .dl{display:inline-flex;position:relative;vertical-align:top}
+  .dl .btn{border-radius:10px 0 0 10px}
+  .dl-toggle{
+    font-family:var(--sans);display:flex;align-items:center;justify-content:center;
+    width:38px;padding:0;border:0;cursor:pointer;color:#fff;background:var(--ink);
+    border-radius:0 10px 10px 0;border-left:1px solid color-mix(in srgb,#fff 22%, var(--ink));
+    transition:transform .12s ease, opacity .12s ease;-webkit-tap-highlight-color:transparent;
+  }
+  .dl-toggle:hover{opacity:.9;transform:translateY(-1px)}
+  .dl-toggle svg{width:15px;height:15px;transition:transform .2s ease}
+  .dl.open .dl-toggle svg{transform:rotate(180deg)}
+  .dl-menu{
+    position:absolute;top:calc(100% + 8px);left:0;z-index:40;width:250px;max-width:78vw;
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:6px;
+    box-shadow:0 20px 44px -24px rgba(24,21,32,.55);text-align:left;
+    opacity:0;visibility:hidden;transform:translateY(-6px);
+    transition:opacity .16s ease, transform .16s ease, visibility .16s ease;
+  }
+  .dl-menu.right{left:auto;right:0}
+  .dl-menu.center{left:50%;right:auto;transform:translate(-50%,-6px)}
+  .dl.open .dl-menu{opacity:1;visibility:visible;transform:none}
+  .dl.open .dl-menu.center{transform:translateX(-50%)}
+  .dl-opt{display:block;text-decoration:none;color:var(--ink);border-radius:8px;padding:9px 11px}
+  .dl-opt:hover,.dl-opt:focus-visible{background:var(--panel-2);outline:none}
+  .dl-opt .t{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;letter-spacing:-.01em}
+  .dl-opt .d{margin:3px 0 0;font-size:12px;color:var(--ink-soft);line-height:1.45}
+  .dl-lbl{font-family:var(--mono);font-size:9px;letter-spacing:.12em;text-transform:uppercase;border-radius:999px;padding:2px 6px;border:1px solid transparent;font-weight:400}
+  .dl-lbl.beta{color:var(--magenta);border-color:color-mix(in srgb,var(--magenta) 35%,transparent)}
+  .dl-lbl.canary{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 45%,transparent)}
   @media (max-width:720px){ .nav .lk{display:none} #nav-dl{display:none} .brand .tag{display:none} .bar{gap:12px} }
 
   /* ---------- hero ---------- */
