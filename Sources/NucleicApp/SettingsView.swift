@@ -188,7 +188,7 @@ private struct GeneralSettingsTab: View {
 
             // Manual update check. Background updates surface as an unobtrusive sidebar banner;
             // this is the on-demand check. Shown only for builds wired for auto-update (a packaged
-            // beta/rc/stable embeds an appcast feed — dev/local builds keep the updater dormant).
+            // canary/beta/rc/stable embeds an appcast feed — dev/local builds keep the updater dormant).
             if updater.isConfigured {
                 Section("Updates") {
                     HStack(spacing: 8) {
