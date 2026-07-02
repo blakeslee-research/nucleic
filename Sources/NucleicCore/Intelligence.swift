@@ -139,6 +139,14 @@ extension IntelligenceProviding {
     public func updateTrunkSummary(previous: String, with digest: String) async -> String {
         HeuristicSummary.foldTrunkSummary(previous: previous, digest: digest)
     }
+
+    /// Default: no model, so no semantic cross-check is possible — report `.notChecked` rather
+    /// than guess. The UI shows this as "not verified" (neutral), so the absence of a model never
+    /// reads as a clean bill of health (see `summarizeTodos` for why this is both a requirement and
+    /// an extension default).
+    public func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit {
+        .notChecked
+    }
 }
 
 /// Decides — without a model — whether an agent's final reply ends by asking the
