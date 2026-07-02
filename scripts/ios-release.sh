@@ -126,6 +126,15 @@ xcodebuild -exportArchive \
   -allowProvisioningUpdates \
   "${AUTH[@]}"
 
+# The build is uploaded — the version is "spent". Keep the bump (the EXIT trap no longer reverts
+# ios/VERSION) and commit it so build numbers stay monotonic across uploads.
+SUCCEEDED=1
+if [ "$BUMPED" -eq 1 ] && [ "${NUCLEIC_VERSION_COMMIT:-1}" = "1" ] && ! git diff --quiet -- ios/VERSION 2>/dev/null; then
+  git add ios/VERSION
+  git commit -q -m "release(ios): v$MARKETING_VERSION (build $BUILD_NUMBER)" \
+    && echo "▸ Committed iOS version bump → v$MARKETING_VERSION (build $BUILD_NUMBER)"
+fi
+
 echo "✓ Uploaded build $BUILD_NUMBER ($MARKETING_VERSION) to App Store Connect."
 echo "  It will appear in TestFlight after processing. Assign it to a beta/rc tester group there,"
 echo "  or submit it for App Store review to ship a release."
