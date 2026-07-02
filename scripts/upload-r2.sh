@@ -10,7 +10,7 @@
 #   appcast-<channel>.xml     Sparkle feed at the bucket root (build's baked-in SUFeedURL)
 #   <channel>/latest          302 → newest DMG, served by the cloud/nucleic-updates Worker
 #
-#   scripts/upload-r2.sh {beta|rc|stable}
+#   scripts/upload-r2.sh {canary|beta|rc|stable}
 #
 # Env:
 #   NUCLEIC_R2_BUCKET   target R2 bucket (default: nucleic-updates)
