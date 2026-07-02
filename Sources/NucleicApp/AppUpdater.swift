@@ -80,6 +80,17 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
             // Schedules background checks per SUEnableAutomaticChecks; surfaces found updates
             // through `showUpdateFound...` below.
             try updater.start()
+            // Sparkle's *scheduled* background check only fires once SUScheduledCheckInterval has
+            // elapsed since the last check (24h by default; 3h only on canary), so a freshly
+            // launched app could sit for up to a day before an available update ever lights the
+            // sidebar banner. Force one background check on launch so the banner appears promptly.
+            // Sparkle recommends doing this immediately after `start()` and only when automatic
+            // checks are enabled; the found update routes through `showUpdateFound` with
+            // `userInitiated == false` → the sidebar banner, exactly like a scheduled check, and
+            // the normal schedule still covers long-running sessions.
+            if updater.automaticallyChecksForUpdates {
+                updater.checkForUpdatesInBackground()
+            }
         } catch {
             // A misconfigured feed shouldn't take down the app — just leave the updater dormant.
             self.updater = nil

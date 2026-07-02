@@ -1688,7 +1688,16 @@ struct ApprovalBar: View {
               let command = request.input["command"]?.stringValue,
               !command.isEmpty
         else { return nil }
-        return command
+        // Expand `$PWD`-style substitutions so the card shows what the command actually resolves
+        // to on the host, rather than an opaque `$PWD` the user can't verify.
+        return HostCommandSummary.expand(command, environment: hostExecEnvironment)
+    }
+
+    /// The environment used to expand `$PWD`-style substitutions in a `host_exec` command: the host
+    /// process environment with `PWD` pinned to the command's working directory the request carries,
+    /// since a host_exec command runs with its cwd set to that workdir (so `$PWD` resolves there).
+    private var hostExecEnvironment: [String: String] {
+        HostCommandSummary.hostDisplayEnvironment(workingDirectory: request.input["cwd"]?.stringValue)
     }
 
     /// The agent's stated justification for the `host_exec` call, when one is present. Shown on the

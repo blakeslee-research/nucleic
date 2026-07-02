@@ -3,16 +3,30 @@
 Cloudflare Worker that serves Nucleic's static teaser site on **`nucleic.blakeslee.xyz`**.
 
 It's an [assets-only Worker](https://developers.cloudflare.com/workers/static-assets/) — there is
-no `main` script. The page itself lives at repo-root [`website/index.html`](../../website/index.html)
-(the source of truth per `NUCLEIC_CONCEPT.md`); `wrangler.jsonc` points `assets.directory` at
-`../../website` so the same file is served verbatim.
+no `main` script. The pages live at repo-root [`website/`](../../website/) (the source of truth per
+`NUCLEIC_CONCEPT.md`) and are kept human-readable there.
+
+## Build (minify)
+
+`npm run build` runs [`build.mjs`](./build.mjs), which minifies every text asset in `website/` into
+`dist/` and copies binaries (fonts, images, `_headers`) verbatim:
+
+- **HTML** — `html-minifier-terser`, including inline `<style>` and `<script>` blocks
+- **CSS** / **JS** — `clean-css` / `terser` (for any standalone files)
+
+`wrangler.jsonc` points `assets.directory` at `dist/`, so deploys serve the minified output.
+`dist/` is generated and git-ignored — never edit it; edit `website/` and rebuild.
+
+The `dev`, `check`, and `deploy` scripts all run `build` first, so you never deploy stale or
+unminified assets.
 
 ## Develop
 
 ```sh
 npm install
-npm run check     # wrangler deploy --dry-run — bundles assets, no upload, no auth
-npm run dev       # local server at http://localhost:8787
+npm run build     # minify website/ → dist/
+npm run check     # build + wrangler deploy --dry-run — bundles assets, no upload, no auth
+npm run dev       # build + local server at http://localhost:8787
 ```
 
 ## Deploy
@@ -30,4 +44,5 @@ On first deploy, wrangler provisions the `nucleic.blakeslee.xyz` DNS record and 
 automatically (the `routes` custom domain). The `blakeslee.xyz` zone must be on the account — it
 already is; `nucleic-edge` serves `api.` / `relay.` on the same zone.
 
-To publish edits later, just change `website/index.html` and re-run `npm run deploy`.
+To publish edits later, just change the files in `website/` and re-run `npm run deploy` — it
+rebuilds `dist/` (minifying) before uploading.

@@ -13,14 +13,14 @@
 #     'nucleic-notary') OR the NUCLEIC_ASC_* API-key env vars (see scripts/notarize.sh).
 #
 # Versioning: every release bumps the build number (CFBundleVersion) by 1 in ./VERSION, and
-# bumps a semver component (CFBundleShortVersionString) — default minor (patch on the fast-moving
-# canary channel), since we're pre-1.0. The new ./VERSION is committed on success (so versions/build
+# bumps a semver component (CFBundleShortVersionString) — default minor (build-only on the
+# fast-moving canary and dev channels), since we're pre-1.0. The new ./VERSION is committed on success (so versions/build
 # numbers stay monotonic). Both the Makefile shortcut `make release-beta BUMP=major` and a direct
 # `NUCLEIC_BUMP=build` work.
 #
 # Env:
 #   NUCLEIC_SIGN_ID         signing identity (default: auto-detect Developer ID Application)
-#   NUCLEIC_BUMP            semver bump: minor (default; patch on canary) | major | patch | build (build = build number only)
+#   NUCLEIC_BUMP            semver bump: minor (default; build on canary/dev) | major | patch | build (build = build number only)
 #   NUCLEIC_VERSION_COMMIT  commit the ./VERSION bump on success (default 1; 0 leaves it unstaged)
 #   NUCLEIC_VERSION         pin the marketing version (overrides ./VERSION; forwarded to package-app.sh)
 #   NUCLEIC_NOTARIZE_APP    notarize+staple the .app too (default 1; the DMG is always done)
@@ -65,18 +65,19 @@ export NUCLEIC_SIGN_ID="$SIGN_ID"
 echo "▸ Releasing $CHANNEL with identity: $SIGN_ID"
 
 # 0. Bump the version: build number always +1, plus a semver bump (NUCLEIC_BUMP, default minor —
-#    we're pre-1.0, so each release is a minor, except canary which defaults to a patch; major stays
-#    0 until an explicit BUMP=major).
+#    we're pre-1.0, so each release is a minor, except the canary/dev channels which default to
+#    build-only (no marketing-version change); major stays 0 until an explicit BUMP=major).
 #    bump-version.sh rewrites ./VERSION; package-app.sh reads it on the very next line. If the
 #    release fails before the artifact exists, an EXIT trap restores ./VERSION to its committed
 #    value so a retry reuses the same number instead of skipping one. On success the bump is
 #    committed (step 7); SUCCEEDED gates the trap so the bump survives.
 SUCCEEDED=0
 trap '[ "$SUCCEEDED" = 1 ] || git checkout -- VERSION 2>/dev/null || true' EXIT
-# Default bump is channel-aware: canary iterates fast so it defaults to a patch; the promotion
+# Default bump is channel-aware: the fast-moving canary and dev channels iterate constantly, so
+# they default to build-only (build number +1, marketing version unchanged); the promotion
 # channels (beta/rc/stable) default to a minor (we're pre-1.0). NUCLEIC_BUMP overrides either —
-# e.g. `make release-canary BUMP=minor`.
-DEFAULT_BUMP="minor"; [ "$CHANNEL" = "canary" ] && DEFAULT_BUMP="patch"
+# e.g. `make release-canary BUMP=patch`.
+DEFAULT_BUMP="minor"; case "$CHANNEL" in canary|dev) DEFAULT_BUMP="build" ;; esac
 BUMP="${NUCLEIC_BUMP:-$DEFAULT_BUMP}"
 read -r REL_VERSION REL_BUILD <<EOF
 $(scripts/bump-version.sh "$BUMP")

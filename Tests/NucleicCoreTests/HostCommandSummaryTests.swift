@@ -98,4 +98,37 @@ import Testing
         #expect(HostCommandSummary.summary(for: "")?.purpose == nil)  // blank → no summary
         #expect(HostCommandSummary.summary(for: "   ") == nil)
     }
+
+    /// `$PWD` and `${PWD}` expand to the working directory the card is told the command runs in, so
+    /// the user reads the real path instead of an opaque `$PWD`. Both the bare and braced forms
+    /// resolve, and the expanded command parses through to a named working directory.
+    @Test func expandsPWD() {
+        let env = ["PWD": "/Users/dev/project"]
+        #expect(HostCommandSummary.expand("cd $PWD && swift build", environment: env)
+            == "cd /Users/dev/project && swift build")
+        #expect(HostCommandSummary.expand("cat ${PWD}/log.txt", environment: env)
+            == "cat /Users/dev/project/log.txt")
+
+        let summary = HostCommandSummary.summary(
+            for: HostCommandSummary.expand("cd $PWD", environment: env))
+        #expect(summary?.workingDirectory == "/Users/dev/project")
+    }
+
+    /// Expansion mirrors shell quoting and never fabricates a value: single quotes suppress it,
+    /// double quotes don't, an unset variable is left as its literal `$NAME`, and a `$(…)` command
+    /// substitution is untouched (we can't run it).
+    @Test func expandRespectsQuotingAndUnsetVars() {
+        let env = ["HOME": "/Users/dev", "PWD": "/w"]
+        // Single-quoted: verbatim. Double-quoted and bare: expanded.
+        #expect(HostCommandSummary.expand("echo '$HOME' \"$HOME\" $HOME", environment: env)
+            == "echo '$HOME' \"/Users/dev\" /Users/dev")
+        // Unset variable stays literal rather than blanking.
+        #expect(HostCommandSummary.expand("echo $NOPE done", environment: env)
+            == "echo $NOPE done")
+        // Command substitution is left alone.
+        #expect(HostCommandSummary.expand(#"cd "$(git rev-parse --show-toplevel)""#, environment: env)
+            == #"cd "$(git rev-parse --show-toplevel)""#)
+        // Nothing to do when there's no `$`.
+        #expect(HostCommandSummary.expand("swift build", environment: env) == "swift build")
+    }
 }

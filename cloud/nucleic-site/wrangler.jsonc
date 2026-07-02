@@ -9,8 +9,12 @@
 	// (referenced as `website/index.html` in NUCLEIC_CONCEPT.md); this Worker just
 	// serves it. Assets-only Worker — no `main` script, Cloudflare serves the files
 	// directly from its edge cache.
+	//
+	// Deploys serve the minified build in `dist/`, produced by `build.mjs` from
+	// `website/` (run automatically by the deploy/check/dev npm scripts). `dist/` is
+	// generated — do not edit it or check it in; edit `website/` instead.
 	"assets": {
-		"directory": "../../website"
+		"directory": "dist"
 	},
 	// Custom domain for the site. Requires the `blakeslee.xyz` zone on this account
 	// (already present — `nucleic-edge` owns api./relay. on the same zone). On deploy,
