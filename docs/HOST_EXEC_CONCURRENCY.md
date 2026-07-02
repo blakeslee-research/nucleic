@@ -109,6 +109,32 @@ waitForHostCommandSlot:                                # after "Wait"
 - The slot is released the instant `runOnHost` returns (success, failure, or kill), so the window is
   exactly the command's runtime.
 
+### 4.1 The FIFO wait queue
+
+`AppStore.hostCommandWaitQueue: [QueuedHostCommand]` is an ordered list — front = next in line —
+that a waiter joins via `enqueueHostCommandWait` and leaves on claim or `dequeueHostCommandWait`.
+Ordering is *array position* (arrival order), not a timestamp, so the FIFO invariant is structural.
+
+**Who's next (`queuedWaiterMayClaim`).** Pure and deterministic, mirroring `conflicts`. A waiter may
+claim iff:
+
+1. **No running twin** — nothing in `runningHostCommands` (same project, excluding itself) is
+   `similarity`-similar to its command, and
+2. **No earlier contender** — no entry *before* it in the queue (same project) holds a similar
+   command.
+
+(2) is what makes it FIFO for *contending* work while leaving independent commands free: a plain
+`cat` queued behind two builds contends with neither the running set nor the earlier builders, so it
+claims immediately; the second build waits for the first. When the leader finishes and releases its
+slot, the next contender's following poll sees a free slot and an empty lead, and claims.
+
+**Atomicity.** `claimQueuedHostCommand` does prune → check → register with no `await` between the
+read and the write (as `beginHostCommand` does), so two waiters polling at once are serialized on the
+MainActor: exactly one claims, the other observes it and keeps waiting.
+
+**Self-healing.** Dead sessions are pruned from both the queue and the running set on every
+`beginHostCommand`/`claimQueuedHostCommand`, so a crashed waiter or runner can't wedge the line.
+
 ## 5. Swift surface (the stable contract)
 
 ```swift
