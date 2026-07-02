@@ -580,6 +580,37 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             return nil
         }
     }
+
+    /// Cross-checks a host_exec reason against its command via guided generation, so the reply is a
+    /// validated `ReasonCheckVerdict` (a fixed verdict token + short rationale) rather than free
+    /// text. Runs at interactive priority — the user is sitting on the approval, waiting on it —
+    /// and returns nil if off / unavailable / on error, which the caller renders as "not verified".
+    @available(macOS 26, *)
+    private func checkReason(instructions: String, prompt: String) async -> ReasonCheckVerdict? {
+        switch IntelligenceChoice.current.resolved {
+        case .onDevice:
+            let model = SystemLanguageModel.default
+            guard model.isAvailable else { return nil }
+            return await runQueued(.shared, priority: .interactive, coalesceKey: nil,
+                                   label: "Host reason check", prompt: prompt) {
+                try? await LanguageModelSession(model: model, instructions: instructions)
+                    .respond(to: prompt, generating: ReasonCheckVerdict.self).content
+            }
+        case .privateCloudCompute:
+            if #available(macOS 27, *) {
+                guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
+                return await runQueued(.sharedCloud, priority: .interactive, coalesceKey: nil,
+                                       label: "Host reason check", prompt: prompt) {
+                    try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
+                                                    instructions: instructions)
+                        .respond(to: prompt, generating: ReasonCheckVerdict.self).content
+                }
+            }
+            return nil
+        case .energyAware, .off:
+            return nil
+        }
+    }
     #endif
 
     /// Clean up a small model's raw title output. It frequently continues the inline
