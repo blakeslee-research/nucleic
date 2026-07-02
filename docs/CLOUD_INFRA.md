@@ -56,7 +56,7 @@ One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signi
 between the heartbeat path and the relay's push trigger, and keeps ops to a single deploy. It
 can be split into `nucleic-api` + `nucleic-relay` later if needed. R2 is served directly via its
 custom domain — no Worker on the bulk update path (appcasts + DMGs stay simple, cheap, fully
-cacheable). The **only** exception is a surgical `nucleic-updates` Worker scoped to the three
+cacheable). The **only** exception is a surgical `nucleic-updates` Worker scoped to the four
 `/<channel>/latest` paths (§1.1): Worker routes take precedence over the R2 custom domain on the
 same host, so those paths redirect while everything else still streams straight from R2.
 
