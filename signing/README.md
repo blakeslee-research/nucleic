@@ -112,7 +112,7 @@ Override the base anytime with `NUCLEIC_FEED_BASE` — it must match between `pa
 ### macOS (per channel)
 
 ```sh
-make release-beta        # or release-rc / release-stable
+make release-canary      # or release-beta / release-rc / release-stable
 ```
 
 Each runs `scripts/release-macos.sh <channel>`, which: builds → Developer-ID-signs the `.app`
