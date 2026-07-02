@@ -19,7 +19,7 @@ BUILDSYS := --build-system native
 
 .PHONY: dev run canary beta rc stable test clean app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable ios-release \
-        edge-deps edge-build edge-test edge-deploy
+        sync-versions edge-deps edge-build edge-test edge-deploy
 
 ## dev: build the dev channel (process: nucleic-local)
 dev:
@@ -108,6 +108,10 @@ release-rc:
 ## release-stable: signed + notarized + stapled DMG release (stable channel). BUMP=major|minor|patch
 release-stable:
 	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh stable
+
+## sync-versions: fast-forward each less-stable channel branch's VERSION up to its more-stable upstream (dry-run; APPLY=1 to write). Also runs automatically after a release.
+sync-versions:
+	./scripts/sync-version.sh $(if $(APPLY),--apply)
 
 ## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight)
 ios-release:

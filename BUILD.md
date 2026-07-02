@@ -195,3 +195,27 @@ codesign --force --sign - --entitlements signing/spike.entitlements .build/*/con
    (`make rc`) for final validation.
 5. Once the rc is signed off, merge `rc → main` and cut a **stable** build
    (`make stable`).
+
+### Keeping versions in sync across branches
+
+Each channel is released independently and bumps its own `./VERSION`, so a more-stable
+branch can end up shipping a newer version than a less-stable one that hasn't been
+released in a while. Because code only flows *upward*, a less-stable branch must never
+**trail** a more-stable one — e.g. if `staging` ships `0.3.1` while `dev` is still stuck on
+`0.2.1`, `dev` should be fast-forwarded to `0.3.1` (its build number raised too, so
+`CFBundleVersion` stays monotonic). A branch that is already *ahead* (say `dev` at `0.3.2`
+vs `staging` `0.3.1`) is left alone — versions are only ever raised, never lowered.
+
+This is handled by `scripts/sync-version.sh`, which walks the chain from most- to
+least-stable and fast-forwards each branch to the highest marketing version above it:
+
+```sh
+make sync-versions              # dry run — show which branches are behind and what they'd become
+make sync-versions APPLY=1      # write the VERSION-bump commits, then push the updated branches
+```
+
+Each behind-branch gets a single `VERSION`-only commit (non-checked-out branches are updated
+in place via git plumbing; the current branch, if behind, is committed normally and needs a
+clean tree). Nothing is pushed for you. `make release-{canary,beta,rc,stable}` runs this
+automatically after committing its own bump, so releasing a channel pulls the branches below
+it up to match; disable that with `NUCLEIC_SYNC_LOWER=0`.

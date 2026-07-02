@@ -26,6 +26,8 @@
 #   NUCLEIC_NOTARIZE_APP    notarize+staple the .app too (default 1; the DMG is always done)
 #   NUCLEIC_APPCAST         regenerate the Sparkle appcast afterwards (default 1)
 #   NUCLEIC_R2_UPLOAD       publish the DMG + appcast to R2 afterwards (default 1; needs wrangler)
+#   NUCLEIC_SYNC_LOWER      after committing the bump, fast-forward VERSION on less-stable
+#                           branches that now trail this release (default 1; see scripts/sync-version.sh)
 
 set -euo pipefail
 
@@ -125,6 +127,17 @@ if [ "${NUCLEIC_VERSION_COMMIT:-1}" = "1" ] && ! git diff --quiet -- VERSION 2>/
   git add VERSION
   git commit -q -m "release($CHANNEL): v$REL_VERSION (build $REL_BUILD)" \
     && echo "▸ Committed version bump → v$REL_VERSION (build $REL_BUILD)"
+fi
+
+# 8. Propagate this version DOWN the channel chain: fast-forward any less-stable branch
+#    (dev/canary/…) whose VERSION now trails this release, so lower channels never lag a
+#    version a more-stable one already shipped. VERSION-only commits on local branches; push
+#    them with your usual pushes. Off with NUCLEIC_SYNC_LOWER=0; runs only when we committed
+#    the bump above (so the branch tip reflects the new version). Non-fatal — the release itself
+#    already succeeded.
+if [ "${NUCLEIC_SYNC_LOWER:-1}" = "1" ] && [ "${NUCLEIC_VERSION_COMMIT:-1}" = "1" ] && [ -x scripts/sync-version.sh ]; then
+  scripts/sync-version.sh --apply \
+    || echo "  (version sync to lower branches skipped/failed — run 'make sync-versions APPLY=1' by hand)"
 fi
 
 echo
