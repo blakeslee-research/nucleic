@@ -9,10 +9,12 @@ public actor SyncHost {
     private let identity: DeviceIdentity
     private let bridge: any SyncHostBridge
     private let store: any PairedDeviceStore
-    /// Optional out-of-band push path (docs/CLOUD_INFRA.md §3) — the relay, or this Mac
-    /// sending APNS directly; nil until one is configured — everything else works
-    /// unchanged without it.
-    private let pushRelay: (any ApprovalPushing)?
+    /// Optional out-of-band push path (docs/CLOUD_INFRA.md §3); nil until the relay is
+    /// configured — everything else works unchanged without it. Deliberately relay-only:
+    /// the APNS provider key must never live on a user's machine (any client-held secret
+    /// is readable by the machine owner), so pushes are always sent by the relay, which
+    /// keeps the key in Worker secrets.
+    private let pushRelay: PushRelayClient?
 
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
@@ -24,7 +26,7 @@ public actor SyncHost {
         identity: DeviceIdentity,
         bridge: any SyncHostBridge,
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(),
-        pushRelay: (any ApprovalPushing)? = nil
+        pushRelay: PushRelayClient? = nil
     ) {
         self.identity = identity
         self.bridge = bridge
@@ -92,7 +94,7 @@ public actor SyncHost {
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID) else { continue }
-                Task { await pushRelay.wake(deviceID: device.deviceID, token: token) }
+                Task { await pushRelay.wake(deviceID: device.deviceID) }
             }
         }
     }
