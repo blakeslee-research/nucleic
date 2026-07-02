@@ -307,7 +307,10 @@ import Testing
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": [
                     "name": "host_exec",
-                    "arguments": ["command": "swift build && swift run Tool"],
+                    "arguments": [
+                        "command": "swift build && swift run Tool",
+                        "reason": "builds a macOS binary the Linux sandbox can't",
+                    ],
                 ],
             ], port: port, token: "host")
         #expect(call.status == 200)
