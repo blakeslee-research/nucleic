@@ -111,6 +111,10 @@ struct NucleicApp: App {
             // and unviewed, false once the user opens it (or it resolves). `ChatAlarm` honors
             // the off-by-default Settings switch and owns the repeating "Submarine" pulse.
             store.chatAlarmHook = { ChatAlarm.shared.setActive($0) }
+            // Bounce the Dock icon once a chat has needed the user for a full minute, calling
+            // them back until they foreground the app. Same blocked-and-unviewed edge as the
+            // alarm; `DockBounce` owns the one-minute delay and the on-by-default switch.
+            store.chatDockBounceHook = { DockBounce.shared.setPending($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
             store.defaultAuto = ModelCatalog.storedDefaultAuto
