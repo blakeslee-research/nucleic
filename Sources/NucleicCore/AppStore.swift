@@ -232,6 +232,12 @@ public final class AppStore: ConflictArbiter {
     public private(set) var projects: [Project] = []
     /// Archived projects (hidden from the active list), most-recently-archived first.
     public private(set) var archivedProjects: [Project] = []
+    /// Whether a Nucleic Control project exists, which *pins* the container-service master
+    /// switch on (Control can't function without it). While true, Settings forces the
+    /// "Enable container service" toggle on and disables it so the user can't strand a
+    /// control project by turning the service off underneath it. Maintained by
+    /// `reconcileContainerService()`; read by the Sandbox/Control settings tabs.
+    public private(set) var containerServiceLockedOn: Bool = false
     public private(set) var summaries: [SessionSummary] = []
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
