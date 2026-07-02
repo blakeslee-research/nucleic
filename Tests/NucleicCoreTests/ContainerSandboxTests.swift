@@ -182,7 +182,7 @@ struct ContainerSandboxTests {
             #expect(w == w.lowercased())
             #expect(!w.contains("-") && !w.contains(" ") && !w.isEmpty)
         }
-        let tags = Set(ContainerManager.nonReleaseSuffixes.map { String($0.dropFirst()) })  // local/beta/rc
+        let tags = Set(ContainerManager.nonReleaseSuffixes.map { String($0.dropFirst()) })  // local/canary/beta/rc
         #expect(Set(words).isDisjoint(with: tags))
         #expect(words.contains(ContainerManager.randomFunWord()))
     }
