@@ -30,6 +30,9 @@ public protocol SyncHostBridge: Sendable {
     /// Cooperative interrupt (scope ≥ control).
     func interrupt(_ id: SessionID) async throws
 
+    /// Cancel one queued (not-yet-sent) follow-up by id (scope ≥ control).
+    func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws
+
     // Control scope: the same actions the Mac can take (UX_IOS §10, lifted to control).
     func dashboardSnapshot() async -> DashboardSnapshot
     func startChat(_ request: StartChatRequest) async throws
