@@ -819,13 +819,38 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleHostExecCall(_ call: MCPApprovalServer.HostExecCall, workdir: String) async
         -> MCPApprovalServer.HostExecReply
     {
-        if !hostExecSessionGranted {
+        // Programmatic resistance (HostExecPolicy): host_exec escapes the sandbox onto the shared
+        // macOS host, so it is a last resort for the macOS-only toolchain — not a general shell.
+        // Sort the command before doing anything else.
+        let decision = HostExecPolicy.classify(call.command)
+
+        // A command that plainly runs in the container is refused right here, with a pointer back
+        // to the container — it never reaches an approval prompt.
+        if case .containerRunnable(let program) = decision {
+            return .denied(message: HostExecPolicy.containerRunnableDenial(program: program))
+        }
+
+        // Every accepted call must justify why the container can't do it. Empty/vague is refused
+        // (the agent retries with a real reason), keeping the escape hatch deliberate.
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+
+        // "Allow for this session" only ever blankets genuine host-only builds. An ambiguous
+        // command (make, bash -c "…", a bare script path) can't be shown to need the host, so it
+        // ALWAYS re-prompts — a prior session grant can never wave it through unseen.
+        let forceFreshPrompt = (decision == .ambiguous)
+
+        if forceFreshPrompt || !hostExecSessionGranted {
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
                 toolCallID: nil,
                 toolName: MCPApprovalServer.qualifiedHostExecToolName,
-                input: .object(["command": .string(call.command)]),
+                input: .object([
+                    "command": .string(call.command),
+                    "reason": .string(call.reason),
+                ]),
                 title: "Run on host: \(Self.oneLine(call.command))",
                 risk: .hostExec,
                 createdAt: configuration.now())
@@ -842,8 +867,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 handle?.sendSignal(SIGINT)
                 return .denied(message: "The user cancelled the run.")
             case .allowAlways:
-                // "Allow for this session" — grant the rest of the session without re-prompting.
-                hostExecSessionGranted = true
+                // "Allow for this session" — but only a host-only build earns the blanket; an
+                // ambiguous command stays gated per-call (see forceFreshPrompt above).
+                if !forceFreshPrompt { hostExecSessionGranted = true }
             case .allow:
                 break
             }
