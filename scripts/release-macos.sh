@@ -28,13 +28,14 @@
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: release-macos.sh (beta|rc|stable)}"
+CHANNEL="${1:?usage: release-macos.sh (canary|beta|rc|stable)}"
 case "$CHANNEL" in
+  canary) APP_NAME="Nucleic Canary" ;;
   beta)   APP_NAME="Nucleic Beta" ;;
   rc)     APP_NAME="Nucleic RC" ;;
   stable) APP_NAME="Nucleic" ;;
   dev)    echo "release-macos: 'dev' is a local channel, not for distribution. Use make app-dev." >&2; exit 2 ;;
-  *) echo "usage: $0 {beta|rc|stable}" >&2; exit 2 ;;
+  *) echo "usage: $0 {canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
