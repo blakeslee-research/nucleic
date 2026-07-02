@@ -797,6 +797,36 @@ public final class AppStore: ConflictArbiter {
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Reconcile the container-service master switch against the presence of Nucleic Control
+    /// projects — the switch is subordinate to Control (Control's whole point is the shared
+    /// sandbox + git interceptor, so it can't run with the service off). Two rules, both here so
+    /// the launch path has one call:
+    ///   • **First-install remnant adopt** (one-shot, gated on `didCompleteFirstLaunchKey`): on a
+    ///     genuinely fresh install, if `~/.nucleic/control/` still holds leftover controlled repos
+    ///     from a prior install (whose metadata DB is gone), auto-enable the service so those repos
+    ///     work again once re-added instead of looking broken.
+    ///   • **Lock-on:** if any registered project is Nucleic-controlled, force the service on and
+    ///     publish `containerServiceLockedOn = true` so Settings pins the toggle on and disables it.
+    ///
+    /// Call after `loadProjects()`. Idempotent — safe to run on every launch.
+    public func reconcileContainerService() {
+        let defaults = UserDefaults.standard
+        // First-install remnant scan runs exactly once, before the marker is set.
+        if !defaults.bool(forKey: ContainerServiceSettings.didCompleteFirstLaunchKey) {
+            if !ProjectCloner.controlledRemnants().isEmpty {
+                ContainerServiceSettings.enableService()
+            }
+            defaults.set(true, forKey: ContainerServiceSettings.didCompleteFirstLaunchKey)
+        }
+        // A controlled project (active or archived — its repo is still Nucleic's to manage) pins
+        // the service on for as long as it exists.
+        let hasControlProject = projectsByID.values.contains(where: \.isNucleicControlled)
+        if hasControlProject {
+            ContainerServiceSettings.enableService()
+        }
+        containerServiceLockedOn = hasControlProject
+    }
+
     /// Reload persisted sessions into the sidebar on launch and rebuild a resumable
     /// (idle) controller for each — without this, chats vanish from the sidebar after
     /// a relaunch even though they're still in the database.
