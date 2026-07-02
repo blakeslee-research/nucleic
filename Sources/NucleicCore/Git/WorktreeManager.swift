@@ -259,28 +259,10 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// `worktree add` has a base to branch from. Called from `create` when the target
     /// directory isn't a git repo yet, instead of failing with `.notAGitRepo`.
     private func initializeRepo(at root: String, branch: String) async throws {
-        let initResult = try await git.run(["init", "-b", branch], in: root)
-        guard initResult.ok else {
-            throw GitError.commandFailed(
-                command: "git init -b \(branch)", status: initResult.status, stderr: initResult.stderr)
-        }
-
-        // Seed an empty commit so the new branch has a base. Author it with the host's
-        // configured identity, falling back to a Nucleic placeholder so init can't fail
-        // on a machine with no global git identity; force gpgsign off so a configured-
-        // but-unusable signing key can't block the commit either.
-        var commit = ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial commit"]
-        let haveName = try await git.run(["config", "user.name"], in: root).ok
-        let haveEmail = try await git.run(["config", "user.email"], in: root).ok
-        if !haveName || !haveEmail {
-            commit = ["-c", "user.name=Nucleic", "-c", "user.email=nucleic@blakeslee.xyz"] + commit
-        }
-        let commitResult = try await git.run(commit, in: root)
-        guard commitResult.ok else {
-            throw GitError.commandFailed(
-                command: "git commit --allow-empty -m 'Initial commit'",
-                status: commitResult.status, stderr: commitResult.stderr)
-        }
+        // Same `git init -b <branch>` + seed-commit setup used eagerly when a new project is
+        // created on disk; kept in one place on `ProjectCloner` so the lazy and eager paths
+        // can't drift.
+        try await ProjectCloner(git: git).initRepo(at: root, branch: GitRef(branch))
     }
 
     /// Ensures `.nucleic/` is in the repo's local exclude file when the worktree base
