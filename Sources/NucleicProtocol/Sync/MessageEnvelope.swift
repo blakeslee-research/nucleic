@@ -60,7 +60,7 @@ public enum HostMsg: Sendable, Equatable {
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
     case request, todoID, projectID, todoStatus, title, flag, mode
-    case model, effort, branch
+    case model, effort, branch, messageID
 }
 
 extension ClientMsg: Codable {
