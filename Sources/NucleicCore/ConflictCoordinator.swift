@@ -53,4 +53,22 @@ public actor ConflictCoordinator {
     public func endHostCommand(sessionID: SessionID) async {
         await arbiter?.endHostCommand(sessionID: sessionID)
     }
+
+    /// Join the FIFO wait queue for a host-run slot (HOST_EXEC §concurrency). Best-effort: dropped
+    /// when no arbiter is attached (nothing to queue behind).
+    public func enqueueHostCommandWait(sessionID: SessionID, command: String) async {
+        await arbiter?.enqueueHostCommandWait(sessionID: sessionID, command: command)
+    }
+
+    /// Poll for a queued waiter's turn (HOST_EXEC §concurrency). **Fail-open**: returns `.clear`
+    /// when no arbiter is attached, so a coordination gap never traps a waiter forever.
+    public func claimQueuedHostCommand(sessionID: SessionID, command: String) async -> HostCommandClearance {
+        guard let arbiter else { return .clear }
+        return await arbiter.claimQueuedHostCommand(sessionID: sessionID, command: command)
+    }
+
+    /// Leave the wait queue without claiming. Best-effort: dropped when no arbiter is attached.
+    public func dequeueHostCommandWait(sessionID: SessionID) async {
+        await arbiter?.dequeueHostCommandWait(sessionID: sessionID)
+    }
 }
