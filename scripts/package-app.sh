@@ -43,11 +43,12 @@ SIGN_ID="${NUCLEIC_SIGN_ID:--}"
 # MARKETING_VERSION / BUILD_NUMBER are resolved below, after ROOT, from ./VERSION.
 
 case "$CHANNEL" in
-  dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
-  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
-  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
-  stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
-  *) echo "usage: $0 {dev|beta|rc|stable}" >&2; exit 2 ;;
+  dev)    PRODUCT=nucleic-local;  APP_NAME="Nucleic Dev";    BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
+  canary) PRODUCT=nucleic-canary; APP_NAME="Nucleic Canary"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.canary" ;;
+  beta)   PRODUCT=nucleic-beta;   APP_NAME="Nucleic Beta";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
+  rc)     PRODUCT=nucleic-rc;     APP_NAME="Nucleic RC";     BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
+  stable) PRODUCT=nucleic;        APP_NAME="Nucleic";        BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
+  *) echo "usage: $0 {dev|canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
