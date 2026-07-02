@@ -1881,9 +1881,11 @@ public final class AppStore: ConflictArbiter {
         quickTodoPresented = true
     }
 
-    /// Open the floating new-chat composer (⌘⇧N) over the window — the home chat bar as a
-    /// quick-launch panel, reachable from anywhere (a session, a project page, or home).
-    public func presentNewChatComposer() {
+    /// Open the floating new-chat composer over the window — the home chat bar as a quick-launch
+    /// panel, reachable from anywhere (a session, a project page, or home). `background` (⌘N)
+    /// starts the chat without navigating to it; the default (⌘⇧N) jumps to the new session.
+    public func presentNewChatComposer(background: Bool = false) {
+        newChatComposerStartsInBackground = background
         newChatComposerPresented = true
     }
 
