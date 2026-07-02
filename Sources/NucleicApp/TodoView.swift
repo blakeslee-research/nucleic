@@ -56,28 +56,11 @@ struct QuickTodoSheet: View {
         return project.name
     }
 
-    /// "Run now" needs both some text and a project to dispatch into.
-    private var canRun: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && projectID != nil
-    }
-
     private func save() {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
         let pid = projectID
         Task { await store.addTodo(value, projectID: pid) }
-        dismiss()
-    }
-
-    /// Capture the idea and immediately dispatch it in one shot. Same end state as
-    /// adding it then clicking Dispatch on the row, so it reuses both store calls.
-    private func runNow() {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, let pid = projectID, let project = store.project(pid) else { return }
-        Task {
-            guard let todo = await store.addTodo(value, projectID: pid) else { return }
-            _ = await store.dispatchTodo(todo.id, in: project)
-        }
         dismiss()
     }
 }
