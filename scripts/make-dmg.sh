@@ -2,7 +2,7 @@
 #
 # Build a Developer-ID-signed DMG from an already-built channel .app.
 #
-#   scripts/make-dmg.sh {dev|beta|rc|stable}
+#   scripts/make-dmg.sh {dev|canary|beta|rc|stable}
 #
 # Expects dist/<App Name>.app to exist (run scripts/package-app.sh <channel> first).
 # Produces a compressed DMG with the standard drag-to-/Applications layout, signed
