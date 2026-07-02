@@ -36,7 +36,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url);
 
-    const match = /^\/(beta|rc|stable)\/latest$/.exec(pathname);
+    const match = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
     if (!match) return new Response("not found\n", { status: 404 });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
