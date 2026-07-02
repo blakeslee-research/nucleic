@@ -118,7 +118,7 @@ struct ContainerSandboxTests {
     /// `-local`; a `NUCLEIC_CHANNEL=stable` build resolves `""`).
     @Test func channelSuffixTagsNonReleaseNames() {
         let s = ContainerManager.channelSuffix
-        #expect(["", "-beta", "-rc", "-local"].contains(s))
+        #expect(["", "-canary", "-beta", "-rc", "-local"].contains(s))
         // Only the stable release goes untagged; every other channel carries a tag.
         #expect(s.isEmpty || s.hasPrefix("-"))
         let perSession = ContainerManager.containerName(
