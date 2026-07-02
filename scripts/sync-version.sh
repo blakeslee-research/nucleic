@@ -51,7 +51,7 @@ BRANCHES=(${NUCLEIC_CHANNEL_BRANCHES:-main rc staging canary dev})
 CUR="$(git symbolic-ref --quiet --short HEAD || true)"
 
 branch_exists() { git show-ref --verify --quiet "refs/heads/$1"; }
-read_field() { git show "refs/heads/$1:VERSION" 2>/dev/null | sed -n "s/^$2=[[:space:]]*//p" | tail -n1; }
+read_field() { git show "refs/heads/$1:VERSION" 2>/dev/null | sed -n "s/^$2=[[:space:]]*//p" | tail -n1 || true; }
 
 # Compare two major.minor.patch strings; echo 1 (a>b), 0 (a==b) or -1 (a<b).
 ver_cmp() {
