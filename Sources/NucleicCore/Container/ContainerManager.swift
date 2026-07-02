@@ -28,8 +28,20 @@ public actor ContainerManager {
     /// creation re-randomizes, and the whole map resets each app launch.
     private var physicalNames: [String: String] = [:]
 
-    public init(engine: ContainerEngine = ContainerEngine()) {
+    /// Invoked with a shared control container's **logical** name the moment that container is
+    /// *permanently* removed (``teardownShared()`` / ``recreateShared()``), so the owner can release
+    /// the container-scoped approval server and its control socket. Idle-stop / restart deliberately do
+    /// NOT fire it: the long-lived server is meant to survive those, and the reconnecting session's
+    /// `MCPApprovalServer.start(unixSocketPath:)` re-validates the socket, so tearing it down there
+    /// would be pure churn. Nil in tests / host-only setups.
+    private let onSharedContainerRemoved: (@Sendable (String) async -> Void)?
+
+    public init(
+        engine: ContainerEngine = ContainerEngine(),
+        onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
+    ) {
         self.engine = engine
+        self.onSharedContainerRemoved = onSharedContainerRemoved
     }
 
     /// Per-channel suffix appended to every container name on non-release builds, so several
@@ -268,6 +280,7 @@ public actor ContainerManager {
             idleTimeouts[name] = nil
             await engine.remove(name: physical(name))
             physicalNames[name] = nil  // next creation re-randomizes
+            await onSharedContainerRemoved?(name)  // release the container-scoped approval server + socket
         }
     }
 
@@ -366,6 +379,7 @@ public actor ContainerManager {
             idleTimeouts[name] = nil
             await engine.remove(name: physical(name))
             physicalNames[name] = nil  // force a fresh random name on the next creation
+            await onSharedContainerRemoved?(name)  // release the container-scoped approval server + socket
         }
         await engine.removeDefaultRootfs()
     }

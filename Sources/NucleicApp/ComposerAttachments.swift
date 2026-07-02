@@ -60,6 +60,18 @@ struct ComposerAttachment: Identifiable, Equatable, Sendable {
 // MARK: - Ingestion
 
 extension ComposerAttachment {
+    /// Reconstruct a composer attachment from a queued message's on-disk reference (relative to
+    /// the working-tree root). Used when a queued message is cancelled for editing, so its
+    /// attachments come back as real chips — thumbnail and type — rather than raw path text.
+    static func fromQueued(_ ref: QueuedAttachment, worktreeRoot: String) -> ComposerAttachment {
+        let url = URL(fileURLWithPath: worktreeRoot, isDirectory: true)
+            .appendingPathComponent(ref.relativePath)
+        return ComposerAttachment(
+            filename: ref.filename,
+            payload: .fileURL(url),
+            utType: UTType(filenameExtension: url.pathExtension))
+    }
+
     /// Wrap file URLs (from the attach panel, a dropped file, or a copied Finder item).
     static func fromFileURLs(_ urls: [URL]) -> [ComposerAttachment] {
         urls.filter(\.isFileURL).map { url in
@@ -147,10 +159,12 @@ struct ComposerAttachmentBar: View {
     }
 }
 
-/// A single attachment chip: a thumbnail, the (truncated) name, and a remove button.
+/// A single attachment chip: a thumbnail, the (truncated) name, and — when it's removable — a
+/// remove button. Pass `onRemove: nil` for a display-only chip (e.g. on a queued message, where
+/// the whole message is cancelled as a unit rather than per-attachment).
 struct ComposerAttachmentChip: View {
     let attachment: ComposerAttachment
-    var onRemove: () -> Void
+    var onRemove: (() -> Void)?
     @State private var hovering = false
 
     var body: some View {
@@ -166,12 +180,14 @@ struct ComposerAttachmentChip: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: 130, alignment: .leading)
-            Button(action: onRemove) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Remove attachment")
             }
-            .buttonStyle(.plain)
-            .help("Remove attachment")
         }
         .padding(.leading, 5)
         .padding(.trailing, 6)

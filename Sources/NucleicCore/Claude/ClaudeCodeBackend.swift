@@ -85,6 +85,31 @@ public actor ClaudeCodeBackend: AgentBackend {
         "MCP_TOOL_TIMEOUT": "2147483647",
     ]
 
+    /// `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` — at the end of a `-p` turn whose stdin is closed, the
+    /// CLI blocks waiting for any still-running background subagents/tasks so their results fold into
+    /// the turn's final output (which is exactly how a fan-out's work gets *received and acted upon*),
+    /// but only up to this ceiling. The CLI default is 600000 ms = 10 minutes (`claude` 2.1.185); once
+    /// it elapses the run prints "Background tasks still running … terminating", KILLS those tasks, and
+    /// exits — their work is abandoned, never folded in, so the parent never sees it.
+    ///
+    /// Nucleic closes stdin on every turn (``Configuration/closeStdinAfterPrompt``), which is the
+    /// `inputClosed` state that arms that wind-down, and its Orchestra fan-out parents routinely spawn
+    /// subagents that run far longer than 10 minutes. So we pin this to `0` (wait indefinitely) — the
+    /// value the CLI's own message recommends. A runaway subagent is instead bounded by the user's Stop
+    /// (SIGINT→SIGKILL) and the container idle timeout, mirroring how `MCP_TOOL_TIMEOUT` above is pinned
+    /// to Node's max for the human-in-the-loop calls that suspend just as long. An explicit
+    /// ``RunSpec/extraEnv`` still wins (merged after, at both spawn sites).
+    static let printBackgroundWaitEnv: [String: String] = [
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
+    ]
+
+    /// The full environment pinned onto every spawned `claude` (host spawn or container exec): the MCP
+    /// timeouts plus the background-wait ceiling. Both spawn sites start from this and then merge
+    /// ``RunSpec/extraEnv`` (and, host-side, the Managed Git env) on top, so a per-run override wins.
+    static var pinnedChildEnv: [String: String] {
+        mcpTimeoutEnv.merging(printBackgroundWaitEnv) { _, new in new }
+    }
+
     /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
     /// The first event (`system/init`) is emitted within seconds of launch, before any model call,
     /// so a containerized run silent this long has hit a stdio-transport failure: the agent is
@@ -135,6 +160,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// settles the run as a stalled-spawn error and doesn't also report the watchdog's own SIGKILL
     /// as an abnormal/OOM exit.
     private var spawnStalled = false
+    /// Set once this run's stderr showed the `claude -p` background-wait cutoff (see
+    /// ``printBackgroundWaitEnv``), so the visible note is emitted at most once per run.
+    private var reportedBackgroundWaitCutoff = false
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
@@ -241,6 +269,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.interruptRequested = false
         self.sawFirstOutput = false
         self.spawnStalled = false
+        self.reportedBackgroundWaitCutoff = false
         self.autoApprove = run.autoApprove
 
         do {
@@ -285,6 +314,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 try await server.start(unixSocketPath: controlSock)
                 controlHost = "127.0.0.1"
                 port = ContainerSpec.controlBridgePort
+                // Mirror the TCP `port != 0` guard below: assert we're actually listening on the
+                // control socket. A desynced/unbound socket would otherwise surface only as the CLI's
+                // opaque "Available MCP tools: none" and — because this server is shared by the whole
+                // container — poison every session in the box. Fail the run loudly and retryably instead.
+                guard await server.isUnixSocketListening(atPath: controlSock) else {
+                    throw BackendError.spawnFailed(
+                        "approval control socket \(controlSock) is not listening "
+                            + "(control endpoint unreachable)")
+                }
             } else {
                 port = try await server.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
                 controlHost = mcpHost
@@ -426,7 +464,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Spawn on the host, or exec the same `claude` invocation inside the container VM.
             let handle: any ProcessHandle
             if let sandbox, let cspec = run.container, let name = activeContainerName {
-                var env = Self.mcpTimeoutEnv
+                var env = Self.pinnedChildEnv
                     .merging(cspec.env) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
                 // Tell the in-container `git` shim where to report (the host approval server,
@@ -454,7 +492,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     executable: configuration.executable,
                     args: args,
                     cwd: run.worktree,
-                    env: Self.mcpTimeoutEnv
+                    env: Self.pinnedChildEnv
                         .merging(run.extraEnv) { _, new in new }
                         .merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)
@@ -472,10 +510,17 @@ public actor ClaudeCodeBackend: AgentBackend {
 
             // 4. stderr tail for diagnostics.
             let stderrTail = StderrTail()
-            let stderrTask = Task {
+            let stderrTask = Task { [weak self] in
                 for try await line in handle.stderrLines {
                     let text = String(decoding: line, as: UTF8.self)
                     stderrTail.append(text)
+                    // Turn the otherwise-silent background-wait cutoff (see `printBackgroundWaitEnv`)
+                    // into a visible note. Unreachable while we pin the ceiling to 0, but a finite
+                    // override (RunSpec.extraEnv) or a future CLI default would otherwise drop the
+                    // abandoned subagents' work without a trace.
+                    if Self.isBackgroundWaitCutoff(text) {
+                        await self?.reportBackgroundWaitCutoff()
+                    }
                     if ProcessInfo.processInfo.environment["NUCLEIC_DEBUG_STDERR"] != nil {
                         FileHandle.standardError.write(Data(("claude-stderr: " + text + "\n").utf8))
                     }
@@ -649,6 +694,37 @@ public actor ClaudeCodeBackend: AgentBackend {
         // loop ends (EOF) and the run settles even if the guest's wait/stdio RPC is itself stalled.
         handle.sendSignal(SIGKILL)
         handle.forceCloseStreams()
+    }
+
+    /// Whether a stderr line is the `claude -p` background-wait cutoff warning — the CLI announcing it
+    /// gave up waiting on still-running background subagents/tasks and is terminating them (so their
+    /// work is lost). Matched on the two stable fragments of the CLI's message ("Background tasks still
+    /// running …; terminating.") rather than the whole sentence, so a reword of the surrounding text
+    /// (e.g. the env-var hint) doesn't silently disable detection. See ``printBackgroundWaitEnv``.
+    static func isBackgroundWaitCutoff(_ line: String) -> Bool {
+        line.contains("Background tasks still running") && line.contains("terminating")
+    }
+
+    /// Surface the `claude -p` background-wait cutoff as a *recoverable* error in the transcript: the
+    /// CLI stopped waiting on still-running background subagents/tasks and killed them, so their work
+    /// never made it into this turn. Recoverable (the session stays resumable) and lifecycle-neutral —
+    /// like ``reportStalledSpawnIfSilent(stderrTail:)``, the sibling out-of-band surfacing helper.
+    /// Should be unreachable while we pin the ceiling to 0 (wait indefinitely); it exists so a finite
+    /// ``RunSpec/extraEnv`` override — or a future CLI default — can't drop the work without a trace.
+    /// Emitted at most once per run.
+    private func reportBackgroundWaitCutoff() {
+        guard !reportedBackgroundWaitCutoff else { return }
+        reportedBackgroundWaitCutoff = true
+        emit(
+            .error(
+                AgentError(
+                    recoverable: true,
+                    message:
+                        "A background subagent or task was still running when this turn ended, and "
+                        + "Claude stopped waiting for it — so its work was not incorporated into this "
+                        + "turn. Re-run the turn (or raise CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS) to let "
+                        + "long-running subagents finish.")),
+            nativeType: nil)
     }
 
     // MARK: - Approval bridge

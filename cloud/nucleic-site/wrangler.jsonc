@@ -1,0 +1,24 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "nucleic-site",
+	"compatibility_date": "2026-06-01",
+	"observability": {
+		"enabled": true
+	},
+	// Static teaser/marketing site. The source of truth is repo-root `website/`
+	// (referenced as `website/index.html` in NUCLEIC_CONCEPT.md); this Worker just
+	// serves it. Assets-only Worker — no `main` script, Cloudflare serves the files
+	// directly from its edge cache.
+	"assets": {
+		"directory": "../../website"
+	},
+	// Custom domain for the site. Requires the `blakeslee.xyz` zone on this account
+	// (already present — `nucleic-edge` owns api./relay. on the same zone). On deploy,
+	// wrangler provisions the DNS record + TLS cert for this hostname automatically.
+	"routes": [
+		{
+			"pattern": "nucleic.blakeslee.xyz",
+			"custom_domain": true
+		}
+	]
+}

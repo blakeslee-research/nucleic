@@ -7,8 +7,8 @@
 # Sparkle's `generate_appcast` scans a folder of updates (our signed+notarized DMGs),
 # writes an appcast XML describing them, and EdDSA-signs each entry with the private
 # update key stored in your login keychain (created once by Sparkle's `generate_keys`
-# — see signing/README.md). The enclosure URLs are rewritten to NUCLEIC_FEED_BASE (the R2
-# host), so the emitted appcast can be uploaded as-is.
+# — see signing/README.md). The enclosure (DMG) URLs are rewritten to NUCLEIC_FEED_BASE/<channel>/
+# (the R2 host, channel-foldered for tidy download links), so the emitted appcast uploads as-is.
 #
 # Output: dist/appcast-<channel>.xml  (upload it + the channel's DMG(s) to the R2 bucket
 # whose download base is NUCLEIC_FEED_BASE — scripts/upload-r2.sh does this).
@@ -60,7 +60,9 @@ shopt -u nullglob
 [ "$found" -gt 0 ] || { echo "generate-appcast: no ${SLUG}-*.dmg in dist/ — build a release first" >&2; exit 1; }
 
 echo "▸ Generating appcast for $CHANNEL from $found DMG(s)"
-"$GEN" --download-url-prefix "$FEED_BASE/" "$STAGE"
+# Enclosure URLs land under the channel folder → updates.nucleic.blakeslee.xyz/<channel>/<dmg>
+# (scripts/upload-r2.sh uploads the DMGs to that same key prefix). Trailing slash is required.
+"$GEN" --download-url-prefix "$FEED_BASE/$CHANNEL/" "$STAGE"
 
 OUT="$ROOT/dist/appcast-$CHANNEL.xml"
 # generate_appcast names its output after the app's embedded SUFeedURL basename — here
@@ -77,6 +79,6 @@ fi
 cp "$GENERATED" "$OUT"
 echo "✓ $OUT"
 echo "  Upload to the R2 host '$FEED_BASE' (scripts/upload-r2.sh $CHANNEL):"
-echo "    • $(basename "$OUT")"
-echo "    • each ${SLUG}-*.dmg referenced by it"
+echo "    • $(basename "$OUT")            → $FEED_BASE/appcast-$CHANNEL.xml"
+echo "    • each ${SLUG}-*.dmg referenced → $FEED_BASE/$CHANNEL/${SLUG}-<ver>.dmg"
 echo "  (the embedded SUFeedURL points the app at $FEED_BASE/appcast-$CHANNEL.xml)"

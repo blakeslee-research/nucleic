@@ -3567,7 +3567,9 @@ public final class AppStore: ConflictArbiter {
         // first prompt — done before the turn starts so the opening message references them. A
         // prompt that was empty becomes non-empty here, so an attachment-only first message still
         // kicks off a turn (status below keys off `trimmedPrompt`).
-        let trimmedPrompt = await augmentWithAttachments(
+        // The opening message starts a turn immediately (never queued), so only the augmented
+        // text is needed here — the per-file references matter only for a queued message.
+        let (trimmedPrompt, _) = await augmentWithAttachments(
             prompt.trimmingCharacters(in: .whitespacesAndNewlines), attachments, worktree: worktreePath)
         // Ship implies auto: a session that ships must run autonomously.
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
@@ -3625,10 +3627,14 @@ public final class AppStore: ConflictArbiter {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
-        let text = await augmentWithAttachments(text, attachments, worktree: openSession?.worktreePath)
+        // Keep the original text and per-file references separately so a message that ends up
+        // *queued* can show and restore its attachments as chips rather than raw path text.
+        let (augmented, queuedAttachments) = await augmentWithAttachments(
+            text, attachments, worktree: openSession?.worktreePath)
+        let display = QueuedMessage(text: text, attachments: queuedAttachments)
         do {
-            try await controller.sendInput(AgentInput(text: text))
-            maybeNameSession(sessionID, firstMessage: text)  // first send names the session
+            try await controller.sendInput(AgentInput(text: augmented), display: display)
+            maybeNameSession(sessionID, firstMessage: augmented)  // first send names the session
             // A message queued mid-turn produces no event, so the event observer won't
             // refresh the open snapshot — pull it directly so the "queued" indicator appears
             // right away. (When the send started a turn instead, the snapshot still reflects
@@ -3644,34 +3650,43 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Write `attachments` into `worktree` (off the main actor — they may be large media) and
-    /// append their reference block to `text`. Best-effort: on any write failure the message is
-    /// sent without the references rather than dropped, with the reason surfaced in `lastError`.
-    /// A no-op (returns `text` unchanged) when there are no attachments or no working tree.
+    /// append their reference block to `text`, returning both the augmented text (what the agent
+    /// reads) and a per-file reference list (so a queued message can show and restore them as
+    /// chips). Best-effort: on any write failure the message is sent without the references
+    /// rather than dropped, with the reason surfaced in `lastError`. A no-op (returns `text`
+    /// unchanged, no references) when there are no attachments or no working tree.
     private func augmentWithAttachments(
         _ text: String, _ attachments: [PendingAttachment], worktree: String?
-    ) async -> String {
-        guard !attachments.isEmpty, let worktree else { return text }
+    ) async -> (text: String, attachments: [QueuedAttachment]) {
+        guard !attachments.isEmpty, let worktree else { return (text, []) }
         do {
             let paths = try await Task.detached(priority: .userInitiated) {
                 try AttachmentMaterializer.materialize(attachments, intoWorktree: worktree)
             }.value
-            return AttachmentMaterializer.augment(message: text, withReferencePaths: paths)
+            let augmented = AttachmentMaterializer.augment(message: text, withReferencePaths: paths)
+            // `materialize` returns paths in attachment order, so zip pairs each file's original
+            // name with where it landed.
+            let refs = zip(attachments, paths).map {
+                QueuedAttachment(filename: $0.0.filename, relativePath: $0.1)
+            }
+            return (augmented, refs)
         } catch {
             lastError = "Attaching files failed: \(error.localizedDescription)"
-            return text
+            return (text, [])
         }
     }
 
-    /// Cancel the open chat's queued (not-yet-sent) follow-up, returning its text so the
-    /// composer can refill it for editing. Returns `nil` if nothing was queued.
+    /// Cancel one of the open chat's queued (not-yet-sent) follow-ups by id, returning the
+    /// removed message so the composer can refill its text and restore its attachment chips.
+    /// Returns `nil` if nothing matched.
     @discardableResult
-    public func cancelOpenQueuedMessage() async -> String? {
+    public func cancelOpenQueuedMessage(id: QueuedMessage.ID) async -> QueuedMessage? {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
-        let text = await controller.cancelQueuedInput()
+        let removed = await controller.cancelQueuedMessage(id: id)
         let snapshot = await controller.snapshot
         if sessionID == openSessionID { openSession = snapshot.session }
         broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
-        return text
+        return removed
     }
 
     /// Revert the open chat to just before the user message at `seq`: wipe the transcript

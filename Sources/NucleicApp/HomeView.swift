@@ -476,7 +476,7 @@ struct HomeView: View {
             guard shipAvailable else { return }
             shipOverride = !effectiveShip
         } label: {
-            Label("Merge", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
+            Label("Ship", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
                 .foregroundStyle(effectiveShip ? composerPalette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)

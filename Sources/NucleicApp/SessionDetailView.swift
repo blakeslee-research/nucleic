@@ -501,7 +501,7 @@ struct SessionDetailView: View {
             Button {
                 Task { await store.setOpenSessionAutoShip(!on) }
             } label: {
-                Label("Merge", systemImage: on ? "shippingbox.fill" : "shippingbox")
+                Label("Ship", systemImage: on ? "shippingbox.fill" : "shippingbox")
                     .foregroundStyle(on ? composerAccent : Color.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -1255,10 +1255,16 @@ struct SessionDetailView: View {
                 QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
-            // A follow-up the user submitted while the agent is still working, held to send
-            // the instant the current turn finishes. Shows the queued text with a cancel ✕.
-            if let queued = session?.queuedMessage, !queued.isEmpty {
-                queuedMessageBar(queued)
+            // Follow-ups the user submitted while the agent is still working, held to send the
+            // instant the current turn finishes. Each is shown as its own pill (with its
+            // attachments) and can be cancelled individually; they still send as one combined turn.
+            if let queued = session?.queuedMessages, !queued.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(queued) { message in
+                        queuedMessageBar(message)
+                    }
+                }
+                .padding(.trailing, sendButtonWidth + 8)
             }
             // Staged attachments (attach button / paste / drag), shown above the field. Hidden in
             // an archived chat, where the composer is inert.
@@ -1368,36 +1374,67 @@ struct SessionDetailView: View {
         .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
     }
 
-    /// The "message queued" pill shown above the composer while a follow-up waits for the
-    /// current turn to finish. Tapping ✕ cancels it and drops the text back in the composer.
-    private func queuedMessageBar(_ text: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "clock")
-                .foregroundStyle(.secondary)
-            Text(text)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Button {
-                Task {
-                    if let restored = await store.cancelOpenQueuedMessage() {
-                        // Refill the composer for editing, unless the user already typed more.
-                        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = restored }
-                    }
+    /// A "message queued" pill shown above the composer while a follow-up waits for the current
+    /// turn to finish. Shows the message text and its attachment chips; tapping ✕ cancels just
+    /// this message and drops its text (and attachments) back in the composer.
+    private func queuedMessageBar(_ message: QueuedMessage) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock")
+                    .foregroundStyle(.secondary)
+                Text(queuedDisplayText(message))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button {
+                    Task { await cancelQueued(message) }
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }
-            } label: {
-                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .help("Cancel this queued message")
             }
-            .buttonStyle(.plain)
-            .help("Cancel the queued message")
+            // The queued message's attachments, shown as display-only chips (the whole message is
+            // cancelled as a unit via ✕ above, so the chips carry no per-attachment remove).
+            if !message.attachments.isEmpty, let worktree = session?.worktreePath {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(message.attachments) { attachment in
+                            ComposerAttachmentChip(
+                                attachment: .fromQueued(attachment, worktreeRoot: worktree),
+                                onRemove: nil)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
         .font(.callout)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.5), in: .capsule)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
         .help("This message will send automatically when the agent finishes its current turn.")
-        .padding(.trailing, sendButtonWidth + 8)
+    }
+
+    /// The one-line label for a queued pill: the message text, or — for an attachment-only
+    /// message — the attachment names (the chips below already show them), so it's never blank.
+    private func queuedDisplayText(_ message: QueuedMessage) -> String {
+        if !message.text.isEmpty { return message.text }
+        return message.attachments.map(\.filename).joined(separator: ", ")
+    }
+
+    /// Cancel a single queued message and, unless the user has already started a new message,
+    /// refill the composer with its text and restore its attachments as real chips.
+    private func cancelQueued(_ message: QueuedMessage) async {
+        guard let removed = await store.cancelOpenQueuedMessage(id: message.id) else { return }
+        let composerEmpty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && attachments.isEmpty
+        guard composerEmpty else { return }
+        draft = removed.text
+        if let worktree = session?.worktreePath {
+            attachments = removed.attachments.map { .fromQueued($0, worktreeRoot: worktree) }
+        }
     }
 
     private func send() {

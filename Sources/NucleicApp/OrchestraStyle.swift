@@ -42,6 +42,14 @@ struct OrchestraGlow: ViewModifier {
     /// Toggled once the view is on screen (and whenever `active` flips), which starts —
     /// or, under Reduce Motion, simply settles — the repeating pulse.
     @State private var pulsing = false
+    /// Set one runloop after the first layout so neither the fade nor the pulse can animate the
+    /// glow *into place*. When a window is restored onto an orchestra session the composer's
+    /// frame is still settling on the first render (the window resizes from a default frame into
+    /// its saved one); kicking off the pulse synchronously in that same pass lets the overlay's
+    /// animation transaction sweep up that geometry, so the halo visibly slides down from the
+    /// centre of the window into position. Holding both animations inert until we've laid out
+    /// once lets the glow simply appear where it belongs and only then begin to throb.
+    @State private var settled = false
 
     func body(content: Content) -> some View {
         // Animate only while orchestra is on, the pulse has been kicked off, and the user
@@ -72,8 +80,13 @@ struct OrchestraGlow: ViewModifier {
                         .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.3), value: active)
-            .onAppear { pulsing = active }
+            // Inert until `settled`, so flipping `active` while the window is still settling on
+            // its first restore-time layout can't fade/slide the glow into place (see `settled`).
+            .animation(settled ? .easeInOut(duration: 0.3) : nil, value: active)
+            // Defer to the next runloop so the pulse starts only after the composer has laid out
+            // in its final position — otherwise restoring onto an orchestra session makes the
+            // halo drift in from the centre of the window.
+            .onAppear { DispatchQueue.main.async { settled = true; pulsing = active } }
             .onChange(of: active) { _, now in pulsing = now }
     }
 }

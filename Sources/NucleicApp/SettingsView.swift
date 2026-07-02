@@ -198,8 +198,28 @@ private struct GeneralSettingsTab: View {
                         .settingsCaption()
                 }
             }
+
+            // App identity footer: the running version and the build (git commit) it was
+            // compiled from. Sits below the Updates section's "Check for Updates…" button and
+            // stays visible even on dev/local builds, where that section is hidden — so the
+            // exact build can be read (and copied for a bug report) without leaving Settings.
+            HStack {
+                Spacer()
+                Text(Self.versionFooter)
+                    .settingsCaption()
+                    .textSelection(.enabled)
+                Spacer()
+            }
+            .listRowBackground(Color.clear)
         }
         .formStyle(.grouped)
+    }
+
+    /// "Version 0.1.0 (build a1b2c3d)" — the marketing version (`CFBundleShortVersionString`)
+    /// and the commit the binary was built from, both resolved once by `BuildInfo`.
+    private static var versionFooter: String {
+        let info = BuildInfo.current
+        return "Version \(info.version ?? "—") (build \(info.buildLabel))"
     }
 
     /// The text/spinner shown next to the update button, reflecting the last manual check.

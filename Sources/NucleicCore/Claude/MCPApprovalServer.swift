@@ -246,6 +246,11 @@ public actor MCPApprovalServer {
     /// The listening AF_UNIX socket fd + its accept source, for the unix-socket transport.
     private var unixListenFD: Int32?
     private var unixAcceptSource: DispatchSourceRead?
+    /// `(dev, ino)` of the bound unix socket node, captured at bind time. Compared against the live
+    /// file on each ``start(unixSocketPath:)`` to detect the socket being unlinked (a `/tmp`-style
+    /// reaper, a container teardown) or replaced by a different inode — the desync that used to
+    /// permanently brick a shared control server. Nil when no unix socket is bound.
+    private var boundUnixSocketInode: (dev: dev_t, ino: ino_t)?
 
     public init() {}
 
@@ -274,7 +279,31 @@ public actor MCPApprovalServer {
     /// crash) is removed first, since `bind` fails if the path already exists. Returns the bound path.
     @discardableResult
     public func start(unixSocketPath path: String) async throws -> String {
-        if unixListenFD != nil { return boundUnixSocketPath ?? path }
+        // Self-heal (the core fix). A control container's approval server is long-lived and shared by
+        // every session in the box, reached through this ONE socket; a single desync used to brick the
+        // whole container — every new session's `claude` failing MCP init ("Available MCP tools: none")
+        // and every running session stalling on its next gated call — until an app restart, because the
+        // cached server trusted its first bind forever. So RE-VALIDATE on every call: keep the existing
+        // listener ONLY when it's still a live listening socket AND the file at `path` is still the exact
+        // socket node we bound. If the file was unlinked (a `/tmp`-style reaper, a container teardown) or
+        // replaced by a different inode, or the fd died, drop the orphaned listener and rebind so this
+        // call converges on a working socket. No `await` runs before the rebind, so concurrent callers on
+        // this actor can't interleave a half-bound state.
+        if unixListenFD != nil {
+            if boundUnixSocketPath == path, unixListenerIsHealthy(path: path) {
+                return path
+            }
+            teardownUnixListener()  // stale / desynced — rebind below
+        }
+        try performUnixBind(path: path)
+        return path
+    }
+
+    /// Bind + listen a fresh AF_UNIX socket at `path` and wire its accept source, publishing
+    /// `unixListenFD` / `unixAcceptSource` / `boundUnixSocketPath` / `boundUnixSocketInode`. The
+    /// single bind site for both the first `start(unixSocketPath:)` and every self-heal rebind, so
+    /// they can't drift. Synchronous (no suspension) so the actor never exposes a half-bound listener.
+    private func performUnixBind(path: String) throws {
         let fm = FileManager.default
         try? fm.createDirectory(
             atPath: (path as NSString).deletingLastPathComponent,
@@ -340,7 +369,46 @@ public actor MCPApprovalServer {
         unixListenFD = fd
         unixAcceptSource = source
         boundUnixSocketPath = path
-        return path
+        boundUnixSocketInode = Self.inode(ofPath: path)
+    }
+
+    /// Whether a unix-socket control endpoint is currently bound and listening at `path`. The
+    /// containerized spawn path checks this (mirroring the TCP path's `port != 0` guard) so a
+    /// desynced control socket fails the run loudly and retryably instead of surfacing only as the
+    /// CLI's opaque "Available MCP tools: none" — and poisoning every session sharing the container.
+    public func isUnixSocketListening(atPath path: String) -> Bool {
+        boundUnixSocketPath == path && unixListenerIsHealthy(path: path)
+    }
+
+    /// Whether the current unix listener is still usable for `path`: we hold the listening fd AND the
+    /// file at `path` is still the very socket node we bound (not unlinked, not replaced). The fd
+    /// itself is only ever closed by ``stop()`` / ``teardownUnixListener()``, both of which also clear
+    /// `unixListenFD`, so a set fd is always live — the failure modes that actually occur are the file
+    /// being reaped (stat fails) or replaced by a fresh inode (identity mismatch), which is exactly
+    /// what this checks. Cheap enough to run on every `start(unixSocketPath:)` so a shared server
+    /// converges on a live socket instead of trusting a first bind a reaper or teardown may have voided.
+    private func unixListenerIsHealthy(path: String) -> Bool {
+        guard unixListenFD != nil, let bound = boundUnixSocketInode else { return false }
+        guard let current = Self.inode(ofPath: path) else { return false }  // unlinked (reaped/torn down)
+        return current == bound  // false → the path now points at a different socket node
+    }
+
+    /// Tear down the current unix listener without binding a replacement — cancels the accept source
+    /// (its cancel handler closes the fd) and clears the bound-socket bookkeeping. Leaves any file at
+    /// the path for ``performUnixBind(path:)`` to remove, so a rebind starts clean.
+    private func teardownUnixListener() {
+        unixAcceptSource?.cancel()
+        unixAcceptSource = nil
+        unixListenFD = nil
+        boundUnixSocketInode = nil
+    }
+
+    /// `(st_dev, st_ino)` identity of the filesystem node at `path`, or nil if it doesn't exist.
+    /// Used to detect a socket file unlinked or replaced out from under a live listener.
+    private static func inode(ofPath path: String) -> (dev: dev_t, ino: ino_t)? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return (st.st_dev, st.st_ino)
     }
 
     /// Bind a TCP listener and resume once it is `.ready` (or throw on failure). The connection-
@@ -394,6 +462,7 @@ public actor MCPApprovalServer {
         unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
         unixAcceptSource = nil
         unixListenFD = nil
+        boundUnixSocketInode = nil
         if let path = boundUnixSocketPath {
             try? FileManager.default.removeItem(atPath: path)
             boundUnixSocketPath = nil

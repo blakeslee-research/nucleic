@@ -4,6 +4,12 @@
 # appcast) to the R2 bucket served at updates.nucleic.blakeslee.xyz. The appcast already
 # carries the update signatures, so this is plain static hosting — a bucket object PUT.
 #
+# Object layout:
+#   <channel>/<file>.dmg      DMGs, foldered by channel for tidy download links
+#                             (e.g. beta/Nucleic-Beta-0.1.0.828.dmg)
+#   appcast-<channel>.xml     Sparkle feed at the bucket root (build's baked-in SUFeedURL)
+#   <channel>/latest          302 → newest DMG, served by the cloud/nucleic-updates Worker
+#
 #   scripts/upload-r2.sh {beta|rc|stable}
 #
 # Env:
@@ -43,12 +49,18 @@ put() { # <local-file> <key> <content-type> <cache-control>
 }
 
 echo "▸ Uploading $CHANNEL → r2://$BUCKET"
-# DMGs are content-addressed by version → cache forever.
+# DMGs go under the channel folder (key "<channel>/<file>.dmg") for tidy, predictable download
+# links — updates.nucleic.blakeslee.xyz/<channel>/<file>.dmg — matching the enclosure URLs
+# generate-appcast.sh wrote (--download-url-prefix "$FEED_BASE/$CHANNEL/"). They're
+# content-addressed by version → cache forever.
 for dmg in "${dmgs[@]}"; do
-  put "$dmg" "$(basename "$dmg")" "application/octet-stream" "public, max-age=31536000, immutable"
+  put "$dmg" "$CHANNEL/$(basename "$dmg")" "application/octet-stream" "public, max-age=31536000, immutable"
 done
-# The appcast changes each release → short cache so updates surface quickly.
+# The appcast (the Sparkle feed) stays at the bucket root, where each build's baked-in SUFeedURL
+# points it. It changes each release → short cache so updates surface quickly.
 put "$APPCAST" "appcast-$CHANNEL.xml" "application/xml" "public, max-age=300"
 
 echo "✓ Uploaded $CHANNEL to r2://$BUCKET"
 echo "  Verify: curl -I $FEED_BASE/appcast-$CHANNEL.xml"
+echo "          curl -I $FEED_BASE/$CHANNEL/$(basename "${dmgs[0]}")"
+echo "          curl -I $FEED_BASE/$CHANNEL/latest   # → 302 to the newest DMG"

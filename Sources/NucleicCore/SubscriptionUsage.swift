@@ -12,6 +12,17 @@ public struct UsageWindow: Sendable, Equatable {
         self.utilization = utilization
         self.resetsAt = resetsAt
     }
+
+    /// The utilization to show at `now`, correcting for stale snapshots across a reset.
+    /// Usage is polled coarsely (every ~2 min; see `AppStore.startQuotaPolling`), so once
+    /// `resetsAt` has passed the cached snapshot still reports the pre-reset percentage
+    /// until the next fetch lands. The window has already rolled over and freed its
+    /// capacity by then, so a lapsed window reads as empty (0%) rather than showing the
+    /// stale, now-wrong value. Windows with no `resetsAt` are reported as-is.
+    public func utilization(at now: Date) -> Double {
+        if let resetsAt, now >= resetsAt { return 0 }
+        return utilization
+    }
 }
 
 /// Quantitative Claude **subscription** usage (Pro/Max) — the same numbers the

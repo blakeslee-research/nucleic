@@ -129,11 +129,18 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// sidebar. `nil` until the Intelligence provider classifies the turn; cleared
     /// when a new turn starts. See `TurnDisposition`.
     public var lastTurnDisposition: TurnDisposition?
-    /// A follow-up message the user submitted while a turn was still in flight, held by the
-    /// `SessionController` to send the instant the current turn finishes. `nil` = nothing
-    /// queued. Purely transient live state — never persisted (no `SessionRow` column), so it
-    /// resets to `nil` on reload. Drives the composer's "queued" indicator.
+    /// A newline-joined summary of the follow-up message(s) the user submitted while a turn was
+    /// still in flight, held by the `SessionController` to send the instant the current turn
+    /// finishes. `nil` = nothing queued. Purely transient live state — never persisted (no
+    /// `SessionRow` column), so it resets to `nil` on reload. Retained as a plain string for the
+    /// wire `SessionSummary` / iOS remote; the macOS composer drives its per-message queued
+    /// indicator off `queuedMessages` instead.
     public var queuedMessage: String?
+    /// The follow-up messages the user queued while a turn was in flight, held per-message so the
+    /// composer can show and cancel each one (with its attachments) individually. They still send
+    /// as a single combined turn when the current one finishes. Transient like `queuedMessage` —
+    /// never persisted, resets on reload.
+    public var queuedMessages: [QueuedMessage]
     /// When the local user last submitted a message in this chat. Drives the sidebar's
     /// session ordering (most-recently-messaged first), distinct from `updatedAt`, which
     /// bumps on *any* activity (agent output, diff refresh, autoship notes). `nil` for a
@@ -177,6 +184,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         summary: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
         queuedMessage: String? = nil,
+        queuedMessages: [QueuedMessage] = [],
         lastUserMessageAt: Date? = nil,
         createdAt: Date,
         updatedAt: Date
@@ -214,6 +222,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.summary = summary
         self.lastTurnDisposition = lastTurnDisposition
         self.queuedMessage = queuedMessage
+        self.queuedMessages = queuedMessages
         self.lastUserMessageAt = lastUserMessageAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
