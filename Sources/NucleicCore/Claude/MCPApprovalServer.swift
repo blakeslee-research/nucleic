@@ -816,7 +816,9 @@ public actor MCPApprovalServer {
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.hostExecToolName:
-                let call = HostExecCall(command: arguments?["command"]?.stringValue ?? "")
+                let call = HostExecCall(
+                    command: arguments?["command"]?.stringValue ?? "",
+                    reason: arguments?["reason"]?.stringValue ?? "")
                 // No handler (tool shouldn't be visible) → refuse rather than run anything.
                 guard let hostExecHandler = hostExecHandlers[token] else {
                     return toolResult(
