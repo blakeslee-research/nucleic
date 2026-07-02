@@ -41,8 +41,8 @@
               "value" : false
             }
           ],
-          "image-name" : "logo-v1-dark.png",
-          "name" : "logo-v1-dark",
+          "image-name" : "logo-v1-canary.png",
+          "name" : "logo-v1-canary",
           "position" : {
             "scale" : 0.25,
             "translation-in-points" : [
