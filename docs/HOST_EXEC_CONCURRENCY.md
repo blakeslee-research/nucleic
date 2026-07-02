@@ -137,8 +137,11 @@ enum   HostCommandConflictDetector {
 The override prompt reuses the approval pipeline (no new Risk case): the approval carries a
 `host_command_conflict` payload (which session, its command, why). `ApprovalBar` renders it as a
 `HostCommandConflictCard` — naming the conflicting session(s) and both commands — and swaps the
-host-exec buttons for **Cancel** / **Run anyway**. iOS renders it as a generic approval (the title
-still names the session); a dedicated card is additive follow-up.
+host-exec buttons for **Cancel** / **Wait** / **Run anyway**. **Wait** replies with a plain
+`.allow` tagged by `HostCommandConflictSignal.waitInputKey` in `updatedInput`, which the gate reads
+to queue rather than override (§4). iOS renders it as a generic approval (the title still names the
+session) with only Allow/Deny, i.e. Run-anyway/Cancel; a dedicated card with Wait is additive
+follow-up.
 
 ## 7. Tests
 
