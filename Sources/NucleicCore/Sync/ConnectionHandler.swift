@@ -61,6 +61,10 @@ actor ConnectionHandler {
 
     var peerDescription: String { connection.peerDescription }
 
+    /// The authenticated device id (set during the handshake preamble) — the host uses it
+    /// to skip pushing to phones that already hold a live socket.
+    func connectedDeviceID() -> String { deviceID }
+
     // MARK: - Lifecycle
 
     func run() async {
@@ -161,6 +165,12 @@ actor ConnectionHandler {
             await host?.didPair()  // pairing consumed; host can drop the QR
         }
 
+        // Mirror a fresh APNS token to the relay's out-of-band wake path (no-op when the
+        // relay isn't configured).
+        if let token = hello.pushToken, !token.isEmpty {
+            await host?.didReceivePushToken(deviceID: deviceID, token: token)
+        }
+
         let welcome = Welcome(
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
@@ -212,6 +222,13 @@ actor ConnectionHandler {
             await guardedCall(sessionID: id) { try await self.bridge.interrupt(id) }
         case .listDashboard:
             send(.dashboard(await bridge.dashboardSnapshot()))
+        case .fetchDiff(let id):
+            // Read-only (every scope may read diffs — DeviceScope.view's charter).
+            if let diff = await bridge.sessionDiff(id) {
+                send(.sessionDiff(diff))
+            } else {
+                send(.error(WireError(code: .unknownSession, message: "no diff for session", sessionID: id)))
+            }
         case .startChat(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.startChat(request) }

@@ -63,7 +63,10 @@ struct ChatInputField: NSViewRepresentable {
     /// view scrolls inside that frame. A binding rather than `intrinsicContentSize`
     /// because SwiftUI lets an unconstrained `NSScrollView` grow to fill its parent.
     @Binding var height: CGFloat
-    var onSend: () -> Void
+    /// Fires when the send keystroke is pressed. The `background` flag carries whether Shift
+    /// was held (⌘⇧Return), so the host can choose to fire off in the background vs. follow
+    /// into the result; hosts that don't distinguish simply ignore it.
+    var onSend: (_ background: Bool) -> Void
     /// Files/images pasted into or dropped onto the field, handed up so the composer can stage
     /// them as attachment chips. Defaulted so callers that don't accept attachments are unaffected.
     var onAttach: ([ComposerAttachment]) -> Void = { _ in }
@@ -147,9 +150,9 @@ struct ChatInputField: NSViewRepresentable {
         textView.isSelectable = isEnabled
         textView.alphaValue = isEnabled ? 1 : 0.5
         textView.submitMode = submitMode
-        textView.onSend = { [weak textView, weak coordinator] in
+        textView.onSend = { [weak textView, weak coordinator] background in
             guard let textView, textView.isEditable else { return }
-            coordinator?.parent.onSend()
+            coordinator?.parent.onSend(background)
         }
         // Route through the coordinator's live `parent` so these never capture a stale closure.
         textView.onAttach = { [weak coordinator] attachments in
@@ -216,7 +219,8 @@ final class HeightTrackingScrollView: NSScrollView {
 final class ComposerTextView: NSTextView {
     var placeholderString: String = "" { didSet { needsDisplay = true } }
     var submitMode: SubmitKeyMode = .modifierSends
-    var onSend: (() -> Void)?
+    /// Send callback; the flag is true when Shift was held with the send keystroke (⌘⇧Return).
+    var onSend: ((_ background: Bool) -> Void)?
     /// Files/images pasted or dropped onto the field. Set by `ChatInputField`.
     var onAttach: (([ComposerAttachment]) -> Void)?
     /// Drag-hover state for the field's drop-zone highlight.
@@ -293,7 +297,11 @@ final class ComposerTextView: NSTextView {
             case .modifierSends: send = command           // only ⌘Return sends
             }
             if send {
-                onSend?()
+                // Shift held with the send keystroke (⌘⇧Return) asks the host to fire off in the
+                // background rather than follow into the result. Whenever a send carries Shift,
+                // Command is also held (Shift-only Return inserts a newline in both modes), so the
+                // flag cleanly distinguishes ⌘Return from ⌘⇧Return.
+                onSend?(shift)
                 return
             }
             // Otherwise fall through so AppKit inserts the newline.

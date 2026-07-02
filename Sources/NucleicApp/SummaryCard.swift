@@ -9,9 +9,12 @@ struct ConversationSummaryCard: View {
     let summarizing: Bool
     /// The session's agent finished its task — the card becomes a "Done" recap.
     var completed: Bool = false
-    /// The agent is mid-turn — the card collapses to a fixed "Working…" pill with a
-    /// spinner and no body. The expand/collapse and regenerate controls are hidden;
-    /// `text` is ignored in this mode.
+    /// The agent is mid-turn — or the just-finished turn is still being classified into
+    /// its final Done/Summary header — so the card collapses to a fixed "Working…" pill
+    /// with a spinner and no body. Holding this state across the brief post-turn settling
+    /// window is what lets a completed turn go straight from "Working…" to "Done" instead
+    /// of flashing the neutral "Summary" header for a beat in between. The expand/collapse
+    /// and regenerate controls are hidden; `text` is ignored in this mode.
     var working: Bool = false
     @Binding var isExpanded: Bool
     let onRefresh: () -> Void

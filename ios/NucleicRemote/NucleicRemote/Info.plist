@@ -6,5 +6,9 @@
 	<array>
 		<string>_nucleic._tcp</string>
 	</array>
+	<key>NucleicChannel</key>
+	<string>$(NUCLEIC_CHANNEL)</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 </dict>
 </plist>

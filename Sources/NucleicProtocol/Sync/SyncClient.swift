@@ -21,6 +21,7 @@ public actor SyncClient {
         case approvalResolved(ApprovalResolved)
         case sessionUpdated(SessionSummary)
         case dashboard(DashboardSnapshot)
+        case sessionDiff(WireSessionDiff)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -147,6 +148,7 @@ public actor SyncClient {
             case .approvalResolved(let r): emit?.yield(.approvalResolved(r))
             case .sessionUpdated(let s): emit?.yield(.sessionUpdated(s))
             case .dashboard(let d): emit?.yield(.dashboard(d))
+            case .sessionDiff(let d): emit?.yield(.sessionDiff(d))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

@@ -71,9 +71,17 @@ leaves the keychain; `generate_appcast` uses it to sign each update.
 
 ### 5. iOS App Store record
 
-Register the App ID **`xyz.blakeslee.nucleic.remote`** (Developer portal → Identifiers) and create the
-matching **app record** in App Store Connect. Fill in the TestFlight test info before adding
-external testers (external groups need a one-time Beta App Review).
+iOS ships two coexisting TestFlight channels (like the Mac's app/canary split), each a distinct
+app record. Register **both** App IDs (Developer portal → Identifiers), plus the widget-extension
+IDs nested under each, and create the matching **app records** in App Store Connect:
+
+| channel | app bundle id                          | widget extension bundle id                    |
+|---------|----------------------------------------|-----------------------------------------------|
+| beta    | `xyz.blakeslee.nucleic-remote`         | `xyz.blakeslee.nucleic-remote.widgets`        |
+| canary  | `xyz.blakeslee.nucleic-remote.canary`  | `xyz.blakeslee.nucleic-remote.canary.widgets` |
+
+Fill in the TestFlight test info before adding external testers (external groups need a one-time
+Beta App Review). The canary can stay internal-only if you just want it for the dev team.
 
 ### 6. Update-hosting location (macOS appcast + DMGs)
 
@@ -124,12 +132,15 @@ download the DMG.
 ### iOS (TestFlight → App Store)
 
 ```sh
-make ios-release          # archive + upload to App Store Connect
+make ios-release-beta     # public beta → TestFlight (bundle …nucleic-remote, "Nucleic"), default minor bump
+make ios-release-canary   # canary → TestFlight (bundle …nucleic-remote.canary, "Nucleic Canary", canary icon), default build bump
+make ios-release          # alias for ios-release-beta
 ```
 
-The build appears in TestFlight after processing. Assign it to a beta/RC tester group, or submit
-it for review to ship a store release. `scripts/ios-release.sh --archive-only` builds the archive
-without uploading (then use Xcode Organizer).
+Both channels share `ios/VERSION` and archive + upload to App Store Connect. The build appears in
+TestFlight after processing; assign it to a tester group, or submit for review to ship a store
+release. Override the version bump with `BUMP=major|minor|patch|build`. `scripts/ios-release.sh
+{beta|canary} --archive-only` builds the archive without uploading (then use Xcode Organizer).
 
 ---
 

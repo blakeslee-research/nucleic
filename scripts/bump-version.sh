@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Bump the release version state in ./VERSION.
+# Bump a release version-state file (default ./VERSION; the Mac app).
 #
 #   scripts/bump-version.sh [build|patch|minor|major]
+#   NUCLEIC_VERSION_FILE=ios/VERSION scripts/bump-version.sh [build|patch|minor|major]
 #
 # Always increments the build number (CFBundleVersion) by 1. The argument additionally bumps a
 # semver component of the marketing version (CFBundleShortVersionString), resetting lower ones.
@@ -13,13 +14,17 @@
 #   patch            bump patch                    0.1.0 (827) -> 0.1.1 (828)
 #   build            build number only             0.1.0 (827) -> 0.1.0 (828)
 #
-# Rewrites ./VERSION and prints "<marketing> <build>" (the new values) to stdout, so callers can
-# capture them. Normally invoked by scripts/release-macos.sh; safe to run by hand to pre-bump.
+# Which file it bumps is set by NUCLEIC_VERSION_FILE (default ./VERSION). The Mac release
+# (scripts/release-macos.sh) bumps ./VERSION; the iOS release (scripts/ios-release.sh) bumps
+# ios/VERSION — separate state so the two apps version independently.
+#
+# Rewrites the file and prints "<marketing> <build>" (the new values) to stdout, so callers can
+# capture them. Normally invoked by the release scripts; safe to run by hand to pre-bump.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FILE="$ROOT/VERSION"
+FILE="${NUCLEIC_VERSION_FILE:-$ROOT/VERSION}"
 KIND="${1:-minor}"
 
 # Defaults so a missing/partial VERSION file still works (fresh checkout).
@@ -43,13 +48,14 @@ NEW_VERSION="$MAJOR.$MINOR.$PATCH"
 NEW_BUILD=$((NUCLEIC_BUILD_NUMBER + 1))
 
 cat > "$FILE" <<EOF
-# Nucleic release version state — the single source of truth for the app version.
-# Bumped by scripts/release-macos.sh on every release; read by scripts/package-app.sh.
-# Shell-sourceable (KEY=value). Don't hand-edit during a release — bump with:
-#   make release-beta                 # 0.1.0 -> 0.2.0 (minor — the default), build +1
+# Nucleic release version state — the single source of truth for this app's version.
+# Bumped by scripts/bump-version.sh on every release (Mac: ./VERSION; iOS: ios/VERSION).
+# Shell-sourceable (KEY=value). Don't hand-edit during a release — bump with e.g.:
+#   make release-beta                 # 0.1.0 -> 0.2.0 (minor — the Mac default), build +1
 #   make release-beta BUMP=major      # 0.1.0 -> 1.0.0, build +1
 #   make release-beta BUMP=patch      # 0.1.0 -> 0.1.1, build +1
 #   make release-beta BUMP=build      # 0.1.0 -> 0.1.0 (build number only), build +1
+#   make ios-release BUMP=minor       # same knob for the iOS app (ios/VERSION)
 #
 #   NUCLEIC_MARKETING_VERSION  semantic version -> CFBundleShortVersionString
 #   NUCLEIC_BUILD_NUMBER       monotonic build  -> CFBundleVersion (always +1 per release)

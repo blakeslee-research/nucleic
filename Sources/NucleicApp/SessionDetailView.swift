@@ -754,9 +754,25 @@ struct SessionDetailView: View {
             text: store.openSummary,
             summarizing: store.summarizing,
             completed: store.openSession?.lastTurnDisposition == .completed,
-            working: isBusy,
+            working: isBusy || summarySettling,
             isExpanded: $summaryExpanded,
             onRefresh: { store.regenerateOpenSummary() })
+    }
+
+    /// The unsettled gap between a turn ending and its disposition being classified: the
+    /// session has already dropped to `.awaitingInput` (so `isBusy` is false) but the async
+    /// classifier hasn't yet resolved the turn to `.completed` ("Done") or a real question
+    /// ("Summary"). Without this the card would flash its neutral "Summary" header for the
+    /// fraction of a second it takes classification to land, then snap to "Done" — so hold
+    /// the "Working…" state across the gap and let it resolve straight to the final header.
+    /// Bounded by `summarizing` (spun up alongside the classifier at turn-end) so a turn that
+    /// leaves the disposition `nil` for good — e.g. one that ended with no prose to classify —
+    /// still settles onto "Summary" rather than sticking on "Working…". Mirrors the
+    /// `ChatCueState.pending` window the sidebar sound cues already defer on.
+    private var summarySettling: Bool {
+        session?.status == .awaitingInput
+            && session?.lastTurnDisposition == nil
+            && store.summarizing
     }
 
     /// The live, coalesced transcript: streaming deltas merged into single rows so
@@ -1282,7 +1298,7 @@ struct SessionDetailView: View {
                     text: $draft,
                     placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
                     submitMode: submitMode, isEnabled: session != nil && !isArchived,
-                    height: $composerHeight, onSend: send,
+                    height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
