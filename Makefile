@@ -114,9 +114,16 @@ release-stable:
 sync-versions:
 	./scripts/sync-version.sh $(if $(APPLY),--apply)
 
-## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight). BUMP=major|minor|patch|build (default: build). Versions ios/VERSION (starts at 0.1.0).
-ios-release:
-	NUCLEIC_BUMP=$(BUMP) ./scripts/ios-release.sh
+## ios-release-beta: archive + upload the public beta iPhone app to TestFlight (bundle xyz.blakeslee.nucleic-remote). BUMP=major|minor|patch|build (default: minor). Versions ios/VERSION (starts at 0.1.0).
+ios-release-beta:
+	NUCLEIC_BUMP=$(BUMP) ./scripts/ios-release.sh beta
+
+## ios-release-canary: archive + upload the canary iPhone app to TestFlight (bundle ...remote.canary, canary icon). BUMP=major|minor|patch|build (default: build). Shares ios/VERSION with beta.
+ios-release-canary:
+	NUCLEIC_BUMP=$(BUMP) ./scripts/ios-release.sh canary
+
+## ios-release: alias for ios-release-beta (the public TestFlight build)
+ios-release: ios-release-beta
 
 ## test: run the test suite
 test:
