@@ -16,7 +16,7 @@ Nucleic is a local-first macOS host app (orchestrates Claude Code / Codex / Grok
 git worktrees) with an iOS companion (`NucleicRemote`, `xyz.blakeslee.nucleic.remote`, Team `L7UDTQ6F5W`)
 that answers approval prompts. Today there is **no cloud infrastructure**:
 
-- **Sparkle** auto-update (v2.9.3, channels dev/beta/rc/stable) is wired to host appcasts on
+- **Sparkle** auto-update (v2.9.3, channels dev/canary/beta/rc/stable) is wired to host appcasts on
   **GitHub Releases** (`NUCLEIC_FEED_BASE`, `scripts/package-app.sh:137`,
   `scripts/generate-appcast.sh:32`). The signing key isn't generated yet and there's no release
   CI — **nothing has shipped**, so moving the host is a clean cutover with no stranded feeds.
