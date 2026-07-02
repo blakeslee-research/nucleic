@@ -1686,6 +1686,16 @@ struct ApprovalBar: View {
         return command
     }
 
+    /// The agent's stated justification for the `host_exec` call, when one is present. Shown on the
+    /// card as an *unverified claim* — the command breakdown beside it is the ground truth, so the
+    /// user can weigh what the agent says against what the command actually does.
+    private var hostExecReason: String? {
+        guard let reason = request.input["reason"]?.stringValue,
+              !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return reason
+    }
+
     /// The host-command conflict payload of a `host_exec` override prompt, when this request is one
     /// (HOST_EXEC §concurrency): another session is already running a *similar* command. Drives the
     /// dedicated conflict card + "Run anyway" / "Cancel" buttons. Nil for an ordinary host-exec gate.
