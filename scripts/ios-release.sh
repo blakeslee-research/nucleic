@@ -18,9 +18,17 @@
 #       NUCLEIC_ASC_ISSUER_ID=<IssuerID>
 #     With the key + -allowProvisioningUpdates, Xcode creates/downloads the distribution profile.
 #
-# Versioning: every TestFlight upload needs a unique build number. We pass MARKETING_VERSION
-# (NUCLEIC_VERSION, default 1.0) and CURRENT_PROJECT_VERSION (NUCLEIC_IOS_BUILD, default the git
-# commit count — same convention as the Mac app) so re-uploads don't collide.
+# Versioning: iOS keeps its own version state in ios/VERSION (seeded at 0.1.0), bumped by the
+# same scripts/bump-version.sh the Mac app uses — so the marketing version starts at 0.1.0 and
+# moves via the same BUMP knob (major|minor|patch|build). iOS has no channels, so it defaults to
+# build-only: each TestFlight upload just increments the build number under the current marketing
+# version; bump the marketing version explicitly with BUMP=minor|major|patch (e.g. make
+# ios-release BUMP=minor). A failed run restores ios/VERSION so the build number isn't spent; a
+# successful upload commits it so numbers stay monotonic.
+#   NUCLEIC_BUMP           semver bump: build (default) | patch | minor | major
+#   NUCLEIC_VERSION        pin the marketing version (skips the ios/VERSION bump)
+#   NUCLEIC_IOS_BUILD      pin the build number      (skips the ios/VERSION bump)
+#   NUCLEIC_VERSION_COMMIT commit the ios/VERSION bump on success (default 1; 0 leaves it unstaged)
 
 set -euo pipefail
 
