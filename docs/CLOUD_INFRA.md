@@ -293,7 +293,7 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
   split between the two clients), `osVersion` (e.g. `"26.0"` / `"17.4"`), `channel`, `appVersion`
   (`CFBundleShortVersionString`), `build` (`CFBundleVersion`), `arch` (`arm64`), `locale`
   (language only, coarse). No IP, no content, no account.
-  - `channel`: macOS reports `dev`/`beta`/`rc`/`stable`; iOS reports `testflight`/`appstore`
+  - `channel`: macOS reports `dev`/`canary`/`beta`/`rc`/`stable`; iOS reports `testflight`/`appstore`
     (TestFlight is detectable via the `sandboxReceipt` receipt name). macOS `dev` and iOS debug
     builds are skipped to avoid dev noise.
 
