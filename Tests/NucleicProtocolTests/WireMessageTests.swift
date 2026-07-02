@@ -97,7 +97,14 @@ import Testing
         let rich = SessionSummary(
             sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
             backend: .claudeCode, status: .running, title: "t", branch: "b", lastSeq: 5,
-            diffStat: nil, model: "claude-sonnet-4-6", effort: "xhigh", auto: true,
+            diffStat: nil,
+            queuedMessages: [QueuedMessage(
+                id: UUID(uuidString: "22222222-2222-2222-2222-222222222222")!,
+                text: "look at this",
+                attachments: [QueuedAttachment(
+                    id: UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
+                    filename: "shot.png", relativePath: ".nucleic/attachments/ab-shot.png")])],
+            model: "claude-sonnet-4-6", effort: "xhigh", auto: true,
             autoShip: true, shipBranch: "main", contextInputTokens: 84_000,
             updatedAt: Date(timeIntervalSince1970: 1))
         let back = try roundTrip(rich)
@@ -107,6 +114,9 @@ import Testing
         #expect(back.autoShip == true)
         #expect(back.shipBranch == "main")
         #expect(back.contextInputTokens == 84_000)
+        #expect(back.queuedMessages.count == 1)
+        #expect(back.queuedMessages.first?.text == "look at this")
+        #expect(back.queuedMessages.first?.attachments.first?.filename == "shot.png")
     }
 
     @Test func sessionSummaryToleratesMissingNewFields() throws {
