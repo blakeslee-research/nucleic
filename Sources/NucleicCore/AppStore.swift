@@ -696,6 +696,13 @@ public final class AppStore: ConflictArbiter {
     /// synchronously, which is what keeps the check-and-claim atomic (no `await` mid-claim).
     public private(set) var runningHostCommands: [SessionID: RunningHostCommand] = [:]
 
+    /// Sessions parked in the FIFO wait queue for a host-run slot (HOST_EXEC §concurrency), in the
+    /// order they chose **Wait** on a conflict prompt (front = next in line). A waiter polls
+    /// `claimQueuedHostCommand` until its running twin finishes and no earlier waiter is still ahead
+    /// of it, then claims a `runningHostCommands` slot and leaves. Observable so a future UI can show
+    /// "N waiting behind the running build"; self-heals as dead sessions are pruned on each touch.
+    public private(set) var hostCommandWaitQueue: [QueuedHostCommand] = []
+
     /// Recent git operations the in-container interceptor shim observed for Nucleic Control
     /// sessions, newest-first and capped at `maxInterceptorEvents`. Feeds the Control panel's
     /// activity section — the ground-truth record of what the agents' own git did (see
