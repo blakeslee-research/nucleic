@@ -35,6 +35,7 @@ struct HomeView: View {
     }
 
     var body: some View {
+        @Bindable var store = store
         // Computed once per render and threaded down, so the badge and the grid agree on the
         // streak and which days a freeze bridged without recomputing it several times.
         let streak = streakState
