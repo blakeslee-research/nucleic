@@ -5264,6 +5264,19 @@ extension AppStore: SyncHostBridge {
         await controller.interrupt()
     }
 
+    public func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        // The phone already has the message text locally (it's showing the pill), so the removed
+        // item isn't returned over the wire — just drop it and push the refreshed summary (this
+        // emits no transcript event) so the phone's queued list updates.
+        _ = await controller.cancelQueuedMessage(id: messageID)
+        let snapshot = await controller.snapshot
+        if id == openSessionID { openSession = snapshot.session }
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+    }
+
     // MARK: Mid-session model / reasoning / automation (control scope)
 
     public func setSessionModel(_ id: SessionID, _ model: String?) async throws {
