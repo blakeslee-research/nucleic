@@ -811,7 +811,8 @@ public final class AppStore: ConflictArbiter {
     ///   • **Lock-on:** if any registered project is Nucleic-controlled, force the service on and
     ///     publish `containerServiceLockedOn = true` so Settings pins the toggle on and disables it.
     ///
-    /// Call after `loadProjects()`. Idempotent — safe to run on every launch.
+    /// Called at the end of `loadProjects()`, so it re-runs after every project create/convert/
+    /// delete (all of which reload). Idempotent — safe to run repeatedly.
     public func reconcileContainerService() {
         let defaults = UserDefaults.standard
         // First-install remnant scan runs exactly once, before the marker is set.
