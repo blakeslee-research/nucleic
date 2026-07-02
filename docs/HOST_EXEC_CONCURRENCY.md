@@ -115,15 +115,21 @@ waitForHostCommandSlot:                                # after "Wait"
 // HostCommandConflict.swift
 struct RunningHostCommand { sessionID; title; command; startedAt }
 struct HostCommandConflict { sessionID; sessionTitle; command; reason }
+struct QueuedHostCommand  { sessionID; projectID; command; enqueuedAt }    // a FIFO waiter (§4.1)
 enum   HostCommandClearance { case clear; case conflict([HostCommandConflict]) }
+enum   HostCommandConflictSignal { static let waitInputKey }               // "Wait" decision flag
 enum   HostCommandConflictDetector {
     static func similarity(_ a: String, _ b: String) -> String?            // reason, or nil
-    static func conflicts(command:sessionID:against:) -> [HostCommandConflict]
+    static func conflicts(command:sessionID:projectID:against:) -> [HostCommandConflict]
+    static func queuedWaiterMayClaim(sessionID:command:projectID:running:queue:) -> Bool  // FIFO
 }
 
 // ConflictArbiter (AppStore conforms), forwarded through ConflictCoordinator (fail-open):
 @MainActor func beginHostCommand(sessionID:command:override:) async -> HostCommandClearance
 @MainActor func endHostCommand(sessionID:) async
+@MainActor func enqueueHostCommandWait(sessionID:command:) async                             // Wait
+@MainActor func claimQueuedHostCommand(sessionID:command:) async -> HostCommandClearance     // poll
+@MainActor func dequeueHostCommandWait(sessionID:) async                                     // bail
 ```
 
 ## 6. UI
