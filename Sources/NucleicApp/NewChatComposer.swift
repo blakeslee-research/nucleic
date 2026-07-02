@@ -20,9 +20,12 @@ struct NewChatComposer: View {
     /// The first-message draft. The home bar binds this to `store.homeDraft` (persists across
     /// navigation); the floating panel binds a transient local draft that clears on dismiss.
     @Binding var draft: String
-    /// Floated over the window (⌘⇧N) rather than pinned inline: adds a titled header with a
+    /// Floated over the window (⌘N / ⌘⇧N) rather than pinned inline: adds a titled header with a
     /// Cancel action, sizes to a fixed panel width, and dismisses itself once a chat starts.
     var floating = false
+    /// When floating, whether starting the chat leaves the user on their current view (⌘N)
+    /// rather than jumping to the new session (⌘⇧N). Ignored for the inline home bar.
+    var background = false
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
