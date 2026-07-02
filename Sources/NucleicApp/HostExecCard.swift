@@ -1,5 +1,20 @@
+import Foundation
 import SwiftUI
 import NucleicCore
+
+extension HostCommandSummary {
+    /// The environment used to resolve `$PWD`-style substitutions when a host card *displays* a
+    /// `host_exec` command — shared by the approval card (``HostExecCard``) and its settled in-chat
+    /// form (``HostExecToolCard``) so both show the same resolved command. This app runs on the
+    /// macOS host, so its own process environment *is* the host's; `PWD` is pinned to the command's
+    /// working directory (where a host_exec command actually runs) when one is known, so `$PWD`
+    /// resolves there rather than to wherever the app happened to be launched.
+    static func hostDisplayEnvironment(workingDirectory: String?) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        if let workingDirectory, !workingDirectory.isEmpty { env["PWD"] = workingDirectory }
+        return env
+    }
+}
 
 /// Renders a `mcp__nucleic__host_exec` approval — the agent asking to run a shell command on
 /// the macOS **host**, OUTSIDE the sandbox container — as a structured card instead of the raw

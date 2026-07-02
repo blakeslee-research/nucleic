@@ -214,8 +214,15 @@ struct TranscriptRow: View {
               let command = call.input["command"]?.stringValue, !command.isEmpty
         else { return nil }
         let output = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
+        // Match the approval card: show what the command actually resolves to on the host — `$PWD`
+        // and other substitutions expanded — rather than the literal `$PWD`. `PWD` resolves to the
+        // session's working directory (where the host_exec command ran).
+        let resolved = HostCommandSummary.expand(
+            command,
+            environment: HostCommandSummary.hostDisplayEnvironment(
+                workingDirectory: store.openSession?.worktreePath))
         return HostExecToolCard(
-            command: command, output: output, finished: finished, isError: result?.isError == true)
+            command: resolved, output: output, finished: finished, isError: result?.isError == true)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's

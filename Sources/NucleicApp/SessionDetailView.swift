@@ -1693,16 +1693,11 @@ struct ApprovalBar: View {
         return HostCommandSummary.expand(command, environment: hostExecEnvironment)
     }
 
-    /// The environment used to expand `$PWD`-style substitutions in a `host_exec` command. This app
-    /// runs on the macOS host, so its own process environment is the host's — with `PWD` pinned to
-    /// the command's working directory when the request carries it, since a host_exec command runs
-    /// with its cwd set to that workdir (so `$PWD` resolves there, not where the app was launched).
+    /// The environment used to expand `$PWD`-style substitutions in a `host_exec` command: the host
+    /// process environment with `PWD` pinned to the command's working directory the request carries,
+    /// since a host_exec command runs with its cwd set to that workdir (so `$PWD` resolves there).
     private var hostExecEnvironment: [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        if let cwd = request.input["cwd"]?.stringValue, !cwd.isEmpty {
-            env["PWD"] = cwd
-        }
-        return env
+        HostCommandSummary.hostDisplayEnvironment(workingDirectory: request.input["cwd"]?.stringValue)
     }
 
     /// The agent's stated justification for the `host_exec` call, when one is present. Shown on the
