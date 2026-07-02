@@ -1640,6 +1640,11 @@ struct ApprovalBar: View {
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
 
+    /// The on-device model's cross-check of a host_exec reason against its command, filled in
+    /// asynchronously by the `.task` below. Nil while the check is in flight (the card shows
+    /// "Checking…") and for any non-host-exec request.
+    @State private var reasonAudit: HostExecReasonAudit?
+
     /// The full, untruncated content being granted (full command / path / URL / input).
     /// `request.title` is only a one-line summary capped at 80 chars; the user must be
     /// able to read everything before allowing, so the detail body is shown verbatim.
