@@ -7,29 +7,7 @@ import NucleicCore
 struct HomeView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
-    /// Persisted so the home chat bar reopens on the last project you picked.
-    @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
     @AppStorage(StreakBadge.showKey) private var showStreak = true
-    @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
-    /// Drives the composer's accent: the chat bar themes lavender for a Nucleic Control project,
-    /// matching how that project's own session is themed (read straight from the same setting
-    /// `RootView` uses to build palettes).
-    @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
-    @State private var composerHeight = ChatInputField.restingHeight
-    /// Files/images staged in the home composer (attach button, paste, or drag) to send with the
-    /// first message of the new chat; materialized into its worktree once it's created.
-    @State private var attachments: [ComposerAttachment] = []
-    /// True while a file/image drag hovers the home composer, to light up the drop zone.
-    @State private var composerDropTargeted = false
-    @State private var showingAddProject = false
-    @State private var modelOverride: String?
-    @State private var effortOverride: String?
-    @State private var branches: [String] = []
-    @State private var selectedBranch: String?
-    @State private var useWorktree = true
-    /// nil until the user explicitly toggles, so the button reflects the app default.
-    @State private var autoOverride: Bool?
-    @State private var shipOverride: Bool?
     /// Measured height of the activity column, mirrored onto the usage card so the two
     /// sit at the same height (the card's content is shorter, so it stretches to match).
     @State private var activityHeight: CGFloat = 0
@@ -39,12 +17,6 @@ struct HomeView: View {
     /// Below this content width the usage card drops beneath the activity card instead
     /// of being squeezed up over it.
     private let dashboardStackThreshold: CGFloat = 600
-
-    /// Width reserved for the send button, so the bottom controls row can be
-    /// inset to line up with the text field's trailing edge.
-    private let sendButtonWidth: CGFloat = 28
-
-    private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
     /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
     /// consecutive days with at least one message, where a banked freeze (one earned per five
