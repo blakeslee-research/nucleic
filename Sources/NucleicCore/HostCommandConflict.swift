@@ -120,6 +120,37 @@ public enum HostCommandConflictDetector {
         return out
     }
 
+    /// Whether the queued waiter `sessionID` may claim the host slot *now* (HOST_EXEC §concurrency
+    /// FIFO). Pure and deterministic like `conflicts`; the caller (`AppStore.claimQueuedHostCommand`)
+    /// registers the slot and prunes dead sessions around it. A waiter proceeds only when **both**:
+    ///
+    /// 1. **No running twin.** Nothing currently running (`running`, excluding itself) conflicts
+    ///    with its command — the slot it's contending for is actually free.
+    /// 2. **No earlier waiter in the way.** No session ahead of it in the FIFO `queue` (same project)
+    ///    holds a *contending* command. So two `swift build`s that both chose Wait run in the order
+    ///    they queued, while an independent `cat file` waiting behind them isn't held back — it
+    ///    contends with neither, so it may claim immediately.
+    ///
+    /// `sessionID` must appear in `queue`; entries before it are the "earlier" waiters. Conservative:
+    /// if it's somehow absent, every entry counts as earlier, so it simply waits rather than jumping.
+    public static func queuedWaiterMayClaim(
+        sessionID: SessionID, command: String, projectID: ProjectID,
+        running: [RunningHostCommand], queue: [QueuedHostCommand]
+    ) -> Bool {
+        if !conflicts(command: command, sessionID: sessionID, projectID: projectID, against: running)
+            .isEmpty
+        {
+            return false
+        }
+        for earlier in queue {
+            if earlier.sessionID == sessionID { break }  // reached self; only entries before it gate us
+            if earlier.projectID == projectID, similarity(command, earlier.command) != nil {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Whether two host commands are similar enough that running them concurrently would contend,
     /// returning a short human reason when they match (else nil). Three signals, cheapest first.
     /// Project scoping is the caller's job (`conflicts`); this compares two commands in the abstract.
