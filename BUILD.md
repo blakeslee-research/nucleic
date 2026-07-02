@@ -48,6 +48,7 @@ exact source revision.
 ```sh
 make run      # build + launch the dev channel (nucleic-local)
 make dev      # build the dev channel
+make canary   # build the canary channel, release-optimized (nucleic-canary)
 make beta     # build the beta channel, release-optimized (nucleic-beta)
 make rc       # build the release-candidate channel, release-optimized (nucleic-rc)
 make stable   # build the stable/prod channel, release-optimized (nucleic)
