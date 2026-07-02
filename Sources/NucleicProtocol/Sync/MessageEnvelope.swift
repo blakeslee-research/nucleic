@@ -131,6 +131,10 @@ extension ClientMsg: Codable {
             self = .setSessionShipBranch(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decodeIfPresent(String.self, forKey: .branch))
+        case "cancelQueuedMessage":
+            self = .cancelQueuedMessage(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(UUID.self, forKey: .messageID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
