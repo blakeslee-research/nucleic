@@ -17,6 +17,9 @@ struct HostExecCard: View {
     /// The fully-qualified tool being invoked (e.g. `mcp__nucleic__host_exec`), shown verbatim
     /// so it's unambiguous which tool the approval gates.
     var toolName: String
+    /// The agent's stated justification for escaping the sandbox, when present. Shown as an
+    /// *unverified claim* — the command breakdown is the ground truth to check it against.
+    var reason: String? = nil
     /// The card's accent — `attention` in a pending approval.
     var tint: Color? = nil
 
