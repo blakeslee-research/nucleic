@@ -161,6 +161,9 @@ struct NucleicApp: App {
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
                     await store.activateConflictArbitration()
+                    // loadProjects() also reconciles the container-service lock: it pins the
+                    // service on when a Control project exists and, on a fresh install, adopts any
+                    // leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
                     await store.loadSessions()
                     await store.loadTodos()
@@ -177,16 +180,15 @@ struct NucleicApp: App {
             // "Check for Updates…" lives in Settings ▸ General now (see GeneralSettingsTab), not
             // the app menu — background updates surface as an unobtrusive sidebar banner instead.
             CommandGroup(replacing: .newItem) {
-                // Cmd-N goes to the home dashboard — the surface for starting a new
-                // chat (its chat bar picks the project, model, and effort).
-                Button("New Chat") {
-                    store.goHome()
+                // Cmd-N floats the quick-launch composer and, on start, leaves you on your
+                // current view — the new chat runs in the background.
+                Button("New Chat in Background") {
+                    store.presentNewChatComposer(background: true)
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                // Cmd-Shift-N floats that same chat composer over the window from anywhere,
-                // so a new chat can be started without first navigating home.
+                // Cmd-Shift-N floats the same composer but jumps to the new session once it starts.
                 Button("New Chat…") {
-                    store.presentNewChatComposer()
+                    store.presentNewChatComposer(background: false)
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 // Cmd-T captures a quick idea into the home to-do inbox from anywhere.

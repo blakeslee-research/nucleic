@@ -352,6 +352,18 @@ public enum ContainerServiceSettings {
         UserDefaults.standard.bool(forKey: serviceEnabledKey)
     }
 
+    /// Set once the app has finished its first-launch bootstrap, so the one-time remnant scan
+    /// (`AppStore.reconcileContainerService`) runs only on a genuinely fresh install and never
+    /// again. `bool(forKey:)` is false when absent, which is exactly "haven't launched yet".
+    public static let didCompleteFirstLaunchKey = "nucleic.firstLaunchCompleted"
+
+    /// Force the container-service master switch on. Called when a Nucleic Control project
+    /// exists — registered, or a leftover remnant on disk from a prior install — because Control
+    /// cannot function with the service off, so its presence pins the switch. Idempotent.
+    public static func enableService() {
+        UserDefaults.standard.set(true, forKey: serviceEnabledKey)
+    }
+
     /// Whether new projects should default to sandboxing on. Only meaningful — and only
     /// reported true — while the container service is enabled.
     public static var sandboxByDefault: Bool {

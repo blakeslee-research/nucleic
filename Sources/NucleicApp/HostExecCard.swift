@@ -130,7 +130,7 @@ struct HostExecCard: View {
                 trustBadge
             }
             Text(reason)
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(AppTheme.primaryText)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)

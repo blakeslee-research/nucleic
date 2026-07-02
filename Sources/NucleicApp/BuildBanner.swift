@@ -118,7 +118,7 @@ struct BuildBanner: View {
             case .canary:
                 tint = Color(red: 1.00, green: 0.87, blue: 0.00)   // bright canary yellow
                 label = "Canary Build"
-                icon = "bird.fill"
+                icon = "bell.and.waves.left.and.right.fill"
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "Engineering Beta"
