@@ -145,6 +145,7 @@ enum ModelCatalog {
     /// best-effort prettifier for unknown SKUs.
     static func displayName(_ sku: String) -> String {
         switch sku {
+        case "claude-fable-5": return "Fable 5"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
