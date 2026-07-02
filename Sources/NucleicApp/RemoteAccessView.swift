@@ -47,6 +47,54 @@ struct RemoteAccessSection: View {
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
             PairingQRSheet()
         }
+
+        PushRelaySection()
+    }
+}
+
+/// Settings for the out-of-band approval push (docs/PUSH_SETUP.md §3–4): the relay URL, the
+/// admin bearer, and which APNS environment the paired phones' builds use. Read at runtime by
+/// `PushRelayConfig.resolve()` (same keys as the env-var overrides) when the sync server
+/// starts, so applying a change restarts remote access if it's running. Push stays entirely
+/// off while URL or secret is blank — today's default until the relay is provisioned.
+private struct PushRelaySection: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage("NUCLEIC_RELAY_URL") private var relayURL = ""
+    @AppStorage("NUCLEIC_RELAY_ADMIN_SECRET") private var adminSecret = ""
+    @AppStorage("NUCLEIC_APNS_ENV") private var apnsEnv = "sandbox"
+    /// What the sync server was last started with, to enable Apply only on real changes.
+    @State private var applied: (String, String, String)?
+
+    private var dirty: Bool {
+        guard store.syncRunning, let applied else { return false }
+        return applied != (relayURL, adminSecret, apnsEnv)
+    }
+
+    var body: some View {
+        Section("Approval push (relay)") {
+            TextField("Relay URL", text: $relayURL, prompt: Text("https://api.nucleic.blakeslee.xyz"))
+                .autocorrectionDisabled()
+            SecureField("Relay admin secret", text: $adminSecret)
+            Picker("APNS environment", selection: $apnsEnv) {
+                Text("Sandbox (Xcode installs)").tag("sandbox")
+                Text("Production (TestFlight / App Store)").tag("production")
+            }
+            if dirty {
+                Button("Apply (restarts remote access)") {
+                    Task {
+                        await store.stopSyncServer()
+                        await store.startSyncServer()
+                        applied = (relayURL, adminSecret, apnsEnv)
+                    }
+                }
+            }
+            Text(relayURL.isEmpty || adminSecret.isEmpty
+                ? "Optional. When set, the Mac wakes paired iPhones for approvals via a content-free push even when they aren't connected. Requires the deployed relay (docs/PUSH_SETUP.md)."
+                : "Push wake is armed. The push itself carries no code or approval detail — the phone pulls the real approval over the encrypted channel.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { applied = (relayURL, adminSecret, apnsEnv) }
     }
 }
 

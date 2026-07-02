@@ -98,20 +98,26 @@ sessions to be able to run this provisioning next time.
 
 ## 4. Mac host — point it at the relay
 
-The host's push path stays completely off until configured. Set (env vars, or the same-named
-`defaults write` keys on the app's domain):
+**These are runtime settings on the host Mac, not build settings.** `PushRelayConfig.resolve()`
+reads them when the sync server starts — process environment first (useful for `make run` /
+CI), then UserDefaults. A Finder-launched app never sees shell env vars, so the normal path is
+the in-app UI:
+
+**Nucleic ▸ Settings ▸ Remote ▸ "Approval push (relay)"** — enter the relay URL
+(`https://api.nucleic.blakeslee.xyz`), the `RELAY_ADMIN_SECRET` from §3, pick the APNS
+environment (sandbox = Xcode dev installs, production = TestFlight / App Store), and hit
+**Apply** (it restarts remote access so the new config takes effect). Push stays entirely off
+while URL or secret is blank.
+
+Equivalent for scripted/dev runs — env vars of the same names:
 
 ```sh
-NUCLEIC_RELAY_URL=https://api.nucleic.blakeslee.xyz
-NUCLEIC_RELAY_ADMIN_SECRET=<the RELAY_ADMIN_SECRET from §3>
-NUCLEIC_APNS_ENV=sandbox        # match the phone build: sandbox = Xcode dev install,
-                                # production = TestFlight / App Store
+NUCLEIC_RELAY_URL=… NUCLEIC_RELAY_ADMIN_SECRET=… NUCLEIC_APNS_ENV=sandbox make run
 ```
 
-Restart the host (or toggle remote access) so `startSyncServer` picks the config up. From then
-on: each phone's APNS token is mirrored to the relay after its sync Hello, and an approval
-arriving while a phone holds no live socket triggers a content-free wake (throttled to one per
-device per 30s).
+From then on: each phone's APNS token is mirrored to the relay after its sync Hello, and an
+approval arriving while a phone holds no live socket triggers a content-free wake (throttled
+to one per device per 30s).
 
 ## 5. On-device verification (needs a physical iPhone)
 
