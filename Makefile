@@ -29,6 +29,10 @@ dev:
 run:
 	NUCLEIC_CHANNEL=dev swift run $(BUILDSYS) nucleic-local
 
+## canary: build the canary channel, release-optimized (process: nucleic-canary)
+canary:
+	NUCLEIC_CHANNEL=canary swift build -c release $(BUILDSYS) --product nucleic-canary
+
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
 beta:
 	NUCLEIC_CHANNEL=beta swift build -c release $(BUILDSYS) --product nucleic-beta
