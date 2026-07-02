@@ -114,9 +114,9 @@ release-stable:
 sync-versions:
 	./scripts/sync-version.sh $(if $(APPLY),--apply)
 
-## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight)
+## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight). BUMP=major|minor|patch|build (default: build). Versions ios/VERSION (starts at 0.1.0).
 ios-release:
-	./scripts/ios-release.sh
+	NUCLEIC_BUMP=$(BUMP) ./scripts/ios-release.sh
 
 ## test: run the test suite
 test:
