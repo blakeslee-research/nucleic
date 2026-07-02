@@ -51,6 +51,8 @@ public enum HeartbeatReporter {
         return "rc"
         #elseif NUCLEIC_BETA
         return "beta"
+        #elseif NUCLEIC_CANARY
+        return "canary"
         #else
         return "dev"
         #endif
