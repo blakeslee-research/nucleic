@@ -954,82 +954,22 @@
     </div>
 
     <div class="atom-wrap">
-      <!-- the brand atom: a fleet of agents (nodes) orbiting one nucleus of
-           control — each orbit runs several agents, telemetry pulses stream
-           inward to the nucleus, and the nucleus pings its fleet back -->
-      <svg class="atom" viewBox="0 0 400 400" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-label="A fleet of coding agents orbiting one point of control, streaming status back to the nucleus">
-        <defs>
-          <!-- Orbit motion path starts at the local origin (0,0); each dot's
-               cx/cy offsets it onto the orbit (200,200 centre, 140×58 ellipse).
-               Keeping the dot's static cx/cy equal to the path's t=0 point
-               means there is no jump before SMIL produces its first sample on
-               load — otherwise a cx/cy-less dot paints at (0,0) and, after the
-               group's rotate() about (200,200), flashes in the upper-right.
-               All begin offsets are negative so every animation is mid-flight
-               at first paint. The telemetry path is absolute (ring edge →
-               nucleus edge), so pulse circles keep cx/cy at 0. -->
-          <path id="orb" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
-          <path id="tel" d="M 336,200 L 218,200"/>
-        </defs>
-
-        <g class="sys">
-          <!-- blue orbit -->
-          <g transform="rotate(80 200 200)">
-            <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#5e9bd8"/>
-            <circle class="pulse" r="2.6" fill="#5e9bd8" opacity="0">
-              <animateMotion dur="3.2s" begin="-1s" repeatCount="indefinite"><mpath xlink:href="#tel" href="#tel"/></animateMotion>
-              <animate attributeName="opacity" values="0;.55;.55;0" keyTimes="0;.12;.75;1" dur="3.2s" begin="-1s" repeatCount="indefinite"/>
-              <animate attributeName="r" values="2.6;1.4" dur="3.2s" begin="-1s" repeatCount="indefinite"/>
-            </circle>
-            <circle class="dot" cx="60" cy="200" r="4.5" fill="#5e9bd8" opacity=".7">
-              <animateMotion dur="13s" begin="-11.5s" repeatCount="indefinite"><mpath xlink:href="#orb" href="#orb"/></animateMotion>
-            </circle>
-            <circle class="node dot" cx="60" cy="200" r="8" fill="#5e9bd8">
-              <animateMotion dur="13s" begin="-5s" repeatCount="indefinite"><mpath xlink:href="#orb" href="#orb"/></animateMotion>
-            </circle>
-          </g>
-          <!-- pink orbit -->
-          <g transform="rotate(20 200 200)">
-            <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#db5f97"/>
-            <circle class="pulse" r="2.6" fill="#db5f97" opacity="0">
-              <animateMotion dur="3.8s" begin="-2.4s" repeatCount="indefinite"><mpath xlink:href="#tel" href="#tel"/></animateMotion>
-              <animate attributeName="opacity" values="0;.55;.55;0" keyTimes="0;.12;.75;1" dur="3.8s" begin="-2.4s" repeatCount="indefinite"/>
-              <animate attributeName="r" values="2.6;1.4" dur="3.8s" begin="-2.4s" repeatCount="indefinite"/>
-            </circle>
-            <circle class="dot" cx="60" cy="200" r="4.5" fill="#db5f97" opacity=".7">
-              <animateMotion dur="17s" begin="-14.5s" repeatCount="indefinite"><mpath xlink:href="#orb" href="#orb"/></animateMotion>
-            </circle>
-            <circle class="node dot" cx="60" cy="200" r="8" fill="#db5f97">
-              <animateMotion dur="17s" begin="-6s" repeatCount="indefinite"><mpath xlink:href="#orb" href="#orb"/></animateMotion>
-            </circle>
-          </g>
-          <!-- rust orbit -->
-          <g transform="rotate(140 200 200)">
-            <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#c47e69"/>
-            <circle class="pulse" r="2.6" fill="#c47e69" opacity="0">
-              <animateMotion dur="4.4s" begin="-.9s" repeatCount="indefinite"><mpath xlink:href="#tel" href="#tel"/></animateMotion>
-              <animate attributeName="opacity" values="0;.55;.55;0" keyTimes="0;.12;.75;1" dur="4.4s" begin="-.9s" repeatCount="indefinite"/>
-              <animate attributeName="r" values="2.6;1.4" dur="4.4s" begin="-.9s" repeatCount="indefinite"/>
-            </circle>
-            <circle class="dot" cx="60" cy="200" r="4.5" fill="#c47e69" opacity=".7">
-              <animateMotion dur="21s" begin="-13.5s" repeatCount="indefinite"><mpath xlink:href="#orb" href="#orb"/></animateMotion>
-            </circle>
-            <circle class="node dot" cx="60" cy="200" r="8" fill="#c47e69">
-              <animateMotion dur="21s" begin="-3s" repeatCount="indefinite"><mpath xlink:href="#orb" href="#orb"/></animateMotion>
-            </circle>
-          </g>
-        </g>
-
+      <!-- the brand atom in real 3D: agents (electrons) orbit one nucleus of
+           control while the whole system precesses. Each tilted ring projects
+           to the brand ellipse under perspective; rings interlock via CSS
+           plane splitting. Spinner delays are negative so every orbit is
+           mid-flight at first paint. -->
+      <div class="atom" role="img" aria-label="Coding agents orbiting one point of control">
+        <div class="sys3d">
+          <div class="orbit oa"><div class="spinner" style="--dur:13s;--ph:-5s"><i class="e"></i><i class="e minor"></i></div></div>
+          <div class="orbit ob"><div class="spinner" style="--dur:17s;--ph:-6s"><i class="e"></i><i class="e minor"></i></div></div>
+          <div class="orbit oc"><div class="spinner" style="--dur:21s;--ph:-3s"><i class="e"></i><i class="e minor"></i></div></div>
+        </div>
         <!-- nucleus ping — the control point broadcasting to its fleet -->
-        <g class="ping">
-          <circle cx="200" cy="200" r="16" fill="none" stroke="#181520" stroke-width="1.5">
-            <animate attributeName="r" values="16;70" dur="5s" begin="-1s" repeatCount="indefinite"/>
-            <animate attributeName="opacity" values=".28;0" dur="5s" begin="-1s" repeatCount="indefinite"/>
-          </circle>
-        </g>
-        <circle class="nucleus" cx="200" cy="200" r="9"/>
-        <circle cx="200" cy="200" r="16" fill="none" stroke="#181520" stroke-width="1.5" opacity=".25"/>
-      </svg>
+        <div class="ping3d"></div>
+        <div class="halo"></div>
+        <div class="nucleus3d"></div>
+      </div>
     </div>
   </div>
 </section>
