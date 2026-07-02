@@ -42,6 +42,11 @@ struct NewChatComposer: View {
     /// nil until the user explicitly toggles, so the button reflects the app default.
     @State private var autoOverride: Bool?
     @State private var shipOverride: Bool?
+    /// False until the composer's initial async state (project resolution, branch load) has
+    /// settled, so the rows lay out in their final positions on open instead of animating in
+    /// from a looser spacing and snapping into place. Flipped true after the first load so
+    /// genuine interactions afterward (e.g. the Ship toggle) still animate.
+    @State private var layoutAnimationsEnabled = false
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -51,7 +56,14 @@ struct NewChatComposer: View {
 
     var body: some View {
         content
-            .task(id: selectedProject?.id) { await loadBranches() }
+            // Hold animations off while the composer's opening state settles (see
+            // `layoutAnimationsEnabled`); a value-based `.animation` lower in the tree would
+            // otherwise re-animate that first settle, so it's gated on the same flag.
+            .transaction { if !layoutAnimationsEnabled { $0.animation = nil } }
+            .task(id: selectedProject?.id) {
+                await loadBranches()
+                layoutAnimationsEnabled = true
+            }
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
     }
 
@@ -187,7 +199,7 @@ struct NewChatComposer: View {
                 modelMenu
                 effortMenu
             }
-            .animation(.easeInOut(duration: 0.25), value: effectiveAuto)
+            .animation(layoutAnimationsEnabled ? .easeInOut(duration: 0.25) : nil, value: effectiveAuto)
             .font(.callout)
             .padding(.trailing, sendButtonWidth + 8)
         }
