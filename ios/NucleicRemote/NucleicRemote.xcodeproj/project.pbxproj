@@ -112,6 +112,7 @@
 				SG00000000000000000003 /* Shared */,
 				GR00000000000000000002 /* Products */,
 				E7D43FF02FF0806800BF2407 /* app-logo-file.icon */,
+				E7D43FF02FF0806800BF2408 /* app-logo-canary.icon */,
 			);
 			sourceTree = "<group>";
 		};
