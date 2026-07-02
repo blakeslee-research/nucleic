@@ -60,8 +60,9 @@ struct TranscriptRow: View {
     private func modelLabel(_ model: String) -> String { model.isEmpty ? "agent" : model }
 }
 
-/// Render an assistant/user message as Markdown (inline bold/italic/code/links), preserving the
-/// line breaks of multi-paragraph replies. Falls back to plain text if parsing fails.
+/// Render an assistant/user message with the full Markdown renderer the Mac transcript uses
+/// (fenced code blocks, headings, lists, tables, and inline emphasis/links/`code`), preserving
+/// the line breaks of multi-paragraph replies. Falls back to plain text if parsing fails.
 struct MessageBubble: View {
     let role: TranscriptItem.Role
     let text: String
@@ -69,7 +70,7 @@ struct MessageBubble: View {
     var body: some View {
         HStack {
             if role == .user { Spacer(minLength: 40) }
-            Text(Self.markdown(text))
+            MarkdownText(markdown: text)
                 .textSelection(.enabled)
                 .padding(10)
                 .background(role == .user ? Palette.accent.opacity(0.15) : Color(.secondarySystemBackground),
@@ -79,6 +80,8 @@ struct MessageBubble: View {
         }
     }
 
+    /// Inline-only Markdown for one-line contexts (host-exec purpose lines etc.), where the
+    /// block renderer above would be overkill.
     static func markdown(_ string: String) -> AttributedString {
         (try? AttributedString(markdown: string, options: .init(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,

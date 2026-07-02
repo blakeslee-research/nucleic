@@ -6,5 +6,7 @@
 	<array>
 		<string>_nucleic._tcp</string>
 	</array>
+	<key>NucleicChannel</key>
+	<string>$(NUCLEIC_CHANNEL)</string>
 </dict>
 </plist>

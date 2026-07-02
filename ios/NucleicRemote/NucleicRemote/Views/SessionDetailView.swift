@@ -11,6 +11,7 @@ struct SessionDetailView: View {
     @State private var showRename = false
     @State private var renameDraft = ""
     @State private var showIntegrate = false
+    @State private var showDiscard = false
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
@@ -54,6 +55,13 @@ struct SessionDetailView: View {
             Button("Merge") { store.integrate(sessionID, .merge) }
             Button("Squash & merge") { store.integrate(sessionID, .squash) }
             Button("Rebase") { store.integrate(sessionID, .rebase) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Discard this session's branch and worktree? Unmerged work is lost.",
+            isPresented: $showDiscard, titleVisibility: .visible
+        ) {
+            Button("Discard", role: .destructive) { store.discard(sessionID) }
             Button("Cancel", role: .cancel) {}
         }
         .onAppear { store.open(sessionID) }
@@ -147,6 +155,9 @@ struct SessionDetailView: View {
             }
             Section {
                 Button { showIntegrate = true } label: { Label("Integrate…", systemImage: "arrow.triangle.merge") }
+                Button(role: .destructive) { showDiscard = true } label: {
+                    Label("Discard…", systemImage: "xmark.bin")
+                }
                 Button { store.setArchived(sessionID, !summary.archived) } label: {
                     Label(summary.archived ? "Unarchive" : "Archive",
                           systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")

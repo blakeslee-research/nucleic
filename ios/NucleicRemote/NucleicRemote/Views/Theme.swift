@@ -1,25 +1,208 @@
 import SwiftUI
 import NucleicProtocol
 
-/// The mobile mirror of the Mac's design language (AppTheme/AppPalette on desktop): a deep
-/// teal accent, the same categorical status palette, and the same status→color mapping
-/// refined by turn disposition — so the two devices read identically. Pure SwiftUI Color
-/// (no AppKit), adapting to light/dark via the system.
+/// The user's preferred appearance (Settings → Appearance). `system` follows iOS.
+/// Same storage key and semantics as the Mac's `AppAppearance`.
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    var id: String { rawValue }
+    static let storageKey = "nucleic.appearance"
+
+    var label: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+
+    /// `nil` means follow the system setting.
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+/// User-selectable global text size (Settings → Appearance), applied app-wide via
+/// `.dynamicTypeSize` so the semantic fonts the UI uses scale together. Mirrors the Mac's
+/// `AppTextSize` (same storage key and steps).
+enum AppTextSize: String, CaseIterable, Identifiable {
+    case small, medium, large, xLarge, xxLarge
+
+    var id: String { rawValue }
+    static let storageKey = "nucleic.textSize"
+
+    var label: String {
+        switch self {
+        case .small: "Small"
+        case .medium: "Default"
+        case .large: "Large"
+        case .xLarge: "Larger"
+        case .xxLarge: "Largest"
+        }
+    }
+
+    /// `.large` is the system default content size, so "Default" maps to it.
+    var dynamicTypeSize: DynamicTypeSize {
+        switch self {
+        case .small: .small
+        case .medium: .large
+        case .large: .xLarge
+        case .xLarge: .xxLarge
+        case .xxLarge: .xxxLarge
+        }
+    }
+}
+
+/// Color-vision mode. Remaps the categorical palette (status dots, activity grid, accent) to
+/// hues that stay distinguishable under the common color-vision deficiencies — the same
+/// palettes as the Mac's `ColorVisionMode`/`AppPalette`, same storage key, so both devices
+/// read identically for the same user.
+enum ColorVisionMode: String, CaseIterable, Identifiable {
+    case standard, deuteranopia, protanopia, tritanopia
+
+    var id: String { rawValue }
+    static let storageKey = "nucleic.colorVision"
+
+    var label: String {
+        switch self {
+        case .standard: "Standard"
+        case .deuteranopia: "Deuteranopia (red–green)"
+        case .protanopia: "Protanopia (red–green)"
+        case .tritanopia: "Tritanopia (blue–yellow)"
+        }
+    }
+
+    /// The persisted mode (Settings → Appearance).
+    static var stored: ColorVisionMode {
+        ColorVisionMode(
+            rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? .standard
+    }
+}
+
+/// A resolved set of semantic colors for one `ColorVisionMode` — the mobile mirror of the
+/// Mac's `AppPalette`, including its night-softening: vivid in light mode, desaturated and
+/// dimmed in dark so status accents read calmly instead of glowing.
+struct ResolvedPalette {
+    var accent: Color
+    var neutral: Color
+    var active: Color
+    var attention: Color
+    var success: Color
+    var paused: Color
+    var danger: Color
+    var frozen: Color
+    var activityBase: Color
+
+    /// The vivid, light-mode categorical colors (identical constants to the Mac's
+    /// `AppPalette.base`); `make` night-softens them for dark mode.
+    private static func base(_ mode: ColorVisionMode) -> ResolvedPalette {
+        switch mode {
+        case .standard:
+            ResolvedPalette(
+                accent: Color(red: 0.04, green: 0.52, blue: 0.50),     // deep teal
+                neutral: .secondary,
+                active: Color(red: 0.20, green: 0.55, blue: 0.95),     // blue
+                attention: Color(red: 1.00, green: 0.65, blue: 0.15),  // amber
+                success: Color(red: 0.30, green: 0.80, blue: 0.45),    // green
+                paused: Color(red: 0.62, green: 0.49, blue: 0.93),     // purple
+                danger: Color(red: 0.92, green: 0.34, blue: 0.34),     // red
+                frozen: Color(red: 0.26, green: 0.64, blue: 0.96),     // cold "iced" blue
+                activityBase: Color(red: 0.30, green: 0.80, blue: 0.45))
+        case .deuteranopia, .protanopia:
+            // Okabe–Ito-derived: avoids relying on red↔green separation.
+            ResolvedPalette(
+                accent: Color(red: 0.00, green: 0.50, blue: 0.58),     // deep teal
+                neutral: .secondary,
+                active: Color(red: 0.00, green: 0.45, blue: 0.70),     // blue
+                attention: Color(red: 0.90, green: 0.62, blue: 0.00),  // orange
+                success: Color(red: 0.34, green: 0.71, blue: 0.91),    // sky blue
+                paused: Color(red: 0.80, green: 0.47, blue: 0.65),     // reddish purple
+                danger: Color(red: 0.84, green: 0.37, blue: 0.00),     // vermillion
+                frozen: Color(red: 0.20, green: 0.58, blue: 0.86),     // cool sky blue
+                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+        case .tritanopia:
+            // Blue↔yellow weak; red↔green is intact, so lean on those plus magenta.
+            ResolvedPalette(
+                accent: Color(red: 0.46, green: 0.33, blue: 0.78),     // indigo-violet
+                neutral: .secondary,
+                active: Color(red: 0.00, green: 0.62, blue: 0.45),     // green-teal
+                attention: Color(red: 0.85, green: 0.20, blue: 0.46),  // magenta
+                success: Color(red: 0.00, green: 0.45, blue: 0.70),    // blue
+                paused: Color(red: 0.67, green: 0.36, blue: 0.66),     // purple
+                danger: Color(red: 0.79, green: 0.10, blue: 0.15),     // red
+                frozen: Color(red: 0.30, green: 0.72, blue: 0.85),     // light cyan
+                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+        }
+    }
+
+    static func make(_ mode: ColorVisionMode) -> ResolvedPalette {
+        var p = base(mode)
+        p.accent = Palette.nightSoft(p.accent)
+        p.active = Palette.nightSoft(p.active)
+        p.attention = Palette.nightSoft(p.attention)
+        p.success = Palette.nightSoft(p.success)
+        p.paused = Palette.nightSoft(p.paused)
+        p.danger = Palette.nightSoft(p.danger)
+        p.frozen = Palette.nightSoft(p.frozen)
+        p.activityBase = Palette.nightSoft(p.activityBase)
+        return p
+    }
+}
+
+/// The mobile mirror of the Mac's design language (AppTheme/AppPalette on desktop): the same
+/// categorical status palette per color-vision mode, night-softened in dark mode, and the
+/// same status→color mapping refined by turn disposition — so the two devices read
+/// identically. The accessors resolve against the persisted `ColorVisionMode` on each read;
+/// the resolved palettes themselves are built once.
 enum Palette {
-    static let accent = Color(red: 0.04, green: 0.52, blue: 0.50)   // deep teal
-    static let active = Color(red: 0.20, green: 0.55, blue: 0.95)   // blue
-    static let attention = Color(red: 1.00, green: 0.65, blue: 0.15) // amber
-    static let success = Color(red: 0.30, green: 0.80, blue: 0.45)  // green
-    static let paused = Color(red: 0.62, green: 0.49, blue: 0.93)   // purple
-    static let danger = Color(red: 0.92, green: 0.34, blue: 0.34)   // red
+    private static let resolved: [ColorVisionMode: ResolvedPalette] = Dictionary(
+        uniqueKeysWithValues: ColorVisionMode.allCases.map { ($0, ResolvedPalette.make($0)) })
+
+    static var current: ResolvedPalette { resolved[ColorVisionMode.stored] ?? resolved[.standard]! }
+
+    static var accent: Color { current.accent }
+    static var active: Color { current.active }
+    static var attention: Color { current.attention }
+    static var success: Color { current.success }
+    static var paused: Color { current.paused }
+    static var danger: Color { current.danger }
     /// Cold "iced" blue for a streak-frozen day in the activity grid — mirrors the Mac's
     /// `AppPalette.frozen`.
-    static let frozen = Color(red: 0.26, green: 0.64, blue: 0.96)
+    static var frozen: Color { current.frozen }
     static let neutral = Color.secondary
-    /// The orchestra (orchestration mode) signature gold — mirrors the Mac's
-    /// `AppTheme.orchestra`. Used for the effort picker's Orchestra option and the
-    /// composer's golden ring.
-    static let orchestra = Color(red: 0.90, green: 0.66, blue: 0.16)
+    /// The orchestra (orchestration mode) signature gold — the exact appearance-aware pair the
+    /// Mac's `AppTheme.orchestra` uses: a rich amber-gold in light (dark enough to read on
+    /// white), a bright warm gold in dark so it glows without burning. A brand color, not a
+    /// categorical status, so it doesn't remap with color-vision mode.
+    static let orchestra = dynamic(
+        light: UIColor(red: 0.80, green: 0.57, blue: 0.09, alpha: 1),
+        dark: UIColor(red: 1.0, green: 0.82, blue: 0.34, alpha: 1))
+    /// Primary prose color for chat text — the Mac's `AppTheme.primaryText`: a soft off-white
+    /// on the deep dark background (reads calmly at night) and a near-black in light.
+    static let primaryText = dynamic(
+        light: UIColor(red: 0.24, green: 0.24, blue: 0.27, alpha: 1),
+        dark: UIColor(red: 0.80, green: 0.81, blue: 0.83, alpha: 1))
+
+    /// A `Color` that resolves to `light`/`dark` with the active trait collection (driven by
+    /// `.preferredColorScheme`) — the UIKit twin of the Mac's `NSColor(name:)` provider.
+    private static func dynamic(light: UIColor, dark: UIColor) -> Color {
+        Color(UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light })
+    }
+
+    /// Light mode keeps `base`; dark mode gets a desaturated, dimmed variant — the same
+    /// night-softening curve as the Mac's `AppPalette.nightSoft`.
+    static func nightSoft(_ base: Color) -> Color {
+        let ui = UIColor(base)
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a) else { return base }
+        let dark = UIColor(hue: h, saturation: s * 0.68, brightness: min(b, 0.80) * 0.82, alpha: a)
+        return dynamic(light: ui, dark: dark)
+    }
 
     /// Dot/accent color for a session's status, refined by the last turn's disposition — a
     /// finished-the-work turn reads as "done" (success) rather than the calm "ready" accent.
@@ -39,9 +222,9 @@ enum Palette {
     static func activity(level: Int) -> Color {
         switch level {
         case 0: Color.secondary.opacity(0.15)
-        case 1: success.opacity(0.4)
-        case 2: success.opacity(0.7)
-        default: success
+        case 1: current.activityBase.opacity(0.4)
+        case 2: current.activityBase.opacity(0.7)
+        default: current.activityBase
         }
     }
 
@@ -49,7 +232,7 @@ enum Palette {
     /// activity, outliers excluded — see `ActivityScale`). `0` is an empty day's neutral gray.
     /// Mirrors the Mac's `AppPalette.activity(intensity:)`.
     static func activity(intensity: Double) -> Color {
-        intensity <= 0 ? Color.secondary.opacity(0.15) : success.opacity(intensity)
+        intensity <= 0 ? Color.secondary.opacity(0.15) : current.activityBase.opacity(intensity)
     }
 }
 
