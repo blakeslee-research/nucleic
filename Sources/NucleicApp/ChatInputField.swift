@@ -75,7 +75,14 @@ struct ChatInputField: NSViewRepresentable {
 
     /// Resting height when no window is available yet — one line plus insets, so the
     /// composer starts at its prior single-line size instead of flashing tall/short.
-    static let restingHeight: CGFloat = 24
+    /// Computed from the same font metrics `recomputeHeight()` uses for `minH`
+    /// (`defaultLineHeight` + the top/bottom `textContainerInset`), so an empty field
+    /// starts at the exact height it settles to and never visibly shrinks on open.
+    static let restingHeight: CGFloat = {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: font)
+        return lineHeight + 2 * 2  // textContainerInset.height (2) on top and bottom
+    }()
 
     func makeNSView(context: Context) -> HeightTrackingScrollView {
         let textView = ComposerTextView()
