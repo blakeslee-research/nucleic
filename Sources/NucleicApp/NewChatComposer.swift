@@ -479,11 +479,12 @@ struct NewChatComposer: View {
 /// quick-launch message never bleeds into the home bar's persisted draft) and hands
 /// `NewChatComposer` the `floating` flag that adds its titled header and self-dismiss.
 struct NewChatComposerSheet: View {
+    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
 
     var body: some View {
-        NewChatComposer(draft: $draft, floating: true)
+        NewChatComposer(draft: $draft, floating: true, background: store.newChatComposerStartsInBackground)
             // The panel keeps its own rounded card chrome; the sheet's own background is
             // cleared below so the window shows through the empty space around it.
             .background(.regularMaterial, in: .rect(cornerRadius: 16))
