@@ -139,7 +139,7 @@ struct ContainerSandboxTests {
             for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))))
 
         // A clone tagged for any *other* channel is never ours.
-        let foreign = (["", "-local", "-beta", "-rc"]).filter { $0 != ContainerManager.channelSuffix }
+        let foreign = (["", "-local", "-canary", "-beta", "-rc"]).filter { $0 != ContainerManager.channelSuffix }
         for fs in foreign {
             #expect(!ContainerManager.ownsContainer(named: "nucleic-control\(fs)"))
             #expect(!ContainerManager.ownsContainer(named: "nucleic-abcdef12\(fs)"))
