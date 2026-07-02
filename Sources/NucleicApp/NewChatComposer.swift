@@ -488,7 +488,7 @@ struct NewChatComposerSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background {
                 Rectangle().fill(.black.opacity(0.001))
-                    .contentShape(.rect)
+                    .contentShape(Rectangle())
                     .onTapGesture { dismiss() }
             }
             // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
