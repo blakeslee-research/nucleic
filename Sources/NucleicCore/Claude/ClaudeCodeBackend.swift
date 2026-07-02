@@ -853,7 +853,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         // claim a run slot so two sessions don't fire *similar* commands (e.g. two builds) at once —
         // which thrash the host toolchain, and for nvrsion sessions sharing one trunk collide on the
         // same build directory. On a detected conflict the user gets an in-chat prompt naming the
-        // other session; "Run anyway" overrides a false positive, "Cancel" skips. The slot is held
+        // other session with three choices: "Run anyway" overrides a false positive, "Wait" queues
+        // behind the running twin and auto-runs once it's clear, "Cancel" skips. The slot is held
         // only for the command's duration. Fail-open: with no coordinator (host-only/test setups),
         // just run, exactly as before.
         guard let coordinator = conflictCoordinator, let sid = sessionID else {
@@ -869,23 +870,80 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply
             case .conflict(let conflicts):
-                if await surfaceHostCommandConflict(command: call.command, conflicts: conflicts) {
+                switch await surfaceHostCommandConflict(command: call.command, conflicts: conflicts) {
+                case .runAnyway:
                     override = true  // user dismissed it as a false positive — re-claim, forcing past it
                     continue
+                case .wait:
+                    // FIFO wait: queue behind the running twin(s), poll until it's our turn, then run.
+                    // A nil reply means the run was interrupted (Stop) before the slot freed.
+                    if let reply = await waitForHostCommandSlot(
+                        sessionID: sid, command: call.command, workdir: workdir, coordinator: coordinator)
+                    {
+                        return reply
+                    }
+                    return .denied(message: "The run was cancelled while waiting for the host to free up.")
+                case .skip:
+                    return .denied(message: Self.hostConflictDenial(conflicts))
                 }
-                return .denied(message: Self.hostConflictDenial(conflicts))
             }
         }
     }
 
+    /// How the user answered a host-command conflict prompt (HOST_EXEC §concurrency).
+    private enum HostConflictResolution {
+        /// "Run anyway" — a false positive; override the detector and claim the slot now.
+        case runAnyway
+        /// "Wait" — join the FIFO queue and run once the conflicting command finishes.
+        case wait
+        /// "Cancel" — don't run; the agent is told to wait-and-retry itself.
+        case skip
+    }
+
+    /// After the user chooses **Wait** on a host-command conflict (HOST_EXEC §concurrency): join the
+    /// FIFO wait queue and poll until this session reaches the head and no similar command is still
+    /// running, then run on the host and release the slot. Returns the host reply once it runs, or
+    /// `nil` if the run was interrupted (Stop) before the slot freed — the caller turns that into a
+    /// cancellation result. The queue keeps our place across polls, so waiters proceed in the order
+    /// they chose Wait.
+    private func waitForHostCommandSlot(
+        sessionID sid: SessionID, command: String, workdir: String, coordinator: ConflictCoordinator
+    ) async -> MCPApprovalServer.HostExecReply? {
+        await coordinator.enqueueHostCommandWait(sessionID: sid, command: command)
+        while true {
+            // Bail the moment the user stops the run — don't leave a phantom in the queue.
+            if interruptRequested {
+                await coordinator.dequeueHostCommandWait(sessionID: sid)
+                return nil
+            }
+            switch await coordinator.claimQueuedHostCommand(sessionID: sid, command: command) {
+            case .clear:
+                let reply = await runOnHost(command: command, workdir: workdir)
+                await coordinator.endHostCommand(sessionID: sid)
+                return reply
+            case .conflict:
+                // Still blocked — the twin is running (or an earlier waiter is ahead). Sleep, then
+                // re-poll; the wait queue holds our FIFO place across the gap. A cancelled sleep
+                // (Task teardown) just loops back to the interrupt check above.
+                try? await Task.sleep(nanoseconds: Self.hostCommandWaitPollInterval)
+            }
+        }
+    }
+
+    /// How often a queued host command re-checks whether its slot has freed (HOST_EXEC §concurrency).
+    /// One second trades negligible latency for a near-idle poll — a build the waiter is parked behind
+    /// runs for far longer than this.
+    private static let hostCommandWaitPollInterval: UInt64 = 1_000_000_000
+
     /// Surface the in-chat override prompt when a host command would collide with a *similar* command
     /// already running in another session (HOST_EXEC §concurrency). The approval carries a
     /// `host_command_conflict` payload (which session, its command, why) that the GUI renders as a
-    /// dedicated card with **Run anyway** / **Cancel**. Returns true to run anyway (override the
-    /// detector), false to skip. Deliberately one-shot — a false positive now isn't remembered, so the
-    /// next overlap is re-evaluated on its own merits.
+    /// dedicated card with **Run anyway** / **Wait** / **Cancel**. Deliberately one-shot — a false
+    /// positive now isn't remembered, so the next overlap is re-evaluated on its own merits. "Wait"
+    /// and "Run anyway" both arrive as non-deny `.allow`; they're told apart by the
+    /// `HostCommandConflictSignal.waitInputKey` flag the Wait button sets in `updatedInput`.
     private func surfaceHostCommandConflict(command: String, conflicts: [HostCommandConflict]) async
-        -> Bool
+        -> HostConflictResolution
     {
         let request = ApprovalRequest(
             id: .generate(),
