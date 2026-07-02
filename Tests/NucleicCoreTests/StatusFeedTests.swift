@@ -9,8 +9,10 @@ import Testing
 struct StatusFeedTests {
     // MARK: - Claude (Statuspage dialect)
 
-    /// Three incidents: one matching no watched component (dropped), one resolved "Claude
-    /// API" incident, and one active "Claude Code" incident.
+    /// Three incidents, all Claude-scoped: an ACTIVE model outage titled by SKU ("Elevated errors
+    /// on Claude Opus 4.8" — the shape Anthropic actually publishes, and the exact one the old
+    /// narrow "claude api"/"claude code" patterns silently dropped), a resolved Claude API incident,
+    /// and an active Claude Code incident. Incident/1 mirrors the live 2026-07-02 overload incident.
     private static let claudeSample = Data("""
     <?xml version="1.0" encoding="UTF-8"?>
     <feed xml:lang="en-US" xmlns="http://www.w3.org/2005/Atom">
@@ -18,15 +20,15 @@ struct StatusFeedTests {
       <link rel="alternate" type="text/html" href="https://status.claude.com"/>
       <link rel="self" type="application/atom+xml" href="https://status.claude.com/history.atom"/>
       <title>Claude Status - Incident History</title>
-      <updated>2026-06-20T22:08:42Z</updated>
+      <updated>2026-07-02T01:00:00Z</updated>
       <author><name>Claude</name></author>
       <entry>
         <id>tag:status.claude.com,2005:Incident/1</id>
-        <published>2026-06-20T18:02:23Z</published>
-        <updated>2026-06-20T18:02:23Z</updated>
+        <published>2026-07-02T00:38:00Z</published>
+        <updated>2026-07-02T00:58:00Z</updated>
         <link rel="alternate" type="text/html" href="https://status.claude.com/incidents/opus"/>
-        <title>Opus 4.8 errors</title>
-        <content type="html">&lt;p&gt;&lt;strong&gt;Resolved&lt;/strong&gt; - This incident has been resolved.&lt;/p&gt;</content>
+        <title>Elevated errors on Claude Opus 4.8</title>
+        <content type="html">&lt;p&gt;&lt;strong&gt;Identified&lt;/strong&gt; - The issue has been identified and a fix is being implemented.&lt;/p&gt; &lt;p&gt;&lt;strong&gt;Investigating&lt;/strong&gt; - We are currently investigating this issue.&lt;/p&gt;</content>
       </entry>
       <entry>
         <id>tag:status.claude.com,2005:Incident/2</id>
@@ -50,20 +52,29 @@ struct StatusFeedTests {
     @Test func parsesClaudeFeedAndFiltersToWatchedComponents() throws {
         let feed = try StatusFeedFetcher.parse(Self.claudeSample, provider: .claude)
 
-        // "Opus 4.8 errors" matches neither watched component, so it's dropped.
-        #expect(feed.incidents.count == 2)
-        // Newest first.
-        #expect(feed.incidents[0].title == "Elevated error rates on the Claude API")
-        #expect(feed.incidents[1].components == ["Claude Code"])
+        // All three are Claude-scoped and now surface — including the SKU-titled model outage the
+        // old patterns dropped. Newest first by `updated`.
+        #expect(feed.incidents.count == 3)
+        #expect(feed.incidents[0].title == "Elevated errors on Claude Opus 4.8")
+        #expect(feed.incidents[1].title == "Elevated error rates on the Claude API")
+        #expect(feed.incidents[2].title == "Fable not available in the model picker in Claude Code Desktop")
 
-        let api = feed.incidents[0]
-        #expect(api.components == ["Claude API"])
-        // The latest (topmost) update is the live state, even though an earlier one isn't.
+        // The model outage matches the model family + the `claude` catch-all, and its live (topmost)
+        // state is Identified → active.
+        let opus = feed.incidents[0]
+        #expect(opus.components == ["Models", "Claude"])
+        #expect(opus.state == "Identified")
+        #expect(!opus.isResolved)
+        #expect(opus.url?.absoluteString == "https://status.claude.com/incidents/opus")
+
+        // The API incident matches the API component + catch-all; latest update is Resolved.
+        let api = feed.incidents[1]
+        #expect(api.components == ["API", "Claude"])
         #expect(api.state == "Resolved")
         #expect(api.isResolved)
-        #expect(api.url?.absoluteString == "https://status.claude.com/incidents/api")
 
-        let code = feed.incidents[1]
+        let code = feed.incidents[2]
+        #expect(code.components == ["Claude Code", "Claude"])
         #expect(code.state == "Monitoring")
         #expect(!code.isResolved)
     }
@@ -71,8 +82,11 @@ struct StatusFeedTests {
     @Test func claudeActiveIncidentSurfaces() throws {
         let feed = try StatusFeedFetcher.parse(Self.claudeSample, provider: .claude)
         #expect(feed.hasActiveIncident)
-        #expect(feed.activeIncidents.count == 1)
-        #expect(feed.activeIncidents.first?.components == ["Claude Code"])
+        // The active model outage and the active Claude Code incident both surface; the resolved
+        // API one does not.
+        #expect(feed.activeIncidents.count == 2)
+        #expect(feed.activeIncidents.contains { $0.title == "Elevated errors on Claude Opus 4.8" })
+        #expect(feed.activeIncidents.contains { $0.components.contains("Claude Code") })
     }
 
     // MARK: - OpenAI (incident.io dialect)

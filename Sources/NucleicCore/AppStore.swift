@@ -662,6 +662,15 @@ public final class AppStore: ConflictArbiter {
     public private(set) var statusFeeds: [StatusFeed] = []
     private var statusPollTask: Task<Void, Never>?
 
+    /// Last time each provider's feed was force-refreshed because one of its agents errored — the
+    /// debounce behind `refreshStatusFeedOnError(for:)`. An `api_retry` storm fires many `.error`
+    /// events within seconds across sessions; coalescing to one refresh per provider per
+    /// `errorStatusRefreshInterval` picks up an incident promptly without hammering the status page.
+    private var lastErrorStatusRefresh: [StatusProvider: Date] = [:]
+    /// Minimum spacing between error-triggered refreshes of the same provider (see above). An
+    /// incident that's up stays up for minutes, so a tight window buys nothing.
+    static let errorStatusRefreshInterval: TimeInterval = 20
+
     /// The providers whose status we actually poll and surface. Narrowed from Settings so the
     /// indicator ignores providers the user doesn't use (an unused provider's status is noise).
     /// Defaults to all; set via `setEnabledStatusProviders(_:)`.
@@ -4160,6 +4169,33 @@ public final class AppStore: ConflictArbiter {
         revertModelFailoverIfRecovered()
     }
 
+    /// Force-refresh a single provider's feed because one of its agents just errored — an agent
+    /// error (an `api_retry`/overload storm, a failed run) is often the first sign of a provider
+    /// incident, and it can beat the 30s poll, so we pull that provider's status immediately. The
+    /// window can only *narrow* an incident's latency, never hide one: on fetch failure the last
+    /// good feed is kept, exactly like the poll. Coalesced per provider via `lastErrorStatusRefresh`
+    /// so an error storm can't hammer the page. No-op until polling has started (so a launch-time
+    /// error doesn't fire a premature fetch) or if the provider isn't enabled.
+    public func refreshStatusFeedOnError(for provider: StatusProvider) async {
+        guard statusPollTask != nil, enabledStatusProviders.contains(provider) else { return }
+        let at = now()
+        if let last = lastErrorStatusRefresh[provider],
+            at.timeIntervalSince(last) < Self.errorStatusRefreshInterval
+        {
+            return
+        }
+        lastErrorStatusRefresh[provider] = at
+        guard let feed = try? await StatusFeedFetcher.fetch(provider) else { return }
+        // Splice the fresh feed in, keeping the other providers' last-good values and `allCases`
+        // order so the indicator stays stable.
+        statusFeeds = StatusProvider.allCases
+            .filter(enabledStatusProviders.contains)
+            .compactMap { p in
+                p == provider ? feed : statusFeeds.first { $0.provider == p }
+            }
+        revertModelFailoverIfRecovered()
+    }
+
     /// Set which providers' status is polled and surfaced (from Settings). Drops any
     /// now-disabled provider's feed immediately so the indicator updates without waiting for
     /// the next poll, then refreshes to pick up any newly enabled ones (only once polling has
@@ -4349,6 +4385,14 @@ public final class AppStore: ConflictArbiter {
         // weak first-message title; attempt the one-time post-run rename.
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
         let snapshot = await controller.snapshot
+        // An agent error is often the first sign of a provider-side incident (an api_retry/overload
+        // storm during an Anthropic outage, a failed run) and can beat the 30s status poll. Pull
+        // that provider's status feed now so the incident indicator lights up promptly; the call
+        // coalesces storms and no-ops when polling is off or the provider is disabled.
+        if case .error = event.kind {
+            let provider = StatusProvider.forBackend(snapshot.session.backend)
+            Task { [weak self] in await self?.refreshStatusFeedOnError(for: provider) }
+        }
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // This event may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
