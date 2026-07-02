@@ -197,6 +197,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.favorite = favorite
         self.archived = archived
         self.queuedMessage = queuedMessage
+        self.queuedMessages = queuedMessages
         self.model = model
         self.effort = effort
         self.auto = auto
