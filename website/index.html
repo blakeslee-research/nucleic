@@ -1558,17 +1558,52 @@
 <iframe id="dl-frame" title="Download" aria-hidden="true" tabindex="-1" style="position:absolute;width:0;height:0;border:0;left:-9999px"></iframe>
 <script>
   (function () {
-    var url = "https://updates.nucleic.blakeslee.xyz/beta/latest";
+    // Start any channel download (beta or canary) in the hidden frame — no new tab.
     var frame = document.getElementById("dl-frame");
     Array.prototype.forEach.call(
-      document.querySelectorAll('a[href="' + url + '"]'),
+      document.querySelectorAll('a[href^="https://updates.nucleic.blakeslee.xyz/"]'),
       function (a) {
         a.addEventListener("click", function (e) {
           e.preventDefault();
-          frame.src = url;
+          frame.src = a.getAttribute("href");
+          // Collapse the version menu once a choice is made.
+          var dl = a.closest(".dl");
+          if (dl) closeMenu(dl);
         });
       }
     );
+
+    // ---- version split-button menus (chevron) ----
+    function closeMenu(dl) {
+      dl.classList.remove("open");
+      var t = dl.querySelector(".dl-toggle");
+      if (t) t.setAttribute("aria-expanded", "false");
+    }
+    function closeAll(except) {
+      document.querySelectorAll(".dl.open").forEach(function (dl) {
+        if (dl !== except) closeMenu(dl);
+      });
+    }
+    document.querySelectorAll(".dl-toggle").forEach(function (toggle) {
+      toggle.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        var dl = toggle.closest(".dl");
+        var willOpen = !dl.classList.contains("open");
+        closeAll(dl);
+        dl.classList.toggle("open", willOpen);
+        toggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
+      });
+    });
+    // Click outside or Escape closes any open menu.
+    document.addEventListener("click", function (e) {
+      if (!e.target.closest(".dl")) closeAll(null);
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") closeAll(null);
+    });
+    // expose for the click handler above
+    window.__closeDlMenu = closeMenu;
   })();
 </script>
 
