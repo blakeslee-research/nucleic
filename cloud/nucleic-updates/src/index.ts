@@ -26,6 +26,7 @@ export interface Env {
 
 // channel → its appcast object key (flat layout, matching scripts/upload-r2.sh).
 const APPCAST: Record<string, string> = {
+  canary: "appcast-canary.xml",
   beta: "appcast-beta.xml",
   rc: "appcast-rc.xml",
   stable: "appcast-stable.xml",
