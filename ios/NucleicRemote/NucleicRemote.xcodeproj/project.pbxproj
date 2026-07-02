@@ -321,7 +321,8 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "xyz.blakeslee.nucleic-remote";
+				PRODUCT_BUNDLE_IDENTIFIER = "xyz.blakeslee.nucleic-remote$(NUCLEIC_BUNDLE_SUFFIX)";
+				NUCLEIC_BUNDLE_SUFFIX = "";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -361,7 +362,8 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "xyz.blakeslee.nucleic-remote";
+				PRODUCT_BUNDLE_IDENTIFIER = "xyz.blakeslee.nucleic-remote$(NUCLEIC_BUNDLE_SUFFIX)";
+				NUCLEIC_BUNDLE_SUFFIX = "";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
