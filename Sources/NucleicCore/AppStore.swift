@@ -5069,10 +5069,13 @@ public final class AppStore: ConflictArbiter {
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
         let identity = HostIdentityStore.loadOrCreate()
         let store = InMemoryPairedDeviceStore()
-        // Out-of-band approval push, active only when the relay is configured
-        // (NUCLEIC_RELAY_URL + NUCLEIC_RELAY_ADMIN_SECRET; docs/CLOUD_INFRA.md §3).
-        let pushRelay = PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
-        let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: pushRelay)
+        // Out-of-band approval push (docs/PUSH_SETUP.md §4): direct-from-this-Mac APNS
+        // when its key is configured, else the relay, else off. Both are runtime settings
+        // (env vars first, then the same-named defaults keys the Settings UI writes).
+        let push: (any ApprovalPushing)? =
+            DirectAPNSConfig.resolve().map { DirectAPNSSender(config: $0) }
+            ?? PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
+        let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: push)
         let listener = LANListener(identityFingerprint: identity.fingerprint)
         do {
             try await host.start(listener: listener)
