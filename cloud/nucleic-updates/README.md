@@ -21,8 +21,8 @@ appcast feeds stay at the bucket root (`appcast-<channel>.xml`), where each buil
 
 ## How it works
 
-- **Routing.** Three path-scoped Worker routes (`/<channel>/latest`) sit on the updates hostname.
-  Worker routes take precedence over an R2 custom domain on the same host, so *only* those three
+- **Routing.** Four path-scoped Worker routes (`/<channel>/latest`) sit on the updates hostname.
+  Worker routes take precedence over an R2 custom domain on the same host, so *only* those four
   paths reach the Worker; the root `appcast-*.xml` and the `<channel>/*.dmg` objects keep being
   served straight from R2.
 - **Latest resolution.** The Worker reads the channel's appcast (`appcast-<channel>.xml`) from the
