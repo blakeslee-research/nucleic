@@ -314,6 +314,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 try await server.start(unixSocketPath: controlSock)
                 controlHost = "127.0.0.1"
                 port = ContainerSpec.controlBridgePort
+                // Mirror the TCP `port != 0` guard below: assert we're actually listening on the
+                // control socket. A desynced/unbound socket would otherwise surface only as the CLI's
+                // opaque "Available MCP tools: none" and — because this server is shared by the whole
+                // container — poison every session in the box. Fail the run loudly and retryably instead.
+                guard await server.isUnixSocketListening(atPath: controlSock) else {
+                    throw BackendError.spawnFailed(
+                        "approval control socket \(controlSock) is not listening "
+                            + "(control endpoint unreachable)")
+                }
             } else {
                 port = try await server.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
                 controlHost = mcpHost

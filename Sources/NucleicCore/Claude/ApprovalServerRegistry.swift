@@ -43,12 +43,21 @@ public actor ApprovalServerRegistry {
         for server in all { await server.stop() }
     }
 
-    /// The short, container-stable **host** path for a control container's approval socket, relayed
-    /// into the guest at ``ContainerSpec/controlSocketGuestPath``. Kept under a short dir because the
-    /// AF_UNIX `sun_path` caps at ~104 bytes — the long Application-Support session path would
-    /// overflow. Stable per logical container name, so the persistent server and the relay
-    /// (re-attached on container recreate) always agree on where to meet.
+    /// The container-stable **host** path for a control container's approval socket, relayed into the
+    /// guest at ``ContainerSpec/controlSocketGuestPath``. Lives under an app-owned runtime dir in
+    /// Application Support — deliberately NOT `/tmp`, which the OS can reap out from under a long-lived
+    /// listener (one of the desyncs that used to permanently brick a shared control server; the server's
+    /// `start(unixSocketPath:)` self-heal and the spawn-time listening check are the other guards).
+    /// Only the short `Nucleic/run/<name>.sock` segment lives here, so it stays well under the AF_UNIX
+    /// `sun_path` ~104-byte cap even though the full Application-Support *session* path would overflow;
+    /// a pathological home path that still overran would make the bind throw and fail the run loudly.
+    /// Stable per logical container name, so the persistent server and the relay (re-attached on
+    /// container recreate) always agree on where to meet.
     public nonisolated static func controlSocketPath(for containerName: String) -> String {
-        "/tmp/nucleic/\(containerName).sock"
+        let base = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let dir = base?.appendingPathComponent("Nucleic/run", isDirectory: true).path
+            ?? "/tmp/nucleic"
+        return "\(dir)/\(containerName).sock"
     }
 }
