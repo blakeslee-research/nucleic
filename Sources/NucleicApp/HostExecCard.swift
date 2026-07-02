@@ -17,6 +17,13 @@ struct HostExecCard: View {
     /// The fully-qualified tool being invoked (e.g. `mcp__nucleic__host_exec`), shown verbatim
     /// so it's unambiguous which tool the approval gates.
     var toolName: String
+    /// The agent's stated justification for escaping the sandbox, when present. Shown as a
+    /// *claim* — the command breakdown and the trust badge are what the user checks it against.
+    var reason: String? = nil
+    /// The on-device model's cross-check of `reason` against `command`, when a reason is shown.
+    /// Nil means the check is still in flight (badge reads "Checking…"). Produced by a separate
+    /// local model from the raw text, so a deceptive agent can't fake a trustworthy badge.
+    var reasonAudit: HostExecReasonAudit? = nil
     /// The card's accent — `attention` in a pending approval.
     var tint: Color? = nil
 
@@ -44,6 +51,9 @@ struct HostExecCard: View {
                     .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             }
             commandBlock
+            if let reason, !reason.isEmpty {
+                reasonBlock(reason)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -104,6 +114,82 @@ struct HostExecCard: View {
         .onPreferenceChange(HostExecHeightKey.self) { contentHeight = $0 }
         .background(accent.opacity(0.05), in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(accent.opacity(0.12), lineWidth: 1))
+    }
+
+    /// The agent's stated reason for needing the host, with an on-device trust badge that
+    /// cross-checks it against the command. The badge is the user's guard against a deceptive
+    /// reason: it's computed by a separate local model from the raw command + reason, so the
+    /// agent can't mint its own "trusted" mark. While the check is in flight the badge reads
+    /// "Checking…"; a model-written rationale sits beneath when the verdict warrants it.
+    private func reasonBlock(_ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Agent's reason")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                trustBadge
+            }
+            Text(reason)
+                .font(.caption)
+                .foregroundStyle(AppTheme.primaryText)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(reasonTint.opacity(0.06), in: .rect(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(reasonTint.opacity(0.20), lineWidth: 1))
+            // The model's one-line "why" for anything short of a clean pass, so a caution/flag
+            // isn't a bare color — the user sees the reasoning. Omitted for a clean CONSISTENT.
+            if let audit = reasonAudit, !audit.rationale.isEmpty,
+               audit.trust != .consistent, audit.trust != .notChecked {
+                Text(audit.rationale)
+                    .font(.caption2).italic()
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    /// The trust badge shown against the reason: a spinner while the on-device check runs, then a
+    /// colored icon + label for the verdict.
+    @ViewBuilder private var trustBadge: some View {
+        if let audit = reasonAudit {
+            let style = Self.trustStyle(audit.trust)
+            Label(style.label, systemImage: style.icon)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(style.color)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(style.color.opacity(0.12), in: Capsule())
+                .help(audit.rationale)
+        } else {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Checking…").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// The reason box's tint tracks the verdict — red for a contradiction, amber for a partial or
+    /// unverified check, green for a clean pass — so a mismatch reads at a glance, not just in the
+    /// badge. Neutral (the card accent) while the check is still running.
+    private var reasonTint: Color {
+        guard let trust = reasonAudit?.trust else { return accent }
+        return Self.trustStyle(trust).color
+    }
+
+    /// Icon, label, and color for each trust verdict. Contradictory is the loud one (red) — it's
+    /// the "the agent may be lying to you" case; a clean pass is calm green; everything uncertain
+    /// is amber/secondary so it never reads as endorsed.
+    static func trustStyle(_ trust: HostExecReasonAudit.Trust) -> (label: String, icon: String, color: Color) {
+        switch trust {
+        case .consistent:    ("Reason matches command", "checkmark.seal.fill", .green)
+        case .partial:       ("Partly supported", "exclamationmark.triangle.fill", .orange)
+        case .contradictory: ("Doesn't match command", "xmark.octagon.fill", .red)
+        case .unclear:       ("Couldn't verify", "questionmark.circle.fill", .orange)
+        case .notChecked:    ("Not verified", "questionmark.circle", .secondary)
+        }
     }
 }
 

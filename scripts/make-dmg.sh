@@ -2,7 +2,7 @@
 #
 # Build a Developer-ID-signed DMG from an already-built channel .app.
 #
-#   scripts/make-dmg.sh {dev|beta|rc|stable}
+#   scripts/make-dmg.sh {dev|canary|beta|rc|stable}
 #
 # Expects dist/<App Name>.app to exist (run scripts/package-app.sh <channel> first).
 # Produces a compressed DMG with the standard drag-to-/Applications layout, signed
@@ -13,15 +13,16 @@
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: make-dmg.sh (dev|beta|rc|stable)}"
+CHANNEL="${1:?usage: make-dmg.sh (dev|canary|beta|rc|stable)}"
 SIGN_ID="${NUCLEIC_SIGN_ID:--}"
 
 case "$CHANNEL" in
-  dev)    APP_NAME="Nucleic Dev";  SLUG="Nucleic-Dev" ;;
-  beta)   APP_NAME="Nucleic Beta"; SLUG="Nucleic-Beta" ;;
-  rc)     APP_NAME="Nucleic RC";   SLUG="Nucleic-RC" ;;
-  stable) APP_NAME="Nucleic";      SLUG="Nucleic" ;;
-  *) echo "usage: $0 {dev|beta|rc|stable}" >&2; exit 2 ;;
+  dev)    APP_NAME="Nucleic Dev";    SLUG="Nucleic-Dev" ;;
+  canary) APP_NAME="Nucleic Canary"; SLUG="Nucleic-Canary" ;;
+  beta)   APP_NAME="Nucleic Beta";   SLUG="Nucleic-Beta" ;;
+  rc)     APP_NAME="Nucleic RC";     SLUG="Nucleic-RC" ;;
+  stable) APP_NAME="Nucleic";        SLUG="Nucleic" ;;
+  *) echo "usage: $0 {dev|canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

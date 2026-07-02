@@ -4,7 +4,7 @@ How Nucleic is code-signed and shipped:
 
 - **macOS** is distributed **directly** (not via the App Store): Developer-ID-signed,
   notarized, stapled **DMGs**, with in-app **Sparkle** auto-update per channel
-  (beta / rc / stable).
+  (canary / beta / rc / stable).
 - **iOS** (`NucleicRemote`) goes through the **App Store**: archived, uploaded to App
   Store Connect, distributed as **TestFlight** betas/RCs and promoted to store releases.
 
@@ -65,7 +65,7 @@ generate_keys                                   # prints the public key; private
 echo '<the-printed-public-key>' > signing/sparkle_public_ed_key
 ```
 
-`scripts/package-app.sh` reads `signing/sparkle_public_ed_key` and bakes it into beta/rc/stable
+`scripts/package-app.sh` reads `signing/sparkle_public_ed_key` and bakes it into canary/beta/rc/stable
 builds as `SUPublicEDKey`. (Override per-build with `NUCLEIC_SPARKLE_PUB`.) The private key never
 leaves the keychain; `generate_appcast` uses it to sign each update.
 
@@ -112,7 +112,7 @@ Override the base anytime with `NUCLEIC_FEED_BASE` — it must match between `pa
 ### macOS (per channel)
 
 ```sh
-make release-beta        # or release-rc / release-stable
+make release-canary      # or release-beta / release-rc / release-stable
 ```
 
 Each runs `scripts/release-macos.sh <channel>`, which: builds → Developer-ID-signs the `.app`

@@ -7,6 +7,9 @@ import SwiftUI
 enum BuildChannel {
     /// The `dev` channel — process `nucleic-local`, red "Local Development Build" banner.
     case local
+    /// The `canary` channel — process `nucleic-canary`, orange "Canary" banner. The
+    /// bleeding-edge distributed channel, cut before beta (see BUILD.md).
+    case canary
     /// The `beta` channel — process `nucleic-beta`, blue "Beta" banner.
     case beta
     /// The `rc` channel — process `nucleic-rc`, gold "Release Candidate" banner.
@@ -51,6 +54,8 @@ struct BuildInfo {
         return .releaseCandidate
         #elseif NUCLEIC_BETA
         return .beta
+        #elseif NUCLEIC_CANARY
+        return .canary
         #else
         return .local
         #endif
@@ -58,7 +63,7 @@ struct BuildInfo {
 }
 
 /// Header strip warning that the window is a non-release build: a red tint for
-/// locally-built / pre-prod copies, blue for beta, gold for a release candidate. The
+/// locally-built / pre-prod copies, orange for canary, blue for beta, gold for a release candidate. The
 /// leading edge names the channel; the commit hash and an all-caps "EXPERIMENTAL"
 /// badge sit on the trailing
 /// edge. The tint is kept translucent so it reads as a quiet marker rather than
@@ -110,6 +115,10 @@ struct BuildBanner: View {
                 tint = Color(red: 0.78, green: 0.18, blue: 0.18)   // red
                 label = "Local Development Build"
                 icon = "hammer.fill"
+            case .canary:
+                tint = Color(red: 0.95, green: 0.45, blue: 0.10)   // orange
+                label = "Canary Build"
+                icon = "bird.fill"
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "Engineering Beta"

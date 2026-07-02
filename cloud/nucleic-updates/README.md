@@ -9,6 +9,7 @@ channel's **`latest`** alias to the current versioned DMG, so anything elsewhere
 "Download" button, docs, a chat link — can point at one stable URL that never needs updating:
 
 ```
+GET https://updates.nucleic.blakeslee.xyz/canary/latest → 302 → …/canary/Nucleic-Canary-<ver>.dmg
 GET https://updates.nucleic.blakeslee.xyz/beta/latest   → 302 → …/beta/Nucleic-Beta-<ver>.dmg
 GET https://updates.nucleic.blakeslee.xyz/rc/latest     → 302 → …/rc/Nucleic-RC-<ver>.dmg
 GET https://updates.nucleic.blakeslee.xyz/stable/latest → 302 → …/stable/Nucleic-<ver>.dmg
@@ -20,8 +21,8 @@ appcast feeds stay at the bucket root (`appcast-<channel>.xml`), where each buil
 
 ## How it works
 
-- **Routing.** Three path-scoped Worker routes (`/<channel>/latest`) sit on the updates hostname.
-  Worker routes take precedence over an R2 custom domain on the same host, so *only* those three
+- **Routing.** Four path-scoped Worker routes (`/<channel>/latest`) sit on the updates hostname.
+  Worker routes take precedence over an R2 custom domain on the same host, so *only* those four
   paths reach the Worker; the root `appcast-*.xml` and the `<channel>/*.dmg` objects keep being
   served straight from R2.
 - **Latest resolution.** The Worker reads the channel's appcast (`appcast-<channel>.xml`) from the
@@ -55,7 +56,7 @@ Prereqs: the `blakeslee.xyz` zone and the `nucleic-updates` R2 bucket (with its
 Sparkle hosting in `docs/CLOUD_INFRA.md` §1.
 
 ```sh
-npm run deploy        # wrangler deploy — registers the three /<channel>/latest routes
+npm run deploy        # wrangler deploy — registers the four /<channel>/latest routes
 ```
 
 After deploy, verify (a published beta release must exist in the bucket):

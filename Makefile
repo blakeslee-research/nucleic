@@ -7,17 +7,18 @@
 #   channel  process name     banner                  built from   how
 #   -------  ---------------  ----------------------  -----------  ----------------
 #   dev      nucleic-local    red "Local Build"       dev          make dev / run
+#   canary   nucleic-canary   orange "Canary"         canary       make canary
 #   beta     nucleic-beta     blue "Beta"             staging      make beta
 #   rc       nucleic-rc       gold "Release Candidate"  rc         make rc
 #   stable   nucleic          none                    main         make stable
 #
 # `--build-system native` is required in this repo (iCloud + SwiftBuild codesign
-# workaround). dev is a debug build; beta/rc/stable are release-optimized.
+# workaround). dev is a debug build; canary/beta/rc/stable are release-optimized.
 
 BUILDSYS := --build-system native
 
-.PHONY: dev run beta rc stable test clean app-dev app-beta app-rc app-stable apps \
-        dmg-beta dmg-rc dmg-stable release-beta release-rc release-stable ios-release \
+.PHONY: dev run canary beta rc stable test clean app-dev app-canary app-beta app-rc app-stable apps \
+        dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable ios-release \
         edge-deps edge-build edge-test edge-deploy
 
 ## dev: build the dev channel (process: nucleic-local)
@@ -27,6 +28,10 @@ dev:
 ## run: build + launch the dev channel
 run:
 	NUCLEIC_CHANNEL=dev swift run $(BUILDSYS) nucleic-local
+
+## canary: build the canary channel, release-optimized (process: nucleic-canary)
+canary:
+	NUCLEIC_CHANNEL=canary swift build -c release $(BUILDSYS) --product nucleic-canary
 
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
 beta:
@@ -44,6 +49,10 @@ stable:
 app-dev:
 	./scripts/package-app.sh dev
 
+## app-canary: package the canary channel as dist/Nucleic Canary.app
+app-canary:
+	./scripts/package-app.sh canary
+
 ## app-beta: package the beta channel as dist/Nucleic Beta.app
 app-beta:
 	./scripts/package-app.sh beta
@@ -57,7 +66,11 @@ app-stable:
 	./scripts/package-app.sh stable
 
 ## apps: package all channels
-apps: app-dev app-beta app-rc app-stable
+apps: app-dev app-canary app-beta app-rc app-stable
+
+## dmg-canary: build a signed DMG from dist/Nucleic Canary.app (run app-canary first)
+dmg-canary:
+	./scripts/make-dmg.sh canary
 
 ## dmg-beta: build a signed DMG from dist/Nucleic Beta.app (run app-beta first)
 dmg-beta:
@@ -76,6 +89,10 @@ dmg-stable:
 #   make release-beta BUMP=major      # -> 1.0.0 (828)
 #   make release-beta BUMP=patch      # -> 0.1.1 (828)
 #   make release-beta BUMP=build      # -> 0.1.0 (828): build number only
+
+## release-canary: signed + notarized + stapled DMG release (canary channel). BUMP=major|minor|patch
+release-canary:
+	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh canary
 
 ## release-beta: signed + notarized + stapled DMG release (beta channel). BUMP=major|minor|patch
 release-beta:

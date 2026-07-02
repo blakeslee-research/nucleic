@@ -2,7 +2,7 @@
 #
 # Generate (or refresh) the Sparkle appcast for a channel from the DMGs in dist/.
 #
-#   scripts/generate-appcast.sh {beta|rc|stable}
+#   scripts/generate-appcast.sh {canary|beta|rc|stable}
 #
 # Sparkle's `generate_appcast` scans a folder of updates (our signed+notarized DMGs),
 # writes an appcast XML describing them, and EdDSA-signs each entry with the private
@@ -20,12 +20,13 @@
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: generate-appcast.sh (beta|rc|stable)}"
+CHANNEL="${1:?usage: generate-appcast.sh (canary|beta|rc|stable)}"
 case "$CHANNEL" in
+  canary) SLUG="Nucleic-Canary" ;;
   beta)   SLUG="Nucleic-Beta" ;;
   rc)     SLUG="Nucleic-RC" ;;
   stable) SLUG="Nucleic" ;;
-  *) echo "usage: $0 {beta|rc|stable}" >&2; exit 2 ;;
+  *) echo "usage: $0 {canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

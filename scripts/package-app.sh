@@ -2,7 +2,7 @@
 #
 # Assemble a macOS .app bundle for a Nucleic build channel.
 #
-#   scripts/package-app.sh {dev|beta|rc|stable}
+#   scripts/package-app.sh {dev|canary|beta|rc|stable}
 #
 # Wraps the channel's bare SwiftPM executable in a proper .app: writes Info.plist,
 # ships the SwiftPM resource bundles (GRDB / SwiftTerm) inside Contents/Resources,
@@ -11,6 +11,7 @@
 #
 #   channel  product (process)  app bundle               bundle id
 #   dev      nucleic-local      Nucleic Dev.app          xyz.blakeslee.nucleic.desktop.dev
+#   canary   nucleic-canary     Nucleic Canary.app       xyz.blakeslee.nucleic.desktop.canary
 #   beta     nucleic-beta       Nucleic Beta.app         xyz.blakeslee.nucleic.desktop.beta
 #   rc       nucleic-rc         Nucleic RC.app           xyz.blakeslee.nucleic.desktop.rc
 #   stable   nucleic            Nucleic.app              xyz.blakeslee.nucleic.desktop.release
@@ -42,11 +43,12 @@ SIGN_ID="${NUCLEIC_SIGN_ID:--}"
 # MARKETING_VERSION / BUILD_NUMBER are resolved below, after ROOT, from ./VERSION.
 
 case "$CHANNEL" in
-  dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
-  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
-  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
-  stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
-  *) echo "usage: $0 {dev|beta|rc|stable}" >&2; exit 2 ;;
+  dev)    PRODUCT=nucleic-local;  APP_NAME="Nucleic Dev";    BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
+  canary) PRODUCT=nucleic-canary; APP_NAME="Nucleic Canary"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.canary" ;;
+  beta)   PRODUCT=nucleic-beta;   APP_NAME="Nucleic Beta";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
+  rc)     PRODUCT=nucleic-rc;     APP_NAME="Nucleic RC";     BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
+  stable) PRODUCT=nucleic;        APP_NAME="Nucleic";        BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
+  *) echo "usage: $0 {dev|canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

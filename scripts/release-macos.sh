@@ -4,7 +4,7 @@
 # staple the .app → build + sign the DMG → notarize + staple the DMG → (optionally)
 # regenerate the Sparkle appcast.
 #
-#   scripts/release-macos.sh {beta|rc|stable}        # dev isn't a distribution channel
+#   scripts/release-macos.sh {canary|beta|rc|stable}   # dev isn't a distribution channel
 #
 # Prerequisites (one-time — see signing/README.md):
 #   • A "Developer ID Application" certificate in the keychain (auto-detected, or set
@@ -28,13 +28,14 @@
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: release-macos.sh (beta|rc|stable)}"
+CHANNEL="${1:?usage: release-macos.sh (canary|beta|rc|stable)}"
 case "$CHANNEL" in
+  canary) APP_NAME="Nucleic Canary" ;;
   beta)   APP_NAME="Nucleic Beta" ;;
   rc)     APP_NAME="Nucleic RC" ;;
   stable) APP_NAME="Nucleic" ;;
   dev)    echo "release-macos: 'dev' is a local channel, not for distribution. Use make app-dev." >&2; exit 2 ;;
-  *) echo "usage: $0 {beta|rc|stable}" >&2; exit 2 ;;
+  *) echo "usage: $0 {canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -88,7 +89,7 @@ scripts/make-dmg.sh "$CHANNEL"
 plist="$APP/Contents/Info.plist"
 SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
 BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
-case "$CHANNEL" in beta) SLUG="Nucleic-Beta";; rc) SLUG="Nucleic-RC";; stable) SLUG="Nucleic";; esac
+case "$CHANNEL" in canary) SLUG="Nucleic-Canary";; beta) SLUG="Nucleic-Beta";; rc) SLUG="Nucleic-RC";; stable) SLUG="Nucleic";; esac
 DMG="$ROOT/dist/${SLUG}-${SHORT_VERSION}.${BUILD_NUMBER}.dmg"
 
 # 4. Notarize + staple the DMG.

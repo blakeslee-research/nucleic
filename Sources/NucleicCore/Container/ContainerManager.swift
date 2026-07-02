@@ -47,9 +47,9 @@ public actor ContainerManager {
     /// Per-channel suffix appended to every container name on non-release builds, so several
     /// installed Nucleic builds (release + beta + local dev, etc.) running against the **shared**
     /// on-disk container store (`ContainerEngine.defaultStorageRoot`) don't collide on their
-    /// per-container rootfs clones. Empty for the stable release; `-beta` / `-rc` / `-local` for the
-    /// non-release channels. Baked in at build time from the `NUCLEIC_CHANNEL` define (mirrors
-    /// NucleicApp's `BuildChannel`); NucleicCore is compiled with that define — see Package.swift.
+    /// per-container rootfs clones. Empty for the stable release; `-canary` / `-beta` / `-rc` /
+    /// `-local` for the non-release channels. Baked in at build time from the `NUCLEIC_CHANNEL` define
+    /// (mirrors NucleicApp's `BuildChannel`); NucleicCore is compiled with that define — see Package.swift.
     public nonisolated static let channelSuffix: String = {
         #if NUCLEIC_STABLE
         return ""
@@ -57,6 +57,8 @@ public actor ContainerManager {
         return "-rc"
         #elseif NUCLEIC_BETA
         return "-beta"
+        #elseif NUCLEIC_CANARY
+        return "-canary"
         #else
         return "-local"
         #endif
@@ -65,7 +67,7 @@ public actor ContainerManager {
     /// Every non-empty `channelSuffix` a build can carry. Used to tell a stable build's untagged
     /// containers apart from other channels' tagged ones during disk GC. Keep in lockstep with the
     /// `channelSuffix` cases above.
-    public nonisolated static let nonReleaseSuffixes = ["-local", "-beta", "-rc"]
+    public nonisolated static let nonReleaseSuffixes = ["-local", "-canary", "-beta", "-rc"]
 
     /// Whether a container/clone name belongs to THIS build channel's namespace. The on-disk
     /// container store is shared across installed builds (`ContainerEngine.defaultStorageRoot`), so
@@ -147,7 +149,7 @@ public actor ContainerManager {
 
     /// Dictionary of fun / curious / odd words the random sandbox suffix is drawn from. Lowercase,
     /// single tokens (container names are lowercase, hyphen-delimited), and deliberately free of the
-    /// channel tags (`local`/`beta`/`rc`) so a suffix can never look like a `channelSuffix` and
+    /// channel tags (`local`/`canary`/`beta`/`rc`) so a suffix can never look like a `channelSuffix` and
     /// confuse the disk-GC's channel scoping.
     public nonisolated static let funWords: [String] = [
         "wobble", "kerfuffle", "noodle", "quokka", "zephyr", "pickle", "bumble", "gizmo",

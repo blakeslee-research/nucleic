@@ -64,6 +64,13 @@ public protocol IntelligenceProviding: Sendable {
     /// summarizing the whole accumulated diff at once would not. Has a heuristic default (accumulate
     /// short clauses); the model-backed provider rewrites it into a clean summary.
     func updateTrunkSummary(previous: String, with digest: String) async -> String
+    /// Cross-check a `host_exec` justification against the command it accompanies, on-device, so a
+    /// reason that doesn't match what the command actually does is flagged before the user approves
+    /// it. The agent supplies both the command and the reason, but this verdict is produced by a
+    /// separate local model from that raw text — the agent can't fabricate it. Has a heuristic
+    /// default (`.notChecked` — fail toward caution, never a spoofable "trusted"); the model-backed
+    /// provider overrides it.
+    func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit
 }
 
 /// Which tool-call families the AI rewrites in the collapsed block. Read families are
@@ -131,6 +138,14 @@ extension IntelligenceProviding {
     /// refines (see `summarizeTodos` for why this is both a requirement and an extension default).
     public func updateTrunkSummary(previous: String, with digest: String) async -> String {
         HeuristicSummary.foldTrunkSummary(previous: previous, digest: digest)
+    }
+
+    /// Default: no model, so no semantic cross-check is possible — report `.notChecked` rather
+    /// than guess. The UI shows this as "not verified" (neutral), so the absence of a model never
+    /// reads as a clean bill of health (see `summarizeTodos` for why this is both a requirement and
+    /// an extension default).
+    public func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit {
+        .notChecked
     }
 }
 
