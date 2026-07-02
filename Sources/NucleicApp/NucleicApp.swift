@@ -161,10 +161,10 @@ struct NucleicApp: App {
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
                     await store.activateConflictArbitration()
+                    // loadProjects() also reconciles the container-service lock: it pins the
+                    // service on when a Control project exists and, on a fresh install, adopts any
+                    // leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
-                    // Pin the container service on if a Control project exists, and on a fresh
-                    // install adopt any leftover controlled repos under ~/.nucleic/control/.
-                    store.reconcileContainerService()
                     await store.loadSessions()
                     await store.loadTodos()
                     await reconcileDefaultModel()
