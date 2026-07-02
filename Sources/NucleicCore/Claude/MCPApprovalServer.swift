@@ -777,10 +777,14 @@ public actor MCPApprovalServer {
                                 "reason": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "Why this command cannot run inside the sandbox container "
-                                            + "(e.g. \"builds a SwiftUI app that only compiles with "
-                                            + "Xcode on macOS\"). Required; empty or vague reasons "
-                                            + "are rejected."),
+                                        "Why this command cannot run inside the sandbox container. "
+                                            + "If the command names an executable that also exists on "
+                                            + "Linux, do not just restate the command — the host need "
+                                            + "is not self-evident, so explain what specifically makes "
+                                            + "THIS invocation require macOS and why the container "
+                                            + "cannot do it (e.g. it links an Xcode-only framework, or "
+                                            + "it is a codesign/notarization step). Required; empty or "
+                                            + "vague reasons are rejected."),
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
