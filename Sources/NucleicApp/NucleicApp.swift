@@ -162,6 +162,9 @@ struct NucleicApp: App {
                 .task {
                     await store.activateConflictArbitration()
                     await store.loadProjects()
+                    // Pin the container service on if a Control project exists, and on a fresh
+                    // install adopt any leftover controlled repos under ~/.nucleic/control/.
+                    store.reconcileContainerService()
                     await store.loadSessions()
                     await store.loadTodos()
                     await reconcileDefaultModel()
