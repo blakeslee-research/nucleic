@@ -5075,6 +5075,7 @@ public final class AppStore: ConflictArbiter {
             favorite: session.favorite,
             archived: session.archived,
             queuedMessage: session.queuedMessage,
+            queuedMessages: session.queuedMessages,
             model: session.model,
             effort: session.effort,
             auto: session.auto,
