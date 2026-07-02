@@ -80,8 +80,18 @@ handleHostExecCall:
     loop:
         switch beginHostCommand(session, command, override):
             case .clear:        reply = runOnHost(); endHostCommand(session); return reply
-            case .conflict(cs): if surfaceOverridePrompt(cs):  override = true; continue   # "Run anyway"
-                                else:                          return denied(cs)           # "Cancel"
+            case .conflict(cs): switch surfaceOverridePrompt(cs):
+                case runAnyway: override = true; continue                    # "Run anyway"
+                case wait:      return waitForHostCommandSlot(session)       # "Wait" (FIFO §4.1)
+                case skip:      return denied(cs)                            # "Cancel"
+
+waitForHostCommandSlot:                                # after "Wait"
+    enqueueHostCommandWait(session, command)           # join the FIFO queue
+    loop:
+        if interrupted: dequeueHostCommandWait(session); return cancelled   # Stop bails cleanly
+        switch claimQueuedHostCommand(session, command):
+            case .clear:    reply = runOnHost(); endHostCommand(session); return reply
+            case .conflict: sleep(pollInterval); continue                   # twin still running
 ```
 
 - The conflict gate is **independent of host-exec trust**: it fires even when the user has chosen
@@ -89,6 +99,13 @@ handleHostExecCall:
   different questions.
 - **Skip message.** On Cancel the agent's tool result names the session and frames it as *wait and
   retry*, not a hard failure — so the agent coordinates rather than gives up.
+- **Wait (FIFO).** On Wait the session joins a per-project FIFO queue (`hostCommandWaitQueue`) and
+  polls `claimQueuedHostCommand` on a 1 s interval. It claims only when (1) no *running* twin still
+  conflicts and (2) no *earlier* waiter it contends with is still ahead of it — so two builds that
+  both chose Wait run in the order they queued, while an independent read waiting behind them isn't
+  held back. Pressing Stop dequeues cleanly, so a bailed waiter never pins the line. The signal is
+  carried on the approval decision's `updatedInput` (`HostCommandConflictSignal.waitInputKey`), not
+  a new generic `Decision` case — "wait" is meaningless for every other approval.
 - The slot is released the instant `runOnHost` returns (success, failure, or kill), so the window is
   exactly the command's runtime.
 
