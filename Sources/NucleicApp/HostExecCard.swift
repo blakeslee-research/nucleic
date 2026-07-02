@@ -17,9 +17,13 @@ struct HostExecCard: View {
     /// The fully-qualified tool being invoked (e.g. `mcp__nucleic__host_exec`), shown verbatim
     /// so it's unambiguous which tool the approval gates.
     var toolName: String
-    /// The agent's stated justification for escaping the sandbox, when present. Shown as an
-    /// *unverified claim* — the command breakdown is the ground truth to check it against.
+    /// The agent's stated justification for escaping the sandbox, when present. Shown as a
+    /// *claim* — the command breakdown and the trust badge are what the user checks it against.
     var reason: String? = nil
+    /// The on-device model's cross-check of `reason` against `command`, when a reason is shown.
+    /// Nil means the check is still in flight (badge reads "Checking…"). Produced by a separate
+    /// local model from the raw text, so a deceptive agent can't fake a trustworthy badge.
+    var reasonAudit: HostExecReasonAudit? = nil
     /// The card's accent — `attention` in a pending approval.
     var tint: Color? = nil
 
