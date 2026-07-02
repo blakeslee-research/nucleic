@@ -1282,7 +1282,7 @@ struct SessionDetailView: View {
                     text: $draft,
                     placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
                     submitMode: submitMode, isEnabled: session != nil && !isArchived,
-                    height: $composerHeight, onSend: send,
+                    height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)

@@ -74,7 +74,7 @@ struct NewChatComposer: View {
                 HStack {
                     Text("New chat").font(.headline)
                     Spacer()
-                    Text("\(startHint) \(background ? "to start in background" : "to start & open")")
+                    Text("\(startHint) to start & open · \(backgroundHint) in background")
                         .font(.caption2).foregroundStyle(.tertiary)
                     Button("Cancel", role: .cancel) { dismiss() }
                         .keyboardShortcut(.cancelAction)
@@ -147,7 +147,7 @@ struct NewChatComposer: View {
                 ChatInputField(
                     text: $draft, placeholder: "Start a new chat…",
                     submitMode: submitMode, isEnabled: selectedProject != nil,
-                    height: $composerHeight, onSend: start,
+                    height: $composerHeight, onSend: { start(background: $0) },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
@@ -171,7 +171,7 @@ struct NewChatComposer: View {
                         }
                     }
                     .orchestraGlow(active: isOrchestra)
-                Button(action: start) {
+                Button { start(background: background) } label: {
                     SubmitKeyIcon(mode: submitMode)
                 }
                 .buttonStyle(.plain)
@@ -205,13 +205,17 @@ struct NewChatComposer: View {
         }
     }
 
-    /// The keystroke that starts the chat, mirrored in the floating header hint.
+    /// The keystroke that starts the chat and follows into it, mirrored in the floating header hint.
     private var startHint: String {
         switch submitMode {
         case .returnSends: "↵"
         case .modifierSends: "⌘↵"
         }
     }
+
+    /// The keystroke that starts the chat but stays put (fires it off in the background). Always
+    /// the ⌘⇧Return variant regardless of submit mode.
+    private var backgroundHint: String { "⌘⇧↵" }
 
     private func loadBranches() async {
         guard let project = selectedProject else { branches = []; return }
@@ -458,7 +462,9 @@ struct NewChatComposer: View {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
-    private func start() {
+    /// Start the chat. `background` (⌘⇧Return, or the ⌘N button default) fires it off without
+    /// navigating; the default (⌘Return) follows into the new session.
+    private func start(background: Bool) {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let project = selectedProject, !trimmed.isEmpty || !attachments.isEmpty else { return }
         // Hand the staged attachments to the start Task and clear the composer immediately.
@@ -470,8 +476,8 @@ struct NewChatComposer: View {
         let worktree = useWorktree
         let auto = effectiveAuto
         let ship = effectiveShip
-        // The inline home bar always reveals the new chat; the floating panel reveals only in
-        // ⌘⇧N mode, and stays put (background) under ⌘N.
+        // The inline home bar always reveals the new chat; the floating panel follows into the new
+        // session on ⌘Return and stays put (background) on ⌘⇧Return.
         let reveal = !floating || !background
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
