@@ -188,8 +188,10 @@ codesign --force --sign - --entitlements signing/spike.entitlements .build/*/con
 ## Releasing
 
 1. Land feature branches into `dev` and verify on the dev channel.
-2. When `dev` is stable, merge `dev → staging` and cut a **beta** (`make beta`).
-3. Promote a validated beta: merge `staging → rc` and cut a **release candidate**
+2. When `dev` is stable, merge `dev → canary` and cut a **canary** (`make canary`) —
+   bleeding-edge builds for early adopters.
+3. Promote a validated canary: merge `canary → staging` and cut a **beta** (`make beta`).
+4. Promote a validated beta: merge `staging → rc` and cut a **release candidate**
    (`make rc`) for final validation.
-4. Once the rc is signed off, merge `rc → main` and cut a **stable** build
+5. Once the rc is signed off, merge `rc → main` and cut a **stable** build
    (`make stable`).
