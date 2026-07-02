@@ -31,12 +31,13 @@ to set **both** the executable's product name (and hence the OS process name sho
 Activity Monitor / `ps`) and a compile-time define the app reads for its build
 identity + warning banner.
 
-| Channel | `NUCLEIC_CHANNEL` | Process name    | Banner                   | Build from | Command       |
-| ------- | ----------------- | --------------- | ------------------------ | ---------- | ------------- |
-| dev     | `dev` (default)   | `nucleic-local` | red "Local Build"        | `dev`      | `make dev` / `make run` |
-| beta    | `beta`            | `nucleic-beta`  | blue "Beta"              | `staging`  | `make beta`   |
-| rc      | `rc`              | `nucleic-rc`    | gold "Release Candidate" | `rc`       | `make rc`     |
-| stable  | `stable`          | `nucleic`       | none                     | `main`     | `make stable` |
+| Channel | `NUCLEIC_CHANNEL` | Process name     | Banner                   | Build from | Command       |
+| ------- | ----------------- | ---------------- | ------------------------ | ---------- | ------------- |
+| dev     | `dev` (default)   | `nucleic-local`  | red "Local Build"        | `dev`      | `make dev` / `make run` |
+| canary  | `canary`          | `nucleic-canary` | orange "Canary"          | `canary`   | `make canary` |
+| beta    | `beta`            | `nucleic-beta`   | blue "Beta"              | `staging`  | `make beta`   |
+| rc      | `rc`              | `nucleic-rc`     | gold "Release Candidate" | `rc`       | `make rc`     |
+| stable  | `stable`          | `nucleic`        | none                     | `main`     | `make stable` |
 
 The banner also shows the **commit the binary was built from** (embedded at build time
 by the `EmbedGitCommit` prebuild plugin), so even a beta/rc/stable build reports its
