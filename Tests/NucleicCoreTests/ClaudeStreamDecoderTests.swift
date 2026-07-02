@@ -185,7 +185,23 @@ import Testing
             return
         }
         #expect(error.recoverable)
-        #expect(error.message == "overloaded")
+        #expect(error.message == "overloaded")  // an explicit `message` is honored verbatim
+    }
+
+    @Test func apiRetryComposesCauseFromRealPayload() {
+        // The actual CLI `api_retry` payload has no `message` — only error/error_status/attempt/
+        // max_retries. The decoder must surface the real cause, not the opaque generic "API retry".
+        let decoder = ClaudeStreamDecoder()
+        let line = #"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"error":"overloaded","error_status":529,"retry_delay_ms":1050}"#
+        let decoded = decoder.decode(line: Data(line.utf8))
+        guard case .error(let error) = decoded[0].kind else {
+            Issue.record("expected .error")
+            return
+        }
+        #expect(error.recoverable)
+        #expect(error.message == "Anthropic API overloaded (529) — retrying 2/10")
+        // The raw payload is retained so downstream (status-refresh, cards) can read error_status.
+        #expect(error.native?["error_status"]?.intValue == 529)
     }
 
     @Test func maxTurnsOutcome() {

@@ -42,9 +42,17 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
     public var watched: [WatchedComponent] {
         switch self {
         case .claude:
+            // status.claude.com scopes every incident to Claude, and Anthropic titles model outages
+            // by SKU — "Elevated errors on Claude Opus 4.8", "Elevated errors on Opus 4.5" — NOT
+            // "Claude API"/"Claude Code". The old two-pattern list matched neither of those, so it
+            // silently hid the exact incidents that stall the agent (an api_retry/overload storm).
+            // Watch Claude Code, the API, the model families, and a `claude` catch-all so no Claude
+            // incident is dropped — we'd rather over-surface (see `isResolvedState`).
             return [
                 WatchedComponent(name: "Claude Code", pattern: "claude code"),
-                WatchedComponent(name: "Claude API", pattern: "claude apis?"),
+                WatchedComponent(name: "API", pattern: "apis?"),
+                WatchedComponent(name: "Models", pattern: "opus|sonnet|haiku"),
+                WatchedComponent(name: "Claude", pattern: "claude"),
             ]
         case .openai:
             return [
@@ -98,6 +106,17 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
         case .codex, .codexExec: return .openai
         case .grok: return .xai
         case nil: return nil
+        }
+    }
+
+    /// The provider that serves a backend family: Claude Code → `.claude`, Codex → `.openai`,
+    /// Grok → `.xai`. Total (unlike `forModel`, which is nil for an unknown SKU), so an agent error
+    /// can refresh exactly its provider's status feed even when the run carried no explicit model.
+    public static func forBackend(_ backend: BackendID) -> StatusProvider {
+        switch backend {
+        case .claudeCode: return .claude
+        case .codex, .codexExec: return .openai
+        case .grok: return .xai
         }
     }
 }
