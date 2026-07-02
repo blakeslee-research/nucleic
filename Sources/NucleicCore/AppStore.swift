@@ -237,6 +237,9 @@ public final class AppStore: ConflictArbiter {
     public private(set) var todos: [Todo] = []
     /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
     public var quickTodoPresented: Bool = false
+    /// Drives the global floating new-chat composer (toggled by the ⌘⇧N command) — a
+    /// quick-launch version of the home chat bar, presented over the window from anywhere.
+    public var newChatComposerPresented: Bool = false
     /// Project to pre-select in the quick-add sheet (set when capturing from a
     /// project page; nil for a global Cmd-T capture).
     public var quickTodoProjectID: ProjectID?
