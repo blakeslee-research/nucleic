@@ -132,12 +132,15 @@ download the DMG.
 ### iOS (TestFlight → App Store)
 
 ```sh
-make ios-release          # archive + upload to App Store Connect
+make ios-release-beta     # public beta → TestFlight (bundle …nucleic-remote, "Nucleic"), default minor bump
+make ios-release-canary   # canary → TestFlight (bundle …nucleic-remote.canary, "Nucleic Canary", canary icon), default build bump
+make ios-release          # alias for ios-release-beta
 ```
 
-The build appears in TestFlight after processing. Assign it to a beta/RC tester group, or submit
-it for review to ship a store release. `scripts/ios-release.sh --archive-only` builds the archive
-without uploading (then use Xcode Organizer).
+Both channels share `ios/VERSION` and archive + upload to App Store Connect. The build appears in
+TestFlight after processing; assign it to a tester group, or submit for review to ship a store
+release. Override the version bump with `BUMP=major|minor|patch|build`. `scripts/ios-release.sh
+{beta|canary} --archive-only` builds the archive without uploading (then use Xcode Organizer).
 
 ---
 
