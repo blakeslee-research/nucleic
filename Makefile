@@ -68,6 +68,10 @@ app-stable:
 ## apps: package all channels
 apps: app-dev app-canary app-beta app-rc app-stable
 
+## dmg-canary: build a signed DMG from dist/Nucleic Canary.app (run app-canary first)
+dmg-canary:
+	./scripts/make-dmg.sh canary
+
 ## dmg-beta: build a signed DMG from dist/Nucleic Beta.app (run app-beta first)
 dmg-beta:
 	./scripts/make-dmg.sh beta
