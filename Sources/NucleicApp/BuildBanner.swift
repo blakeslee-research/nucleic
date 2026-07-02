@@ -63,7 +63,7 @@ struct BuildInfo {
 }
 
 /// Header strip warning that the window is a non-release build: a red tint for
-/// locally-built / pre-prod copies, orange for canary, blue for beta, gold for a release candidate. The
+/// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a release candidate. The
 /// leading edge names the channel; the commit hash and an all-caps "EXPERIMENTAL"
 /// badge sit on the trailing
 /// edge. The tint is kept translucent so it reads as a quiet marker rather than
