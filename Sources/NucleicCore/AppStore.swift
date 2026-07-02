@@ -2568,9 +2568,83 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// `ConflictArbiter`: release the slot claimed by `beginHostCommand` once the command finishes
-    /// (or the claim is abandoned). Idempotent — releasing a never-claimed session is a no-op.
+    /// (or the claim is abandoned). Idempotent — releasing a never-claimed session is a no-op. A
+    /// released slot lets the next queued waiter (if any) claim on its following poll.
     public func endHostCommand(sessionID: SessionID) async {
         runningHostCommands[sessionID] = nil
+    }
+
+    /// `ConflictArbiter`: join the FIFO wait queue for a host-run slot (HOST_EXEC §concurrency) — the
+    /// user chose **Wait** on the conflict prompt. Appends the session at the back, preserving arrival
+    /// order (the FIFO invariant); a session already queued keeps its place, so a stray double-enqueue
+    /// never jumps the line. No project → nothing to scope against, so it's a no-op (the backend's
+    /// poll then fails open to a plain run).
+    public func enqueueHostCommandWait(sessionID: SessionID, command: String) async {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else { return }
+        guard !hostCommandWaitQueue.contains(where: { $0.sessionID == sessionID }) else { return }
+        hostCommandWaitQueue.append(QueuedHostCommand(
+            sessionID: sessionID, projectID: summary.projectID, command: trimmed, enqueuedAt: now()))
+    }
+
+    /// `ConflictArbiter`: poll for a queued waiter's turn (HOST_EXEC §concurrency). Prunes dead
+    /// sessions, ensures this session is queued (a first poll establishes its place), then — if no
+    /// running twin conflicts and no earlier waiter is still ahead of it
+    /// (`queuedWaiterMayClaim`) — atomically registers the running slot, removes itself from the
+    /// queue, and returns `.clear`. Otherwise it stays queued and returns `.conflict` (the running
+    /// twins it's still behind, possibly empty when only an earlier *waiter* blocks it), and the
+    /// backend polls again.
+    ///
+    /// **Atomicity** mirrors `beginHostCommand`: no `await` between reading the registries and
+    /// writing them, so two waiters polling at once are serialized on the MainActor — only one
+    /// claims, the other sees it and keeps waiting.
+    public func claimQueuedHostCommand(sessionID: SessionID, command: String) async -> HostCommandClearance {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
+            return .clear  // nothing to coordinate
+        }
+        // No known project → can't scope contention; fail open so a waiter is never trapped.
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else {
+            hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
+            return .clear
+        }
+        let projectID = summary.projectID
+
+        // Self-heal, then ensure we're in line — all before any `await`, so prune→check→claim is one
+        // atomic MainActor turn (as in `beginHostCommand`).
+        let liveIDs = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
+        runningHostCommands = runningHostCommands.filter { liveIDs.contains($0.key) }
+        hostCommandWaitQueue = hostCommandWaitQueue.filter { liveIDs.contains($0.sessionID) }
+        if !hostCommandWaitQueue.contains(where: { $0.sessionID == sessionID }) {
+            hostCommandWaitQueue.append(QueuedHostCommand(
+                sessionID: sessionID, projectID: projectID, command: trimmed, enqueuedAt: now()))
+        }
+
+        guard HostCommandConflictDetector.queuedWaiterMayClaim(
+            sessionID: sessionID, command: trimmed, projectID: projectID,
+            running: Array(runningHostCommands.values), queue: hostCommandWaitQueue)
+        else {
+            // Still blocked — report the running twins (if any) for the caller; an empty list means
+            // it's only an earlier waiter ahead of us. Either way the backend just keeps polling.
+            let conflicts = HostCommandConflictDetector.conflicts(
+                command: trimmed, sessionID: sessionID, projectID: projectID,
+                against: Array(runningHostCommands.values))
+            return .conflict(conflicts)
+        }
+
+        hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
+        runningHostCommands[sessionID] = RunningHostCommand(
+            sessionID: sessionID, projectID: projectID, title: summary.title, command: trimmed,
+            startedAt: now())
+        return .clear
+    }
+
+    /// `ConflictArbiter`: leave the wait queue without claiming (HOST_EXEC §concurrency) — the waiter
+    /// gave up (Stop / teardown). Idempotent.
+    public func dequeueHostCommandWait(sessionID: SessionID) async {
+        hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
     }
 
     /// Start the release-reconcile driver if it isn't already running (LOCKING §4.4). The driver
