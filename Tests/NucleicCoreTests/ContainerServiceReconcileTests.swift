@@ -8,6 +8,7 @@ import Testing
 /// These exercise `ProjectCloner.controlledRemnants()` and `AppStore.reconcileContainerService()`.
 /// Serialized because they read/write the process-wide UserDefaults keys (save/restore around each).
 @Suite("Container-service reconcile — Control pins the switch", .serialized)
+@MainActor
 struct ContainerServiceReconcileTests {
     private func makeStore() -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
