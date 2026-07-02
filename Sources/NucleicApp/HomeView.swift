@@ -185,10 +185,10 @@ struct StreakBadge: View {
     var body: some View {
         let active = days > 0
         // Pulse amplitudes scale with the streak: a barely-there flutter early, a hard
-        // strobe of scale, brightness, rotation and glow by the time it's fully charged.
+        // strobe of scale, brightness and glow by the time it's fully charged. The bolt
+        // stays horizontally fixed — it pulses in place rather than swinging side to side.
         let pulsing = active && charged
         let scaleAmp = 0.04 + 0.16 * intensity
-        let tiltAmp = 1.5 + 6.0 * intensity      // degrees of jitter
         // The bolt never fades back to base: it rests brighter than base and pulses
         // brighter still, so the animation only ever lights it up further.
         let restBright = active ? 0.08 + 0.10 * intensity : 0
@@ -202,7 +202,6 @@ struct StreakBadge: View {
                 .foregroundStyle(active ? AnyShapeStyle(boltGradient) : AnyShapeStyle(Color.secondary))
                 .brightness(pulsing ? peakBright : restBright)
                 .scaleEffect(pulsing ? 1 + scaleAmp : 1)
-                .rotationEffect(.degrees(pulsing ? tiltAmp : 0))
                 .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity((0.30 + 0.50 * intensity) * glowFactor) : .clear,
                         radius: active ? (1 + 7 * intensity) * glowFactor : 0)
                 .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
