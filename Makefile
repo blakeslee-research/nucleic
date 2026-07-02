@@ -49,6 +49,10 @@ stable:
 app-dev:
 	./scripts/package-app.sh dev
 
+## app-canary: package the canary channel as dist/Nucleic Canary.app
+app-canary:
+	./scripts/package-app.sh canary
+
 ## app-beta: package the beta channel as dist/Nucleic Beta.app
 app-beta:
 	./scripts/package-app.sh beta
