@@ -53,6 +53,7 @@ import Testing
             .setSessionAutoShip(sid, false),
             .setSessionShipBranch(sid, "main"),
             .setSessionShipBranch(sid, nil),
+            .cancelQueuedMessage(sid, UUID(uuidString: "11111111-1111-1111-1111-111111111111")!),
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
     }
