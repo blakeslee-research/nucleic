@@ -4743,7 +4743,12 @@ public final class AppStore: ConflictArbiter {
         if let adding { alarmingSessions.insert(adding) }
         if let clearing { alarmingSessions.remove(clearing) }
         let nowRinging = !alarmingSessions.isEmpty
-        if nowRinging != wasRinging { chatAlarmHook?(nowRinging) }
+        if nowRinging != wasRinging {
+            chatAlarmHook?(nowRinging)
+            // Same edge feeds the Dock bounce; the app layer holds it for a minute before
+            // acting, and stops it early on this `false`.
+            chatDockBounceHook?(nowRinging)
+        }
     }
 
     /// Ring the matching system sound when a chat's displayed status transitions into "Done"
