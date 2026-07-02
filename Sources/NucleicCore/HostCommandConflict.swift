@@ -65,6 +65,37 @@ public enum HostCommandClearance: Sendable, Equatable {
     case conflict([HostCommandConflict])
 }
 
+/// One session parked in the FIFO wait queue (HOST_EXEC §concurrency). When the user chooses
+/// **Wait** on a conflict prompt instead of "Run anyway"/"Cancel", the session enters this queue
+/// and polls until its turn: the running twin has finished and no earlier waiter still contends.
+/// `command` + `projectID` let the queue decide *who's next* the same way `conflicts` decides *is
+/// there a clash* — fuzzy and per-project. Array order in the queue is the FIFO order (front runs
+/// first), so `enqueuedAt` is captured only for display/diagnostics, never for ordering.
+public struct QueuedHostCommand: Sendable, Equatable, Identifiable {
+    public let sessionID: SessionID
+    public let projectID: ProjectID
+    public let command: String
+    public let enqueuedAt: Date
+    public var id: String { sessionID.rawValue }
+    public init(sessionID: SessionID, projectID: ProjectID, command: String, enqueuedAt: Date) {
+        self.sessionID = sessionID
+        self.projectID = projectID
+        self.command = command
+        self.enqueuedAt = enqueuedAt
+    }
+}
+
+/// Signalling constants shared between the conflict prompt's UI and the host-exec gate that reads
+/// its decision (HOST_EXEC §concurrency).
+public enum HostCommandConflictSignal {
+    /// Key placed in an approval decision's `updatedInput` to mark the user's choice as **Wait**
+    /// (join the FIFO queue and poll) rather than "Run anyway". Both are non-deny `.allow`
+    /// decisions, so the gate (`ClaudeCodeBackend.surfaceHostCommandConflict`) tells them apart by
+    /// this flag. Kept off the generic `Decision` enum on purpose: "wait" is meaningless for every
+    /// other approval, so it stays a scoped, host-exec-only signal.
+    public static let waitInputKey = "host_command_wait"
+}
+
 /// Pure, deterministic fuzzy comparison of host commands — the model-free core (mirrors
 /// `ConflictDetector`). Reuses `CommandSummary.classify` for the command word + coarse category,
 /// then layers a token-similarity net so near-identical commands match even outside the modelled
