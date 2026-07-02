@@ -1947,8 +1947,13 @@ struct AskUserQuestionBar: View {
                     .foregroundStyle(isOn ? palette.attention : .secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label).font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let description, !description.isEmpty {
+                        // Let the subtext wrap to as many lines as it needs — inside a Button
+                        // label with a trailing Spacer, an unconstrained Text truncates to one
+                        // line, hiding the rest of the answer. Matches AskUserQuestionResultCard.
                         Text(description).font(.subheadline).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer()
