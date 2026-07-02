@@ -9,9 +9,10 @@ public actor SyncHost {
     private let identity: DeviceIdentity
     private let bridge: any SyncHostBridge
     private let store: any PairedDeviceStore
-    /// Optional out-of-band push path (docs/CLOUD_INFRA.md §3); nil until the relay is
-    /// configured — everything else works unchanged without it.
-    private let pushRelay: PushRelayClient?
+    /// Optional out-of-band push path (docs/CLOUD_INFRA.md §3) — the relay, or this Mac
+    /// sending APNS directly; nil until one is configured — everything else works
+    /// unchanged without it.
+    private let pushRelay: (any ApprovalPushing)?
 
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
@@ -23,7 +24,7 @@ public actor SyncHost {
         identity: DeviceIdentity,
         bridge: any SyncHostBridge,
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(),
-        pushRelay: PushRelayClient? = nil
+        pushRelay: (any ApprovalPushing)? = nil
     ) {
         self.identity = identity
         self.bridge = bridge
@@ -88,9 +89,10 @@ public actor SyncHost {
             for handler in handlers {
                 connected.insert(await handler.connectedDeviceID())
             }
-            for device in await store.all() where device.pushToken != nil {
-                guard !connected.contains(device.deviceID) else { continue }
-                Task { await pushRelay.wake(deviceID: device.deviceID) }
+            for device in await store.all() {
+                guard let token = device.pushToken, !token.isEmpty,
+                      !connected.contains(device.deviceID) else { continue }
+                Task { await pushRelay.wake(deviceID: device.deviceID, token: token) }
             }
         }
     }

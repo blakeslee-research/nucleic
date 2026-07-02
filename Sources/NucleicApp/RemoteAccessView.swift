@@ -52,29 +52,75 @@ struct RemoteAccessSection: View {
     }
 }
 
-/// Settings for the out-of-band approval push (docs/PUSH_SETUP.md §3–4): the relay URL, the
-/// admin bearer, and which APNS environment the paired phones' builds use. Read at runtime by
-/// `PushRelayConfig.resolve()` (same keys as the env-var overrides) when the sync server
-/// starts, so applying a change restarts remote access if it's running. Push stays entirely
-/// off while URL or secret is blank — today's default until the relay is provisioned.
+/// Settings for the out-of-band approval push (docs/PUSH_SETUP.md §4): wake a paired,
+/// not-connected iPhone with a content-free APNS tickle, sent either **by this Mac**
+/// (it holds the APNS `.p8` key and talks to Apple directly — no relay dependency) or via
+/// the **Cloudflare relay** (the relay holds the key). All values are runtime host
+/// settings read by `DirectAPNSConfig` / `PushRelayConfig` when the sync server starts
+/// (env vars of the same names win, for scripted runs); the direct sender takes
+/// precedence when both are configured, matching the picker. Applying a change restarts
+/// remote access if it's running.
 private struct PushRelaySection: View {
     @Environment(AppStore.self) private var store
+    // Sender selection is implicit in what's configured (direct wins); the picker just
+    // chooses which fields to show and which config to fill in.
+    @AppStorage("nucleic.pushSenderUI") private var senderUI = "direct"
+    // Direct-from-this-Mac (DirectAPNSConfig keys).
+    @AppStorage("NUCLEIC_APNS_KEY_PATH") private var keyPath = ""
+    @AppStorage("NUCLEIC_APNS_KEY_ID") private var keyID = ""
+    @AppStorage("NUCLEIC_APNS_TEAM_ID") private var teamID = "L7UDTQ6F5W"
+    // Relay (PushRelayConfig keys).
     @AppStorage("NUCLEIC_RELAY_URL") private var relayURL = ""
     @AppStorage("NUCLEIC_RELAY_ADMIN_SECRET") private var adminSecret = ""
+    // Shared: which APNS environment the phone builds use.
     @AppStorage("NUCLEIC_APNS_ENV") private var apnsEnv = "sandbox"
-    /// What the sync server was last started with, to enable Apply only on real changes.
-    @State private var applied: (String, String, String)?
+    /// Snapshot of what the sync server last started with, so Apply appears only on real changes.
+    @State private var applied: [String]?
 
+    private var current: [String] { [keyPath, keyID, teamID, relayURL, adminSecret, apnsEnv] }
     private var dirty: Bool {
         guard store.syncRunning, let applied else { return false }
-        return applied != (relayURL, adminSecret, apnsEnv)
+        return applied != current
+    }
+    private var configured: Bool {
+        senderUI == "direct"
+            ? !(keyPath.isEmpty || keyID.isEmpty || teamID.isEmpty)
+            : !(relayURL.isEmpty || adminSecret.isEmpty)
     }
 
     var body: some View {
-        Section("Approval push (relay)") {
-            TextField("Relay URL", text: $relayURL, prompt: Text("https://api.nucleic.blakeslee.xyz"))
-                .autocorrectionDisabled()
-            SecureField("Relay admin secret", text: $adminSecret)
+        Section("Approval push") {
+            Picker("Send via", selection: $senderUI) {
+                Text("This Mac (direct APNS)").tag("direct")
+                Text("Cloud relay").tag("relay")
+            }
+            .onChange(of: senderUI) { _, mode in
+                // The direct config wins at resolve time, so leaving it filled would
+                // shadow a relay selection — clear the unselected side's required keys.
+                if mode == "relay" { keyPath = ""; keyID = "" }
+            }
+
+            if senderUI == "direct" {
+                HStack {
+                    TextField("APNS key (.p8)", text: $keyPath, prompt: Text("~/keys/AuthKey_ABC123.p8"))
+                        .autocorrectionDisabled()
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = false
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url { keyPath = url.path }
+                    }
+                }
+                TextField("Key ID", text: $keyID, prompt: Text("ABC123DEF4"))
+                    .autocorrectionDisabled()
+                TextField("Team ID", text: $teamID)
+                    .autocorrectionDisabled()
+            } else {
+                TextField("Relay URL", text: $relayURL, prompt: Text("https://api.nucleic.blakeslee.xyz"))
+                    .autocorrectionDisabled()
+                SecureField("Relay admin secret", text: $adminSecret)
+            }
+
             Picker("APNS environment", selection: $apnsEnv) {
                 Text("Sandbox (Xcode installs)").tag("sandbox")
                 Text("Production (TestFlight / App Store)").tag("production")
@@ -84,17 +130,28 @@ private struct PushRelaySection: View {
                     Task {
                         await store.stopSyncServer()
                         await store.startSyncServer()
-                        applied = (relayURL, adminSecret, apnsEnv)
+                        applied = current
                     }
                 }
             }
-            Text(relayURL.isEmpty || adminSecret.isEmpty
-                ? "Optional. When set, the Mac wakes paired iPhones for approvals via a content-free push even when they aren't connected. Requires the deployed relay (docs/PUSH_SETUP.md)."
-                : "Push wake is armed. The push itself carries no code or approval detail — the phone pulls the real approval over the encrypted channel.")
+            Text(footer)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear { applied = (relayURL, adminSecret, apnsEnv) }
+        .onAppear {
+            applied = current
+            // Reflect an existing configuration in the picker on first open.
+            if keyPath.isEmpty, keyID.isEmpty, !relayURL.isEmpty { senderUI = "relay" }
+        }
+    }
+
+    private var footer: String {
+        if !configured {
+            return senderUI == "direct"
+                ? "Optional. Point at your APNS auth key and the Mac wakes paired iPhones for approvals itself — no cloud relay involved. The push still transits Apple (iOS offers no other background wake), but carries no code or approval detail."
+                : "Optional. The relay holds the APNS key and wakes paired iPhones when this Mac asks. Requires the deployed relay (docs/PUSH_SETUP.md §3)."
+        }
+        return "Push wake is armed. The tickle carries no code or approval detail — the phone pulls the real approval over the encrypted channel."
     }
 }
 

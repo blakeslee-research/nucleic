@@ -96,28 +96,36 @@ from `cloud/nucleic-edge/` with `wrangler` authed (`npx wrangler login`, or `CLO
 Optional: authorize the Cloudflare connectors in claude.ai connector settings if you want agent
 sessions to be able to run this provisioning next time.
 
-## 4. Mac host — point it at the relay
+## 4. Mac host — choose a push sender
 
-**These are runtime settings on the host Mac, not build settings.** `PushRelayConfig.resolve()`
-reads them when the sync server starts — process environment first (useful for `make run` /
-CI), then UserDefaults. A Finder-launched app never sees shell env vars, so the normal path is
-the in-app UI:
+**These are runtime settings on the host Mac, not build settings.** They're read when the
+sync server starts — process environment first (useful for `make run` / CI), then the
+same-named UserDefaults keys the Settings UI writes. A Finder-launched app never sees shell
+env vars, so the normal path is **Nucleic ▸ Settings ▸ Remote ▸ "Approval push"**, which
+offers two senders (pick either; both send the identical content-free tickle):
 
-**Nucleic ▸ Settings ▸ Remote ▸ "Approval push (relay)"** — enter the relay URL
-(`https://api.nucleic.blakeslee.xyz`), the `RELAY_ADMIN_SECRET` from §3, pick the APNS
-environment (sandbox = Xcode dev installs, production = TestFlight / App Store), and hit
-**Apply** (it restarts remote access so the new config takes effect). Push stays entirely off
-while URL or secret is blank.
+**Option A — This Mac (direct APNS, no relay).** The Mac holds the `.p8` from §1 and talks
+to `api.push.apple.com` itself. No Cloudflare dependency for push at all; the push still
+transits Apple's servers — iOS gives a backgrounded app no other wake path, even on the same
+LAN. Fill in the key file, Key ID, and Team ID (env-var form:
+`NUCLEIC_APNS_KEY_PATH`, `NUCLEIC_APNS_KEY_ID`, `NUCLEIC_APNS_TEAM_ID`, optional
+`NUCLEIC_APNS_TOPIC` — defaults to the correct `xyz.blakeslee.nucleic-remote`).
 
-Equivalent for scripted/dev runs — env vars of the same names:
+**Option B — Cloud relay.** The relay holds the APNS key (§3 secrets) and this Mac asks it
+to wake devices. Fill in the relay URL (`https://api.nucleic.blakeslee.xyz`) and the
+`RELAY_ADMIN_SECRET` (env-var form: `NUCLEIC_RELAY_URL`, `NUCLEIC_RELAY_ADMIN_SECRET`).
+This is the path that will matter once full relay transport ships (phone reachable off-LAN);
+until then A and B are equivalent in effect.
 
-```sh
-NUCLEIC_RELAY_URL=… NUCLEIC_RELAY_ADMIN_SECRET=… NUCLEIC_APNS_ENV=sandbox make run
-```
+Shared: the **APNS environment** picker (`NUCLEIC_APNS_ENV`) must match the phone build —
+sandbox for Xcode dev installs, production for TestFlight / App Store. Hit **Apply** (it
+restarts remote access). Push stays entirely off while the chosen sender's fields are blank;
+when both are configured, direct wins.
 
-From then on: each phone's APNS token is mirrored to the relay after its sync Hello, and an
-approval arriving while a phone holds no live socket triggers a content-free wake (throttled
-to one per device per 30s).
+From then on: an approval arriving while a phone holds no live socket triggers the wake
+(throttled to one per device per 30s). With the relay sender, each phone's APNS token is
+also mirrored to the relay after its sync Hello; the direct sender needs no registration —
+the host already holds the token from the Hello.
 
 ## 5. On-device verification (needs a physical iPhone)
 
