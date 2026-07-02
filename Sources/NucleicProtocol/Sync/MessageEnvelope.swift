@@ -32,6 +32,9 @@ public enum ClientMsg: Sendable, Equatable {
     case setSessionAuto(SessionID, Bool)
     case setSessionAutoShip(SessionID, Bool)
     case setSessionShipBranch(SessionID, String?)
+    /// Cancel one queued (not-yet-sent) follow-up by id — matches the Mac composer's per-message
+    /// ✕. The `UUID` is the `QueuedMessage.id` from the session summary.
+    case cancelQueuedMessage(SessionID, UUID)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
