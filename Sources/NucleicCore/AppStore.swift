@@ -795,6 +795,9 @@ public final class AppStore: ConflictArbiter {
         archivedProjects = loaded.filter { $0.isArchived }
             .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Keep the service lock current after every reload (create/convert/delete all reload
+        // here), and run the one-shot first-install remnant adopt on the first launch pass.
+        reconcileContainerService()
     }
 
     /// Reconcile the container-service master switch against the presence of Nucleic Control
