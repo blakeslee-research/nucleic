@@ -220,6 +220,10 @@ extension ClientMsg: Codable {
             try c.encode("setSessionShipBranch", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encodeIfPresent(branch, forKey: .branch)
+        case .cancelQueuedMessage(let id, let messageID):
+            try c.encode("cancelQueuedMessage", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(messageID, forKey: .messageID)
         }
     }
 }
