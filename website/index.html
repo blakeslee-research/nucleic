@@ -190,10 +190,8 @@
   .nucleus{fill:var(--ink)}
   @keyframes spin{to{transform:rotate(360deg)}}
   .sys{transform-origin:200px 200px;animation:spin 90s linear infinite}
-  /* instrument bezel counter-rotates against the system spin for parallax depth */
-  .gyro{transform-origin:200px 200px;animation:spin 240s linear infinite reverse}
   @media (prefers-reduced-motion:reduce){
-    .sys,.gyro{animation:none}
+    .sys{animation:none}
     .dot,.pulse,.ping{display:none}
   }
 
