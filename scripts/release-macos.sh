@@ -127,6 +127,17 @@ if [ "${NUCLEIC_VERSION_COMMIT:-1}" = "1" ] && ! git diff --quiet -- VERSION 2>/
     && echo "▸ Committed version bump → v$REL_VERSION (build $REL_BUILD)"
 fi
 
+# 8. Propagate this version DOWN the channel chain: fast-forward any less-stable branch
+#    (dev/canary/…) whose VERSION now trails this release, so lower channels never lag a
+#    version a more-stable one already shipped. VERSION-only commits on local branches; push
+#    them with your usual pushes. Off with NUCLEIC_SYNC_LOWER=0; runs only when we committed
+#    the bump above (so the branch tip reflects the new version). Non-fatal — the release itself
+#    already succeeded.
+if [ "${NUCLEIC_SYNC_LOWER:-1}" = "1" ] && [ "${NUCLEIC_VERSION_COMMIT:-1}" = "1" ] && [ -x scripts/sync-version.sh ]; then
+  scripts/sync-version.sh --apply \
+    || echo "  (version sync to lower branches skipped/failed — run 'make sync-versions APPLY=1' by hand)"
+fi
+
 echo
 echo "✓ Release artifact ready:"
 echo "    $DMG"
