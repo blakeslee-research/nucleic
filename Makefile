@@ -19,7 +19,7 @@ BUILDSYS := --build-system native
 
 .PHONY: dev run canary beta rc stable test clean app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable ios-release \
-        edge-deps edge-build edge-test edge-deploy
+        sync-versions edge-deps edge-build edge-test edge-deploy
 
 ## dev: build the dev channel (process: nucleic-local)
 dev:
