@@ -9,6 +9,7 @@ channel's **`latest`** alias to the current versioned DMG, so anything elsewhere
 "Download" button, docs, a chat link — can point at one stable URL that never needs updating:
 
 ```
+GET https://updates.nucleic.blakeslee.xyz/canary/latest → 302 → …/canary/Nucleic-Canary-<ver>.dmg
 GET https://updates.nucleic.blakeslee.xyz/beta/latest   → 302 → …/beta/Nucleic-Beta-<ver>.dmg
 GET https://updates.nucleic.blakeslee.xyz/rc/latest     → 302 → …/rc/Nucleic-RC-<ver>.dmg
 GET https://updates.nucleic.blakeslee.xyz/stable/latest → 302 → …/stable/Nucleic-<ver>.dmg
