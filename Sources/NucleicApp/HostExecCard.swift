@@ -111,6 +111,25 @@ struct HostExecCard: View {
         .background(accent.opacity(0.05), in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(accent.opacity(0.12), lineWidth: 1))
     }
+
+    /// The agent's stated reason for needing the host. Labeled as the agent's claim (not verified)
+    /// so the user reads it as intent to check against the command above, never as fact.
+    private func reasonBlock(_ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Agent's reason (unverified)")
+                .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            Text(reason)
+                .font(.caption)
+                .foregroundStyle(AppTheme.primaryText)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(accent.opacity(0.05), in: .rect(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(accent.opacity(0.12), lineWidth: 1))
+        }
+    }
 }
 
 private struct HostExecHeightKey: PreferenceKey {
