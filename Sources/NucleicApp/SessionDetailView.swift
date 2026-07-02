@@ -1765,10 +1765,18 @@ struct ApprovalBar: View {
             HStack(spacing: 8) {
                 Spacer()
                 if hostCommandConflict != nil {
-                    // A conflict override is a one-off judgement call, not a trust grant: just
-                    // "Cancel" (skip this command, let the other session finish) or "Run anyway"
-                    // (it's a false positive). Never a remembered allow (HOST_EXEC §concurrency).
+                    // A conflict override is a one-off judgement call, not a trust grant: "Cancel"
+                    // (skip this command, tell the agent to retry), "Wait" (queue behind the running
+                    // twin and auto-run once it's clear), or "Run anyway" (it's a false positive).
+                    // Never a remembered allow (HOST_EXEC §concurrency).
                     Button("Cancel") { respond(.deny(reason: "Skipped to avoid a concurrent host command")) }
+                    // "Wait" is a non-deny allow, tagged so the host-exec gate queues it (FIFO) instead
+                    // of overriding — see HostCommandConflictSignal.waitInputKey.
+                    Button("Wait") {
+                        respond(.allow(updatedInput: .object([
+                            HostCommandConflictSignal.waitInputKey: .bool(true)
+                        ])))
+                    }
                     Button("Run anyway") { respond(.allow()) }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
