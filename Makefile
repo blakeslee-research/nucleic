@@ -84,13 +84,16 @@ dmg-rc:
 dmg-stable:
 	./scripts/make-dmg.sh stable
 
-# Releases bump ./VERSION: build number always +1, plus a semver bump via BUMP (default minor).
+# Releases bump ./VERSION: build number always +1, plus a semver bump via BUMP. Default is minor,
+# except the fast-moving canary channel which defaults to patch. BUMP overrides either.
 #   make release-beta                 # 0.1.0 (827) -> 0.2.0 (828): minor (the default)
+#   make release-canary               # 0.1.0 (827) -> 0.1.1 (828): patch (canary's default)
 #   make release-beta BUMP=major      # -> 1.0.0 (828)
 #   make release-beta BUMP=patch      # -> 0.1.1 (828)
+#   make release-canary BUMP=minor    # -> 0.2.0 (828): override canary's patch default
 #   make release-beta BUMP=build      # -> 0.1.0 (828): build number only
 
-## release-canary: signed + notarized + stapled DMG release (canary channel). BUMP=major|minor|patch
+## release-canary: signed + notarized + stapled DMG release (canary channel). BUMP=major|minor|patch (default: patch)
 release-canary:
 	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh canary
 
