@@ -47,6 +47,9 @@ struct HostExecCard: View {
                     .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             }
             commandBlock
+            if let reason, !reason.isEmpty {
+                reasonBlock(reason)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
