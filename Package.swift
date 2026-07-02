@@ -9,7 +9,7 @@ import PackageDescription
 //        dev -> nucleic-local   canary -> nucleic-canary   beta -> nucleic-beta
 //        rc -> nucleic-rc   stable -> nucleic
 //   • a compile-time define (`NUCLEIC_STABLE/RC/BETA/CANARY/DEV`) read by NucleicApp for its build
-//     identity + warning banner (red local / orange canary / blue beta / gold release-candidate /
+//     identity + warning banner (red local / yellow canary / blue beta / gold release-candidate /
 //     none stable), and by NucleicCore's `ContainerManager` to suffix non-release container names.
 // Branch mapping (see BUILD.md): dev builds from `dev`, canary from `canary`, beta from `staging`,
 // rc from `rc`, stable from `main`.
