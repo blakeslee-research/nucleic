@@ -109,6 +109,10 @@ release-rc:
 release-stable:
 	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh stable
 
+## sync-versions: fast-forward each less-stable channel branch's VERSION up to its more-stable upstream (dry-run; APPLY=1 to write). Also runs automatically after a release.
+sync-versions:
+	./scripts/sync-version.sh $(if $(APPLY),--apply)
+
 ## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight)
 ios-release:
 	./scripts/ios-release.sh
