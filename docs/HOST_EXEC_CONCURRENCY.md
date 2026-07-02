@@ -172,8 +172,11 @@ follow-up.
 ## 7. Tests
 
 `HostCommandConflictTests` covers the detector (identical / same-build-tool / different-toolchain /
-near-identical / reads / empties / own-session exclusion / multi-session naming).
-`ConflictCoordinatorTests.hostCommandFailsOpenWithoutArbiter` covers the fail-open seam.
+near-identical / reads / empties / own-session exclusion / multi-session naming) and the FIFO
+`queuedWaiterMayClaim` (blocked-while-twin-runs / claims-once-clear / FIFO order between contenders /
+independent waiter not held back / per-project fairness).
+`ConflictDetectorTests.hostCommandFailsOpenWithoutArbiter` and `queuedHostCommandFailsOpenWithoutArbiter`
+cover the fail-open seam for both the claim and the wait-queue methods.
 
 ## 8. Considerations / open questions
 
