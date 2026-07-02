@@ -2552,6 +2552,7 @@ public final class AppStore: ConflictArbiter {
         // session-teardown path. No `await`, so the prune→check→claim stays one atomic MainActor turn.
         let liveIDs = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
         runningHostCommands = runningHostCommands.filter { liveIDs.contains($0.key) }
+        hostCommandWaitQueue = hostCommandWaitQueue.filter { liveIDs.contains($0.sessionID) }
 
         if !override {
             let conflicts = HostCommandConflictDetector.conflicts(
