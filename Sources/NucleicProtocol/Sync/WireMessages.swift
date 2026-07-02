@@ -210,6 +210,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case sessionID, projectID, projectName, backend, status, disposition, title, branch
         case lastSeq, diffStat, pendingApprovalCount, favorite, archived, queuedMessage
+        case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
     }
 
