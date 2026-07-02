@@ -972,14 +972,21 @@ public actor ClaudeCodeBackend: AgentBackend {
         emit(.approvalResolved(resolved), nativeType: nil)
 
         switch resolved.decision {
-        case .allow, .allowAlways:
-            return true  // "Run anyway" (and any blanket allow) → override the detector
+        case .allow(let updatedInput):
+            // "Wait" and "Run anyway" both come back as `.allow`; the Wait button flags itself in
+            // `updatedInput`, so a present-and-true flag means queue, otherwise override now.
+            if updatedInput?[HostCommandConflictSignal.waitInputKey]?.boolValue == true {
+                return .wait
+            }
+            return .runAnyway
+        case .allowAlways:
+            return .runAnyway  // a blanket allow → override the detector
         case .deny:
-            return false
+            return .skip
         case .cancelRun:
             interruptRequested = true
             handle?.sendSignal(SIGINT)
-            return false
+            return .skip
         }
     }
 
