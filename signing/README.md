@@ -4,7 +4,7 @@ How Nucleic is code-signed and shipped:
 
 - **macOS** is distributed **directly** (not via the App Store): Developer-ID-signed,
   notarized, stapled **DMGs**, with in-app **Sparkle** auto-update per channel
-  (beta / rc / stable).
+  (canary / beta / rc / stable).
 - **iOS** (`NucleicRemote`) goes through the **App Store**: archived, uploaded to App
   Store Connect, distributed as **TestFlight** betas/RCs and promoted to store releases.
 
