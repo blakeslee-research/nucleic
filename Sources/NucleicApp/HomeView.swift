@@ -79,12 +79,12 @@ struct HomeView: View {
             }
             .scrollContentBackground(.hidden)
             Divider()
-            chatBar
+            // The dashboard's pinned "start a new chat" bar — the same composer the ⌘⇧N
+            // floating panel presents, bound here to the persisted home draft.
+            NewChatComposer(draft: $store.homeDraft)
         }
         .task { await store.loadDashboard() }
         .task { await store.loadTodos() }
-        .task(id: selectedProject?.id) { await loadBranches() }
-        .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
     }
 
     /// Activity and usage cards: side by side when there's room, but once the row
