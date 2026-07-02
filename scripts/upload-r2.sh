@@ -21,12 +21,13 @@
 # Auth: wrangler must be logged in (`wrangler login`) or CLOUDFLARE_API_TOKEN set with R2 write.
 set -euo pipefail
 
-CHANNEL="${1:?usage: upload-r2.sh (beta|rc|stable)}"
+CHANNEL="${1:?usage: upload-r2.sh (canary|beta|rc|stable)}"
 case "$CHANNEL" in
+  canary) SLUG="Nucleic-Canary" ;;
   beta)   SLUG="Nucleic-Beta" ;;
   rc)     SLUG="Nucleic-RC" ;;
   stable) SLUG="Nucleic" ;;
-  *) echo "usage: $0 {beta|rc|stable}" >&2; exit 2 ;;
+  *) echo "usage: $0 {canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
