@@ -471,9 +471,28 @@ struct NewChatComposer: View {
 /// quick-launch message never bleeds into the home bar's persisted draft) and hands
 /// `NewChatComposer` the `floating` flag that adds its titled header and self-dismiss.
 struct NewChatComposerSheet: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
 
     var body: some View {
         NewChatComposer(draft: $draft, floating: true)
+            // The panel keeps its own rounded card chrome; the sheet's own background is
+            // cleared below so the window shows through the empty space around it.
+            .background(.regularMaterial, in: .rect(cornerRadius: 16))
+            // Fill the window and pin the panel near the top (where the sheet used to sit), so a
+            // click in the empty space around it lands on the dismiss backdrop below — the
+            // click-outside-to-close feel of a popover, which a plain modal sheet doesn't offer.
+            // The panel's own material intercepts its clicks, so only the surrounding space
+            // dismisses.
+            .padding(.top, 40)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background {
+                Rectangle().fill(.black.opacity(0.001))
+                    .contentShape(.rect)
+                    .onTapGesture { dismiss() }
+            }
+            // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
+            // around the floating panel instead of a full-window sheet fill.
+            .presentationBackground(.clear)
     }
 }
