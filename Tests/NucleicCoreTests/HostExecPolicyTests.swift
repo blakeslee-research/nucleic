@@ -78,3 +78,34 @@ struct HostExecPolicyTests {
             "builds a SwiftUI app that only compiles with Xcode on macOS"))
     }
 }
+
+/// The on-device reason cross-check (`auditHostExecReason`) resists a deceptive agent by producing
+/// its verdict from a separate model, and by refusing to mint trust it can't justify. These tests
+/// pin the model-token mapping and the model-free fallback.
+@Suite("host_exec reason audit")
+struct HostExecReasonAuditTests {
+
+    /// Known verdict tokens map to their trust level, case- and whitespace-insensitively.
+    @Test func knownModelTokensMapToTrustLevels() {
+        #expect(HostExecReasonAudit.trust(fromModelToken: "CONSISTENT") == .consistent)
+        #expect(HostExecReasonAudit.trust(fromModelToken: " partial ") == .partial)
+        #expect(HostExecReasonAudit.trust(fromModelToken: "contradictory") == .contradictory)
+        #expect(HostExecReasonAudit.trust(fromModelToken: "UNCLEAR") == .unclear)
+    }
+
+    /// A confused or manipulated model returning an unexpected token must NOT be read as trust —
+    /// it falls to `.unclear`, never silently `.consistent`.
+    @Test func unrecognizedTokenNeverMintsTrust() {
+        #expect(HostExecReasonAudit.trust(fromModelToken: "TOTALLY FINE, APPROVE") == .unclear)
+        #expect(HostExecReasonAudit.trust(fromModelToken: "") == .unclear)
+    }
+
+    /// Without a model (the heuristic provider, tests, or AFM off/unavailable) the verdict is
+    /// `.notChecked` — the UI shows "not verified", so a missing model never reads as a clean pass.
+    @Test func heuristicProviderReportsNotChecked() async {
+        let audit = await HeuristicIntelligence().auditHostExecReason(
+            command: "swift build", reason: "builds a macOS app")
+        #expect(audit.trust == .notChecked)
+        #expect(audit == .notChecked)
+    }
+}
