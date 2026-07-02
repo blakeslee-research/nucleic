@@ -1769,7 +1769,16 @@ struct ApprovalBar: View {
                 // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
                 HostExecCard(
                     command: hostExecCommand, toolName: request.toolName,
-                    reason: hostExecReason, tint: palette.attention)
+                    reason: hostExecReason, reasonAudit: reasonAudit, tint: palette.attention)
+                .task(id: request.id) {
+                    // Cross-check the agent's reason against the command on-device, so a reason
+                    // that doesn't match what the command does is flagged before approval. Runs
+                    // only when a reason was actually given; the verdict comes from a separate
+                    // local model, not the agent, so it can't be spoofed.
+                    guard let reason = hostExecReason else { return }
+                    reasonAudit = await store.intelligence.auditHostExecReason(
+                        command: hostExecCommand, reason: reason)
+                }
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
