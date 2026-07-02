@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Bump the release version state in ./VERSION.
+# Bump a release version-state file (default ./VERSION; the Mac app).
 #
 #   scripts/bump-version.sh [build|patch|minor|major]
+#   NUCLEIC_VERSION_FILE=ios/VERSION scripts/bump-version.sh [build|patch|minor|major]
 #
 # Always increments the build number (CFBundleVersion) by 1. The argument additionally bumps a
 # semver component of the marketing version (CFBundleShortVersionString), resetting lower ones.
@@ -13,13 +14,17 @@
 #   patch            bump patch                    0.1.0 (827) -> 0.1.1 (828)
 #   build            build number only             0.1.0 (827) -> 0.1.0 (828)
 #
-# Rewrites ./VERSION and prints "<marketing> <build>" (the new values) to stdout, so callers can
-# capture them. Normally invoked by scripts/release-macos.sh; safe to run by hand to pre-bump.
+# Which file it bumps is set by NUCLEIC_VERSION_FILE (default ./VERSION). The Mac release
+# (scripts/release-macos.sh) bumps ./VERSION; the iOS release (scripts/ios-release.sh) bumps
+# ios/VERSION — separate state so the two apps version independently.
+#
+# Rewrites the file and prints "<marketing> <build>" (the new values) to stdout, so callers can
+# capture them. Normally invoked by the release scripts; safe to run by hand to pre-bump.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FILE="$ROOT/VERSION"
+FILE="${NUCLEIC_VERSION_FILE:-$ROOT/VERSION}"
 KIND="${1:-minor}"
 
 # Defaults so a missing/partial VERSION file still works (fresh checkout).
