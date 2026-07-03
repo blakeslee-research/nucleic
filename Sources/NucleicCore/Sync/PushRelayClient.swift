@@ -60,35 +60,37 @@ struct RelayHostCredential: Sendable {
 /// Keychain persistence for the relay credential (same pattern as `HostIdentityStore`).
 enum RelayCredentialStore {
     private static let account = "com.nucleic.host.relay-credential"
+    private static let reownKey = "nucleic.keychain.reowned.relayCredential"
 
-    static func load() -> RelayHostCredential? {
-        let query: [String: Any] = [
+    private static var identity: [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+    }
+
+    static func load() -> RelayHostCredential? {
+        var query = identity
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data, let joined = String(data: data, encoding: .utf8),
               let dot = joined.firstIndex(of: ".")
         else { return nil }
+        // An older Nucleic stored this without an app-owned ACL, so it re-prompts across app
+        // updates; give it the app-owned ACL once so Nucleic reads it silently thereafter.
+        KeychainOwnedAccess.reownOnce(identity: identity, migrationKey: reownKey)
         return RelayHostCredential(
             hostID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
     }
 
     static func save(_ credential: RelayHostCredential) {
-        let data = Data(credential.bearer.utf8)
-        SecItemDelete([
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-        ] as CFDictionary)
-        SecItemAdd([
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ] as CFDictionary, nil)
+        var base = identity
+        base[kSecValueData as String] = Data(credential.bearer.utf8)
+        SecItemDelete(identity as CFDictionary)
+        // App-owned ACL so Nucleic reads its own relay credential back without an authorization panel.
+        KeychainOwnedAccess.add(base)
     }
 }
 

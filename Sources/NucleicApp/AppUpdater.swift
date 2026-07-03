@@ -81,7 +81,7 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
             // through `showUpdateFound...` below.
             try updater.start()
             // Sparkle's *scheduled* background check only fires once SUScheduledCheckInterval has
-            // elapsed since the last check (24h by default; 3h only on canary), so a freshly
+            // elapsed since the last check (24h by default; 1h only on canary), so a freshly
             // launched app could sit for up to a day before an available update ever lights the
             // sidebar banner. Force one background check on launch so the banner appears promptly.
             // Sparkle recommends doing this immediately after `start()` and only when automatic
