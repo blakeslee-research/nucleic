@@ -333,6 +333,7 @@ public struct WireError: Sendable, Codable, Equatable, Error {
         case unsupported         // e.g. interrupt on a non-control scope
         case backpressure        // host overloaded; client should back off
         case protocolVersion     // version mismatch; client must upgrade
+        case channelMismatch     // remote/host built from incompatible release channels
         case malformed           // undecodable frame
     }
 
