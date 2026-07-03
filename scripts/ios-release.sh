@@ -26,7 +26,8 @@
 # Prerequisites (one-time — see signing/README.md):
 #   • An "Apple Distribution" certificate for the paid team (L7UDTQ6F5W) in the keychain.
 #   • BOTH App IDs registered + an app record created in App Store Connect, one per channel:
-#       xyz.blakeslee.nucleic-remote (+ .widgets)  and  xyz.blakeslee.nucleic-remote.canary (+ .canary.widgets)
+#       xyz.blakeslee.nucleic-remote.beta (+ .beta.widgets)  and  xyz.blakeslee.nucleic-remote.canary (+ .canary.widgets)
+#     (The bare xyz.blakeslee.nucleic-remote (+ .widgets) is the separate stable App Store record.)
 #   • An App Store Connect API key (the same one notarization uses), passed by env:
 #       NUCLEIC_ASC_KEY_PATH=/path/AuthKey_XXXX.p8
 #       NUCLEIC_ASC_KEY_ID=<KeyID>
