@@ -70,6 +70,8 @@ public protocol SyncHostBridge: Sendable {
 
 extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
+    /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
+    public var releaseChannel: ReleaseChannel? { get async { nil } }
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's
