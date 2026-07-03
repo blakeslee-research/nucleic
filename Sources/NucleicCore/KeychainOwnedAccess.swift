@@ -30,6 +30,10 @@ enum KeychainOwnedAccess {
     /// An access object naming the running app as the sole trusted application, or `nil` if the
     /// platform can't vend one (in which case callers should fall back to a plain add rather than
     /// dropping the secret). `label` is only the human-readable name shown in Keychain Access.
+    ///
+    /// Uses the legacy `SecTrustedApplication`/`SecAccess` API. It's deprecated (SecKeychain is), but
+    /// it remains the only way to set a *login-Keychain ACL* — the data-protection keychain has no
+    /// per-app trusted-application concept — so it's still current on the macOS 26 floor.
     static func appOwned(label: String = "Nucleic") -> SecAccess? {
         var trustedApp: SecTrustedApplication?
         // A nil path means "the application calling this function" — i.e. Nucleic itself.
