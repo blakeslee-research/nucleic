@@ -52,13 +52,27 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url);
 
-    const match = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
-    if (!match) return new Response("not found\n", { status: 404 });
+    const latest = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
+    const testflight = /^\/ios\/(canary|beta)\/testflight$/.exec(pathname);
+    if (!latest && !testflight) return new Response("not found\n", { status: 404 });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
     }
 
-    const appcast = await env.UPDATES.get(APPCAST[match[1]]);
+    // Static TestFlight invite redirect — a fixed link, so no appcast/R2 lookup. Cached longer than
+    // the "latest" aliases below (an hour vs. 5 min) since the target only moves on a manual link
+    // rotation, not on every release.
+    if (testflight) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: TESTFLIGHT[testflight[1]],
+          "cache-control": "public, max-age=3600",
+        },
+      });
+    }
+
+    const appcast = await env.UPDATES.get(APPCAST[latest![1]]);
     if (!appcast) return new Response("no appcast for channel\n", { status: 404 });
 
     const target = latestDmgUrl(await appcast.text());
