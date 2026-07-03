@@ -58,11 +58,13 @@ make test     # run the test suite
 Or directly:
 
 ```sh
-NUCLEIC_CHANNEL=rc swift build -c release --build-system native --product nucleic-rc
+NUCLEIC_CHANNEL=rc swift build -c release --product nucleic-rc
 ```
 
-`--build-system native` is required in this repo (iCloud + SwiftBuild codesign
-workaround).
+These builds use SwiftPM's default (SwiftBuild) backend. This repo used to force
+`--build-system native` to work around SwiftBuild's in-build codesign rejecting the
+`com.apple.provenance` xattrs iCloud stamped on files; the repo no longer lives in
+iCloud, so that workaround (and the now-deprecated `native` flag) is no longer needed.
 
 ## Packaging `.app` bundles
 
