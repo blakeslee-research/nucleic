@@ -257,7 +257,8 @@
    home indicator — only the app's own chrome) ------------------------------- */
 .nuc-ios .ios-phone{
   position:relative;
-  width:var(--w);max-width:100%;             /* height: natural (content-sized) */
+  width:var(--w);max-width:100%;
+  aspect-ratio:390/844;                      /* real iPhone screen proportion */
   display:flex;flex-direction:column;
   background:var(--bg);
   border:1px solid var(--hair);
