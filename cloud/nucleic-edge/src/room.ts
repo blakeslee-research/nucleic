@@ -83,11 +83,16 @@ export class Room implements DurableObject {
     switch (msg.t) {
       case "register": {
         // The phone hands the relay its APNS token (not secret) so the relay can wake it later.
+        // Owner-tagged with this room's DO id: in-band wakes (below) are authorized by room
+        // membership, and the tag keeps out-of-band hosts (push.ts) from waking it.
         if (me?.deviceId && typeof msg.pushToken === "string") {
           const env = msg.env === "production" ? "production" : "sandbox";
-          await this.env.NUCLEIC_PUSH_TOKENS.put(me.deviceId, JSON.stringify({ token: msg.pushToken, env }), {
-            expirationTtl: 90 * 24 * 60 * 60,
-          });
+          const hostId = `room:${this.state.id.toString()}`;
+          await this.env.NUCLEIC_PUSH_TOKENS.put(
+            me.deviceId,
+            JSON.stringify({ token: msg.pushToken, env, hostId }),
+            { expirationTtl: 90 * 24 * 60 * 60 },
+          );
         }
         break;
       }
@@ -112,8 +117,10 @@ export class Room implements DurableObject {
     if (!cfg) return;
     const rec = await this.env.NUCLEIC_PUSH_TOKENS.get(deviceId);
     if (!rec) return;
-    const { token } = JSON.parse(rec) as { token: string };
-    await sendApns(cfg, token, approvalPayload());
+    const { token, env } = JSON.parse(rec) as { token: string; env?: "sandbox" | "production" };
+    // The record's environment wins (set by the phone at registration); the global
+    // APNS_ENV secret only backstops records that predate it.
+    await sendApns({ ...cfg, env: env ?? cfg.env }, token, approvalPayload());
   }
 
   private broadcastPresence(): void {

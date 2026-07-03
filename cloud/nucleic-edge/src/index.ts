@@ -9,7 +9,7 @@
 import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
 import { apnsConfig, approvalPayload, sendApns } from "./apns";
-import { registerPushToken, type PushRegisterBody } from "./push";
+import { authedHostId, enrollHost, registerPushToken, wakeableRecord, type PushRegisterBody } from "./push";
 import {
   CONNECTION_TTL,
   MEMBERSHIP_TTL,
@@ -37,6 +37,8 @@ export default {
     if (pathname === "/v1/relay/revoke") return method(request, "POST", () => revoke(request, env));
 
     // --- push (out-of-band wake; the in-band path is the Room "wake" control frame) ---
+    if (pathname === "/v1/host/enroll")
+      return method(request, "POST", async () => enrollHost(env.NUCLEIC_PUSH_TOKENS));
     if (pathname === "/v1/push/register") return method(request, "POST", () => pushRegister(request, env));
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
 
@@ -162,25 +164,38 @@ async function revoke(request: Request, env: Env): Promise<Response> {
 
 // MARK: - Push (Phase C, out-of-band)
 
-/** Register a phone's APNS token (admin — the host uploads it after the sync Hello). */
+/** The caller's push identity: a self-enrolled host, or the operator's admin bearer
+ * (which may act on any device). Null ⇒ unauthorized. */
+async function pushCaller(request: Request, env: Env): Promise<{ hostId: string; isAdmin: boolean } | null> {
+  if (adminOk(request, env)) return { hostId: "admin", isAdmin: true };
+  const hostId = await authedHostId(env.NUCLEIC_PUSH_TOKENS, bearer(request));
+  return hostId ? { hostId, isAdmin: false } : null;
+}
+
+/** Register a phone's APNS token (the host uploads it after the sync Hello). */
 async function pushRegister(request: Request, env: Env): Promise<Response> {
-  if (!adminOk(request, env)) return unauthorized();
+  const caller = await pushCaller(request, env);
+  if (!caller) return unauthorized();
   const body = (await safeJson(request)) as PushRegisterBody | null;
-  return registerPushToken(env.NUCLEIC_PUSH_TOKENS, body);
+  return registerPushToken(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body);
 }
 
 async function pushNotify(request: Request, env: Env): Promise<Response> {
-  if (!adminOk(request, env)) return unauthorized();
+  const caller = await pushCaller(request, env);
+  if (!caller) return unauthorized();
   const cfg = apnsConfig(env);
   if (!cfg) return new Response("apns not configured", { status: 503 });
 
   const body = (await safeJson(request)) as { deviceId?: string } | null;
   if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
-  const rec = await env.NUCLEIC_PUSH_TOKENS.get(body.deviceId);
+  // Scoped: a host may only wake devices it registered (404 either way, so a probe can't
+  // distinguish "unknown device" from "someone else's device").
+  const rec = await wakeableRecord(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body.deviceId, caller.isAdmin);
   if (!rec) return new Response("no push token for device", { status: 404 });
 
-  const { token } = JSON.parse(rec) as { token: string };
-  const result = await sendApns(cfg, token, approvalPayload());
+  // The device record's environment wins (the host knows which build its phone runs);
+  // the global APNS_ENV secret is only the fallback for records that predate it.
+  const result = await sendApns({ ...cfg, env: rec.env ?? cfg.env }, rec.token, approvalPayload());
   return json(result, result.status === 200 ? 200 : 502);
 }
 
