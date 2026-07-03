@@ -201,7 +201,6 @@ struct StreakBadge: View {
                 .font(.system(size: 22 + 10 * intensity))
                 .foregroundStyle(active ? AnyShapeStyle(boltGradient) : AnyShapeStyle(Color.secondary))
                 .brightness(pulsing ? peakBright : restBright)
-                .scaleEffect(pulsing ? 1 + scaleAmp : 1)
                 .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity((0.30 + 0.50 * intensity) * glowFactor) : .clear,
                         radius: active ? (1 + 7 * intensity) * glowFactor : 0)
                 .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
