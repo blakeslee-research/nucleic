@@ -8,13 +8,22 @@
 //
 //   GET https://updates.nucleic.blakeslee.xyz/<channel>/latest  →  302  →  …/<channel>/Nucleic-….dmg
 //
-// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the four
-// `/<channel>/latest` paths reach this Worker — the appcasts (`appcast-*.xml` at the bucket root)
+// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the
+// path-scoped alias paths reach this Worker — the appcasts (`appcast-*.xml` at the bucket root)
 // and the DMGs (`<channel>/*.dmg`) keep being served straight from R2 and stay fully cacheable.
 // "Latest" is read from the channel appcast on each request (the same XML the app's updater
 // consumes), and we redirect to that appcast's newest enclosure URL verbatim — which already
 // carries the `<channel>/` folder — so there is no per-release config to touch: ship a release,
 // the alias follows.
+//
+// The Worker also fronts a second family of aliases for the iOS companion (NucleicRemote), which
+// ships through TestFlight rather than Sparkle/R2:
+//
+//   GET https://updates.nucleic.blakeslee.xyz/ios/<channel>/testflight  →  302  →  testflight.apple.com/join/…
+//
+// These are fixed public invite links, not release-derived — no appcast, no R2 read — so a single
+// stable URL on the updates host can front the TestFlight join page and be re-pointed here if a
+// link is ever rotated.
 
 import { latestDmgUrl } from "./appcast";
 
@@ -32,17 +41,38 @@ const APPCAST: Record<string, string> = {
   stable: "appcast-stable.xml",
 };
 
+// iOS channel → its fixed TestFlight public invite link. Static (not release-derived): the target
+// only changes if an invite link is deliberately regenerated, so edit it here and redeploy.
+const TESTFLIGHT: Record<string, string> = {
+  canary: "https://testflight.apple.com/join/nFnHdmAU",
+  beta: "https://testflight.apple.com/join/AaBZpbkp",
+};
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url);
 
-    const match = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
-    if (!match) return new Response("not found\n", { status: 404 });
+    const latest = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
+    const testflight = /^\/ios\/(canary|beta)\/testflight$/.exec(pathname);
+    if (!latest && !testflight) return new Response("not found\n", { status: 404 });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
     }
 
-    const appcast = await env.UPDATES.get(APPCAST[match[1]]);
+    // Static TestFlight invite redirect — a fixed link, so no appcast/R2 lookup. Cached longer than
+    // the "latest" aliases below (an hour vs. 5 min) since the target only moves on a manual link
+    // rotation, not on every release.
+    if (testflight) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: TESTFLIGHT[testflight[1]],
+          "cache-control": "public, max-age=3600",
+        },
+      });
+    }
+
+    const appcast = await env.UPDATES.get(APPCAST[latest![1]]);
     if (!appcast) return new Response("no appcast for channel\n", { status: 404 });
 
     const target = latestDmgUrl(await appcast.text());
