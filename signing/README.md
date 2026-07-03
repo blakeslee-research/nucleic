@@ -71,14 +71,17 @@ leaves the keychain; `generate_appcast` uses it to sign each update.
 
 ### 5. iOS App Store record
 
-iOS ships two coexisting TestFlight channels (like the Mac's app/canary split), each a distinct
-app record. Register **both** App IDs (Developer portal → Identifiers), plus the widget-extension
-IDs nested under each, and create the matching **app records** in App Store Connect:
+iOS ships two coexisting TestFlight channels (like the Mac's separate beta/canary apps), each a
+distinct app record. Register **both** App IDs (Developer portal → Identifiers), plus the
+widget-extension IDs nested under each, and create the matching **app records** in App Store Connect:
 
 | channel | app bundle id                          | widget extension bundle id                    |
 |---------|----------------------------------------|-----------------------------------------------|
-| beta    | `xyz.blakeslee.nucleic-remote`         | `xyz.blakeslee.nucleic-remote.widgets`        |
+| beta    | `xyz.blakeslee.nucleic-remote.beta`    | `xyz.blakeslee.nucleic-remote.beta.widgets`   |
 | canary  | `xyz.blakeslee.nucleic-remote.canary`  | `xyz.blakeslee.nucleic-remote.canary.widgets` |
+
+The bare `xyz.blakeslee.nucleic-remote` (+ `.widgets`) is the separate **stable** App Store record —
+register/create it when you ship a store release, kept distinct so beta never shares stable's record.
 
 Fill in the TestFlight test info before adding external testers (external groups need a one-time
 Beta App Review). The canary can stay internal-only if you just want it for the dev team.
