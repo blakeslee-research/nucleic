@@ -64,6 +64,33 @@ import NucleicProtocol
         await host.stop()
     }
 
+    @Test func rejectsMismatchedReleaseChannel() async throws {
+        // A beta host must refuse a canary remote (channels differ and neither pairing exception
+        // applies). The remote surfaces the host's `.channelMismatch` and never pairs.
+        let bridge = FakeSyncBridge(releaseChannel: .beta)
+        let (host, _, _, recorder, _) = try await makePaired(bridge: bridge, clientChannel: .canary)
+
+        let event = await recorder.waitFor {
+            if case .wireError = $0 { return true } else if case .ready = $0 { return true } else { return false }
+        }
+        guard case .wireError(let error) = event else { Issue.record("expected channel rejection, got welcome"); return }
+        #expect(error.code == .channelMismatch)
+        #expect(await host.pairedDevices().isEmpty)
+        await host.stop()
+    }
+
+    @Test func canaryRemoteMayPairWithLocalHost() async throws {
+        // The deliberate exception: a canary remote is allowed onto a local dev host.
+        let bridge = FakeSyncBridge(releaseChannel: .local)
+        let (host, _, _, recorder, _) = try await makePaired(bridge: bridge, clientChannel: .canary)
+
+        let ready = await recorder.waitFor { if case .ready = $0 { return true } else if case .wireError = $0 { return true } else { return false } }
+        guard case .ready(let welcome) = ready else { Issue.record("expected welcome"); return }
+        #expect(welcome.channel == .local)
+        #expect(await host.pairedDevices().count == 1)
+        await host.stop()
+    }
+
     @Test func listAndSubscribeProjectHostState() async throws {
         let bridge = FakeSyncBridge(sessions: [summary("s1")], snapshots: [SessionID(rawValue: "s1"): snapshot(for: "s1")])
         let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
