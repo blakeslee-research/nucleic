@@ -12,6 +12,10 @@ public protocol SyncHostBridge: Sendable {
     var capabilities: WireCapabilities { get async }
     /// The model/effort catalog the phone's pickers mirror (SYNC §5.2), sent in `Welcome`.
     var modelCatalog: WireModelCatalog { get async }
+    /// This host's build channel. `ConnectionHandler` rejects a `hello` whose channel is
+    /// incompatible with it (`ReleaseChannel.isCompatible`) and echoes it in `Welcome`.
+    /// `nil` disables the gate — the default for minimal/test hosts that don't declare one.
+    var releaseChannel: ReleaseChannel? { get async }
 
     /// Current session list, newest-activity first (the phone sorts attention-first itself).
     func sessionSummaries() async -> [WireSessionSummary]
