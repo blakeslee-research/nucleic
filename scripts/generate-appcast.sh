@@ -63,7 +63,16 @@ shopt -u nullglob
 echo "▸ Generating appcast for $CHANNEL from $found DMG(s)"
 # Enclosure URLs land under the channel folder → updates.nucleic.blakeslee.xyz/<channel>/<dmg>
 # (scripts/upload-r2.sh uploads the DMGs to that same key prefix). Trailing slash is required.
-"$GEN" --download-url-prefix "$FEED_BASE/$CHANNEL/" "$STAGE"
+#
+# generate_appcast mounts each DMG to read its version/build metadata, and Sparkle's compiled tool
+# still does that through the deprecated `hdiutil attach -mountpoint -nobrowse` path — printing a
+# cosmetic "…is deprecated, use diskutil image attach…" warning we can't silence at the source (it
+# lives inside the Sparkle binary; fixing it is upstream's job). Filter just those hdiutil
+# deprecation lines out of its stderr; all other output and the tool's exit status pass through
+# unchanged. fd 3 carries stdout past the grep; `|| true` stops grep-filters-everything from
+# tripping pipefail, while a real generate_appcast failure still propagates (pipefail).
+{ "$GEN" --download-url-prefix "$FEED_BASE/$CHANNEL/" "$STAGE" 2>&1 1>&3 \
+    | { grep -vE '^hdiutil: WARNING:.*deprecated' >&2 || true; } ; } 3>&1
 
 OUT="$ROOT/dist/appcast-$CHANNEL.xml"
 # generate_appcast names its output after the app's embedded SUFeedURL basename — here
