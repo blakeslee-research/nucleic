@@ -2976,7 +2976,13 @@ public final class AppStore: ConflictArbiter {
             nvrsionPendingByID[projectID] = false
             nvrsionIntegrateFailureByID[projectID] = nil
             reconsiderNvrsionAutoIntegration(projectID)
-            lastError = "Nothing on the nvrsion trunk to promote to \(base)."
+            // Being already in sync isn't a failure. A background pass says nothing at all (else the
+            // banner flashes on launch when the timer fires); an explicit press gets a green,
+            // informational note rather than the red error styling.
+            if manual {
+                lastError = "Nothing on the nvrsion trunk to promote to \(base)."
+                lastErrorIsBenign = true
+            }
             return false
         case .conflicted(let files):
             // Can't integrate automatically — flag the project so the sidebar shows a red ✗ and the
