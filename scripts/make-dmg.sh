@@ -44,13 +44,25 @@ ln -s /Applications "$STAGE/Applications"
 
 echo "▸ Building DMG → $DMG"
 rm -f "$DMG"
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$STAGE" \
-  -fs HFS+ \
-  -format UDZO \
-  -ov \
-  "$DMG" >/dev/null
+# Build a compressed (UDZO), read-only DMG from the staged folder. On macOS 26+ (Tahoe) use the
+# modern `diskutil image create from`: it packs the folder directly and performs its internal
+# mount through the non-deprecated path, so there's no `hdiutil attach -mountpoint -nobrowse`
+# deprecation warning (hdiutil's own `create`/`attach` are deprecated there too). Older macOS
+# lacks the `diskutil image` verb, so fall back to the classic one-shot hdiutil there.
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ]; then
+  diskutil image create from \
+    --format UDZO \
+    --volumeName "$APP_NAME" \
+    "$STAGE" "$DMG" >/dev/null
+else
+  hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$STAGE" \
+    -fs HFS+ \
+    -format UDZO \
+    -ov \
+    "$DMG" >/dev/null
+fi
 
 # Sign the DMG container itself (a real identity gets a secure timestamp; ad-hoc can't).
 if [ "$SIGN_ID" = "-" ]; then

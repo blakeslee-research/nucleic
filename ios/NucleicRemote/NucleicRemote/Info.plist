@@ -11,11 +11,11 @@
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<!-- Export compliance: the app ships a Noise-Protocol secure channel (X25519 /
-	     ChaCha20-Poly1305 / SHA-256 via CryptoKit) — standard, non-exempt encryption in
-	     addition to Apple's OS/HTTPS encryption. Once App Store Connect issues an export
-	     compliance code, add: <key>ITSEncryptionExportComplianceCode</key><string>…</string>
-	     to skip the per-upload prompt. -->
+	     ChaCha20-Poly1305 / SHA-256 via CryptoKit). App Store Connect's export-compliance
+	     questionnaire classified this as EXEMPT (standard algorithms / mass-market, no
+	     documentation required), so this is false ("uses no non-exempt encryption"). That
+	     suppresses the per-submission encryption prompt; no compliance code is needed. -->
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<true/>
+	<false/>
 </dict>
 </plist>
