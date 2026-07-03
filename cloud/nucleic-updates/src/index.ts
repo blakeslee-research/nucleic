@@ -8,13 +8,22 @@
 //
 //   GET https://updates.nucleic.blakeslee.xyz/<channel>/latest  →  302  →  …/<channel>/Nucleic-….dmg
 //
-// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the four
-// `/<channel>/latest` paths reach this Worker — the appcasts (`appcast-*.xml` at the bucket root)
+// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the
+// path-scoped alias paths reach this Worker — the appcasts (`appcast-*.xml` at the bucket root)
 // and the DMGs (`<channel>/*.dmg`) keep being served straight from R2 and stay fully cacheable.
 // "Latest" is read from the channel appcast on each request (the same XML the app's updater
 // consumes), and we redirect to that appcast's newest enclosure URL verbatim — which already
 // carries the `<channel>/` folder — so there is no per-release config to touch: ship a release,
 // the alias follows.
+//
+// The Worker also fronts a second family of aliases for the iOS companion (NucleicRemote), which
+// ships through TestFlight rather than Sparkle/R2:
+//
+//   GET https://updates.nucleic.blakeslee.xyz/ios/<channel>/testflight  →  302  →  testflight.apple.com/join/…
+//
+// These are fixed public invite links, not release-derived — no appcast, no R2 read — so a single
+// stable URL on the updates host can front the TestFlight join page and be re-pointed here if a
+// link is ever rotated.
 
 import { latestDmgUrl } from "./appcast";
 
