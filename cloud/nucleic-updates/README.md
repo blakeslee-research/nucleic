@@ -68,7 +68,7 @@ Prereqs: the `blakeslee.xyz` zone and the `nucleic-updates` R2 bucket (with its
 Sparkle hosting in `docs/CLOUD_INFRA.md` §1.
 
 ```sh
-npm run deploy        # wrangler deploy — registers the four /<channel>/latest routes
+npm run deploy        # wrangler deploy — registers the /<channel>/latest + /ios/<channel>/testflight routes
 ```
 
 After deploy, verify (a published beta release must exist in the bucket):
