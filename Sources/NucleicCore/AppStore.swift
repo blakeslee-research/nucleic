@@ -353,11 +353,16 @@ public final class AppStore: ConflictArbiter {
     /// Changing the message clears any deep-link (`lastErrorSessionID`) so a generic
     /// error never inherits a stale chat target — set the link *after* the message.
     public var lastError: String? {
-        didSet { if lastError != oldValue { lastErrorSessionID = nil } }
+        didSet { if lastError != oldValue { lastErrorSessionID = nil; lastErrorIsBenign = false } }
     }
     /// When `lastError` was raised by a specific chat (e.g. autoship), the session it
     /// belongs to — lets the error banner deep-link straight to the responsible chat.
     public internal(set) var lastErrorSessionID: SessionID?
+    /// True when the current `lastError` is really an informational note (e.g. "nothing on
+    /// the trunk to promote"), not a failure — the banner renders it green instead of red.
+    /// Reset to false whenever `lastError` changes, so it never leaks onto the next real error;
+    /// set it *after* assigning `lastError`.
+    public internal(set) var lastErrorIsBenign: Bool = false
     /// The conflict currently shown to the user (head of `conflictQueue`), or nil. The
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
