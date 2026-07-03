@@ -4,26 +4,30 @@
 #
 #   scripts/ios-release.sh {beta|canary} [--archive-only]
 #
-# iOS ships two coexisting TestFlight apps — the same channel model as the Mac app, minus the
-# rc/stable promotion channels (a store release is a promoted TestFlight build). Each channel is
-# a distinct app record (distinct bundle id) so both can be installed side-by-side, exactly like
-# the Mac's "Nucleic" and "Nucleic Canary":
+# iOS ships two coexisting TestFlight apps — the same channel model as the Mac app, minus the rc
+# channel. Each channel is a distinct app record (distinct bundle id) so all can be installed
+# side-by-side, exactly like the Mac's separate "Nucleic Beta", "Nucleic Canary", and "Nucleic":
 #
 #   channel  bundle id                              display name    icon              default bump
 #   -------  -------------------------------------  --------------  ----------------  ------------
-#   beta     xyz.blakeslee.nucleic-remote           Nucleic         app-logo-file     minor
+#   beta     xyz.blakeslee.nucleic-remote.beta      Nucleic Beta    app-logo-beta     minor
 #   canary   xyz.blakeslee.nucleic-remote.canary    Nucleic Canary  app-logo-canary   build
+#
+# The bare base id (xyz.blakeslee.nucleic-remote / "Nucleic" / app-logo-file — the Xcode project
+# defaults) is reserved for the stable App Store release, kept separate from the beta app so a beta
+# TestFlight build never shares stable's record.
 #
 # The channel is stamped into Info.plist (NucleicChannel → BuildBanner.swift) and drives the
 # per-channel bundle id / display name / app icon via build settings the archive step overrides
-# (NUCLEIC_BUNDLE_SUFFIX / NUCLEIC_NAME_SUFFIX / NUCLEIC_APPICON, defaulted in the Xcode project so
-# a plain `xcodebuild`/Xcode build still produces the beta app). The widget extension's bundle id
-# tracks the app's via the same suffix (…$(NUCLEIC_BUNDLE_SUFFIX).widgets).
+# (NUCLEIC_BUNDLE_SUFFIX / NUCLEIC_NAME_SUFFIX / NUCLEIC_APPICON, defaulted in the Xcode project to
+# the bare base/stable identity so a plain `xcodebuild`/Xcode build still produces a runnable app).
+# The widget extension's bundle id tracks the app's via the same suffix (…$(NUCLEIC_BUNDLE_SUFFIX).widgets).
 #
 # Prerequisites (one-time — see signing/README.md):
 #   • An "Apple Distribution" certificate for the paid team (L7UDTQ6F5W) in the keychain.
 #   • BOTH App IDs registered + an app record created in App Store Connect, one per channel:
-#       xyz.blakeslee.nucleic-remote (+ .widgets)  and  xyz.blakeslee.nucleic-remote.canary (+ .canary.widgets)
+#       xyz.blakeslee.nucleic-remote.beta (+ .beta.widgets)  and  xyz.blakeslee.nucleic-remote.canary (+ .canary.widgets)
+#     (The bare xyz.blakeslee.nucleic-remote (+ .widgets) is the separate stable App Store record.)
 #   • An App Store Connect API key (the same one notarization uses), passed by env:
 #       NUCLEIC_ASC_KEY_PATH=/path/AuthKey_XXXX.p8
 #       NUCLEIC_ASC_KEY_ID=<KeyID>
@@ -57,11 +61,13 @@ done
 CHANNEL="${CHANNEL:-beta}"   # default to the public beta
 
 # Per-channel identity. The suffixes are appended to the base bundle id / app name; the icon is the
-# Icon Composer package selected by ASSETCATALOG_COMPILER_APPICON_NAME. beta is the base app (empty
-# suffixes); canary is a distinct app with the canary icon (repo-root ./app-logo-canary.icon, wired
-# into the Xcode project) — mirroring the Mac's "Nucleic Canary".
+# Icon Composer package selected by ASSETCATALOG_COMPILER_APPICON_NAME. Both distributed channels are
+# distinct apps layered on the base identity via their own suffix + icon (repo-root .icon packages
+# wired into the Xcode project) — mirroring the Mac's separate "Nucleic Beta" and "Nucleic Canary".
+# The bare base identity (empty suffixes / app-logo-file, the Xcode project defaults) is reserved for
+# the stable App Store release, so a beta build no longer collides with stable.
 case "$CHANNEL" in
-  beta)   BUNDLE_SUFFIX="";        NAME_SUFFIX="";         APPICON="app-logo-file";   DEFAULT_BUMP="minor" ;;
+  beta)   BUNDLE_SUFFIX=".beta";   NAME_SUFFIX=" Beta";    APPICON="app-logo-beta";   DEFAULT_BUMP="minor" ;;
   canary) BUNDLE_SUFFIX=".canary"; NAME_SUFFIX=" Canary";  APPICON="app-logo-canary"; DEFAULT_BUMP="build" ;;
   *) echo "usage: $0 {beta|canary} [--archive-only]" >&2; exit 2 ;;
 esac
