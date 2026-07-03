@@ -1616,15 +1616,19 @@
 </script>
 
 <script>
-  // Reveal the top-bar "Download for Apple Silicon" button only once the hero's
-  // own download button has scrolled out of view above the viewport.
+  // Reveal the top-bar "Download for Apple Silicon" button and the "iPhone app"
+  // link only once the hero's own download button has scrolled out of view above
+  // the viewport — until then the hero carries both, and the bar stays aligned.
   (function () {
     var navBtn = document.getElementById("nav-dl");
+    var navIp = document.getElementById("nav-ip");
     var heroBtn = document.getElementById("hero-dl");
-    if (!navBtn || !heroBtn) return;
-    if (!("IntersectionObserver" in window)) { navBtn.classList.add("show"); return; }
+    var items = [navBtn, navIp].filter(Boolean);
+    if (!items.length || !heroBtn) return;
+    function set(show) { items.forEach(function (el) { el.classList.toggle("show", show); }); }
+    if (!("IntersectionObserver" in window)) { set(true); return; }
     var io = new IntersectionObserver(function (entries) {
-      navBtn.classList.toggle("show", !entries[0].isIntersecting);
+      set(!entries[0].isIntersecting);
     }, { threshold: 0 });
     io.observe(heroBtn);
   })();
