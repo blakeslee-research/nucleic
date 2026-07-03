@@ -126,6 +126,10 @@ struct PairingIntroView: View {
             }
             .buttonStyle(.borderedProminent)
 
+            // Feedback after a scan: the whole UI is still the intro until pairing completes, so
+            // without this a failed or in-flight pair looks like "nothing happened."
+            pairingStatus
+
             VStack(spacing: 6) {
                 Button { store.enterDemo() } label: {
                     Label("Explore a demo — no Mac needed", systemImage: "play.circle")
