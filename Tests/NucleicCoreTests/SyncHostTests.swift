@@ -26,7 +26,7 @@ import NucleicProtocol
     /// Spin up host + client over an in-memory pipe and pair them, returning everything the
     /// test needs to drive the conversation.
     private func makePaired(
-        bridge: FakeSyncBridge, deviceID: String = "iphone-1"
+        bridge: FakeSyncBridge, deviceID: String = "iphone-1", clientChannel: ReleaseChannel? = nil
     ) async throws -> (host: SyncHost, hostIdentity: DeviceIdentity, client: SyncClient, recorder: EventRecorder, phone: DeviceIdentity) {
         let hostIdentity = DeviceIdentity()
         let phoneIdentity = DeviceIdentity()
@@ -40,7 +40,7 @@ import NucleicProtocol
         let client = SyncClient(
             channel: clientCh, identity: phoneIdentity, hostStaticKey: payload.hostStaticKey,
             mode: .pair(secret: payload.pairingSecret), deviceID: deviceID,
-            deviceLabel: "Andrew's iPhone")
+            deviceLabel: "Andrew's iPhone", releaseChannel: clientChannel)
         let recorder = EventRecorder()
         await recorder.consume(client.start())
         return (host, hostIdentity, client, recorder, phoneIdentity)
