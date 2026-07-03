@@ -4,15 +4,18 @@
 #
 #   scripts/ios-release.sh {beta|canary} [--archive-only]
 #
-# iOS ships two coexisting TestFlight apps — the same channel model as the Mac app, minus the
-# rc/stable promotion channels (a store release is a promoted TestFlight build). Each channel is
-# a distinct app record (distinct bundle id) so both can be installed side-by-side, exactly like
-# the Mac's "Nucleic" and "Nucleic Canary":
+# iOS ships two coexisting TestFlight apps — the same channel model as the Mac app, minus the rc
+# channel. Each channel is a distinct app record (distinct bundle id) so all can be installed
+# side-by-side, exactly like the Mac's separate "Nucleic Beta", "Nucleic Canary", and "Nucleic":
 #
 #   channel  bundle id                              display name    icon              default bump
 #   -------  -------------------------------------  --------------  ----------------  ------------
-#   beta     xyz.blakeslee.nucleic-remote           Nucleic         app-logo-file     minor
+#   beta     xyz.blakeslee.nucleic-remote.beta      Nucleic Beta    app-logo-beta     minor
 #   canary   xyz.blakeslee.nucleic-remote.canary    Nucleic Canary  app-logo-canary   build
+#
+# The bare base id (xyz.blakeslee.nucleic-remote / "Nucleic" / app-logo-file — the Xcode project
+# defaults) is reserved for the stable App Store release, kept separate from the beta app so a beta
+# TestFlight build never shares stable's record.
 #
 # The channel is stamped into Info.plist (NucleicChannel → BuildBanner.swift) and drives the
 # per-channel bundle id / display name / app icon via build settings the archive step overrides
