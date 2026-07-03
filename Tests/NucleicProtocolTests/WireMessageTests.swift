@@ -16,6 +16,34 @@ import Testing
         pendingApprovalCount: 1, favorite: true, archived: false,
         updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
 
+    @Test func releaseChannelCompatibility() {
+        // Same channel always matches.
+        for ch: ReleaseChannel in [.local, .canary, .beta, .releaseCandidate, .release] {
+            #expect(ch.isCompatible(with: ch))
+        }
+        // The one exception: canary and local are interchangeable, in both directions.
+        #expect(ReleaseChannel.canary.isCompatible(with: .local))
+        #expect(ReleaseChannel.local.isCompatible(with: .canary))
+        // Everything else is incompatible.
+        #expect(!ReleaseChannel.beta.isCompatible(with: .canary))
+        #expect(!ReleaseChannel.canary.isCompatible(with: .beta))
+        #expect(!ReleaseChannel.release.isCompatible(with: .local))
+        #expect(!ReleaseChannel.local.isCompatible(with: .beta))
+        #expect(!ReleaseChannel.releaseCandidate.isCompatible(with: .release))
+    }
+
+    @Test func helloAndWelcomeCarryChannel() throws {
+        let hello = Hello(deviceID: "dev", deviceLabel: "iPhone", channel: .canary)
+        #expect(try roundTrip(hello).channel == .canary)
+        let welcome = Welcome(
+            grantedScope: .control, host: HostInfo(hostID: "h", hostName: "Mac"),
+            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: []),
+            channel: .beta)
+        #expect(try roundTrip(welcome).channel == .beta)
+        // A peer that predates the field decodes as `nil` (gate skipped).
+        #expect(try roundTrip(Hello(deviceID: "d", deviceLabel: "i")).channel == nil)
+    }
+
     @Test func clientMessagesRoundTrip() throws {
         let approval = ApprovalID(rawValue: "a1")
         let sid = SessionID(rawValue: "s1")

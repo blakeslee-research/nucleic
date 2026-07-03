@@ -5245,6 +5245,23 @@ extension AppStore: SyncHostBridge {
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }
 
+    /// This build's release channel, from the same compile-time `NUCLEIC_*` define the build
+    /// banner and container-naming use (`Package.swift` sets it on `NucleicCore`). Sent in
+    /// `Welcome` and gated against the remote's channel in `ConnectionHandler`.
+    public var releaseChannel: ReleaseChannel? {
+        #if NUCLEIC_STABLE
+        return .release
+        #elseif NUCLEIC_RC
+        return .releaseCandidate
+        #elseif NUCLEIC_BETA
+        return .beta
+        #elseif NUCLEIC_CANARY
+        return .canary
+        #else
+        return .local
+        #endif
+    }
+
     public func sessionSummaries() async -> [WireSessionSummary] {
         var result: [WireSessionSummary] = []
         for (_, controller) in controllers {

@@ -150,28 +150,15 @@ public enum GitHubCredentialStore {
 
     private static func write(_ account: String, _ value: String) {
         delete(account)
-        let base: [String: Any] = [
+        // Store the item with an access list that names *this* app as the only trusted application,
+        // so Nucleic reads it back silently while any other process is gated behind the "wants to
+        // use your confidential information" panel — Nucleic reads the managed Git key host-side when
+        // it provisions a (control) container. See `KeychainOwnedAccess` for why this matters.
+        KeychainOwnedAccess.add([
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
             kSecValueData as String: Data(value.utf8),
-        ]
-        // Preferred path: store the item with an access list that names *this* app as the only
-        // trusted application, so the app reads it back silently. On the macOS login Keychain the
-        // item's ACL is what decides between a silent read and the "<app> wants to use your
-        // confidential information stored in <item>" authorization panel — a trusted app reads with
-        // no prompt, any other process prompts. Nucleic reads the managed Git key host-side when it
-        // provisions a (control) container, so owning the item removes that panel while still gating
-        // the secret against unrelated processes.
-        if let access = appOwnedAccess() {
-            var owned = base
-            owned[kSecAttrAccess as String] = access
-            if SecItemAdd(owned as CFDictionary, nil) == errSecSuccess { return }
-            // The ACL-bearing add was rejected — fall through and store the secret with the plain
-            // accessibility attribute (the prior behavior) rather than drop it on the floor.
-        }
-        var plain = base
-        plain[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(plain as CFDictionary, nil)
+        ], label: "Nucleic Git credential")
     }
 
     private static func delete(_ account: String) {
@@ -179,27 +166,6 @@ public enum GitHubCredentialStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
         ] as CFDictionary)
-    }
-
-    /// An access object naming the running app as the only trusted application — the item it's
-    /// attached to is read back by this app without an authorization prompt, and gated behind one
-    /// for everything else. Returns `nil` if the platform can't vend the access object, in which
-    /// case the caller stores the item un-owned (preserving the prior prompt-on-access behavior)
-    /// rather than failing the write. Uses the legacy `SecAccess` API because it is the only way to
-    /// set a login-Keychain ACL; it's deprecated but still current on the macOS 26 floor.
-    private static func appOwnedAccess() -> SecAccess? {
-        var trustedApp: SecTrustedApplication?
-        // A nil path means "the application calling this function" — i.e. Nucleic itself.
-        guard SecTrustedApplicationCreateFromPath(nil, &trustedApp) == errSecSuccess,
-              let trustedApp
-        else { return nil }
-        var access: SecAccess?
-        guard SecAccessCreate(
-                "Nucleic Git credential" as CFString,
-                [trustedApp] as CFArray,
-                &access) == errSecSuccess
-        else { return nil }
-        return access
     }
 }
 

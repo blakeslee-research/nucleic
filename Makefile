@@ -120,7 +120,7 @@ release-stable:
 sync-versions:
 	./scripts/sync-version.sh $(if $(APPLY),--apply)
 
-## ios-release-beta: archive + upload the public beta iPhone app to TestFlight (bundle xyz.blakeslee.nucleic-remote). BUMP=major|minor|patch|build (default: minor). Versions ios/VERSION (starts at 0.1.0).
+## ios-release-beta: archive + upload the public beta iPhone app to TestFlight (bundle ...remote.beta, beta icon — separate from stable). BUMP=major|minor|patch|build (default: minor). Versions ios/VERSION (starts at 0.1.0).
 ios-release-beta:
 	NUCLEIC_BUMP=$(BUMP) ./scripts/ios-release.sh beta
 

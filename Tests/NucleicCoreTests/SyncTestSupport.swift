@@ -65,6 +65,7 @@ actor FakeSyncBridge: SyncHostBridge {
     let hostInfo: HostInfo
     let capabilities: WireCapabilities
     let modelCatalog: WireModelCatalog
+    let releaseChannel: ReleaseChannel?
 
     private var sessions: [WireSessionSummary]
     private var snapshots: [SessionID: SessionSnapshot]
@@ -80,11 +81,13 @@ actor FakeSyncBridge: SyncHostBridge {
         capabilities: WireCapabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName]),
         modelCatalog: WireModelCatalog = .empty,
         sessions: [WireSessionSummary] = [],
-        snapshots: [SessionID: SessionSnapshot] = [:]
+        snapshots: [SessionID: SessionSnapshot] = [:],
+        releaseChannel: ReleaseChannel? = nil
     ) {
         self.hostInfo = hostInfo
         self.capabilities = capabilities
         self.modelCatalog = modelCatalog
+        self.releaseChannel = releaseChannel
         self.sessions = sessions
         self.snapshots = snapshots
     }
