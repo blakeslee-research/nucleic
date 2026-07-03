@@ -14,6 +14,18 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if store.demoMode {
+                    Section {
+                        Button(role: .destructive) { store.exitDemo() } label: {
+                            Label("Leave demo", systemImage: "arrow.uturn.left")
+                        }
+                    } header: {
+                        Text("Demo")
+                    } footer: {
+                        Text("You're exploring Nucleic with sample data and a simulated agent. Leave the demo to pair with your Mac.")
+                    }
+                }
+
                 Section {
                     Picker("Theme", selection: $appearanceRaw) {
                         ForEach(AppAppearance.allCases) { appearance in
@@ -113,8 +125,25 @@ struct PairingIntroView: View {
                 Label("Scan QR code", systemImage: "camera").font(.headline).padding(.horizontal)
             }
             .buttonStyle(.borderedProminent)
+
+            VStack(spacing: 6) {
+                Button { store.enterDemo() } label: {
+                    Label("Explore a demo — no Mac needed", systemImage: "play.circle")
+                }
+                .buttonStyle(.bordered)
+                Text("Sample data and a simulated agent — no Mac or account required.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+            .padding(.top, 8)
         }
         .padding()
+        // Fill the available height so the enclosing VStack reaches full screen and the
+        // BuildBanner/DemoBanner strips stay pinned at the top. Without this the intro only
+        // claims its intrinsic height, so the stack gets centered and the banner drifts down.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showScanner) {
             PairingScannerView { payload in
                 showScanner = false

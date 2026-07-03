@@ -113,6 +113,12 @@ one-time setup (certificates, App Store Connect API key, Sparkle key, App Store 
   bump). Both share `ios/VERSION` and archive+upload to App Store Connect (→ **TestFlight**); a store
   release is a promoted TestFlight build. `make ios-release` is an alias for the beta channel.
 
+  App Store / TestFlight reviewers have no Mac to pair with, so the app ships an in-app **demo
+  mode** ("Explore a demo" on the first screen) that seeds sample data and simulates the agent
+  locally — reviewers can exercise every feature without a host. Paste the copy from
+  [`docs/APP_REVIEW_NOTES.md`](docs/APP_REVIEW_NOTES.md) into App Store Connect ▸ App Review
+  Information ▸ Notes for each submission.
+
 (`scripts/package-app.sh` still signs ad-hoc by default — `NUCLEIC_SIGN_ID=-` — for local runs;
 the release targets auto-detect the Developer ID identity.)
 

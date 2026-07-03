@@ -10,5 +10,12 @@
 	<string>$(NUCLEIC_CHANNEL)</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<!-- Export compliance: the app ships a Noise-Protocol secure channel (X25519 /
+	     ChaCha20-Poly1305 / SHA-256 via CryptoKit) — standard, non-exempt encryption in
+	     addition to Apple's OS/HTTPS encryption. Once App Store Connect issues an export
+	     compliance code, add: <key>ITSEncryptionExportComplianceCode</key><string>…</string>
+	     to skip the per-upload prompt. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<true/>
 </dict>
 </plist>

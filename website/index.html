@@ -97,9 +97,10 @@
   .nav{display:flex;align-items:center;gap:22px;font-size:14px;color:var(--ink-soft)}
   .nav a{text-decoration:none}
   .nav .lk:hover{color:var(--ink)}
-  /* Top-bar download stays hidden until the hero's download scrolls out of view */
-  #nav-dl{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
-  #nav-dl.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
+  /* Top-bar download (and the iPhone-app link beside it) stays hidden until the
+     hero's download scrolls out of view — the hero carries both until then */
+  #nav-dl,#nav-ip{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
+  #nav-dl.show,#nav-ip.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
   .btn{
     font-family:var(--sans);font-size:14px;font-weight:500;
     text-decoration:none;cursor:pointer;border:0;
@@ -163,6 +164,8 @@
   .sub{margin:22px 0 0;font-size:18px;color:var(--ink-soft);max-width:40ch}
   .cta-row{display:flex;align-items:center;gap:14px;margin-top:30px;flex-wrap:wrap}
   .cta-note{font-family:var(--mono);font-size:12px;color:var(--ink-faint)}
+  .hero-ip{font-size:14px;color:var(--ink-soft);text-decoration:none;border-bottom:1px solid var(--line)}
+  .hero-ip:hover{color:var(--ink);border-bottom-color:var(--ink)}
   .hero-badge{
     display:inline-block;
     font-size:12.5px;font-weight:500;color:var(--ink);line-height:1.3;
@@ -762,6 +765,8 @@
   .card h3{font-size:17px;font-weight:600;letter-spacing:-.01em;margin:16px 0 7px}
   .card p{margin:0;color:var(--ink-soft);font-size:14px;line-height:1.55}
   .card .beta{font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--magenta);border:1px solid color-mix(in srgb,var(--magenta) 35%,transparent);border-radius:999px;padding:2px 6px;margin-left:8px;vertical-align:middle}
+  .card .more{display:inline-block;margin-top:12px;font-size:13.5px;font-weight:500;color:var(--ink);text-decoration:none;border-bottom:1px solid var(--line)}
+  .card .more:hover{border-bottom-color:var(--ink)}
   .card .gold{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 45%,transparent)}
 
   /* ---------- native to Apple ---------- */
@@ -842,6 +847,7 @@
       <span class="tag">Beta</span>
     </div>
     <nav class="nav">
+      <a class="lk" id="nav-ip" href="/iphone.html">iPhone&nbsp;app</a>
       <div id="nav-dl" class="dl">
         <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
         <button class="dl-toggle" type="button" aria-label="Choose a version" aria-haspopup="true" aria-expanded="false">
@@ -887,7 +893,8 @@
           </div>
         </div>
       </div>
-      <div class="cta-row"><span class="cta-note">No account required · private by design · runs offline</span></div>
+      <div class="cta-row" style="margin-top:16px"><a class="hero-ip" href="/iphone.html">Also on your iPhone — meet the companion app →</a></div>
+      <div class="cta-row" style="margin-top:16px"><span class="cta-note">No account required · private by design · runs offline</span></div>
     </div>
 
     <div class="atom-wrap">
@@ -1462,6 +1469,7 @@
         <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--pink)" stroke-width="2"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg>
         <h3>Work from your iPhone</h3>
         <p>The cockpit, projected to your pocket — watch sessions, answer approvals, send input, and steer work from your iPhone, end-to-end encrypted.</p>
+        <a class="more" href="/iphone.html">Meet the iPhone app →</a>
       </div>
       <div class="card">
         <span class="no">06</span>
@@ -1608,15 +1616,19 @@
 </script>
 
 <script>
-  // Reveal the top-bar "Download for Apple Silicon" button only once the hero's
-  // own download button has scrolled out of view above the viewport.
+  // Reveal the top-bar "Download for Apple Silicon" button and the "iPhone app"
+  // link only once the hero's own download button has scrolled out of view above
+  // the viewport — until then the hero carries both, and the bar stays aligned.
   (function () {
     var navBtn = document.getElementById("nav-dl");
+    var navIp = document.getElementById("nav-ip");
     var heroBtn = document.getElementById("hero-dl");
-    if (!navBtn || !heroBtn) return;
-    if (!("IntersectionObserver" in window)) { navBtn.classList.add("show"); return; }
+    var items = [navBtn, navIp].filter(Boolean);
+    if (!items.length || !heroBtn) return;
+    function set(show) { items.forEach(function (el) { el.classList.toggle("show", show); }); }
+    if (!("IntersectionObserver" in window)) { set(true); return; }
     var io = new IntersectionObserver(function (entries) {
-      navBtn.classList.toggle("show", !entries[0].isIntersecting);
+      set(!entries[0].isIntersecting);
     }, { threshold: 0 });
     io.observe(heroBtn);
   })();
