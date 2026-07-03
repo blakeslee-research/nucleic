@@ -12,10 +12,15 @@
 #   rc       nucleic-rc       gold "Release Candidate"  rc         make rc
 #   stable   nucleic          none                    main         make stable
 #
-# `--build-system native` is required in this repo (iCloud + SwiftBuild codesign
-# workaround). dev is a debug build; canary/beta/rc/stable are release-optimized.
+# Build system: the default (SwiftBuild) backend. This repo used to force
+# `--build-system native` to dodge SwiftBuild's in-build codesign, which rejected the
+# `com.apple.provenance` xattrs iCloud stamped on files ("resource fork, Finder
+# information, or similar detritus"). The repo no longer lives in iCloud, so the root
+# cause is gone and `native` — now deprecated in SwiftPM — is no longer needed. Override
+# if ever necessary, e.g. `make dev BUILDSYS='--build-system native'`.
+# dev is a debug build; canary/beta/rc/stable are release-optimized.
 
-BUILDSYS := --build-system native
+BUILDSYS :=
 
 .PHONY: dev run canary beta rc stable test clean app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable \
