@@ -153,39 +153,51 @@ struct MarkdownText: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 6))
+        // A fenced block is the agent's way of handing over something copy-verbatim
+        // (a command, a snippet), so give it a one-click copy on hover.
+        .copyable(code, help: "Copy code")
     }
 
+    /// A run of prose lines rendered as a *single* `Text`, not one `Text` per line.
+    /// SwiftUI text selection can't span sibling `Text` views, so the old per-line
+    /// `VStack` made it impossible to select/copy across a line break — the whole
+    /// block is now one selectable unit, with per-line styling carried by the runs.
     private func textBlock(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, raw in
-                lineView(raw)
-            }
+        let lines = text.components(separatedBy: "\n")
+        var composed = Text(verbatim: "")
+        for (idx, raw) in lines.enumerated() {
+            if idx > 0 { composed = composed + Text(verbatim: "\n") }
+            composed = composed + lineText(raw)
         }
-        // Breathing room between the visual lines of a single wrapped paragraph,
-        // which the per-line VStack spacing above can't reach.
-        .lineSpacing(4)
+        return composed
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(.leading)
+            // Breathing room between the visual lines of a single wrapped paragraph.
+            .lineSpacing(4)
+            .textSelection(.enabled)
     }
 
-    @ViewBuilder
-    private func lineView(_ raw: String) -> some View {
+    /// Style one source line into a `Text` run. Returns styled runs (heading fonts,
+    /// bullet glyphs) that concatenate into the block's single selectable `Text`.
+    private func lineText(_ raw: String) -> Text {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
-            Color.clear.frame(height: 3)
+            // The surrounding "\n" joins already supply the blank line's break.
+            return Text(verbatim: "")
         } else if trimmed.hasPrefix("### ") {
             // Headings scale relative to the base prose size so the hierarchy holds
             // at any base and never collapses to the body size.
-            inline(String(trimmed.dropFirst(4))).font(.system(size: bodySize * 1.13, weight: .semibold))
+            return inline(String(trimmed.dropFirst(4))).font(.system(size: bodySize * 1.13, weight: .semibold))
         } else if trimmed.hasPrefix("## ") {
-            inline(String(trimmed.dropFirst(3))).font(.system(size: bodySize * 1.28, weight: .bold))
+            return inline(String(trimmed.dropFirst(3))).font(.system(size: bodySize * 1.28, weight: .bold))
         } else if trimmed.hasPrefix("# ") {
-            inline(String(trimmed.dropFirst(2))).font(.system(size: bodySize * 1.5, weight: .bold))
+            return inline(String(trimmed.dropFirst(2))).font(.system(size: bodySize * 1.5, weight: .bold))
         } else if let bullet = Self.bulletContent(trimmed) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("•").foregroundStyle(.secondary)
-                inline(bullet)
-            }
+            // Inline the marker into the run (vs. a separate HStack column) so a wrapped
+            // bullet stays part of the one selectable block.
+            return Text("•  ").foregroundStyle(.secondary) + inline(bullet)
         } else {
-            inline(raw)
+            return inline(raw)
         }
     }
 

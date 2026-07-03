@@ -129,8 +129,11 @@ struct TranscriptRow: View {
         switch item {
         case .assistant(_, let text, _):
             // Actual agent prose renders tight, with no extra padding — it's the
-            // baseline the non-response rows are set apart from.
-            MarkdownText(markdown: text).textSelection(.enabled)
+            // baseline the non-response rows are set apart from. Hovering reveals a
+            // copy button that grabs the whole response verbatim.
+            MarkdownText(markdown: text)
+                .textSelection(.enabled)
+                .copyable(text, help: "Copy response")
         case .thinking(_, let text, _):
             thinkingRow(text).modifier(NonResponsePadding())
         case .tool(_, let call, let result, let finished, let children):
