@@ -48,7 +48,8 @@ public actor SyncClient {
     public init(
         channel: any FrameChannel, identity: DeviceIdentity, hostStaticKey: Data,
         mode: Mode, deviceID: String, deviceLabel: String,
-        scopeClaim: DeviceScope = .control, pushToken: String? = nil
+        scopeClaim: DeviceScope = .control, pushToken: String? = nil,
+        releaseChannel: ReleaseChannel? = nil
     ) {
         self.channel = channel
         self.identity = identity
@@ -58,6 +59,7 @@ public actor SyncClient {
         self.deviceLabel = deviceLabel
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
+        self.releaseChannel = releaseChannel
     }
 
     /// The session's static public key once established — pin this at pairing.
