@@ -19,9 +19,9 @@
 #
 # The channel is stamped into Info.plist (NucleicChannel → BuildBanner.swift) and drives the
 # per-channel bundle id / display name / app icon via build settings the archive step overrides
-# (NUCLEIC_BUNDLE_SUFFIX / NUCLEIC_NAME_SUFFIX / NUCLEIC_APPICON, defaulted in the Xcode project so
-# a plain `xcodebuild`/Xcode build still produces the beta app). The widget extension's bundle id
-# tracks the app's via the same suffix (…$(NUCLEIC_BUNDLE_SUFFIX).widgets).
+# (NUCLEIC_BUNDLE_SUFFIX / NUCLEIC_NAME_SUFFIX / NUCLEIC_APPICON, defaulted in the Xcode project to
+# the bare base/stable identity so a plain `xcodebuild`/Xcode build still produces a runnable app).
+# The widget extension's bundle id tracks the app's via the same suffix (…$(NUCLEIC_BUNDLE_SUFFIX).widgets).
 #
 # Prerequisites (one-time — see signing/README.md):
 #   • An "Apple Distribution" certificate for the paid team (L7UDTQ6F5W) in the keychain.
