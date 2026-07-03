@@ -88,8 +88,8 @@ clean_icloud_dupes() {
 clean_icloud_dupes
 
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
-NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT"
-BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT" --show-bin-path)"
+NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --product "$PRODUCT"
+BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
 
 # Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
 BUILD_NUMBER="${NUCLEIC_BUILD:-${NUCLEIC_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"
