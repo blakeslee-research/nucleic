@@ -229,7 +229,7 @@ if [ "$CHANNEL" != "dev" ] && [ -n "$SPARKLE_PUB" ]; then
 	<key>SUEnableAutomaticChecks</key>
 	<true/>$INTERVAL_PLIST"
   echo "  • Sparkle feed: $FEED_BASE/appcast-$CHANNEL.xml"
-  [ "$CHANNEL" = "canary" ] && echo "  • Sparkle check interval: 10800s (3h, canary)"
+  [ "$CHANNEL" = "canary" ] && echo "  • Sparkle check interval: 3600s (1h, canary)"
 else
   echo "  • Sparkle feed: not embedded for this build (updater dormant)"
 fi
