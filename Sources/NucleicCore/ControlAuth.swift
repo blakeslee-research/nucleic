@@ -8,6 +8,7 @@ import Security
 public enum ControlAPIKeyStore {
     private static let service = "Nucleic Control API Key"
     private static let account = "anthropic"
+    private static let reownKey = "nucleic.keychain.reowned.controlAPIKey"
 
     private static var baseQuery: [String: Any] {
         [
