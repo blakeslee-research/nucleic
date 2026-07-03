@@ -474,7 +474,7 @@ small `ReleaseGovernor` (§4) in `AppStore` that owns the warm-set + idle timer 
 
 ## 13. Phased rollout
 
-Each phase builds + `swift test --build-system native` green before the next.
+Each phase builds + `swift test` green before the next.
 
 | Phase | Scope | Status |
 | --- | --- | --- |

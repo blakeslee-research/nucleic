@@ -267,8 +267,7 @@ samples. **Settle Tier A vs B here.**
   `Configuration.executable` at it, as Claude tests do).
 - Decoder unit tests (fixtures → `AgentEvent[]`), backend integration tests
   (run/approve/resume/interrupt), and an approval round-trip test asserting the exact hook-reply
-  bytes Grok accepts. Build/test with `swift test --build-system native` (the iCloud codesign
-  workaround).
+  bytes Grok accepts. Build/test with `swift test`.
 
 ### Phase 8 — Quota / polish (optional)
 - [`SubscriptionUsage`](../Sources/NucleicCore/SubscriptionUsage.swift) /

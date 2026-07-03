@@ -5,7 +5,7 @@ import NucleicCore
 /// holds no canonical state, just observes the store and sends intents (RUNTIME §3).
 ///
 /// Runs as a SwiftPM executable; launch with
-/// `swift run --build-system native NucleicApp`. The store persists under
+/// `swift run NucleicApp`. The store persists under
 /// `~/Library/Application Support/Nucleic`.
 @main
 struct NucleicApp: App {

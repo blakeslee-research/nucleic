@@ -701,7 +701,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 
 ## 11. Rollout / phasing
 
-Each phase builds + `swift test --build-system native` green before the next; commits land on
+Each phase builds + `swift test` green before the next; commits land on
 `dev` per the gated flow.
 
 | Phase | Scope | Outcome |
