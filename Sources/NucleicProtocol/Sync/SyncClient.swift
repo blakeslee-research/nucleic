@@ -35,6 +35,7 @@ public actor SyncClient {
     private let deviceLabel: String
     private let scopeClaim: DeviceScope
     private let pushToken: String?
+    private let releaseChannel: ReleaseChannel?
 
     private var session: SecureSession?
     private var emit: AsyncStream<Event>.Continuation?
