@@ -184,7 +184,8 @@ actor ConnectionHandler {
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
             capabilities: await bridge.capabilities,
-            modelCatalog: await bridge.modelCatalog)
+            modelCatalog: await bridge.modelCatalog,
+            channel: hostChannel)
         send(.welcome(welcome))
     }
 
