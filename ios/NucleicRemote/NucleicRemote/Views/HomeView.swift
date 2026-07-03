@@ -109,6 +109,7 @@ struct HomeView: View {
             StatCard(value: counts.projects, label: "Projects", icon: "folder")
             StatCard(value: running.count, label: "In progress", icon: "circle.lefthalf.filled")
             StatCard(value: counts.activeChats, label: "Active", icon: "bolt")
+            StatCard(value: openTodoCount, label: "To-dos", icon: "checklist")
             StatCard(value: counts.messages, label: "Messages", icon: "paperplane")
             StatCard(values: TokenCount.adaptiveCandidates(counts.tokens), label: "Tokens", icon: "text.word.spacing")
         }
