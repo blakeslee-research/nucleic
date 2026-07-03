@@ -2943,7 +2943,12 @@ public final class AppStore: ConflictArbiter {
     /// commit, captioned with the running change summary built up as sessions landed work. Returns
     /// true on success; reports nothing-to-promote / conflicts / failure via `lastError`.
     @discardableResult
-    public func promoteNvrsionTrunk(_ projectID: ProjectID) async -> Bool {
+    /// `manual` is true for an explicit user press (settings/sidebar/chat button) and false for the
+    /// background auto-integrate countdown. A *nothing-to-promote* outcome is only surfaced as a
+    /// banner for a manual press — an automatic pass that finds the trunk already in sync stays
+    /// silent, so the app doesn't flash "nothing to promote" on launch when the timer fires.
+    @discardableResult
+    public func promoteNvrsionTrunk(_ projectID: ProjectID, manual: Bool = true) async -> Bool {
         guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
         else { lastError = "nvrsion is not active for this project."; return false }
         let base = project.defaultBranch.value
