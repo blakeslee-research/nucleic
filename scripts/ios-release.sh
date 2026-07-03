@@ -57,11 +57,13 @@ done
 CHANNEL="${CHANNEL:-beta}"   # default to the public beta
 
 # Per-channel identity. The suffixes are appended to the base bundle id / app name; the icon is the
-# Icon Composer package selected by ASSETCATALOG_COMPILER_APPICON_NAME. beta is the base app (empty
-# suffixes); canary is a distinct app with the canary icon (repo-root ./app-logo-canary.icon, wired
-# into the Xcode project) — mirroring the Mac's "Nucleic Canary".
+# Icon Composer package selected by ASSETCATALOG_COMPILER_APPICON_NAME. Both distributed channels are
+# distinct apps layered on the base identity via their own suffix + icon (repo-root .icon packages
+# wired into the Xcode project) — mirroring the Mac's separate "Nucleic Beta" and "Nucleic Canary".
+# The bare base identity (empty suffixes / app-logo-file, the Xcode project defaults) is reserved for
+# the stable App Store release, so a beta build no longer collides with stable.
 case "$CHANNEL" in
-  beta)   BUNDLE_SUFFIX="";        NAME_SUFFIX="";         APPICON="app-logo-file";   DEFAULT_BUMP="minor" ;;
+  beta)   BUNDLE_SUFFIX=".beta";   NAME_SUFFIX=" Beta";    APPICON="app-logo-beta";   DEFAULT_BUMP="minor" ;;
   canary) BUNDLE_SUFFIX=".canary"; NAME_SUFFIX=" Canary";  APPICON="app-logo-canary"; DEFAULT_BUMP="build" ;;
   *) echo "usage: $0 {beta|canary} [--archive-only]" >&2; exit 2 ;;
 esac
