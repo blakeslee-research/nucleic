@@ -5130,7 +5130,12 @@ public final class AppStore: ConflictArbiter {
         guard syncHost == nil else { return }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
         let identity = HostIdentityStore.loadOrCreate()
-        let store = InMemoryPairedDeviceStore()
+        // Persist paired-device pins to disk so they survive a sync-server restart (notably a
+        // canary auto-update relaunch); an in-memory store forgot every phone on each launch,
+        // which broke reconnects with an unrecoverable "handshake closed" (see FilePairedDeviceStore).
+        let store = FilePairedDeviceStore(
+            url: transcriptsDir.deletingLastPathComponent()
+                .appendingPathComponent("paired-devices.json"))
         // Out-of-band approval push (docs/PUSH_SETUP.md §4), active only when the relay
         // is configured — a runtime setting (env vars first, then the same-named defaults
         // keys the Settings UI writes). Relay-only by design: the APNS key stays in
