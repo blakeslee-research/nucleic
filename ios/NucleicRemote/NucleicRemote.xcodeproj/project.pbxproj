@@ -136,6 +136,7 @@
 				BP00000000000000000003 /* Frameworks */,
 				BP00000000000000000004 /* Resources */,
 				BP00000000000000000005 /* Embed Foundation Extensions */,
+				BP00000000000000000009 /* Stamp git commit into Info.plist */,
 			);
 			buildRules = (
 			);
