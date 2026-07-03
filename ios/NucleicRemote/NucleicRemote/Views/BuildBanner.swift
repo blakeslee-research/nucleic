@@ -151,7 +151,7 @@ struct BuildBanner: View {
 
         func tooltip(version: String?, build: String) -> String {
             let v = version.map { "\($0) " } ?? ""
-            return "\(label) — \(v)build \(build). Not a release build."
+            return "\(label) — \(v)commit \(build). Not a release build."
         }
     }
 }
