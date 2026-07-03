@@ -138,8 +138,8 @@ struct BuildBanner: View {
                 icon = "bell.and.waves.left.and.right.fill"
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
-                label = "Engineering Beta"
-                icon = "person.2.badge.gearshape.fill"
+                label = "Public Beta"
+                icon = "person.3.fill"
             case .releaseCandidate:
                 tint = Color(red: 0.83, green: 0.65, blue: 0.12)   // gold
                 label = "Release Candidate"
