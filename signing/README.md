@@ -132,7 +132,7 @@ download the DMG.
 ### iOS (TestFlight → App Store)
 
 ```sh
-make ios-release-beta     # public beta → TestFlight (bundle …nucleic-remote, "Nucleic"), default minor bump
+make ios-release-beta     # public beta → TestFlight (bundle …nucleic-remote.beta, "Nucleic Beta", beta icon — separate from stable), default minor bump
 make ios-release-canary   # canary → TestFlight (bundle …nucleic-remote.canary, "Nucleic Canary", canary icon), default build bump
 make ios-release          # alias for ios-release-beta
 ```
