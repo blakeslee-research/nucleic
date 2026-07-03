@@ -754,9 +754,25 @@ struct SessionDetailView: View {
             text: store.openSummary,
             summarizing: store.summarizing,
             completed: store.openSession?.lastTurnDisposition == .completed,
-            working: isBusy,
+            working: isBusy || summarySettling,
             isExpanded: $summaryExpanded,
             onRefresh: { store.regenerateOpenSummary() })
+    }
+
+    /// The unsettled gap between a turn ending and its disposition being classified: the
+    /// session has already dropped to `.awaitingInput` (so `isBusy` is false) but the async
+    /// classifier hasn't yet resolved the turn to `.completed` ("Done") or a real question
+    /// ("Summary"). Without this the card would flash its neutral "Summary" header for the
+    /// fraction of a second it takes classification to land, then snap to "Done" — so hold
+    /// the "Working…" state across the gap and let it resolve straight to the final header.
+    /// Bounded by `summarizing` (spun up alongside the classifier at turn-end) so a turn that
+    /// leaves the disposition `nil` for good — e.g. one that ended with no prose to classify —
+    /// still settles onto "Summary" rather than sticking on "Working…". Mirrors the
+    /// `ChatCueState.pending` window the sidebar sound cues already defer on.
+    private var summarySettling: Bool {
+        session?.status == .awaitingInput
+            && session?.lastTurnDisposition == nil
+            && store.summarizing
     }
 
     /// The live, coalesced transcript: streaming deltas merged into single rows so
@@ -1282,7 +1298,7 @@ struct SessionDetailView: View {
                     text: $draft,
                     placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
                     submitMode: submitMode, isEnabled: session != nil && !isArchived,
-                    height: $composerHeight, onSend: send,
+                    height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
@@ -1640,6 +1656,11 @@ struct ApprovalBar: View {
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
 
+    /// The on-device model's cross-check of a host_exec reason against its command, filled in
+    /// asynchronously by the `.task` below. Nil while the check is in flight (the card shows
+    /// "Checking…") and for any non-host-exec request.
+    @State private var reasonAudit: HostExecReasonAudit?
+
     /// The full, untruncated content being granted (full command / path / URL / input).
     /// `request.title` is only a one-line summary capped at 80 chars; the user must be
     /// able to read everything before allowing, so the detail body is shown verbatim.
@@ -1683,7 +1704,26 @@ struct ApprovalBar: View {
               let command = request.input["command"]?.stringValue,
               !command.isEmpty
         else { return nil }
-        return command
+        // Expand `$PWD`-style substitutions so the card shows what the command actually resolves
+        // to on the host, rather than an opaque `$PWD` the user can't verify.
+        return HostCommandSummary.expand(command, environment: hostExecEnvironment)
+    }
+
+    /// The environment used to expand `$PWD`-style substitutions in a `host_exec` command: the host
+    /// process environment with `PWD` pinned to the command's working directory the request carries,
+    /// since a host_exec command runs with its cwd set to that workdir (so `$PWD` resolves there).
+    private var hostExecEnvironment: [String: String] {
+        HostCommandSummary.hostDisplayEnvironment(workingDirectory: request.input["cwd"]?.stringValue)
+    }
+
+    /// The agent's stated justification for the `host_exec` call, when one is present. Shown on the
+    /// card as an *unverified claim* — the command breakdown beside it is the ground truth, so the
+    /// user can weigh what the agent says against what the command actually does.
+    private var hostExecReason: String? {
+        guard let reason = request.input["reason"]?.stringValue,
+              !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return reason
     }
 
     /// The host-command conflict payload of a `host_exec` override prompt, when this request is one
@@ -1753,7 +1793,17 @@ struct ApprovalBar: View {
                 // A `host_exec` call: name the tool being invoked and show the command it wants
                 // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
                 HostExecCard(
-                    command: hostExecCommand, toolName: request.toolName, tint: palette.attention)
+                    command: hostExecCommand, toolName: request.toolName,
+                    reason: hostExecReason, reasonAudit: reasonAudit, tint: palette.attention)
+                .task(id: request.id) {
+                    // Cross-check the agent's reason against the command on-device, so a reason
+                    // that doesn't match what the command does is flagged before approval. Runs
+                    // only when a reason was actually given; the verdict comes from a separate
+                    // local model, not the agent, so it can't be spoofed.
+                    guard let reason = hostExecReason else { return }
+                    reasonAudit = await store.intelligence.auditHostExecReason(
+                        command: hostExecCommand, reason: reason)
+                }
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
@@ -1765,10 +1815,18 @@ struct ApprovalBar: View {
             HStack(spacing: 8) {
                 Spacer()
                 if hostCommandConflict != nil {
-                    // A conflict override is a one-off judgement call, not a trust grant: just
-                    // "Cancel" (skip this command, let the other session finish) or "Run anyway"
-                    // (it's a false positive). Never a remembered allow (HOST_EXEC §concurrency).
+                    // A conflict override is a one-off judgement call, not a trust grant: "Cancel"
+                    // (skip this command, tell the agent to retry), "Wait" (queue behind the running
+                    // twin and auto-run once it's clear), or "Run anyway" (it's a false positive).
+                    // Never a remembered allow (HOST_EXEC §concurrency).
                     Button("Cancel") { respond(.deny(reason: "Skipped to avoid a concurrent host command")) }
+                    // "Wait" is a non-deny allow, tagged so the host-exec gate queues it (FIFO) instead
+                    // of overriding — see HostCommandConflictSignal.waitInputKey.
+                    Button("Wait") {
+                        respond(.allow(updatedInput: .object([
+                            HostCommandConflictSignal.waitInputKey: .bool(true)
+                        ])))
+                    }
                     Button("Run anyway") { respond(.allow()) }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
@@ -1928,8 +1986,13 @@ struct AskUserQuestionBar: View {
                     .foregroundStyle(isOn ? palette.attention : .secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label).font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let description, !description.isEmpty {
+                        // Let the subtext wrap to as many lines as it needs — inside a Button
+                        // label with a trailing Spacer, an unconstrained Text truncates to one
+                        // line, hiding the rest of the answer. Matches AskUserQuestionResultCard.
                         Text(description).font(.subheadline).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer()

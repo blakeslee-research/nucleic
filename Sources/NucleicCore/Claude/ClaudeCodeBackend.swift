@@ -544,6 +544,11 @@ public actor ClaudeCodeBackend: AgentBackend {
 
             // 6. Decode loop — the single consuming task of the native stream.
             let decoder = ClaudeStreamDecoder()
+            // The exact host directory a `host_exec` command runs in for this run — the same
+            // `workdir` the host-exec handler uses. Recorded onto each host_exec tool call below so
+            // the transcript's in-chat host card resolves `$PWD` to precisely the directory the
+            // command ran in, identically to the approval card. Nil when host_exec isn't exposed.
+            let hostExecWorkdir = run.allowHostExec ? (run.container?.workdir ?? run.worktree) : nil
             for try await line in handle.stdoutLines {
                 if !sawFirstOutput {
                     sawFirstOutput = true
@@ -554,7 +559,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
-                    var kind = decoded.kind
+                    var kind = Self.recordingHostExecCwd(decoded.kind, workdir: hostExecWorkdir)
                     if case .runFinished(let finished) = kind {
                         sawRunFinished = true
                         // A SIGINT (manual Stop) makes the CLI emit an `is_error`
@@ -819,13 +824,40 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleHostExecCall(_ call: MCPApprovalServer.HostExecCall, workdir: String) async
         -> MCPApprovalServer.HostExecReply
     {
-        if !hostExecSessionGranted {
+        // Programmatic resistance (HostExecPolicy): host_exec escapes the sandbox onto the shared
+        // macOS host, so it is a last resort for the macOS-only toolchain — not a general shell.
+        // Sort the command before doing anything else.
+        let decision = HostExecPolicy.classify(call.command)
+
+        // A command that plainly runs in the container is refused right here, with a pointer back
+        // to the container — it never reaches an approval prompt.
+        if case .containerRunnable(let program) = decision {
+            return .denied(message: HostExecPolicy.containerRunnableDenial(program: program))
+        }
+
+        // Every accepted call must justify why the container can't do it. Empty/vague is refused
+        // (the agent retries with a real reason), keeping the escape hatch deliberate.
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+
+        // "Allow for this session" only ever blankets genuine host-only builds. An ambiguous
+        // command (make, bash -c "…", a bare script path) can't be shown to need the host, so it
+        // ALWAYS re-prompts — a prior session grant can never wave it through unseen.
+        let forceFreshPrompt = (decision == .ambiguous)
+
+        if forceFreshPrompt || !hostExecSessionGranted {
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
                 toolCallID: nil,
                 toolName: MCPApprovalServer.qualifiedHostExecToolName,
-                input: .object(["command": .string(call.command)]),
+                input: .object([
+                    "command": .string(call.command),
+                    "reason": .string(call.reason),
+                    // The host cwd this command runs in, so the approval card can resolve `$PWD`.
+                    "cwd": .string(workdir),
+                ]),
                 title: "Run on host: \(Self.oneLine(call.command))",
                 risk: .hostExec,
                 createdAt: configuration.now())
@@ -842,8 +874,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 handle?.sendSignal(SIGINT)
                 return .denied(message: "The user cancelled the run.")
             case .allowAlways:
-                // "Allow for this session" — grant the rest of the session without re-prompting.
-                hostExecSessionGranted = true
+                // "Allow for this session" — but only a host-only build earns the blanket; an
+                // ambiguous command stays gated per-call (see forceFreshPrompt above).
+                if !forceFreshPrompt { hostExecSessionGranted = true }
             case .allow:
                 break
             }
@@ -853,7 +886,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         // claim a run slot so two sessions don't fire *similar* commands (e.g. two builds) at once —
         // which thrash the host toolchain, and for nvrsion sessions sharing one trunk collide on the
         // same build directory. On a detected conflict the user gets an in-chat prompt naming the
-        // other session; "Run anyway" overrides a false positive, "Cancel" skips. The slot is held
+        // other session with three choices: "Run anyway" overrides a false positive, "Wait" queues
+        // behind the running twin and auto-runs once it's clear, "Cancel" skips. The slot is held
         // only for the command's duration. Fail-open: with no coordinator (host-only/test setups),
         // just run, exactly as before.
         guard let coordinator = conflictCoordinator, let sid = sessionID else {
@@ -869,23 +903,80 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply
             case .conflict(let conflicts):
-                if await surfaceHostCommandConflict(command: call.command, conflicts: conflicts) {
+                switch await surfaceHostCommandConflict(command: call.command, conflicts: conflicts) {
+                case .runAnyway:
                     override = true  // user dismissed it as a false positive — re-claim, forcing past it
                     continue
+                case .wait:
+                    // FIFO wait: queue behind the running twin(s), poll until it's our turn, then run.
+                    // A nil reply means the run was interrupted (Stop) before the slot freed.
+                    if let reply = await waitForHostCommandSlot(
+                        sessionID: sid, command: call.command, workdir: workdir, coordinator: coordinator)
+                    {
+                        return reply
+                    }
+                    return .denied(message: "The run was cancelled while waiting for the host to free up.")
+                case .skip:
+                    return .denied(message: Self.hostConflictDenial(conflicts))
                 }
-                return .denied(message: Self.hostConflictDenial(conflicts))
             }
         }
     }
 
+    /// How the user answered a host-command conflict prompt (HOST_EXEC §concurrency).
+    private enum HostConflictResolution {
+        /// "Run anyway" — a false positive; override the detector and claim the slot now.
+        case runAnyway
+        /// "Wait" — join the FIFO queue and run once the conflicting command finishes.
+        case wait
+        /// "Cancel" — don't run; the agent is told to wait-and-retry itself.
+        case skip
+    }
+
+    /// After the user chooses **Wait** on a host-command conflict (HOST_EXEC §concurrency): join the
+    /// FIFO wait queue and poll until this session reaches the head and no similar command is still
+    /// running, then run on the host and release the slot. Returns the host reply once it runs, or
+    /// `nil` if the run was interrupted (Stop) before the slot freed — the caller turns that into a
+    /// cancellation result. The queue keeps our place across polls, so waiters proceed in the order
+    /// they chose Wait.
+    private func waitForHostCommandSlot(
+        sessionID sid: SessionID, command: String, workdir: String, coordinator: ConflictCoordinator
+    ) async -> MCPApprovalServer.HostExecReply? {
+        await coordinator.enqueueHostCommandWait(sessionID: sid, command: command)
+        while true {
+            // Bail the moment the user stops the run — don't leave a phantom in the queue.
+            if interruptRequested {
+                await coordinator.dequeueHostCommandWait(sessionID: sid)
+                return nil
+            }
+            switch await coordinator.claimQueuedHostCommand(sessionID: sid, command: command) {
+            case .clear:
+                let reply = await runOnHost(command: command, workdir: workdir)
+                await coordinator.endHostCommand(sessionID: sid)
+                return reply
+            case .conflict:
+                // Still blocked — the twin is running (or an earlier waiter is ahead). Sleep, then
+                // re-poll; the wait queue holds our FIFO place across the gap. A cancelled sleep
+                // (Task teardown) just loops back to the interrupt check above.
+                try? await Task.sleep(nanoseconds: Self.hostCommandWaitPollInterval)
+            }
+        }
+    }
+
+    /// How often a queued host command re-checks whether its slot has freed (HOST_EXEC §concurrency).
+    /// One second trades negligible latency for a near-idle poll — a build the waiter is parked behind
+    /// runs for far longer than this.
+    private static let hostCommandWaitPollInterval: UInt64 = 1_000_000_000
+
     /// Surface the in-chat override prompt when a host command would collide with a *similar* command
     /// already running in another session (HOST_EXEC §concurrency). The approval carries a
     /// `host_command_conflict` payload (which session, its command, why) that the GUI renders as a
-    /// dedicated card with **Run anyway** / **Cancel**. Returns true to run anyway (override the
-    /// detector), false to skip. Deliberately one-shot — a false positive now isn't remembered, so the
-    /// next overlap is re-evaluated on its own merits.
+    /// dedicated card with **Run anyway** / **Wait** / **Cancel**. Deliberately one-shot — a false
+    /// positive now isn't remembered, so the next overlap is re-evaluated on its own merits. "Wait"
+    /// and "Run anyway" both arrive as non-deny `.allow`; they're told apart by the
+    /// `HostCommandConflictSignal.waitInputKey` flag the Wait button sets in `updatedInput`.
     private func surfaceHostCommandConflict(command: String, conflicts: [HostCommandConflict]) async
-        -> Bool
+        -> HostConflictResolution
     {
         let request = ApprovalRequest(
             id: .generate(),
@@ -914,14 +1005,21 @@ public actor ClaudeCodeBackend: AgentBackend {
         emit(.approvalResolved(resolved), nativeType: nil)
 
         switch resolved.decision {
-        case .allow, .allowAlways:
-            return true  // "Run anyway" (and any blanket allow) → override the detector
+        case .allow(let updatedInput):
+            // "Wait" and "Run anyway" both come back as `.allow`; the Wait button flags itself in
+            // `updatedInput`, so a present-and-true flag means queue, otherwise override now.
+            if updatedInput?[HostCommandConflictSignal.waitInputKey]?.boolValue == true {
+                return .wait
+            }
+            return .runAnyway
+        case .allowAlways:
+            return .runAnyway  // a blanket allow → override the detector
         case .deny:
-            return false
+            return .skip
         case .cancelRun:
             interruptRequested = true
             handle?.sendSignal(SIGINT)
-            return false
+            return .skip
         }
     }
 
@@ -1011,6 +1109,29 @@ public actor ClaudeCodeBackend: AgentBackend {
         var text = String(decoding: data, as: UTF8.self)
         if truncated { text += "\n…(output truncated)" }
         return text
+    }
+
+    /// Records the run's host `cwd` onto a `host_exec` tool call event, so the transcript's in-chat
+    /// host card resolves `$PWD`-style substitutions to the exact directory the command ran in — the
+    /// same value the approval card uses (the agent's raw tool call carries only `command`/`reason`).
+    /// A no-op for every other event/tool, when host_exec isn't exposed (`workdir == nil`), or when a
+    /// `cwd` is already present — so it's idempotent across the started/completed pair for one call.
+    static func recordingHostExecCwd(_ kind: AgentEvent.Kind, workdir: String?) -> AgentEvent.Kind {
+        guard let workdir else { return kind }
+        func enrich(_ call: ToolCall) -> ToolCall {
+            guard call.name == MCPApprovalServer.qualifiedHostExecToolName,
+                  var fields = call.input.objectValue, fields["cwd"] == nil
+            else { return call }
+            fields["cwd"] = .string(workdir)
+            return ToolCall(
+                toolCallID: call.toolCallID, name: call.name,
+                input: .object(fields), parentToolCallID: call.parentToolCallID)
+        }
+        switch kind {
+        case .toolCallStarted(let call): return .toolCallStarted(enrich(call))
+        case .toolCallCompleted(let call): return .toolCallCompleted(enrich(call))
+        default: return kind
+        }
     }
 
     private static func oneLine(_ command: String, max: Int = 80) -> String {

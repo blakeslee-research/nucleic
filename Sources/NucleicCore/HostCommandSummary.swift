@@ -109,6 +109,84 @@ public enum HostCommandSummary {
         return Summary(invocations: invocations, workingDirectory: workingDirectory, purpose: purpose)
     }
 
+    // MARK: - Substitution expansion
+
+    /// Expands simple shell variable substitutions — `$VAR` and `${VAR}` — in a command using
+    /// `environment`, so the approval card can show what the command *actually* resolves to
+    /// (e.g. `$PWD` → the host working directory) instead of an opaque `$PWD`. This is a display
+    /// aid for parsing a host command, not a shell, so it deliberately does only variable
+    /// expansion — the one substitution a user routinely has to read past.
+    ///
+    /// It mirrors shell quoting so it never lies about what will run: a reference inside single
+    /// quotes is left verbatim (single quotes suppress expansion), while unquoted and
+    /// double-quoted references expand. A `$(…)` command substitution is left untouched — we
+    /// can't run it — and an *unset* variable is left as its literal `$NAME` so an unresolved
+    /// reference reads as unresolved, rather than silently vanishing the way a real shell blanks it.
+    public static func expand(_ command: String, environment: [String: String]) -> String {
+        guard command.contains("$") else { return command }
+        let chars = Array(command)
+        var result = ""
+        var index = 0
+        // The active quote, or nil outside quotes. A `'` inside a double-quoted run (and vice
+        // versa) is literal, so we only open a quote when not already in one.
+        var quote: Character? = nil
+        while index < chars.count {
+            let c = chars[index]
+            if c == "'" || c == "\"" {
+                if quote == c { quote = nil } else if quote == nil { quote = c }
+                result.append(c)
+                index += 1
+                continue
+            }
+            // Single quotes suppress all expansion; anything that isn't a `$` is copied as-is.
+            guard quote != "'", c == "$" else {
+                result.append(c)
+                index += 1
+                continue
+            }
+            // At a `$` eligible for expansion. Try `${NAME}` then `$NAME`; leave anything else
+            // (`$(`, `$$`, a trailing `$`) untouched.
+            let after = index + 1
+            if after < chars.count, chars[after] == "{",
+               let close = chars[(after + 1)...].firstIndex(of: "}") {
+                let name = String(chars[(after + 1)..<close])
+                if isVariableName(name), let value = environment[name] {
+                    result.append(value)
+                } else {
+                    result.append(contentsOf: chars[index...close])
+                }
+                index = close + 1
+            } else if after < chars.count, isNameStart(chars[after]) {
+                var end = after + 1
+                while end < chars.count, isNameChar(chars[end]) { end += 1 }
+                let name = String(chars[after..<end])
+                if let value = environment[name] {
+                    result.append(value)
+                } else {
+                    result.append(contentsOf: chars[index..<end])
+                }
+                index = end
+            } else {
+                result.append(c)
+                index += 1
+            }
+        }
+        return result
+    }
+
+    /// Whether `name` is a valid shell variable name (`[A-Za-z_][A-Za-z0-9_]*`) — the gate for
+    /// expanding a `${…}` reference.
+    private static func isVariableName(_ name: String) -> Bool {
+        guard let first = name.first, isNameStart(first) else { return false }
+        return name.dropFirst().allSatisfy(isNameChar)
+    }
+
+    /// A valid first character of a variable name: a letter or underscore.
+    private static func isNameStart(_ c: Character) -> Bool { c.isLetter || c == "_" }
+
+    /// A valid subsequent character of a variable name: a letter, digit, or underscore.
+    private static func isNameChar(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
+
     // MARK: - Segment parsing
 
     /// Pulls the leading `sudo` and `NAME=value` env assignments off a tokenized segment (in any

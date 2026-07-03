@@ -53,6 +53,8 @@ import Testing
             .setSessionAutoShip(sid, false),
             .setSessionShipBranch(sid, "main"),
             .setSessionShipBranch(sid, nil),
+            .cancelQueuedMessage(sid, UUID(uuidString: "11111111-1111-1111-1111-111111111111")!),
+            .fetchDiff(sid),
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
     }
@@ -96,7 +98,14 @@ import Testing
         let rich = SessionSummary(
             sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
             backend: .claudeCode, status: .running, title: "t", branch: "b", lastSeq: 5,
-            diffStat: nil, model: "claude-sonnet-4-6", effort: "xhigh", auto: true,
+            diffStat: nil,
+            queuedMessages: [QueuedMessage(
+                id: UUID(uuidString: "22222222-2222-2222-2222-222222222222")!,
+                text: "look at this",
+                attachments: [QueuedAttachment(
+                    id: UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
+                    filename: "shot.png", relativePath: ".nucleic/attachments/ab-shot.png")])],
+            model: "claude-sonnet-4-6", effort: "xhigh", auto: true,
             autoShip: true, shipBranch: "main", contextInputTokens: 84_000,
             updatedAt: Date(timeIntervalSince1970: 1))
         let back = try roundTrip(rich)
@@ -106,6 +115,9 @@ import Testing
         #expect(back.autoShip == true)
         #expect(back.shipBranch == "main")
         #expect(back.contextInputTokens == 84_000)
+        #expect(back.queuedMessages.count == 1)
+        #expect(back.queuedMessages.first?.text == "look at this")
+        #expect(back.queuedMessages.first?.attachments.first?.filename == "shot.png")
     }
 
     @Test func sessionSummaryToleratesMissingNewFields() throws {
@@ -130,6 +142,7 @@ import Testing
         #expect(decoded.autoShip == false)
         #expect(decoded.shipBranch == nil)
         #expect(decoded.contextInputTokens == nil)
+        #expect(decoded.queuedMessages.isEmpty)
         // Pre-existing non-optional fields also fall back rather than throwing.
         #expect(decoded.favorite == false)
         #expect(decoded.pendingApprovalCount == 0)
@@ -143,8 +156,78 @@ import Testing
             todos: [WireTodo(
                 id: TodoID(rawValue: "t1"), text: "ship it", summary: "ship",
                 projectID: ProjectID(rawValue: "p1"), projectName: "ProjA", status: .open,
-                dispatchedSessionID: nil, updatedAt: Date(timeIntervalSince1970: 1))])
-        #expect(try roundTrip(HostMsg.dashboard(snapshot)) == .dashboard(snapshot))
+                dispatchedSessionID: nil, triage: "critical", updatedAt: Date(timeIntervalSince1970: 1))],
+            usage: WireSubscriptionUsage(
+                fiveHour: WireUsageWindow(utilization: 42.5, resetsAt: Date(timeIntervalSince1970: 2)),
+                sevenDay: WireUsageWindow(utilization: 78, resetsAt: nil),
+                sevenDayOpus: nil,
+                sevenDaySonnet: WireUsageWindow(utilization: 12, resetsAt: nil)),
+            statusFeeds: [WireStatusFeed(
+                provider: "openai", providerName: "OpenAI",
+                incidents: [WireStatusIncident(
+                    id: "i1", title: "Elevated errors on Codex", url: URL(string: "https://status.openai.com"),
+                    updatedAt: Date(timeIntervalSince1970: 3), state: "Monitoring",
+                    isResolved: false, components: ["Codex", "APIs"])])])
+        let back = try roundTrip(HostMsg.dashboard(snapshot))
+        #expect(back == .dashboard(snapshot))
+        guard case .dashboard(let decoded) = back else { Issue.record("not a dashboard"); return }
+        #expect(decoded.todos.first?.triage == "critical")
+        #expect(decoded.usage?.fiveHour?.utilization == 42.5)
+        #expect(decoded.usage?.peakUtilization == 78)
+        #expect(decoded.statusFeeds.first?.hasActiveIncident == true)
+    }
+
+    @Test func dashboardToleratesMissingUsageAndStatus() throws {
+        // A dashboard from a host that predates usage/status projection and todo triage —
+        // decodes with safe defaults rather than throwing (SYNC §9).
+        struct LegacyTodo: Encodable {
+            let id = TodoID(rawValue: "t1")
+            let text = "ship it"
+            let status = TodoStatus.open
+            let updatedAt = Date(timeIntervalSince1970: 1)
+        }
+        struct LegacySnapshot: Encodable {
+            let counts = DashboardCounts.empty
+            let activity: [ActivityDay] = []
+            let projects: [WireProject] = []
+            let todos = [LegacyTodo()]
+        }
+        let data = try CBOREncoder().encode(LegacySnapshot())
+        let decoded = try CBORDecoder().decode(DashboardSnapshot.self, from: data)
+        #expect(decoded.usage == nil)
+        #expect(decoded.statusFeeds.isEmpty)
+        #expect(decoded.todos.first?.triage == nil)
+    }
+
+    @Test func capabilitiesTolerateMissingCanFetchDiff() throws {
+        // A welcome from a host that predates on-demand diff fetch.
+        struct LegacyCapabilities: Encodable {
+            let canModifyToolInput = true
+            let allowAlwaysScopes = [AlwaysScope.session]
+        }
+        let data = try CBOREncoder().encode(LegacyCapabilities())
+        let decoded = try CBORDecoder().decode(WireCapabilities.self, from: data)
+        #expect(decoded.canFetchDiff == false)
+        #expect(decoded.canModifyToolInput == true)
+    }
+
+    @Test func sessionDiffRoundTrips() throws {
+        let diff = WireSessionDiff(
+            sessionID: SessionID(rawValue: "s1"),
+            stat: DiffStat(filesChanged: 2, added: 10, removed: 3),
+            files: [
+                WireFileDiff(path: "a/b.swift", oldPath: nil, status: "modified", added: 8, removed: 3),
+                WireFileDiff(path: "c/new name.swift", oldPath: "c/old.swift", status: "renamed", added: 2, removed: 0),
+            ],
+            patch: "diff --git a/a/b.swift b/a/b.swift\n+let x = 1\n-let x = 0\n",
+            truncated: true)
+        #expect(try roundTrip(HostMsg.sessionDiff(diff)) == .sessionDiff(diff))
+        // An unknown future file status stays a plain string on the wire.
+        guard case .sessionDiff(let back) = try roundTrip(HostMsg.sessionDiff(diff)) else {
+            Issue.record("not a sessionDiff"); return
+        }
+        #expect(back.files.map(\.status) == ["modified", "renamed"])
+        #expect(back.truncated == true)
     }
 
     @Test func hostMessagesRoundTrip() throws {

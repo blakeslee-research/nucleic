@@ -1,26 +1,28 @@
 # Build & deploy strategy
 
-Nucleic ships on four **channels**, each fed by a dedicated **branch**. Code flows in
-one direction only — `feature → dev → staging → rc → main` — so nothing reaches a more
-stable channel without passing through the one below it.
+Nucleic ships on five **channels**, each fed by a dedicated **branch**. Code flows in
+one direction only — `feature → dev → canary → staging → rc → main` — so nothing reaches a
+more stable channel without passing through the one below it.
 
 ## Branches
 
 | Branch    | Channel | Merges **in** only from | Purpose                              |
 | --------- | ------- | ----------------------- | ------------------------------------ |
 | `dev`     | dev     | feature branches        | Day-to-day integration. Default target for all feature work. |
-| `staging` | beta    | `dev`                   | Stabilized candidates for beta.      |
+| `canary`  | canary  | `dev`                   | Bleeding-edge distributed builds for early adopters. |
+| `staging` | beta    | `canary`                | Stabilized candidates for beta.      |
 | `rc`      | rc      | `staging`               | Release candidates — final validation before shipping. |
 | `main`    | stable  | `rc`                    | Shipping / production.               |
 
 Rules:
 
 - **Always merge feature work into `dev`** — never directly into a more stable branch.
-- **`staging` only ever merges from `dev`.**
+- **`canary` only ever merges from `dev`.**
+- **`staging` only ever merges from `canary`.**
 - **`rc` only ever merges from `staging`.**
 - **`main` only ever merges from `rc`.**
 
-A change therefore reaches production as: `feature → dev → staging → rc → main`.
+A change therefore reaches production as: `feature → dev → canary → staging → rc → main`.
 
 ## Channels & builds
 
@@ -29,12 +31,13 @@ to set **both** the executable's product name (and hence the OS process name sho
 Activity Monitor / `ps`) and a compile-time define the app reads for its build
 identity + warning banner.
 
-| Channel | `NUCLEIC_CHANNEL` | Process name    | Banner                   | Build from | Command       |
-| ------- | ----------------- | --------------- | ------------------------ | ---------- | ------------- |
-| dev     | `dev` (default)   | `nucleic-local` | red "Local Build"        | `dev`      | `make dev` / `make run` |
-| beta    | `beta`            | `nucleic-beta`  | blue "Beta"              | `staging`  | `make beta`   |
-| rc      | `rc`              | `nucleic-rc`    | gold "Release Candidate" | `rc`       | `make rc`     |
-| stable  | `stable`          | `nucleic`       | none                     | `main`     | `make stable` |
+| Channel | `NUCLEIC_CHANNEL` | Process name     | Banner                   | Build from | Command       |
+| ------- | ----------------- | ---------------- | ------------------------ | ---------- | ------------- |
+| dev     | `dev` (default)   | `nucleic-local`  | red "Local Build"        | `dev`      | `make dev` / `make run` |
+| canary  | `canary`          | `nucleic-canary` | yellow "Canary"          | `canary`   | `make canary` |
+| beta    | `beta`            | `nucleic-beta`   | blue "Beta"              | `staging`  | `make beta`   |
+| rc      | `rc`              | `nucleic-rc`     | gold "Release Candidate" | `rc`       | `make rc`     |
+| stable  | `stable`          | `nucleic`        | none                     | `main`     | `make stable` |
 
 The banner also shows the **commit the binary was built from** (embedded at build time
 by the `EmbedGitCommit` prebuild plugin), so even a beta/rc/stable build reports its
@@ -45,6 +48,7 @@ exact source revision.
 ```sh
 make run      # build + launch the dev channel (nucleic-local)
 make dev      # build the dev channel
+make canary   # build the canary channel, release-optimized (nucleic-canary)
 make beta     # build the beta channel, release-optimized (nucleic-beta)
 make rc       # build the release-candidate channel, release-optimized (nucleic-rc)
 make stable   # build the stable/prod channel, release-optimized (nucleic)
@@ -54,11 +58,13 @@ make test     # run the test suite
 Or directly:
 
 ```sh
-NUCLEIC_CHANNEL=rc swift build -c release --build-system native --product nucleic-rc
+NUCLEIC_CHANNEL=rc swift build -c release --product nucleic-rc
 ```
 
-`--build-system native` is required in this repo (iCloud + SwiftBuild codesign
-workaround).
+These builds use SwiftPM's default (SwiftBuild) backend. This repo used to force
+`--build-system native` to work around SwiftBuild's in-build codesign rejecting the
+`com.apple.provenance` xattrs iCloud stamped on files; the repo no longer lives in
+iCloud, so that workaround (and the now-deprecated `native` flag) is no longer needed.
 
 ## Packaging `.app` bundles
 
@@ -67,28 +73,32 @@ a proper macOS `.app` (Info.plist, the SwiftPM resource bundles inside
 `Contents/Resources`, ad-hoc code-signed so it launches locally). Output lands in
 `dist/` (gitignored). The channels produce distinct, coexisting apps:
 
-| Channel | Make target      | App bundle         | Bundle ID                             |
-| ------- | ---------------- | ------------------ | ------------------------------------- |
-| dev     | `make app-dev`   | `Nucleic Dev.app`  | `xyz.blakeslee.nucleic.desktop.dev`     |
-| beta    | `make app-beta`  | `Nucleic Beta.app` | `xyz.blakeslee.nucleic.desktop.beta`    |
-| rc      | `make app-rc`    | `Nucleic RC.app`   | `xyz.blakeslee.nucleic.desktop.rc`      |
-| stable  | `make app-stable`| `Nucleic.app`      | `xyz.blakeslee.nucleic.desktop.release` |
+| Channel | Make target       | App bundle           | Bundle ID                               |
+| ------- | ----------------- | -------------------- | --------------------------------------- |
+| dev     | `make app-dev`    | `Nucleic Dev.app`    | `xyz.blakeslee.nucleic.desktop.dev`     |
+| canary  | `make app-canary` | `Nucleic Canary.app` | `xyz.blakeslee.nucleic.desktop.canary`  |
+| beta    | `make app-beta`   | `Nucleic Beta.app`   | `xyz.blakeslee.nucleic.desktop.beta`    |
+| rc      | `make app-rc`     | `Nucleic RC.app`     | `xyz.blakeslee.nucleic.desktop.rc`      |
+| stable  | `make app-stable` | `Nucleic.app`        | `xyz.blakeslee.nucleic.desktop.release` |
 
-`make apps` builds all four. The executable inside `Contents/MacOS` keeps the channel's
+`make apps` builds all five. The executable inside `Contents/MacOS` keeps the channel's
 product name, so the process name (`nucleic` / `nucleic-rc` / `nucleic-beta` /
-`nucleic-local`) is preserved when launched from the bundle.
+`nucleic-canary` / `nucleic-local`) is preserved when launched from the bundle.
 
 Env overrides: `NUCLEIC_VERSION` sets `CFBundleShortVersionString` (default `0.1.0`);
 `CFBundleVersion` is the commit count (`git rev-list --count HEAD`); `NUCLEIC_SIGN_ID`
-sets the codesign identity (default `-`, ad-hoc). Drop an icon at
-`Resources/AppIcon.icns` (or `Resources/AppIcon-<channel>.icns`) to have it bundled.
+sets the codesign identity (default `-`, ad-hoc). Drop an icon at `Resources/AppIcon.icon`
+(themed Icon Composer package) or `Resources/AppIcon.icns` (legacy flat) to have it bundled.
+A channel can override the generic icon so its build is visually distinct — highest priority
+first: `./app-logo-<channel>.{icon,icns}` (repo root) → `Resources/AppIcon-<channel>.{icon,icns}`.
+The canary build ships `./app-logo-canary.icon` (yellow background, matching its banner).
 
 ## Distribution & auto-update
 
 The full distribution pipeline is wired — see [`signing/README.md`](signing/README.md) for the
 one-time setup (certificates, App Store Connect API key, Sparkle key, App Store record).
 
-- **macOS — direct (not App Store):** `make release-{beta,rc,stable}` builds → Developer-ID-signs
+- **macOS — direct (not App Store):** `make release-{canary,beta,rc,stable}` builds → Developer-ID-signs
   the `.app` → notarizes + staples → builds + signs the DMG → notarizes + staples → regenerates the
   channel's Sparkle appcast, then publishes the DMG + `dist/appcast-<channel>.xml` to the Cloudflare
   R2 bucket served at `updates.nucleic.blakeslee.xyz` (`scripts/upload-r2.sh`; the GitHub release is a
@@ -98,8 +108,18 @@ one-time setup (certificates, App Store Connect API key, Sparkle key, App Store 
     `/beta/latest`) 302-redirects to the newest channel DMG — a fixed URL for the website/docs that
     always points at the current build. Served by the `cloud/nucleic-updates/` Worker (deployed
     once; self-updating per release). See `docs/CLOUD_INFRA.md` §1.1.
-- **iOS — App Store:** `make ios-release` archives and uploads `NucleicRemote` to App Store Connect;
-  betas/RCs are distributed via **TestFlight** and promoted to store releases.
+- **iOS — App Store / TestFlight:** two coexisting channels, mirroring the Mac's app/canary split.
+  `make ios-release-beta` uploads the public beta (bundle `xyz.blakeslee.nucleic-remote`, "Nucleic",
+  default `minor` bump); `make ios-release-canary` uploads the canary (bundle
+  `…nucleic-remote.canary`, "Nucleic Canary", the `./app-logo-canary.icon` icon, default `build`
+  bump). Both share `ios/VERSION` and archive+upload to App Store Connect (→ **TestFlight**); a store
+  release is a promoted TestFlight build. `make ios-release` is an alias for the beta channel.
+
+  App Store / TestFlight reviewers have no Mac to pair with, so the app ships an in-app **demo
+  mode** ("Explore a demo" on the first screen) that seeds sample data and simulates the agent
+  locally — reviewers can exercise every feature without a host. Paste the copy from
+  [`docs/APP_REVIEW_NOTES.md`](docs/APP_REVIEW_NOTES.md) into App Store Connect ▸ App Review
+  Information ▸ Notes for each submission.
 
 (`scripts/package-app.sh` still signs ad-hoc by default — `NUCLEIC_SIGN_ID=-` — for local runs;
 the release targets auto-detect the Developer ID identity.)
@@ -183,8 +203,34 @@ codesign --force --sign - --entitlements signing/spike.entitlements .build/*/con
 ## Releasing
 
 1. Land feature branches into `dev` and verify on the dev channel.
-2. When `dev` is stable, merge `dev → staging` and cut a **beta** (`make beta`).
-3. Promote a validated beta: merge `staging → rc` and cut a **release candidate**
+2. When `dev` is stable, merge `dev → canary` and cut a **canary** (`make canary`) —
+   bleeding-edge builds for early adopters.
+3. Promote a validated canary: merge `canary → staging` and cut a **beta** (`make beta`).
+4. Promote a validated beta: merge `staging → rc` and cut a **release candidate**
    (`make rc`) for final validation.
-4. Once the rc is signed off, merge `rc → main` and cut a **stable** build
+5. Once the rc is signed off, merge `rc → main` and cut a **stable** build
    (`make stable`).
+
+### Keeping versions in sync across branches
+
+Each channel is released independently and bumps its own `./VERSION`, so a more-stable
+branch can end up shipping a newer version than a less-stable one that hasn't been
+released in a while. Because code only flows *upward*, a less-stable branch must never
+**trail** a more-stable one — e.g. if `staging` ships `0.3.1` while `dev` is still stuck on
+`0.2.1`, `dev` should be fast-forwarded to `0.3.1` (its build number raised too, so
+`CFBundleVersion` stays monotonic). A branch that is already *ahead* (say `dev` at `0.3.2`
+vs `staging` `0.3.1`) is left alone — versions are only ever raised, never lowered.
+
+This is handled by `scripts/sync-version.sh`, which walks the chain from most- to
+least-stable and fast-forwards each branch to the highest marketing version above it:
+
+```sh
+make sync-versions              # dry run — show which branches are behind and what they'd become
+make sync-versions APPLY=1      # write the VERSION-bump commits, then push the updated branches
+```
+
+Each behind-branch gets a single `VERSION`-only commit (non-checked-out branches are updated
+in place via git plumbing; the current branch, if behind, is committed normally and needs a
+clean tree). Nothing is pushed for you. `make release-{canary,beta,rc,stable}` runs this
+automatically after committing its own bump, so releasing a channel pulls the branches below
+it up to match; disable that with `NUCLEIC_SYNC_LOWER=0`.

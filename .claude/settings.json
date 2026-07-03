@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__nucleic__host_exec",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/block-host-shims.mjs\"",
+            "statusMessage": "Checking host_exec for container-shimmed programs"
+          }
+        ]
+      }
+    ]
+  }
+}

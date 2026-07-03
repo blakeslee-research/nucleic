@@ -7,18 +7,25 @@
 #   channel  process name     banner                  built from   how
 #   -------  ---------------  ----------------------  -----------  ----------------
 #   dev      nucleic-local    red "Local Build"       dev          make dev / run
+#   canary   nucleic-canary   yellow "Canary"         canary       make canary
 #   beta     nucleic-beta     blue "Beta"             staging      make beta
 #   rc       nucleic-rc       gold "Release Candidate"  rc         make rc
 #   stable   nucleic          none                    main         make stable
 #
-# `--build-system native` is required in this repo (iCloud + SwiftBuild codesign
-# workaround). dev is a debug build; beta/rc/stable are release-optimized.
+# Build system: the default (SwiftBuild) backend. This repo used to force
+# `--build-system native` to dodge SwiftBuild's in-build codesign, which rejected the
+# `com.apple.provenance` xattrs iCloud stamped on files ("resource fork, Finder
+# information, or similar detritus"). The repo no longer lives in iCloud, so the root
+# cause is gone and `native` — now deprecated in SwiftPM — is no longer needed. Override
+# if ever necessary, e.g. `make dev BUILDSYS='--build-system native'`.
+# dev is a debug build; canary/beta/rc/stable are release-optimized.
 
-BUILDSYS := --build-system native
+BUILDSYS :=
 
-.PHONY: dev run beta rc stable test clean app-dev app-beta app-rc app-stable apps \
-        dmg-beta dmg-rc dmg-stable release-beta release-rc release-stable ios-release \
-        edge-deps edge-build edge-test edge-deploy
+.PHONY: dev run canary beta rc stable test clean app-dev app-canary app-beta app-rc app-stable apps \
+        dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable \
+        ios-release ios-release-beta ios-release-canary \
+        sync-versions edge-deps edge-build edge-test edge-deploy
 
 ## dev: build the dev channel (process: nucleic-local)
 dev:
@@ -27,6 +34,10 @@ dev:
 ## run: build + launch the dev channel
 run:
 	NUCLEIC_CHANNEL=dev swift run $(BUILDSYS) nucleic-local
+
+## canary: build the canary channel, release-optimized (process: nucleic-canary)
+canary:
+	NUCLEIC_CHANNEL=canary swift build -c release $(BUILDSYS) --product nucleic-canary
 
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
 beta:
@@ -44,6 +55,10 @@ stable:
 app-dev:
 	./scripts/package-app.sh dev
 
+## app-canary: package the canary channel as dist/Nucleic Canary.app
+app-canary:
+	./scripts/package-app.sh canary
+
 ## app-beta: package the beta channel as dist/Nucleic Beta.app
 app-beta:
 	./scripts/package-app.sh beta
@@ -57,7 +72,11 @@ app-stable:
 	./scripts/package-app.sh stable
 
 ## apps: package all channels
-apps: app-dev app-beta app-rc app-stable
+apps: app-dev app-canary app-beta app-rc app-stable
+
+## dmg-canary: build a signed DMG from dist/Nucleic Canary.app (run app-canary first)
+dmg-canary:
+	./scripts/make-dmg.sh canary
 
 ## dmg-beta: build a signed DMG from dist/Nucleic Beta.app (run app-beta first)
 dmg-beta:
@@ -71,11 +90,19 @@ dmg-rc:
 dmg-stable:
 	./scripts/make-dmg.sh stable
 
-# Releases bump ./VERSION: build number always +1, plus a semver bump via BUMP (default minor).
+# Releases bump ./VERSION: build number always +1, plus a semver bump via BUMP. Default is minor,
+# except the fast-moving canary/dev channels which default to build-only (no marketing-version
+# change). BUMP overrides either.
 #   make release-beta                 # 0.1.0 (827) -> 0.2.0 (828): minor (the default)
+#   make release-canary               # 0.1.0 (827) -> 0.1.0 (828): build-only (canary's default)
 #   make release-beta BUMP=major      # -> 1.0.0 (828)
 #   make release-beta BUMP=patch      # -> 0.1.1 (828)
+#   make release-canary BUMP=patch    # -> 0.1.1 (828): override canary's build-only default
 #   make release-beta BUMP=build      # -> 0.1.0 (828): build number only
+
+## release-canary: signed + notarized + stapled DMG release (canary channel). BUMP=major|minor|patch|build (default: build)
+release-canary:
+	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh canary
 
 ## release-beta: signed + notarized + stapled DMG release (beta channel). BUMP=major|minor|patch
 release-beta:
@@ -89,9 +116,20 @@ release-rc:
 release-stable:
 	NUCLEIC_BUMP=$(BUMP) ./scripts/release-macos.sh stable
 
-## ios-release: archive + upload the iPhone app to App Store Connect (TestFlight)
-ios-release:
-	./scripts/ios-release.sh
+## sync-versions: fast-forward each less-stable channel branch's VERSION up to its more-stable upstream (dry-run; APPLY=1 to write). Also runs automatically after a release.
+sync-versions:
+	./scripts/sync-version.sh $(if $(APPLY),--apply)
+
+## ios-release-beta: archive + upload the public beta iPhone app to TestFlight (bundle xyz.blakeslee.nucleic-remote). BUMP=major|minor|patch|build (default: minor). Versions ios/VERSION (starts at 0.1.0).
+ios-release-beta:
+	NUCLEIC_BUMP=$(BUMP) ./scripts/ios-release.sh beta
+
+## ios-release-canary: archive + upload the canary iPhone app to TestFlight (bundle ...remote.canary, canary icon). BUMP=major|minor|patch|build (default: build). Shares ios/VERSION with beta.
+ios-release-canary:
+	NUCLEIC_BUMP=$(BUMP) ./scripts/ios-release.sh canary
+
+## ios-release: alias for ios-release-beta (the public TestFlight build)
+ios-release: ios-release-beta
 
 ## test: run the test suite
 test:

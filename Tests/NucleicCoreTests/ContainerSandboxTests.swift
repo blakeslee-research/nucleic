@@ -118,7 +118,7 @@ struct ContainerSandboxTests {
     /// `-local`; a `NUCLEIC_CHANNEL=stable` build resolves `""`).
     @Test func channelSuffixTagsNonReleaseNames() {
         let s = ContainerManager.channelSuffix
-        #expect(["", "-beta", "-rc", "-local"].contains(s))
+        #expect(["", "-canary", "-beta", "-rc", "-local"].contains(s))
         // Only the stable release goes untagged; every other channel carries a tag.
         #expect(s.isEmpty || s.hasPrefix("-"))
         let perSession = ContainerManager.containerName(
@@ -139,7 +139,7 @@ struct ContainerSandboxTests {
             for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))))
 
         // A clone tagged for any *other* channel is never ours.
-        let foreign = (["", "-local", "-beta", "-rc"]).filter { $0 != ContainerManager.channelSuffix }
+        let foreign = (["", "-local", "-canary", "-beta", "-rc"]).filter { $0 != ContainerManager.channelSuffix }
         for fs in foreign {
             #expect(!ContainerManager.ownsContainer(named: "nucleic-control\(fs)"))
             #expect(!ContainerManager.ownsContainer(named: "nucleic-abcdef12\(fs)"))
@@ -182,7 +182,7 @@ struct ContainerSandboxTests {
             #expect(w == w.lowercased())
             #expect(!w.contains("-") && !w.contains(" ") && !w.isEmpty)
         }
-        let tags = Set(ContainerManager.nonReleaseSuffixes.map { String($0.dropFirst()) })  // local/beta/rc
+        let tags = Set(ContainerManager.nonReleaseSuffixes.map { String($0.dropFirst()) })  // local/canary/beta/rc
         #expect(Set(words).isDisjoint(with: tags))
         #expect(words.contains(ContainerManager.randomFunWord()))
     }

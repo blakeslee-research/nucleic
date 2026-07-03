@@ -292,6 +292,8 @@ import Testing
         await server.register(token: "host") { _ in .deny(message: "n/a") }
         await server.registerHostExec(token: "host") { call in
             #expect(call.command == "swift build && swift run Tool")
+            // The required `reason` argument threads through to the handler untouched.
+            #expect(call.reason == "builds a macOS binary the Linux sandbox can't")
             return .ran(exitCode: 0, stdout: "built\n", stderr: "")
         }
         let hostList = try await post(
@@ -305,7 +307,10 @@ import Testing
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": [
                     "name": "host_exec",
-                    "arguments": ["command": "swift build && swift run Tool"],
+                    "arguments": [
+                        "command": "swift build && swift run Tool",
+                        "reason": "builds a macOS binary the Linux sandbox can't",
+                    ],
                 ],
             ], port: port, token: "host")
         #expect(call.status == 200)

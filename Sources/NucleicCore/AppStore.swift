@@ -232,11 +232,23 @@ public final class AppStore: ConflictArbiter {
     public private(set) var projects: [Project] = []
     /// Archived projects (hidden from the active list), most-recently-archived first.
     public private(set) var archivedProjects: [Project] = []
+    /// Whether a Nucleic Control project exists, which *pins* the container-service master
+    /// switch on (Control can't function without it). While true, Settings forces the
+    /// "Enable container service" toggle on and disables it so the user can't strand a
+    /// control project by turning the service off underneath it. Maintained by
+    /// `reconcileContainerService()`; read by the Sandbox/Control settings tabs.
+    public private(set) var containerServiceLockedOn: Bool = false
     public private(set) var summaries: [SessionSummary] = []
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
     /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
     public var quickTodoPresented: Bool = false
+    /// Drives the global floating new-chat composer (toggled by the ⌘N / ⌘⇧N commands) — a
+    /// quick-launch version of the home chat bar, presented over the window from anywhere.
+    public var newChatComposerPresented: Bool = false
+    /// Whether the floating composer, when its chat starts, should leave the user on their
+    /// current view (⌘N, background) rather than jumping to the new session (⌘⇧N, reveal).
+    public var newChatComposerStartsInBackground: Bool = false
     /// Project to pre-select in the quick-add sheet (set when capturing from a
     /// project page; nil for a global Cmd-T capture).
     public var quickTodoProjectID: ProjectID?
@@ -341,11 +353,16 @@ public final class AppStore: ConflictArbiter {
     /// Changing the message clears any deep-link (`lastErrorSessionID`) so a generic
     /// error never inherits a stale chat target — set the link *after* the message.
     public var lastError: String? {
-        didSet { if lastError != oldValue { lastErrorSessionID = nil } }
+        didSet { if lastError != oldValue { lastErrorSessionID = nil; lastErrorIsBenign = false } }
     }
     /// When `lastError` was raised by a specific chat (e.g. autoship), the session it
     /// belongs to — lets the error banner deep-link straight to the responsible chat.
     public internal(set) var lastErrorSessionID: SessionID?
+    /// True when the current `lastError` is really an informational note (e.g. "nothing on
+    /// the trunk to promote"), not a failure — the banner renders it green instead of red.
+    /// Reset to false whenever `lastError` changes, so it never leaks onto the next real error;
+    /// set it *after* assigning `lastError`.
+    public internal(set) var lastErrorIsBenign: Bool = false
     /// The conflict currently shown to the user (head of `conflictQueue`), or nil. The
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
@@ -453,6 +470,13 @@ public final class AppStore: ConflictArbiter {
     /// `false` once none remain (see `alarmingSessions`). Off by default; the app layer
     /// owns the repeating timer and the Settings switch. Left `nil` in tests/headless.
     public var chatAlarmHook: (@MainActor (Bool) -> Void)?
+    /// Installed by NucleicApp to drive the Dock-icon bounce. Fired with the *same* edge as
+    /// `chatAlarmHook`: `true` the moment a chat becomes blocked-and-unviewed, `false` once
+    /// none remain (see `alarmingSessions`). The app layer adds the "for more than a minute"
+    /// delay — only if a chat is *still* blocked-and-unviewed a minute later does the Dock icon
+    /// begin bouncing (until the app is foregrounded). It also owns the on-by-default Settings
+    /// switch. Left `nil` in tests/headless.
+    public var chatDockBounceHook: (@MainActor (Bool) -> Void)?
     private var summaryToken = 0
     private var namedSessions: Set<SessionID> = []
     /// Per-session bookkeeping for the one-time post-run rename (see `maybeRenameSession`):
@@ -705,6 +729,13 @@ public final class AppStore: ConflictArbiter {
     /// synchronously, which is what keeps the check-and-claim atomic (no `await` mid-claim).
     public private(set) var runningHostCommands: [SessionID: RunningHostCommand] = [:]
 
+    /// Sessions parked in the FIFO wait queue for a host-run slot (HOST_EXEC §concurrency), in the
+    /// order they chose **Wait** on a conflict prompt (front = next in line). A waiter polls
+    /// `claimQueuedHostCommand` until its running twin finishes and no earlier waiter is still ahead
+    /// of it, then claims a `runningHostCommands` slot and leaves. Observable so a future UI can show
+    /// "N waiting behind the running build"; self-heals as dead sessions are pruned on each touch.
+    public private(set) var hostCommandWaitQueue: [QueuedHostCommand] = []
+
     /// Recent git operations the in-container interceptor shim observed for Nucleic Control
     /// sessions, newest-first and capped at `maxInterceptorEvents`. Feeds the Control panel's
     /// activity section — the ground-truth record of what the agents' own git did (see
@@ -772,6 +803,40 @@ public final class AppStore: ConflictArbiter {
         archivedProjects = loaded.filter { $0.isArchived }
             .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Keep the service lock current after every reload (create/convert/delete all reload
+        // here), and run the one-shot first-install remnant adopt on the first launch pass.
+        reconcileContainerService()
+    }
+
+    /// Reconcile the container-service master switch against the presence of Nucleic Control
+    /// projects — the switch is subordinate to Control (Control's whole point is the shared
+    /// sandbox + git interceptor, so it can't run with the service off). Two rules, both here so
+    /// the launch path has one call:
+    ///   • **First-install remnant adopt** (one-shot, gated on `didCompleteFirstLaunchKey`): on a
+    ///     genuinely fresh install, if `~/.nucleic/control/` still holds leftover controlled repos
+    ///     from a prior install (whose metadata DB is gone), auto-enable the service so those repos
+    ///     work again once re-added instead of looking broken.
+    ///   • **Lock-on:** if any registered project is Nucleic-controlled, force the service on and
+    ///     publish `containerServiceLockedOn = true` so Settings pins the toggle on and disables it.
+    ///
+    /// Called at the end of `loadProjects()`, so it re-runs after every project create/convert/
+    /// delete (all of which reload). Idempotent — safe to run repeatedly.
+    public func reconcileContainerService() {
+        let defaults = UserDefaults.standard
+        // First-install remnant scan runs exactly once, before the marker is set.
+        if !defaults.bool(forKey: ContainerServiceSettings.didCompleteFirstLaunchKey) {
+            if !ProjectCloner.controlledRemnants().isEmpty {
+                ContainerServiceSettings.enableService()
+            }
+            defaults.set(true, forKey: ContainerServiceSettings.didCompleteFirstLaunchKey)
+        }
+        // A controlled project (active or archived — its repo is still Nucleic's to manage) pins
+        // the service on for as long as it exists.
+        let hasControlProject = projectsByID.values.contains(where: \.isNucleicControlled)
+        if hasControlProject {
+            ContainerServiceSettings.enableService()
+        }
+        containerServiceLockedOn = hasControlProject
     }
 
     /// Reload persisted sessions into the sidebar on launch and rebuild a resumable
@@ -1044,6 +1109,100 @@ public final class AppStore: ConflictArbiter {
         if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
         // Seed nvrsion on a new Control clone when it's the app-wide default (NVRSION §10).
         if ContainerServiceSettings.nvrsionByDefault, nucleicControl {
+            project.nvrsion = ProjectNvrsion(enabled: true)
+        }
+        do {
+            try await database.saveProject(project)
+            await loadProjects()
+            return project
+        } catch {
+            try? FileManager.default.removeItem(atPath: destination)
+            lastError = "Add project failed: \(error)"
+            return nil
+        }
+    }
+
+    /// Create a brand-new project on disk from just a name — no existing repo, no clone. Two
+    /// placements:
+    ///   • **Nucleic Control** (`nucleicControl == true`): a new managed repo under
+    ///     `~/.nucleic/control/<slug>` (uniquified against existing controlled repos), always
+    ///     `git init`'d with a seed commit and fully set up to run sandboxed, autoship-eligible
+    ///     sessions (its `effectiveSandbox`/nvrsion defaults follow from the control path).
+    ///     `parentDir` is ignored and the container service must be enabled.
+    ///   • **Plain** (`nucleicControl == false`): creates `<parentDir>/<slug>` and registers it.
+    ///     When `initGitRepo` is true it's `git init`'d with a seed commit so it's usable
+    ///     immediately; otherwise it's left an empty directory (a session's first run lazily
+    ///     initializes a repo — see `GitWorktreeManager.create`).
+    ///
+    /// The typed `name` is kept as the display name; the on-disk folder is a filesystem-safe
+    /// slug of it. On any failure nothing is registered and a directory this call created is
+    /// removed. New projects always start on `main`.
+    @discardableResult
+    public func createProject(
+        name: String, parentDir: String?, nucleicControl: Bool, initGitRepo: Bool
+    ) async -> Project? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { lastError = "Enter a name for the project."; return nil }
+        let folder = Slug.sanitize(trimmedName, fallback: "project")
+
+        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        if nucleicControl, !ContainerServiceSettings.serviceEnabled {
+            lastError = "Nucleic Control needs the container service — enable it in "
+                + "Settings → Sandbox first."
+            return nil
+        }
+
+        // Resolve where the new project directory lands.
+        let destination: String
+        if nucleicControl {
+            try? FileManager.default.createDirectory(
+                atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
+            destination = ProjectCloner.uniqueDestination(
+                parent: ProjectCloner.controlBase, folder: folder)
+        } else {
+            guard let parent = parentDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !parent.isEmpty else {
+                lastError = "Choose a parent folder for the new project."
+                return nil
+            }
+            destination = (parent as NSString).appendingPathComponent(folder)
+            if FileManager.default.fileExists(atPath: destination) {
+                lastError = "Can't create: “\(destination)” already exists."
+                return nil
+            }
+        }
+
+        // Don't register the same working copy twice (symlinks resolved).
+        let canonical = GitWorktreeManager.canonical(destination)
+        if let existing = projects.first(where: { GitWorktreeManager.canonical($0.rootPath) == canonical }) {
+            lastError = "“\(existing.name)” already uses that location."
+            return nil
+        }
+
+        do {
+            try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
+        } catch {
+            lastError = "Couldn't create the project folder: \(error)"
+            return nil
+        }
+
+        // A Control project must be a real git repo to function (worktrees, autoship, nvrsion);
+        // a plain project is initialized only when the user asked for it.
+        let branch = GitRef("main")
+        if nucleicControl || initGitRepo {
+            do {
+                try await ProjectCloner().initRepo(at: destination, branch: branch)
+            } catch {
+                try? FileManager.default.removeItem(atPath: destination)
+                lastError = "Couldn't initialize a git repo: \(error)"
+                return nil
+            }
+        }
+
+        var project = Project(name: trimmedName, rootPath: destination, defaultBranch: branch, createdAt: now())
+        if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Seed nvrsion on a new Control project when it's the app-wide default (NVRSION §10).
+        if ContainerServiceSettings.nvrsionByDefault, project.isNucleicControlled {
             project.nvrsion = ProjectNvrsion(enabled: true)
         }
         do {
@@ -1653,13 +1812,14 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Start a new chat in `project` seeded with `message` (the first turn begins
-    /// immediately) and open it. Used by the home dashboard's chat bar. An empty
-    /// message just opens a fresh idle chat.
+    /// immediately). Used by the home dashboard's chat bar. An empty message just opens a
+    /// fresh idle chat. `reveal` navigates to the new session (the default); pass `false` to
+    /// start it in the background and leave the user on their current view.
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
-        attachments: [PendingAttachment] = []
+        attachments: [PendingAttachment] = [], reveal: Bool = true
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -1667,7 +1827,7 @@ public final class AppStore: ConflictArbiter {
                 in: project, title: RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
                 attachments: attachments)
-            openSessionID = id
+            if reveal { openSessionID = id }
             return id
         } catch {
             lastError = "New chat failed: \(error)"
@@ -1725,6 +1885,14 @@ public final class AppStore: ConflictArbiter {
     public func presentQuickTodo(projectID: ProjectID?) {
         quickTodoProjectID = projectID
         quickTodoPresented = true
+    }
+
+    /// Open the floating new-chat composer over the window — the home chat bar as a quick-launch
+    /// panel, reachable from anywhere (a session, a project page, or home). `background` (⌘N)
+    /// starts the chat without navigating to it; the default (⌘⇧N) jumps to the new session.
+    public func presentNewChatComposer(background: Bool = false) {
+        newChatComposerStartsInBackground = background
+        newChatComposerPresented = true
     }
 
     public func todo(_ id: TodoID) -> Todo? { todos.first { $0.id == id } }
@@ -2460,6 +2628,7 @@ public final class AppStore: ConflictArbiter {
         // session-teardown path. No `await`, so the prune→check→claim stays one atomic MainActor turn.
         let liveIDs = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
         runningHostCommands = runningHostCommands.filter { liveIDs.contains($0.key) }
+        hostCommandWaitQueue = hostCommandWaitQueue.filter { liveIDs.contains($0.sessionID) }
 
         if !override {
             let conflicts = HostCommandConflictDetector.conflicts(
@@ -2475,9 +2644,83 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// `ConflictArbiter`: release the slot claimed by `beginHostCommand` once the command finishes
-    /// (or the claim is abandoned). Idempotent — releasing a never-claimed session is a no-op.
+    /// (or the claim is abandoned). Idempotent — releasing a never-claimed session is a no-op. A
+    /// released slot lets the next queued waiter (if any) claim on its following poll.
     public func endHostCommand(sessionID: SessionID) async {
         runningHostCommands[sessionID] = nil
+    }
+
+    /// `ConflictArbiter`: join the FIFO wait queue for a host-run slot (HOST_EXEC §concurrency) — the
+    /// user chose **Wait** on the conflict prompt. Appends the session at the back, preserving arrival
+    /// order (the FIFO invariant); a session already queued keeps its place, so a stray double-enqueue
+    /// never jumps the line. No project → nothing to scope against, so it's a no-op (the backend's
+    /// poll then fails open to a plain run).
+    public func enqueueHostCommandWait(sessionID: SessionID, command: String) async {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else { return }
+        guard !hostCommandWaitQueue.contains(where: { $0.sessionID == sessionID }) else { return }
+        hostCommandWaitQueue.append(QueuedHostCommand(
+            sessionID: sessionID, projectID: summary.projectID, command: trimmed, enqueuedAt: now()))
+    }
+
+    /// `ConflictArbiter`: poll for a queued waiter's turn (HOST_EXEC §concurrency). Prunes dead
+    /// sessions, ensures this session is queued (a first poll establishes its place), then — if no
+    /// running twin conflicts and no earlier waiter is still ahead of it
+    /// (`queuedWaiterMayClaim`) — atomically registers the running slot, removes itself from the
+    /// queue, and returns `.clear`. Otherwise it stays queued and returns `.conflict` (the running
+    /// twins it's still behind, possibly empty when only an earlier *waiter* blocks it), and the
+    /// backend polls again.
+    ///
+    /// **Atomicity** mirrors `beginHostCommand`: no `await` between reading the registries and
+    /// writing them, so two waiters polling at once are serialized on the MainActor — only one
+    /// claims, the other sees it and keeps waiting.
+    public func claimQueuedHostCommand(sessionID: SessionID, command: String) async -> HostCommandClearance {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
+            return .clear  // nothing to coordinate
+        }
+        // No known project → can't scope contention; fail open so a waiter is never trapped.
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else {
+            hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
+            return .clear
+        }
+        let projectID = summary.projectID
+
+        // Self-heal, then ensure we're in line — all before any `await`, so prune→check→claim is one
+        // atomic MainActor turn (as in `beginHostCommand`).
+        let liveIDs = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
+        runningHostCommands = runningHostCommands.filter { liveIDs.contains($0.key) }
+        hostCommandWaitQueue = hostCommandWaitQueue.filter { liveIDs.contains($0.sessionID) }
+        if !hostCommandWaitQueue.contains(where: { $0.sessionID == sessionID }) {
+            hostCommandWaitQueue.append(QueuedHostCommand(
+                sessionID: sessionID, projectID: projectID, command: trimmed, enqueuedAt: now()))
+        }
+
+        guard HostCommandConflictDetector.queuedWaiterMayClaim(
+            sessionID: sessionID, command: trimmed, projectID: projectID,
+            running: Array(runningHostCommands.values), queue: hostCommandWaitQueue)
+        else {
+            // Still blocked — report the running twins (if any) for the caller; an empty list means
+            // it's only an earlier waiter ahead of us. Either way the backend just keeps polling.
+            let conflicts = HostCommandConflictDetector.conflicts(
+                command: trimmed, sessionID: sessionID, projectID: projectID,
+                against: Array(runningHostCommands.values))
+            return .conflict(conflicts)
+        }
+
+        hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
+        runningHostCommands[sessionID] = RunningHostCommand(
+            sessionID: sessionID, projectID: projectID, title: summary.title, command: trimmed,
+            startedAt: now())
+        return .clear
+    }
+
+    /// `ConflictArbiter`: leave the wait queue without claiming (HOST_EXEC §concurrency) — the waiter
+    /// gave up (Stop / teardown). Idempotent.
+    public func dequeueHostCommandWait(sessionID: SessionID) async {
+        hostCommandWaitQueue.removeAll { $0.sessionID == sessionID }
     }
 
     /// Start the release-reconcile driver if it isn't already running (LOCKING §4.4). The driver
@@ -2699,8 +2942,13 @@ public final class AppStore: ConflictArbiter {
     /// the explicit "ship everything on the trunk" action. Squashes the trunk into the base as one
     /// commit, captioned with the running change summary built up as sessions landed work. Returns
     /// true on success; reports nothing-to-promote / conflicts / failure via `lastError`.
+    ///
+    /// `manual` is true for an explicit user press (settings/sidebar/chat button) and false for the
+    /// background auto-integrate countdown. A *nothing-to-promote* outcome is only surfaced as a
+    /// banner for a manual press — an automatic pass that finds the trunk already in sync stays
+    /// silent, so the app doesn't flash "nothing to promote" on launch when the timer fires.
     @discardableResult
-    public func promoteNvrsionTrunk(_ projectID: ProjectID) async -> Bool {
+    public func promoteNvrsionTrunk(_ projectID: ProjectID, manual: Bool = true) async -> Bool {
         guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
         else { lastError = "nvrsion is not active for this project."; return false }
         let base = project.defaultBranch.value
@@ -2728,7 +2976,13 @@ public final class AppStore: ConflictArbiter {
             nvrsionPendingByID[projectID] = false
             nvrsionIntegrateFailureByID[projectID] = nil
             reconsiderNvrsionAutoIntegration(projectID)
-            lastError = "Nothing on the nvrsion trunk to promote to \(base)."
+            // Being already in sync isn't a failure. A background pass says nothing at all (else the
+            // banner flashes on launch when the timer fires); an explicit press gets a green,
+            // informational note rather than the red error styling.
+            if manual {
+                lastError = "Nothing on the nvrsion trunk to promote to \(base)."
+                lastErrorIsBenign = true
+            }
             return false
         case .conflicted(let files):
             // Can't integrate automatically — flag the project so the sidebar shows a red ✗ and the
@@ -2873,7 +3127,7 @@ public final class AppStore: ConflictArbiter {
     func fireNvrsionAutoIntegration(_ projectID: ProjectID) async {
         nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
         guard nvrsionIntegrationAvailable(projectID) else { return }
-        await promoteNvrsionTrunk(projectID)
+        await promoteNvrsionTrunk(projectID, manual: false)
     }
 
     /// Whether an auto-integrate countdown is currently armed for `projectID` (test hook).
@@ -3971,10 +4225,14 @@ public final class AppStore: ConflictArbiter {
                 if let feed { fetched[feed.provider] = feed }
             }
         }
+        let before = statusFeeds
         statusFeeds = providers.compactMap { provider in
             fetched[provider] ?? statusFeeds.first { $0.provider == provider }
         }
         revertModelFailoverIfRecovered()
+        // Paired phones mirror the status pill off the dashboard; re-push on change only,
+        // so the 30s poll doesn't re-send an identical snapshot each tick.
+        if statusFeeds != before { broadcast(.dashboard(await dashboardSnapshot())) }
     }
 
     /// Force-refresh a single provider's feed because one of its agents just errored — an agent
@@ -4142,8 +4400,12 @@ public final class AppStore: ConflictArbiter {
         if let last = lastUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
         lastUsageFetchAt = now
         do {
+            let before = subscriptionUsage
             subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
             usageBackoffUntil = nil
+            // Paired phones mirror these gauges off the dashboard; re-push on change only,
+            // so the steady-state poll doesn't re-send an identical snapshot every 2 min.
+            if subscriptionUsage != before { broadcast(.dashboard(await dashboardSnapshot())) }
         } catch {
             if case SubscriptionUsageError.http(429) = error {
                 usageBackoffUntil = now.addingTimeInterval(300)
@@ -4604,7 +4866,12 @@ public final class AppStore: ConflictArbiter {
         if let adding { alarmingSessions.insert(adding) }
         if let clearing { alarmingSessions.remove(clearing) }
         let nowRinging = !alarmingSessions.isEmpty
-        if nowRinging != wasRinging { chatAlarmHook?(nowRinging) }
+        if nowRinging != wasRinging {
+            chatAlarmHook?(nowRinging)
+            // Same edge feeds the Dock bounce; the app layer holds it for a minute before
+            // acting, and stops it early on this `false`.
+            chatDockBounceHook?(nowRinging)
+        }
     }
 
     /// Ring the matching system sound when a chat's displayed status transitions into "Done"
@@ -4864,7 +5131,12 @@ public final class AppStore: ConflictArbiter {
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
         let identity = HostIdentityStore.loadOrCreate()
         let store = InMemoryPairedDeviceStore()
-        let host = SyncHost(identity: identity, bridge: self, store: store)
+        // Out-of-band approval push (docs/PUSH_SETUP.md §4), active only when the relay
+        // is configured — a runtime setting (env vars first, then the same-named defaults
+        // keys the Settings UI writes). Relay-only by design: the APNS key stays in
+        // Worker secrets, never on a user's machine.
+        let pushRelay = PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
+        let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: pushRelay)
         let listener = LANListener(identityFingerprint: identity.fingerprint)
         do {
             try await host.start(listener: listener)
@@ -4943,6 +5215,7 @@ public final class AppStore: ConflictArbiter {
             favorite: session.favorite,
             archived: session.archived,
             queuedMessage: session.queuedMessage,
+            queuedMessages: session.queuedMessages,
             model: session.model,
             effort: session.effort,
             auto: session.auto,
@@ -4962,10 +5235,12 @@ extension AppStore: SyncHostBridge {
 
     public var capabilities: WireCapabilities {
         // Mirrors ClaudeCodeBackend (BACKEND_PROTOCOL §2.1): modify-and-allow + the
-        // always-rule scopes the Mac offers.
+        // always-rule scopes the Mac offers. `canFetchDiff` advertises the on-demand
+        // full-diff fetch (the phone's Diff tab).
         WireCapabilities(
             canModifyToolInput: true,
-            allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern])
+            allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],
+            canFetchDiff: true)
     }
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }
@@ -5022,9 +5297,64 @@ extension AppStore: SyncHostBridge {
                 projectID: todo.projectID,
                 projectName: todo.projectID.flatMap { projectsByID[$0]?.name },
                 status: todo.status, dispatchedSessionID: todo.dispatchedSessionID,
+                triage: todo.triageLevel?.rawValue,
                 updatedAt: todo.updatedAt)
         }
-        return DashboardSnapshot(counts: counts, activity: activity, projects: projects, todos: todos)
+        return DashboardSnapshot(
+            counts: counts, activity: activity, projects: projects, todos: todos,
+            usage: wireUsage(), statusFeeds: wireStatusFeeds())
+    }
+
+    /// The account quota windows for the phone's gauges — the same `subscriptionUsage`
+    /// the Mac's `QuotaIndicator` reads, already polled by `startQuotaPolling`.
+    private func wireUsage() -> WireSubscriptionUsage? {
+        guard let usage = subscriptionUsage else { return nil }
+        func window(_ w: UsageWindow?) -> WireUsageWindow? {
+            w.map { WireUsageWindow(utilization: $0.utilization, resetsAt: $0.resetsAt) }
+        }
+        return WireSubscriptionUsage(
+            fiveHour: window(usage.fiveHour), sevenDay: window(usage.sevenDay),
+            sevenDayOpus: window(usage.sevenDayOpus), sevenDaySonnet: window(usage.sevenDaySonnet))
+    }
+
+    /// The provider status feeds for the phone's status pill — the same `statusFeeds` the
+    /// Mac's `StatusFeedIndicator` reads. Only active (unresolved) incidents ride the wire;
+    /// resolved history is noise at phone scale.
+    private func wireStatusFeeds() -> [WireStatusFeed] {
+        statusFeeds.map { feed in
+            WireStatusFeed(
+                provider: feed.provider.rawValue,
+                providerName: feed.provider.displayName,
+                incidents: feed.activeIncidents.map { incident in
+                    WireStatusIncident(
+                        id: incident.id, title: incident.title, url: incident.url,
+                        updatedAt: incident.updatedAt, state: incident.state,
+                        isResolved: incident.isResolved, components: incident.components)
+                })
+        }
+    }
+
+    /// The phone Diff tab's on-demand patch. Caps the patch text to protect the encrypted
+    /// LAN channel — the file list and stat always arrive complete.
+    public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? {
+        guard let controller = controllers[id] else { return nil }
+        guard let diff = try? await controller.diff() else { return nil }
+        let cap = 512_000  // ~0.5 MB of patch text; plenty for phone review
+        var patch = diff.patch
+        var truncated = false
+        if patch.count > cap {
+            patch = String(patch.prefix(cap))
+            truncated = true
+        }
+        return WireSessionDiff(
+            sessionID: id,
+            stat: diff.stat,
+            files: diff.files.map {
+                WireFileDiff(path: $0.path, oldPath: $0.oldPath, status: $0.status.rawValue,
+                             added: $0.added, removed: $0.removed)
+            },
+            patch: patch,
+            truncated: truncated)
     }
 
     public func startChat(_ request: StartChatRequest) async throws {
@@ -5129,6 +5459,19 @@ extension AppStore: SyncHostBridge {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         await controller.interrupt()
+    }
+
+    public func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        // The phone already has the message text locally (it's showing the pill), so the removed
+        // item isn't returned over the wire — just drop it and push the refreshed summary (this
+        // emits no transcript event) so the phone's queued list updates.
+        _ = await controller.cancelQueuedMessage(id: messageID)
+        let snapshot = await controller.snapshot
+        if id == openSessionID { openSession = snapshot.session }
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
     }
 
     // MARK: Mid-session model / reasoning / automation (control scope)

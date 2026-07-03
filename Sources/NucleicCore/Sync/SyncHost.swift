@@ -9,6 +9,12 @@ public actor SyncHost {
     private let identity: DeviceIdentity
     private let bridge: any SyncHostBridge
     private let store: any PairedDeviceStore
+    /// Optional out-of-band push path (docs/CLOUD_INFRA.md §3); nil until the relay is
+    /// configured — everything else works unchanged without it. Deliberately relay-only:
+    /// the APNS provider key must never live on a user's machine (any client-held secret
+    /// is readable by the machine owner), so pushes are always sent by the relay, which
+    /// keeps the key in Worker secrets.
+    private let pushRelay: PushRelayClient?
 
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
@@ -19,11 +25,13 @@ public actor SyncHost {
     public init(
         identity: DeviceIdentity,
         bridge: any SyncHostBridge,
-        store: any PairedDeviceStore = InMemoryPairedDeviceStore()
+        store: any PairedDeviceStore = InMemoryPairedDeviceStore(),
+        pushRelay: PushRelayClient? = nil
     ) {
         self.identity = identity
         self.bridge = bridge
         self.store = store
+        self.pushRelay = pushRelay
     }
 
     // MARK: - Lifecycle
@@ -66,8 +74,29 @@ public actor SyncHost {
     func register(_ handler: ConnectionHandler) { handlers.insert(handler) }
     func unregister(_ handler: ConnectionHandler) { handlers.remove(handler) }
 
+    /// A phone's APNS token arrived in its sync Hello — mirror it to the relay so the
+    /// out-of-band wake path works even for LAN-only pairings. Best-effort, off-path.
+    func didReceivePushToken(deviceID: String, token: String) {
+        guard let pushRelay else { return }
+        Task { await pushRelay.registerToken(deviceID: deviceID, token: token) }
+    }
+
     private func fanout(_ broadcast: HostBroadcast) async {
         for handler in handlers { await handler.deliver(broadcast) }
+        // An approval blocks its session on a human — wake paired phones that aren't
+        // connected right now (a connected one already got the broadcast frame). The
+        // push is a content-free tickle (UX_IOS §5.1); the relay throttles per device.
+        if case .approvalRequested = broadcast, let pushRelay {
+            var connected: Set<String> = []
+            for handler in handlers {
+                connected.insert(await handler.connectedDeviceID())
+            }
+            for device in await store.all() {
+                guard let token = device.pushToken, !token.isEmpty,
+                      !connected.contains(device.deviceID) else { continue }
+                Task { await pushRelay.wake(deviceID: device.deviceID) }
+            }
+        }
     }
 
     // MARK: - Pairing (SYNC §4.2)

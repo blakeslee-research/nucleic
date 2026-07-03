@@ -168,9 +168,12 @@ struct RootView: View {
             .overlay(alignment: .bottom) {
                 if let error = store.lastError {
                     let target = store.lastErrorSessionID
+                    // A benign note (e.g. "nothing to promote") is informational, not a failure —
+                    // paint it green so the red styling doesn't make a clean result look like a problem.
+                    let bubble: Color = store.lastErrorIsBenign ? .green : .red
                     Text(error)
                         .font(.caption).padding(8)
-                        .background(.red.opacity(0.85), in: .rect(cornerRadius: 8))
+                        .background(bubble.opacity(0.85), in: .rect(cornerRadius: 8))
                         .foregroundStyle(.white).padding()
                         // Click the bubble to dismiss; if it names a responsible chat
                         // (e.g. an autoship failure), jump to that chat on the way out.
@@ -196,6 +199,7 @@ struct RootView: View {
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
+            .sheet(isPresented: $store.newChatComposerPresented) { NewChatComposerSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
         }

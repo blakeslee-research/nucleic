@@ -4,7 +4,7 @@
 # staple the .app → build + sign the DMG → notarize + staple the DMG → (optionally)
 # regenerate the Sparkle appcast.
 #
-#   scripts/release-macos.sh {beta|rc|stable}        # dev isn't a distribution channel
+#   scripts/release-macos.sh {canary|beta|rc|stable}   # dev isn't a distribution channel
 #
 # Prerequisites (one-time — see signing/README.md):
 #   • A "Developer ID Application" certificate in the keychain (auto-detected, or set
@@ -13,28 +13,32 @@
 #     'nucleic-notary') OR the NUCLEIC_ASC_* API-key env vars (see scripts/notarize.sh).
 #
 # Versioning: every release bumps the build number (CFBundleVersion) by 1 in ./VERSION, and
-# bumps a semver component (CFBundleShortVersionString) — default minor, since we're pre-1.0.
-# The new ./VERSION is committed on success (so versions/build numbers stay monotonic). Both the
-# Makefile shortcut `make release-beta BUMP=major` and a direct `NUCLEIC_BUMP=build` work.
+# bumps a semver component (CFBundleShortVersionString) — default minor (build-only on the
+# fast-moving canary and dev channels), since we're pre-1.0. The new ./VERSION is committed on success (so versions/build
+# numbers stay monotonic). Both the Makefile shortcut `make release-beta BUMP=major` and a direct
+# `NUCLEIC_BUMP=build` work.
 #
 # Env:
 #   NUCLEIC_SIGN_ID         signing identity (default: auto-detect Developer ID Application)
-#   NUCLEIC_BUMP            semver bump: minor (default) | major | patch | build (build = build number only)
+#   NUCLEIC_BUMP            semver bump: minor (default; build on canary/dev) | major | patch | build (build = build number only)
 #   NUCLEIC_VERSION_COMMIT  commit the ./VERSION bump on success (default 1; 0 leaves it unstaged)
 #   NUCLEIC_VERSION         pin the marketing version (overrides ./VERSION; forwarded to package-app.sh)
 #   NUCLEIC_NOTARIZE_APP    notarize+staple the .app too (default 1; the DMG is always done)
 #   NUCLEIC_APPCAST         regenerate the Sparkle appcast afterwards (default 1)
 #   NUCLEIC_R2_UPLOAD       publish the DMG + appcast to R2 afterwards (default 1; needs wrangler)
+#   NUCLEIC_SYNC_LOWER      after committing the bump, fast-forward VERSION on less-stable
+#                           branches that now trail this release (default 1; see scripts/sync-version.sh)
 
 set -euo pipefail
 
-CHANNEL="${1:?usage: release-macos.sh (beta|rc|stable)}"
+CHANNEL="${1:?usage: release-macos.sh (canary|beta|rc|stable)}"
 case "$CHANNEL" in
+  canary) APP_NAME="Nucleic Canary" ;;
   beta)   APP_NAME="Nucleic Beta" ;;
   rc)     APP_NAME="Nucleic RC" ;;
   stable) APP_NAME="Nucleic" ;;
   dev)    echo "release-macos: 'dev' is a local channel, not for distribution. Use make app-dev." >&2; exit 2 ;;
-  *) echo "usage: $0 {beta|rc|stable}" >&2; exit 2 ;;
+  *) echo "usage: $0 {canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -61,14 +65,20 @@ export NUCLEIC_SIGN_ID="$SIGN_ID"
 echo "▸ Releasing $CHANNEL with identity: $SIGN_ID"
 
 # 0. Bump the version: build number always +1, plus a semver bump (NUCLEIC_BUMP, default minor —
-#    we're pre-1.0, so each release is a minor; major stays 0 until an explicit BUMP=major).
+#    we're pre-1.0, so each release is a minor, except the canary/dev channels which default to
+#    build-only (no marketing-version change); major stays 0 until an explicit BUMP=major).
 #    bump-version.sh rewrites ./VERSION; package-app.sh reads it on the very next line. If the
 #    release fails before the artifact exists, an EXIT trap restores ./VERSION to its committed
 #    value so a retry reuses the same number instead of skipping one. On success the bump is
 #    committed (step 7); SUCCEEDED gates the trap so the bump survives.
 SUCCEEDED=0
 trap '[ "$SUCCEEDED" = 1 ] || git checkout -- VERSION 2>/dev/null || true' EXIT
-BUMP="${NUCLEIC_BUMP:-minor}"
+# Default bump is channel-aware: the fast-moving canary and dev channels iterate constantly, so
+# they default to build-only (build number +1, marketing version unchanged); the promotion
+# channels (beta/rc/stable) default to a minor (we're pre-1.0). NUCLEIC_BUMP overrides either —
+# e.g. `make release-canary BUMP=patch`.
+DEFAULT_BUMP="minor"; case "$CHANNEL" in canary|dev) DEFAULT_BUMP="build" ;; esac
+BUMP="${NUCLEIC_BUMP:-$DEFAULT_BUMP}"
 read -r REL_VERSION REL_BUILD <<EOF
 $(scripts/bump-version.sh "$BUMP")
 EOF
@@ -88,7 +98,7 @@ scripts/make-dmg.sh "$CHANNEL"
 plist="$APP/Contents/Info.plist"
 SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
 BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
-case "$CHANNEL" in beta) SLUG="Nucleic-Beta";; rc) SLUG="Nucleic-RC";; stable) SLUG="Nucleic";; esac
+case "$CHANNEL" in canary) SLUG="Nucleic-Canary";; beta) SLUG="Nucleic-Beta";; rc) SLUG="Nucleic-RC";; stable) SLUG="Nucleic";; esac
 DMG="$ROOT/dist/${SLUG}-${SHORT_VERSION}.${BUILD_NUMBER}.dmg"
 
 # 4. Notarize + staple the DMG.
@@ -118,6 +128,17 @@ if [ "${NUCLEIC_VERSION_COMMIT:-1}" = "1" ] && ! git diff --quiet -- VERSION 2>/
   git add VERSION
   git commit -q -m "release($CHANNEL): v$REL_VERSION (build $REL_BUILD)" \
     && echo "▸ Committed version bump → v$REL_VERSION (build $REL_BUILD)"
+fi
+
+# 8. Propagate this version DOWN the channel chain: fast-forward any less-stable branch
+#    (dev/canary/…) whose VERSION now trails this release, so lower channels never lag a
+#    version a more-stable one already shipped. VERSION-only commits on local branches; push
+#    them with your usual pushes. Off with NUCLEIC_SYNC_LOWER=0; runs only when we committed
+#    the bump above (so the branch tip reflects the new version). Non-fatal — the release itself
+#    already succeeded.
+if [ "${NUCLEIC_SYNC_LOWER:-1}" = "1" ] && [ "${NUCLEIC_VERSION_COMMIT:-1}" = "1" ] && [ -x scripts/sync-version.sh ]; then
+  scripts/sync-version.sh --apply \
+    || echo "  (version sync to lower branches skipped/failed — run 'make sync-versions APPLY=1' by hand)"
 fi
 
 echo

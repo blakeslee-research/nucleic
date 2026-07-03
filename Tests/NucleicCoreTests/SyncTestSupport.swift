@@ -98,6 +98,10 @@ actor FakeSyncBridge: SyncHostBridge {
     }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws { sentInputs.append((id, input)) }
     func interrupt(_ id: SessionID) async throws { interrupts.append(id) }
+    private(set) var cancelledQueued: [(SessionID, UUID)] = []
+    func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
+        cancelledQueued.append((id, messageID))
+    }
 
     // Control-scope stubs that record calls.
     private(set) var startedChats: [StartChatRequest] = []

@@ -1,12 +1,13 @@
-# Nucleic release version state — the single source of truth for the app version.
-# Bumped by scripts/release-macos.sh on every release; read by scripts/package-app.sh.
-# Shell-sourceable (KEY=value). Don't hand-edit during a release — bump with:
-#   make release-beta                 # 0.1.0 -> 0.2.0 (minor — the default), build +1
+# Nucleic release version state — the single source of truth for this app's version.
+# Bumped by scripts/bump-version.sh on every release (Mac: ./VERSION; iOS: ios/VERSION).
+# Shell-sourceable (KEY=value). Don't hand-edit during a release — bump with e.g.:
+#   make release-beta                 # 0.1.0 -> 0.2.0 (minor — the Mac default), build +1
 #   make release-beta BUMP=major      # 0.1.0 -> 1.0.0, build +1
 #   make release-beta BUMP=patch      # 0.1.0 -> 0.1.1, build +1
 #   make release-beta BUMP=build      # 0.1.0 -> 0.1.0 (build number only), build +1
+#   make ios-release BUMP=minor       # same knob for the iOS app (ios/VERSION)
 #
 #   NUCLEIC_MARKETING_VERSION  semantic version -> CFBundleShortVersionString
 #   NUCLEIC_BUILD_NUMBER       monotonic build  -> CFBundleVersion (always +1 per release)
-NUCLEIC_MARKETING_VERSION=0.3.1
-NUCLEIC_BUILD_NUMBER=835
+NUCLEIC_MARKETING_VERSION=0.3.4
+NUCLEIC_BUILD_NUMBER=844

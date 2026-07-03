@@ -355,7 +355,7 @@ aspirational about the vision, but must not misrepresent availability. Current r
   present "approve from anywhere" / push as roadmap, not shipped.
 
 **Distribution is not yet public.** There is no public download, App Store, or TestFlight release.
-The release *pipeline* is fully wired and exercised on Beta — four channels (dev/beta/rc/stable) with
+The release *pipeline* is fully wired and exercised on Beta — five channels (dev/canary/beta/rc/stable) with
 distinct bundle IDs that coexist, Developer ID signing + notarization + DMG + Sparkle appcasts on
 Cloudflare R2, and an iOS App Store Connect path — but nothing has shipped to the public. **Do not
 present a live "Download" button.** The primary CTA must be a **waitlist / "Request early access"**

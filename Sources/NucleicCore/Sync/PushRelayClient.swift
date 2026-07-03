@@ -1,0 +1,189 @@
+import Foundation
+import Security
+
+/// The host's out-of-band push path (docs/CLOUD_INFRA.md §3): upload each paired phone's
+/// APNS token to the relay (`POST /v1/push/register`) and ask it to wake a phone that isn't
+/// connected when an approval arrives (`POST /v1/push/notify`). The push itself is
+/// content-free — the relay holds the APNS key and sends a localized "approval pending"
+/// tickle; the phone pulls the real approval over the encrypted channel on open.
+///
+/// **No shared secret ships with the app.** The host self-enrolls with the relay on first
+/// use (`POST /v1/host/enroll`) and receives its own scoped credential — it can register
+/// and wake only its own devices (the relay stores just the credential's hash). The
+/// credential lives in this Mac's login Keychain. User-facing configuration is therefore a
+/// single toggle; the URL/environment knobs exist only for development.
+public struct PushRelayConfig: Sendable {
+    public let baseURL: URL
+    /// Which APNS environment the paired phones' builds use: "production" (TestFlight /
+    /// App Store — the right default for a distributed build) or "sandbox" (Xcode dev
+    /// installs; a dev-build-only override).
+    public let apnsEnv: String
+
+    /// The production relay every distributed build talks to.
+    public static let defaultBaseURL = URL(string: "https://api.nucleic.blakeslee.xyz")!
+
+    public init(baseURL: URL = PushRelayConfig.defaultBaseURL, apnsEnv: String = "production") {
+        self.baseURL = baseURL
+        self.apnsEnv = apnsEnv
+    }
+
+    /// Resolve the relay configuration. Enabled by the Settings toggle
+    /// (`nucleic.relay.enabled`) or the `NUCLEIC_RELAY_ENABLED=1` env override; nil while
+    /// off — the host then never touches the network for push. The URL and APNS
+    /// environment take dev-only overrides (`NUCLEIC_RELAY_URL`, `NUCLEIC_APNS_ENV`),
+    /// env vars first then the same-named defaults keys the dev Settings fields write.
+    public static func resolve(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> PushRelayConfig? {
+        func value(_ key: String) -> String? {
+            let v = environment[key] ?? defaults.string(forKey: key)
+            return (v?.isEmpty == false) ? v : nil
+        }
+        let enabled = environment["NUCLEIC_RELAY_ENABLED"] == "1"
+            || defaults.bool(forKey: "nucleic.relay.enabled")
+        guard enabled else { return nil }
+        let url = value("NUCLEIC_RELAY_URL").flatMap(URL.init(string:)) ?? defaultBaseURL
+        return PushRelayConfig(baseURL: url, apnsEnv: value("NUCLEIC_APNS_ENV") ?? "production")
+    }
+}
+
+/// The host's scoped relay credential (`hostId` + secret), minted by `/v1/host/enroll` and
+/// presented as `Bearer <hostId>.<secret>`. Persisted in the login Keychain.
+struct RelayHostCredential: Sendable {
+    let hostID: String
+    let secret: String
+
+    var bearer: String { "\(hostID).\(secret)" }
+}
+
+/// Keychain persistence for the relay credential (same pattern as `HostIdentityStore`).
+enum RelayCredentialStore {
+    private static let account = "com.nucleic.host.relay-credential"
+
+    static func load() -> RelayHostCredential? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data, let joined = String(data: data, encoding: .utf8),
+              let dot = joined.firstIndex(of: ".")
+        else { return nil }
+        return RelayHostCredential(
+            hostID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
+    }
+
+    static func save(_ credential: RelayHostCredential) {
+        let data = Data(credential.bearer.utf8)
+        SecItemDelete([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+        ] as CFDictionary)
+        SecItemAdd([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ] as CFDictionary, nil)
+    }
+}
+
+/// Best-effort relay HTTP client. Failures are swallowed (the phone still works fully on
+/// LAN without push); wakes are throttled per device so an approval storm can't hammer
+/// APNS — one tickle is enough to bring the user in.
+public actor PushRelayClient {
+    private let config: PushRelayConfig
+    private let session: URLSession
+    private var credential: RelayHostCredential?
+    private var lastWake: [String: Date] = [:]
+    /// Tokens already uploaded this run (re-uploading on every reconnect is redundant).
+    private var registered: Set<String> = []
+    /// Enrollment backoff so a down relay isn't hammered on every approval.
+    private var lastEnrollAttempt: Date?
+
+    private static let wakeInterval: TimeInterval = 30
+    private static let enrollRetryInterval: TimeInterval = 60
+
+    public init(config: PushRelayConfig, session: URLSession = .shared) {
+        self.config = config
+        self.session = session
+        self.credential = RelayCredentialStore.load()
+    }
+
+    /// Upload a phone's APNS token after its sync Hello. De-duped per (device, token).
+    public func registerToken(deviceID: String, token: String) async {
+        let key = "\(deviceID):\(token)"
+        guard !registered.contains(key) else { return }
+        let ok = await authedPost("/v1/push/register", body: [
+            "deviceId": deviceID, "token": token, "env": config.apnsEnv,
+        ])
+        if ok { registered.insert(key) }
+    }
+
+    /// Ask the relay to wake a phone (content-free APNS tickle). Throttled per device.
+    public func wake(deviceID: String) async {
+        let now = Date()
+        if let last = lastWake[deviceID], now.timeIntervalSince(last) < Self.wakeInterval { return }
+        lastWake[deviceID] = now
+        _ = await authedPost("/v1/push/notify", body: ["deviceId": deviceID])
+    }
+
+    // MARK: - Enrollment + transport
+
+    /// POST with the host credential, enrolling first if we have none. A 401 means the
+    /// credential lapsed server-side (KV TTL after a long dark spell): re-enroll once and
+    /// retry — token records still carry the old owner, but every phone Hello re-registers,
+    /// so ownership heals on the next connect.
+    private func authedPost(_ path: String, body: [String: String]) async -> Bool {
+        guard let credential = await ensureEnrolled() else { return false }
+        let status = await post(path, body: body, bearer: credential.bearer)
+        if status == 401 {
+            self.credential = nil
+            guard let fresh = await enroll() else { return false }
+            return await post(path, body: body, bearer: fresh.bearer) == 200
+        }
+        return status == 200
+    }
+
+    private func ensureEnrolled() async -> RelayHostCredential? {
+        if let credential { return credential }
+        return await enroll()
+    }
+
+    private func enroll() async -> RelayHostCredential? {
+        let now = Date()
+        if let last = lastEnrollAttempt, now.timeIntervalSince(last) < Self.enrollRetryInterval {
+            return nil
+        }
+        lastEnrollAttempt = now
+        var request = URLRequest(url: config.baseURL.appendingPathComponent("/v1/host/enroll"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+              let hostID = json["hostId"], let secret = json["hostSecret"]
+        else { return nil }
+        let fresh = RelayHostCredential(hostID: hostID, secret: secret)
+        RelayCredentialStore.save(fresh)
+        credential = fresh
+        registered.removeAll()  // a new identity owns nothing yet; re-upload on next Hello
+        return fresh
+    }
+
+    private func post(_ path: String, body: [String: String], bearer: String) async -> Int {
+        var request = URLRequest(url: config.baseURL.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { return -1 }
+        return http.statusCode
+    }
+}

@@ -4,7 +4,7 @@ How Nucleic is code-signed and shipped:
 
 - **macOS** is distributed **directly** (not via the App Store): Developer-ID-signed,
   notarized, stapled **DMGs**, with in-app **Sparkle** auto-update per channel
-  (beta / rc / stable).
+  (canary / beta / rc / stable).
 - **iOS** (`NucleicRemote`) goes through the **App Store**: archived, uploaded to App
   Store Connect, distributed as **TestFlight** betas/RCs and promoted to store releases.
 
@@ -65,15 +65,23 @@ generate_keys                                   # prints the public key; private
 echo '<the-printed-public-key>' > signing/sparkle_public_ed_key
 ```
 
-`scripts/package-app.sh` reads `signing/sparkle_public_ed_key` and bakes it into beta/rc/stable
+`scripts/package-app.sh` reads `signing/sparkle_public_ed_key` and bakes it into canary/beta/rc/stable
 builds as `SUPublicEDKey`. (Override per-build with `NUCLEIC_SPARKLE_PUB`.) The private key never
 leaves the keychain; `generate_appcast` uses it to sign each update.
 
 ### 5. iOS App Store record
 
-Register the App ID **`xyz.blakeslee.nucleic.remote`** (Developer portal → Identifiers) and create the
-matching **app record** in App Store Connect. Fill in the TestFlight test info before adding
-external testers (external groups need a one-time Beta App Review).
+iOS ships two coexisting TestFlight channels (like the Mac's app/canary split), each a distinct
+app record. Register **both** App IDs (Developer portal → Identifiers), plus the widget-extension
+IDs nested under each, and create the matching **app records** in App Store Connect:
+
+| channel | app bundle id                          | widget extension bundle id                    |
+|---------|----------------------------------------|-----------------------------------------------|
+| beta    | `xyz.blakeslee.nucleic-remote`         | `xyz.blakeslee.nucleic-remote.widgets`        |
+| canary  | `xyz.blakeslee.nucleic-remote.canary`  | `xyz.blakeslee.nucleic-remote.canary.widgets` |
+
+Fill in the TestFlight test info before adding external testers (external groups need a one-time
+Beta App Review). The canary can stay internal-only if you just want it for the dev team.
 
 ### 6. Update-hosting location (macOS appcast + DMGs)
 
@@ -112,7 +120,7 @@ Override the base anytime with `NUCLEIC_FEED_BASE` — it must match between `pa
 ### macOS (per channel)
 
 ```sh
-make release-beta        # or release-rc / release-stable
+make release-canary      # or release-beta / release-rc / release-stable
 ```
 
 Each runs `scripts/release-macos.sh <channel>`, which: builds → Developer-ID-signs the `.app`
@@ -124,12 +132,23 @@ download the DMG.
 ### iOS (TestFlight → App Store)
 
 ```sh
-make ios-release          # archive + upload to App Store Connect
+make ios-release-beta     # public beta → TestFlight (bundle …nucleic-remote, "Nucleic"), default minor bump
+make ios-release-canary   # canary → TestFlight (bundle …nucleic-remote.canary, "Nucleic Canary", canary icon), default build bump
+make ios-release          # alias for ios-release-beta
 ```
 
-The build appears in TestFlight after processing. Assign it to a beta/RC tester group, or submit
-it for review to ship a store release. `scripts/ios-release.sh --archive-only` builds the archive
-without uploading (then use Xcode Organizer).
+Both channels share `ios/VERSION` and archive + upload to App Store Connect. The build appears in
+TestFlight after processing; assign it to a tester group, or submit for review to ship a store
+release. Override the version bump with `BUMP=major|minor|patch|build`. `scripts/ios-release.sh
+{beta|canary} --archive-only` builds the archive without uploading (then use Xcode Organizer).
+
+**rsync gotcha (auto-handled):** Xcode's `exportArchive` IPA-packaging step runs the system
+openrsync (`/usr/bin/rsync`) with Apple's `--extended-attributes` flag, but openrsync resolves its
+copy "server" as `rsync` on `PATH`. If a Homebrew/samba rsync (e.g. `brew install rsync`, 3.4.x —
+no `--extended-attributes`) is ahead on `PATH`, the export dies with `rsync: … --extended-attributes:
+unknown option … Copy failed`. `ios-release.sh` works around this by pinning `rsync` to
+`/usr/bin/rsync` for its xcodebuild subprocesses; if you invoke `xcodebuild -exportArchive` by hand
+and hit "Copy failed", `brew unlink rsync` (or run with `/usr/bin` ahead on `PATH`).
 
 ---
 

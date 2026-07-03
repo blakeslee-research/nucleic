@@ -2,15 +2,16 @@
 import PackageDescription
 
 // Build channel, selected at manifest-evaluation time via the NUCLEIC_CHANNEL
-// environment variable (dev | beta | stable); defaults to `dev`. It drives two
+// environment variable (dev | canary | beta | rc | stable); defaults to `dev`. It drives two
 // things in lockstep:
 //   • the app executable's PRODUCT name — which becomes the on-disk binary and
 //     therefore the OS process name (Activity Monitor / `ps`):
-//        dev -> nucleic-local   beta -> nucleic-beta   rc -> nucleic-rc   stable -> nucleic
-//   • a compile-time define (`NUCLEIC_STABLE/RC/BETA/DEV`) read by NucleicApp for its build
-//     identity + warning banner (red local / blue beta / gold release-candidate / none stable),
-//     and by NucleicCore's `ContainerManager` to suffix non-release container names.
-// Branch mapping (see BUILD.md): dev builds from `dev`, beta from `staging`,
+//        dev -> nucleic-local   canary -> nucleic-canary   beta -> nucleic-beta
+//        rc -> nucleic-rc   stable -> nucleic
+//   • a compile-time define (`NUCLEIC_STABLE/RC/BETA/CANARY/DEV`) read by NucleicApp for its build
+//     identity + warning banner (red local / yellow canary / blue beta / gold release-candidate /
+//     none stable), and by NucleicCore's `ContainerManager` to suffix non-release container names.
+// Branch mapping (see BUILD.md): dev builds from `dev`, canary from `canary`, beta from `staging`,
 // rc from `rc`, stable from `main`.
 let nucleicChannel = (Context.environment["NUCLEIC_CHANNEL"] ?? "dev").lowercased()
 let (appProductName, channelDefine): (String, String) = {
@@ -18,6 +19,7 @@ let (appProductName, channelDefine): (String, String) = {
     case "stable", "prod", "release": return ("nucleic", "NUCLEIC_STABLE")
     case "rc", "candidate": return ("nucleic-rc", "NUCLEIC_RC")
     case "beta": return ("nucleic-beta", "NUCLEIC_BETA")
+    case "canary": return ("nucleic-canary", "NUCLEIC_CANARY")
     default: return ("nucleic-local", "NUCLEIC_DEV")
     }
 }()

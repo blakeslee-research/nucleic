@@ -2,7 +2,7 @@
 #
 # Assemble a macOS .app bundle for a Nucleic build channel.
 #
-#   scripts/package-app.sh {dev|beta|rc|stable}
+#   scripts/package-app.sh {dev|canary|beta|rc|stable}
 #
 # Wraps the channel's bare SwiftPM executable in a proper .app: writes Info.plist,
 # ships the SwiftPM resource bundles (GRDB / SwiftTerm) inside Contents/Resources,
@@ -11,6 +11,7 @@
 #
 #   channel  product (process)  app bundle               bundle id
 #   dev      nucleic-local      Nucleic Dev.app          xyz.blakeslee.nucleic.desktop.dev
+#   canary   nucleic-canary     Nucleic Canary.app       xyz.blakeslee.nucleic.desktop.canary
 #   beta     nucleic-beta       Nucleic Beta.app         xyz.blakeslee.nucleic.desktop.beta
 #   rc       nucleic-rc         Nucleic RC.app           xyz.blakeslee.nucleic.desktop.rc
 #   stable   nucleic            Nucleic.app              xyz.blakeslee.nucleic.desktop.release
@@ -32,7 +33,10 @@
 #   • Resources/AppIcon.icon  — Icon Composer package (macOS 26 Liquid Glass). Carries the
 #     themed appearances (default/dark/clear/tinted); actool compiles it to Assets.car.
 #   • Resources/AppIcon.icns  — legacy flat icon, no themed variants.
-# Per-channel overrides (AppIcon-<channel>.{icon,icns}) take precedence over the generic names.
+# Per-channel overrides take precedence over the generic names so each channel can ship a
+# visually distinct icon. Two override locations, root wins over Resources/:
+#   • ./app-logo-<channel>.{icon,icns}          (repo root — e.g. ./app-logo-canary.icon)
+#   • Resources/AppIcon-<channel>.{icon,icns}   (Resources/)
 
 set -euo pipefail
 
@@ -42,11 +46,12 @@ SIGN_ID="${NUCLEIC_SIGN_ID:--}"
 # MARKETING_VERSION / BUILD_NUMBER are resolved below, after ROOT, from ./VERSION.
 
 case "$CHANNEL" in
-  dev)    PRODUCT=nucleic-local; APP_NAME="Nucleic Dev";  BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
-  beta)   PRODUCT=nucleic-beta;  APP_NAME="Nucleic Beta"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
-  rc)     PRODUCT=nucleic-rc;    APP_NAME="Nucleic RC";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
-  stable) PRODUCT=nucleic;       APP_NAME="Nucleic";      BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
-  *) echo "usage: $0 {dev|beta|rc|stable}" >&2; exit 2 ;;
+  dev)    PRODUCT=nucleic-local;  APP_NAME="Nucleic Dev";    BUNDLE_ID="xyz.blakeslee.nucleic.desktop.dev" ;;
+  canary) PRODUCT=nucleic-canary; APP_NAME="Nucleic Canary"; BUNDLE_ID="xyz.blakeslee.nucleic.desktop.canary" ;;
+  beta)   PRODUCT=nucleic-beta;   APP_NAME="Nucleic Beta";   BUNDLE_ID="xyz.blakeslee.nucleic.desktop.beta" ;;
+  rc)     PRODUCT=nucleic-rc;     APP_NAME="Nucleic RC";     BUNDLE_ID="xyz.blakeslee.nucleic.desktop.rc" ;;
+  stable) PRODUCT=nucleic;        APP_NAME="Nucleic";        BUNDLE_ID="xyz.blakeslee.nucleic.desktop.release" ;;
+  *) echo "usage: $0 {dev|canary|beta|rc|stable}" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -83,8 +88,8 @@ clean_icloud_dupes() {
 clean_icloud_dupes
 
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
-NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT"
-BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --build-system native --product "$PRODUCT" --show-bin-path)"
+NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --product "$PRODUCT"
+BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
 
 # Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
 BUILD_NUMBER="${NUCLEIC_BUILD:-${NUCLEIC_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"
@@ -140,11 +145,17 @@ fi
 # Optional icon. Prefer a themed Icon Composer package (.icon → Assets.car via actool);
 # fall back to a flat .icns. Per-channel files win over the generic names.
 ICON_PLIST=""
-ICON_SET=""   # Resources/AppIcon[-<channel>].icon  (Icon Composer, themed)
-[ -d "$ROOT/Resources/AppIcon-$CHANNEL.icon" ] && ICON_SET="$ROOT/Resources/AppIcon-$CHANNEL.icon"
+# Icon Composer package (themed). Priority: root per-channel override → Resources/ per-channel
+# override → generic. The root ./app-logo-<channel>.icon lets a channel ship a distinct icon
+# (e.g. the canary build's ./app-logo-canary.icon) without touching Resources/.
+ICON_SET=""
+[ -d "$ROOT/app-logo-$CHANNEL.icon" ] && ICON_SET="$ROOT/app-logo-$CHANNEL.icon"
+[ -z "$ICON_SET" ] && [ -d "$ROOT/Resources/AppIcon-$CHANNEL.icon" ] && ICON_SET="$ROOT/Resources/AppIcon-$CHANNEL.icon"
 [ -z "$ICON_SET" ] && [ -d "$ROOT/Resources/AppIcon.icon" ] && ICON_SET="$ROOT/Resources/AppIcon.icon"
-ICON_ICNS=""  # Resources/AppIcon[-<channel>].icns  (legacy flat fallback)
-[ -f "$ROOT/Resources/AppIcon-$CHANNEL.icns" ] && ICON_ICNS="$ROOT/Resources/AppIcon-$CHANNEL.icns"
+# Legacy flat .icns fallback, same priority order.
+ICON_ICNS=""
+[ -f "$ROOT/app-logo-$CHANNEL.icns" ] && ICON_ICNS="$ROOT/app-logo-$CHANNEL.icns"
+[ -z "$ICON_ICNS" ] && [ -f "$ROOT/Resources/AppIcon-$CHANNEL.icns" ] && ICON_ICNS="$ROOT/Resources/AppIcon-$CHANNEL.icns"
 [ -z "$ICON_ICNS" ] && [ -f "$ROOT/Resources/AppIcon.icns" ] && ICON_ICNS="$ROOT/Resources/AppIcon.icns"
 
 if [ -n "$ICON_SET" ]; then
@@ -185,7 +196,7 @@ elif [ -n "$ICON_ICNS" ]; then
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>"
 else
-  echo "  • no app icon found (Resources/AppIcon.icon or AppIcon.icns) — using system default"
+  echo "  • no app icon found (./app-logo-$CHANNEL.icon, Resources/AppIcon-$CHANNEL.icon, or Resources/AppIcon.icon) — using system default"
 fi
 
 # Sparkle auto-update keys. Embedded only for the distribution channels (beta/rc/stable) and
@@ -201,14 +212,24 @@ SPARKLE_PUB="${NUCLEIC_SPARKLE_PUB:-}"
   SPARKLE_PUB="$(tr -d '[:space:]' < "$ROOT/signing/sparkle_public_ed_key")"
 SPARKLE_PLIST=""
 if [ "$CHANNEL" != "dev" ] && [ -n "$SPARKLE_PUB" ]; then
+  # Background poll cadence. Sparkle defaults to 86400s (once a day) when SUScheduledCheckInterval
+  # is absent, which is what every channel but canary uses. Canary ships fast-moving builds, so it
+  # checks every 3 hours (10800s) to pull fixes sooner; only canary overrides the default.
+  INTERVAL_PLIST=""
+  if [ "$CHANNEL" = "canary" ]; then
+    INTERVAL_PLIST="
+	<key>SUScheduledCheckInterval</key>
+	<integer>10800</integer>"
+  fi
   SPARKLE_PLIST="
 	<key>SUFeedURL</key>
 	<string>$FEED_BASE/appcast-$CHANNEL.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>$SPARKLE_PUB</string>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>"
+	<true/>$INTERVAL_PLIST"
   echo "  • Sparkle feed: $FEED_BASE/appcast-$CHANNEL.xml"
+  [ "$CHANNEL" = "canary" ] && echo "  • Sparkle check interval: 10800s (3h, canary)"
 else
   echo "  • Sparkle feed: not embedded for this build (updater dormant)"
 fi

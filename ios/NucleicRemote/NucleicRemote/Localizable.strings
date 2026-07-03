@@ -1,0 +1,5 @@
+/* The relay's content-free APNS wake (cloud/nucleic-edge apns.ts `approvalPayload`):
+   the push deliberately carries no approval detail (the relay can't read it — E2EE), so
+   this localized alert is all the lock screen shows. The app pulls the real approval
+   over the encrypted channel on open. */
+"approval.pending" = "A session is waiting for your approval";

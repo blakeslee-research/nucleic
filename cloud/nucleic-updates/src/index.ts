@@ -8,7 +8,7 @@
 //
 //   GET https://updates.nucleic.blakeslee.xyz/<channel>/latest  →  302  →  …/<channel>/Nucleic-….dmg
 //
-// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the three
+// Worker routes take precedence over the R2 custom domain on the same hostname, so ONLY the four
 // `/<channel>/latest` paths reach this Worker — the appcasts (`appcast-*.xml` at the bucket root)
 // and the DMGs (`<channel>/*.dmg`) keep being served straight from R2 and stay fully cacheable.
 // "Latest" is read from the channel appcast on each request (the same XML the app's updater
@@ -26,6 +26,7 @@ export interface Env {
 
 // channel → its appcast object key (flat layout, matching scripts/upload-r2.sh).
 const APPCAST: Record<string, string> = {
+  canary: "appcast-canary.xml",
   beta: "appcast-beta.xml",
   rc: "appcast-rc.xml",
   stable: "appcast-stable.xml",
@@ -35,7 +36,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url);
 
-    const match = /^\/(beta|rc|stable)\/latest$/.exec(pathname);
+    const match = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
     if (!match) return new Response("not found\n", { status: 404 });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });

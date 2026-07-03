@@ -177,12 +177,15 @@ import NucleicProtocol
         await client.send(.setSessionAuto(sid, true))
         await client.send(.setSessionAutoShip(sid, true))
         await client.send(.setSessionShipBranch(sid, "main"))
+        let queuedID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
+        await client.send(.cancelQueuedMessage(sid, queuedID))
 
         #expect(await poll { await bridge.sessionModels }.first?.1 == "claude-sonnet-4-6")
         #expect(await poll { await bridge.sessionEfforts }.first?.1 == "xhigh")
         #expect(await poll { await bridge.sessionAutos }.first?.1 == true)
         #expect(await poll { await bridge.sessionAutoShips }.first?.1 == true)
         #expect(await poll { await bridge.sessionShipBranches }.first?.1 == "main")
+        #expect(await poll { await bridge.cancelledQueued }.first?.1 == queuedID)
         await host.stop()
     }
 

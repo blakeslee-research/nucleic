@@ -127,6 +127,8 @@ enum ClientMsg: Codable {
     case approvalRespond(ApprovalID, Decision)
     case sendInput(SessionID, AgentInput)   // scope ≥ approve; queued per backend rules
     case interrupt(SessionID)               // scope ≥ control
+    case fetchDiff(SessionID)               // full worktree patch on demand (read-only; gate
+                                            // on WireCapabilities.canFetchDiff)
     case ping
     // reserved for scope=control / later: startSession, mergeSession, discardSession …
 }
@@ -151,9 +153,15 @@ enum HostMsg: Codable {
     case approvalRequested(ApprovalRequest) // pushed to all subscribers
     case approvalResolved(ApprovalResolved) // dismiss on other clients (first wins)
     case sessionUpdated(SessionSummary)     // status/diff-stat changes
+    case sessionDiff(WireSessionDiff)       // fetchDiff's answer: files + capped unified patch
     case error(WireError)
     case pong
 }
+
+// The dashboard snapshot also rides account-level projections for the phone's home
+// surfaces: `usage` (subscription quota windows — the Mac's gauges) and `statusFeeds`
+// (provider incident feeds — the Mac's status pill), plus per-todo `triage`. All are
+// decodeIfPresent-tolerant, so old/new host–phone pairs interoperate (§9).
 
 struct SessionSummary: Codable {
     let sessionID: SessionID

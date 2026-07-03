@@ -6,5 +6,16 @@
 	<array>
 		<string>_nucleic._tcp</string>
 	</array>
+	<key>NucleicChannel</key>
+	<string>$(NUCLEIC_CHANNEL)</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<!-- Export compliance: the app ships a Noise-Protocol secure channel (X25519 /
+	     ChaCha20-Poly1305 / SHA-256 via CryptoKit). App Store Connect's export-compliance
+	     questionnaire classified this as EXEMPT (standard algorithms / mass-market, no
+	     documentation required), so this is false ("uses no non-exempt encryption"). That
+	     suppresses the per-submission encryption prompt; no compliance code is needed. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 </dict>
 </plist>

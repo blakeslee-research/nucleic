@@ -16,7 +16,7 @@ Nucleic is a local-first macOS host app (orchestrates Claude Code / Codex / Grok
 git worktrees) with an iOS companion (`NucleicRemote`, `xyz.blakeslee.nucleic.remote`, Team `L7UDTQ6F5W`)
 that answers approval prompts. Today there is **no cloud infrastructure**:
 
-- **Sparkle** auto-update (v2.9.3, channels dev/beta/rc/stable) is wired to host appcasts on
+- **Sparkle** auto-update (v2.9.3, channels dev/canary/beta/rc/stable) is wired to host appcasts on
   **GitHub Releases** (`NUCLEIC_FEED_BASE`, `scripts/package-app.sh:137`,
   `scripts/generate-appcast.sh:32`). The signing key isn't generated yet and there's no release
   CI — **nothing has shipped**, so moving the host is a clean cutover with no stranded feeds.
@@ -56,7 +56,7 @@ One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signi
 between the heartbeat path and the relay's push trigger, and keeps ops to a single deploy. It
 can be split into `nucleic-api` + `nucleic-relay` later if needed. R2 is served directly via its
 custom domain — no Worker on the bulk update path (appcasts + DMGs stay simple, cheap, fully
-cacheable). The **only** exception is a surgical `nucleic-updates` Worker scoped to the three
+cacheable). The **only** exception is a surgical `nucleic-updates` Worker scoped to the four
 `/<channel>/latest` paths (§1.1): Worker routes take precedence over the R2 custom domain on the
 same host, so those paths redirect while everything else still streams straight from R2.
 
@@ -106,17 +106,18 @@ beta/latest                               ← 302 → newest beta DMG (cloud/nuc
 
 DMGs are content-addressed by version (`beta/Nucleic-Beta-0.2.0.829.dmg`), so a bare "give me the
 newest beta" link has nowhere stable to point. R2 static serving can't redirect, so a **tiny
-dedicated Worker** (`cloud/nucleic-updates/`) provides three stable aliases for linking elsewhere
+dedicated Worker** (`cloud/nucleic-updates/`) provides four stable aliases for linking elsewhere
 (the website "Download" button, docs, chat):
 
 ```
+GET …/canary/latest  → 302 → …/canary/Nucleic-Canary-<ver>.dmg
 GET …/beta/latest    → 302 → …/beta/Nucleic-Beta-<ver>.dmg
 GET …/rc/latest      → 302 → …/rc/Nucleic-RC-<ver>.dmg
 GET …/stable/latest  → 302 → …/stable/Nucleic-<ver>.dmg
 ```
 
 - **Scoped routes, R2 untouched.** The Worker has path routes on `/<channel>/latest` only. Worker
-  routes win over the R2 custom domain on the same host, so just those three paths hit the Worker;
+  routes win over the R2 custom domain on the same host, so just those four paths hit the Worker;
   the root `appcast-*.xml` and the `<channel>/*.dmg` objects keep streaming straight from R2 — the
   "no Worker on the bulk update path" decision holds.
 - **Self-maintaining.** On each hit the Worker reads `appcast-<channel>.xml` from the bound R2
@@ -292,7 +293,7 @@ same payload shape; a `platform` dimension distinguishes them everywhere downstr
   split between the two clients), `osVersion` (e.g. `"26.0"` / `"17.4"`), `channel`, `appVersion`
   (`CFBundleShortVersionString`), `build` (`CFBundleVersion`), `arch` (`arm64`), `locale`
   (language only, coarse). No IP, no content, no account.
-  - `channel`: macOS reports `dev`/`beta`/`rc`/`stable`; iOS reports `testflight`/`appstore`
+  - `channel`: macOS reports `dev`/`canary`/`beta`/`rc`/`stable`; iOS reports `testflight`/`appstore`
     (TestFlight is detectable via the `sandboxReceipt` receipt name). macOS `dev` and iOS debug
     builds are skipped to avoid dev noise.
 

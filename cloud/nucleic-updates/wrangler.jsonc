@@ -16,10 +16,14 @@
 	],
 	// Path-scoped routes — NOT a custom_domain. The updates hostname already exists as the R2
 	// bucket's custom domain; Worker routes take precedence over that custom domain for matching
-	// paths, so only these three "latest" aliases hit the Worker. Every other path (appcast-*.xml,
+	// paths, so only these four "latest" aliases hit the Worker. Every other path (appcast-*.xml,
 	// Nucleic-*.dmg) keeps being served straight from R2 and stays fully CDN-cacheable.
 	// Requires the blakeslee.xyz zone on this account.
 	"routes": [
+		{
+			"pattern": "updates.nucleic.blakeslee.xyz/canary/latest",
+			"zone_name": "blakeslee.xyz"
+		},
 		{
 			"pattern": "updates.nucleic.blakeslee.xyz/beta/latest",
 			"zone_name": "blakeslee.xyz"

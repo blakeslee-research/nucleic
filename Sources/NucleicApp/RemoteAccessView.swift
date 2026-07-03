@@ -47,6 +47,60 @@ struct RemoteAccessSection: View {
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
             PairingQRSheet()
         }
+
+        PushRelaySection()
+    }
+}
+
+/// The Relay section (docs/PUSH_SETUP.md §4): one toggle. Turning it on lets the Mac ask
+/// the relay to wake paired iPhones for approvals when they aren't connected. There is
+/// nothing to configure — the host self-enrolls with the relay for its own scoped
+/// credential (Keychain-held, invisible here), the relay holds the APNS key in its Worker
+/// secrets, and the push is a content-free tickle. The relay URL and APNS-environment
+/// overrides surface only in local development builds; distributed builds use the
+/// production relay and production APNS.
+private struct PushRelaySection: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage("nucleic.relay.enabled") private var relayEnabled = false
+    // Dev-build-only overrides (env vars of the same names win, for scripted runs).
+    @AppStorage("NUCLEIC_RELAY_URL") private var relayURL = ""
+    @AppStorage("NUCLEIC_APNS_ENV") private var apnsEnv = "production"
+
+    private var isDevBuild: Bool { BuildInfo.current.channel == .local }
+
+    var body: some View {
+        Section("Relay") {
+            Toggle("Push notifications", isOn: $relayEnabled)
+                .onChange(of: relayEnabled) { restartIfRunning() }
+
+            if isDevBuild {
+                TextField("Relay URL (dev)", text: $relayURL,
+                          prompt: Text(PushRelayConfig.defaultBaseURL.absoluteString))
+                    .autocorrectionDisabled()
+                    .onSubmit { restartIfRunning() }
+                Picker("APNS environment (dev)", selection: $apnsEnv) {
+                    Text("Production (TestFlight / App Store)").tag("production")
+                    Text("Sandbox (Xcode installs)").tag("sandbox")
+                }
+                .onChange(of: apnsEnv) { restartIfRunning() }
+            }
+
+            Text(relayEnabled
+                ? "Paired iPhones get a wake notification when a chat needs approval, even when the app isn't open. The push carries no code or approval detail — the phone pulls the real approval over the encrypted channel."
+                : "Off: iPhones only see approvals while connected on the local network.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Settings are read when the sync server starts; make the toggle take effect
+    /// immediately by bouncing remote access when it's on.
+    private func restartIfRunning() {
+        guard store.syncRunning else { return }
+        Task {
+            await store.stopSyncServer()
+            await store.startSyncServer()
+        }
     }
 }
 

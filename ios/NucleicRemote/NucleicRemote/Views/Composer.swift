@@ -10,6 +10,10 @@ struct StartChatComposer: View {
     @State private var auto = false
     @State private var model: String?
     @State private var effort = MobileEfforts.fallback
+    // Advanced options (the Mac new-session sheet's base branch + worktree fields).
+    @State private var showOptions = false
+    @State private var baseBranch = ""
+    @State private var useWorktree = true
 
     private var projects: [WireProject] { store.dashboard.projects }
     private var selected: WireProject? {
@@ -42,6 +46,32 @@ struct StartChatComposer: View {
                 ModelMenu(model: $model, catalog: store.modelCatalog, backend: nil)
                 Spacer()
                 EffortMenu(effort: $effort, catalog: store.modelCatalog, modelSKU: model, controlled: controlled)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showOptions.toggle() }
+                } label: {
+                    Image(systemName: showOptions ? "chevron.up.circle" : "ellipsis.circle")
+                        .font(.caption)
+                        .foregroundStyle(Palette.accent)
+                }
+                .buttonStyle(.plain)
+            }
+            if showOptions {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
+                        TextField(selected?.defaultBranch ?? "Base branch", text: $baseBranch)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                    }
+                    Toggle(isOn: $useWorktree) {
+                        Label("Run in a worktree", systemImage: "square.stack.3d.up")
+                            .font(.caption)
+                    }
+                    .tint(Palette.accent)
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Describe a task…", text: $draft, axis: .vertical)
@@ -51,7 +81,11 @@ struct StartChatComposer: View {
                     .keyboardDismissable()
                 Button {
                     if let project = selected {
-                        store.startChat(in: project.id, message: draft, model: model, effort: effort, auto: auto)
+                        let branch = baseBranch.trimmingCharacters(in: .whitespaces)
+                        store.startChat(
+                            in: project.id, message: draft, model: model, effort: effort,
+                            baseBranch: branch.isEmpty ? nil : branch,
+                            useWorktree: useWorktree, auto: auto)
                         draft = ""
                     }
                 } label: {
@@ -104,6 +138,7 @@ struct QuickTodos: View {
                     }.buttonStyle(.plain)
                     Text(todo.summary?.isEmpty == false ? todo.summary! : todo.text)
                         .font(.subheadline).lineLimit(1)
+                    if let triage = todo.triage { TriageBadge(rawLevel: triage) }
                     Spacer()
                     if let name = todo.projectName {
                         Text(name).font(.caption2).foregroundStyle(.secondary)

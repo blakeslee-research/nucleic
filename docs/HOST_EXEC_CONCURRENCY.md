@@ -80,8 +80,18 @@ handleHostExecCall:
     loop:
         switch beginHostCommand(session, command, override):
             case .clear:        reply = runOnHost(); endHostCommand(session); return reply
-            case .conflict(cs): if surfaceOverridePrompt(cs):  override = true; continue   # "Run anyway"
-                                else:                          return denied(cs)           # "Cancel"
+            case .conflict(cs): switch surfaceOverridePrompt(cs):
+                case runAnyway: override = true; continue                    # "Run anyway"
+                case wait:      return waitForHostCommandSlot(session)       # "Wait" (FIFO §4.1)
+                case skip:      return denied(cs)                            # "Cancel"
+
+waitForHostCommandSlot:                                # after "Wait"
+    enqueueHostCommandWait(session, command)           # join the FIFO queue
+    loop:
+        if interrupted: dequeueHostCommandWait(session); return cancelled   # Stop bails cleanly
+        switch claimQueuedHostCommand(session, command):
+            case .clear:    reply = runOnHost(); endHostCommand(session); return reply
+            case .conflict: sleep(pollInterval); continue                   # twin still running
 ```
 
 - The conflict gate is **independent of host-exec trust**: it fires even when the user has chosen
@@ -89,8 +99,41 @@ handleHostExecCall:
   different questions.
 - **Skip message.** On Cancel the agent's tool result names the session and frames it as *wait and
   retry*, not a hard failure — so the agent coordinates rather than gives up.
+- **Wait (FIFO).** On Wait the session joins a per-project FIFO queue (`hostCommandWaitQueue`) and
+  polls `claimQueuedHostCommand` on a 1 s interval. It claims only when (1) no *running* twin still
+  conflicts and (2) no *earlier* waiter it contends with is still ahead of it — so two builds that
+  both chose Wait run in the order they queued, while an independent read waiting behind them isn't
+  held back. Pressing Stop dequeues cleanly, so a bailed waiter never pins the line. The signal is
+  carried on the approval decision's `updatedInput` (`HostCommandConflictSignal.waitInputKey`), not
+  a new generic `Decision` case — "wait" is meaningless for every other approval.
 - The slot is released the instant `runOnHost` returns (success, failure, or kill), so the window is
   exactly the command's runtime.
+
+### 4.1 The FIFO wait queue
+
+`AppStore.hostCommandWaitQueue: [QueuedHostCommand]` is an ordered list — front = next in line —
+that a waiter joins via `enqueueHostCommandWait` and leaves on claim or `dequeueHostCommandWait`.
+Ordering is *array position* (arrival order), not a timestamp, so the FIFO invariant is structural.
+
+**Who's next (`queuedWaiterMayClaim`).** Pure and deterministic, mirroring `conflicts`. A waiter may
+claim iff:
+
+1. **No running twin** — nothing in `runningHostCommands` (same project, excluding itself) is
+   `similarity`-similar to its command, and
+2. **No earlier contender** — no entry *before* it in the queue (same project) holds a similar
+   command.
+
+(2) is what makes it FIFO for *contending* work while leaving independent commands free: a plain
+`cat` queued behind two builds contends with neither the running set nor the earlier builders, so it
+claims immediately; the second build waits for the first. When the leader finishes and releases its
+slot, the next contender's following poll sees a free slot and an empty lead, and claims.
+
+**Atomicity.** `claimQueuedHostCommand` does prune → check → register with no `await` between the
+read and the write (as `beginHostCommand` does), so two waiters polling at once are serialized on the
+MainActor: exactly one claims, the other observes it and keeps waiting.
+
+**Self-healing.** Dead sessions are pruned from both the queue and the running set on every
+`beginHostCommand`/`claimQueuedHostCommand`, so a crashed waiter or runner can't wedge the line.
 
 ## 5. Swift surface (the stable contract)
 
@@ -98,15 +141,21 @@ handleHostExecCall:
 // HostCommandConflict.swift
 struct RunningHostCommand { sessionID; title; command; startedAt }
 struct HostCommandConflict { sessionID; sessionTitle; command; reason }
+struct QueuedHostCommand  { sessionID; projectID; command; enqueuedAt }    // a FIFO waiter (§4.1)
 enum   HostCommandClearance { case clear; case conflict([HostCommandConflict]) }
+enum   HostCommandConflictSignal { static let waitInputKey }               // "Wait" decision flag
 enum   HostCommandConflictDetector {
     static func similarity(_ a: String, _ b: String) -> String?            // reason, or nil
-    static func conflicts(command:sessionID:against:) -> [HostCommandConflict]
+    static func conflicts(command:sessionID:projectID:against:) -> [HostCommandConflict]
+    static func queuedWaiterMayClaim(sessionID:command:projectID:running:queue:) -> Bool  // FIFO
 }
 
 // ConflictArbiter (AppStore conforms), forwarded through ConflictCoordinator (fail-open):
 @MainActor func beginHostCommand(sessionID:command:override:) async -> HostCommandClearance
 @MainActor func endHostCommand(sessionID:) async
+@MainActor func enqueueHostCommandWait(sessionID:command:) async                             // Wait
+@MainActor func claimQueuedHostCommand(sessionID:command:) async -> HostCommandClearance     // poll
+@MainActor func dequeueHostCommandWait(sessionID:) async                                     // bail
 ```
 
 ## 6. UI
@@ -114,14 +163,20 @@ enum   HostCommandConflictDetector {
 The override prompt reuses the approval pipeline (no new Risk case): the approval carries a
 `host_command_conflict` payload (which session, its command, why). `ApprovalBar` renders it as a
 `HostCommandConflictCard` — naming the conflicting session(s) and both commands — and swaps the
-host-exec buttons for **Cancel** / **Run anyway**. iOS renders it as a generic approval (the title
-still names the session); a dedicated card is additive follow-up.
+host-exec buttons for **Cancel** / **Wait** / **Run anyway**. **Wait** replies with a plain
+`.allow` tagged by `HostCommandConflictSignal.waitInputKey` in `updatedInput`, which the gate reads
+to queue rather than override (§4). iOS renders it as a generic approval (the title still names the
+session) with only Allow/Deny, i.e. Run-anyway/Cancel; a dedicated card with Wait is additive
+follow-up.
 
 ## 7. Tests
 
 `HostCommandConflictTests` covers the detector (identical / same-build-tool / different-toolchain /
-near-identical / reads / empties / own-session exclusion / multi-session naming).
-`ConflictCoordinatorTests.hostCommandFailsOpenWithoutArbiter` covers the fail-open seam.
+near-identical / reads / empties / own-session exclusion / multi-session naming) and the FIFO
+`queuedWaiterMayClaim` (blocked-while-twin-runs / claims-once-clear / FIFO order between contenders /
+independent waiter not held back / per-project fairness).
+`ConflictDetectorTests.hostCommandFailsOpenWithoutArbiter` and `queuedHostCommandFailsOpenWithoutArbiter`
+cover the fail-open seam for both the claim and the wait-queue methods.
 
 ## 8. Considerations / open questions
 
@@ -130,5 +185,16 @@ near-identical / reads / empties / own-session exclusion / multi-session naming)
 2. **Project scope.** Contention is per-project (§3); two projects' builds running at once aren't
    flagged, since they have independent build dirs and only share host CPU. Revisit if cross-project
    CPU thrash becomes a real complaint (would relax the `projectID` filter to host-wide). 🟡
-3. **Queue instead of prompt?** v0 prompts (Run anyway / Cancel). A "wait until it finishes, then
-   run" option (à la LOCKING's Wait-for-Access) is a natural follow-up. 🟡
+3. **Queue instead of prompt?** ✅ Built. The prompt now offers **Wait** alongside Run-anyway /
+   Cancel: the session joins a per-project FIFO queue and auto-runs once the twin finishes (§4,
+   §4.1), à la LOCKING's Wait-for-Access. Remaining polish: surfacing "N waiting" in the UI
+   (`hostCommandWaitQueue` is already observable), and a transcript breadcrumb while a session
+   waits. 🟡
+4. **Waiter vs. fresh command ordering.** The FIFO queue orders *waiters* against each other. A
+   brand-new `host_exec` still goes through `beginHostCommand`, which only consults *running*
+   commands — so in the sub-second window after a twin finishes but before a parked waiter's next
+   1 s poll, a freshly-arriving command could claim the just-freed host ahead of the waiter. The
+   waiter isn't starved (it takes the slot the moment that command ends and it's at the head), but
+   strict global FIFO would require `beginHostCommand` to also yield to queued waiters. Deferred:
+   the fix needs a conflict payload that can name a *queued* (not yet running) blocker, and the race
+   is narrow. 🟡

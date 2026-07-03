@@ -6,11 +6,14 @@ import NucleicProtocol
 struct SessionDetailView: View {
     @EnvironmentObject var store: RemoteStore
     let sessionID: SessionID
-    @State private var tab = 0
+    // Initial tab (0 = Transcript, 1 = Diff); overridable via NUCLEIC_DETAIL_TAB for
+    // offline UI previews, matching NUCLEIC_TAB / NUCLEIC_DEMO_SESSION.
+    @State private var tab = Int(ProcessInfo.processInfo.environment["NUCLEIC_DETAIL_TAB"] ?? "") ?? 0
     @State private var draft = ""
     @State private var showRename = false
     @State private var renameDraft = ""
     @State private var showIntegrate = false
+    @State private var showDiscard = false
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
@@ -32,7 +35,11 @@ struct SessionDetailView: View {
 
             if tab == 0 {
                 TranscriptList(events: store.openEvents)
+            } else if store.capabilities.canFetchDiff || store.openDiff != nil {
+                SessionDiffView(diff: store.openDiff, loading: store.diffLoading)
+                    .onAppear { store.fetchDiff(sessionID) }
             } else {
+                // Older host with no on-demand diff — the stat summary is all it projects.
                 DiffSummaryView(diffStat: summary?.diffStat)
             }
 
@@ -54,6 +61,13 @@ struct SessionDetailView: View {
             Button("Merge") { store.integrate(sessionID, .merge) }
             Button("Squash & merge") { store.integrate(sessionID, .squash) }
             Button("Rebase") { store.integrate(sessionID, .rebase) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Discard this session's branch and worktree? Unmerged work is lost.",
+            isPresented: $showDiscard, titleVisibility: .visible
+        ) {
+            Button("Discard", role: .destructive) { store.discard(sessionID) }
             Button("Cancel", role: .cancel) {}
         }
         .onAppear { store.open(sessionID) }
@@ -147,6 +161,9 @@ struct SessionDetailView: View {
             }
             Section {
                 Button { showIntegrate = true } label: { Label("Integrate…", systemImage: "arrow.triangle.merge") }
+                Button(role: .destructive) { showDiscard = true } label: {
+                    Label("Discard…", systemImage: "xmark.bin")
+                }
                 Button { store.setArchived(sessionID, !summary.archived) } label: {
                     Label(summary.archived ? "Unarchive" : "Archive",
                           systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
@@ -170,17 +187,16 @@ struct SessionDetailView: View {
             let running = status == .running
             let canCompose = running || status == .awaitingInput || status.isTerminal
             VStack(spacing: 8) {
-                // A follow-up submitted mid-turn, held by the host to send when the current
-                // turn finishes.
-                if let queued = summary?.queuedMessage, !queued.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "clock").foregroundStyle(.secondary)
-                        Text(queued).lineLimit(1).truncationMode(.tail)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 8)
+                // Follow-ups submitted mid-turn, held by the host to send when the current turn
+                // finishes. Each is shown as its own pill (with its attachments) and — at control
+                // scope — can be cancelled individually, matching the Mac composer. (They still
+                // send as one combined turn.)
+                if let queued = summary?.queuedMessages, !queued.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(queued) { message in
+                            queuedMessageRow(message)
+                        }
                     }
-                    .font(.footnote)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if running {
                     HStack(spacing: 8) {
@@ -210,6 +226,56 @@ struct SessionDetailView: View {
             }
             .padding()
         }
+    }
+
+    /// A queued follow-up shown above the composer: its text (or attachment names) with the
+    /// attachments as chips, and — at control scope — a ✕ that cancels just this message.
+    @ViewBuilder
+    private func queuedMessageRow(_ message: QueuedMessage) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock").foregroundStyle(.secondary)
+                Text(queuedRowText(message)).lineLimit(1).truncationMode(.tail)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                if store.canControl {
+                    Button {
+                        // Refill the composer for editing (text only — the phone can't stage the
+                        // host's files) unless the user has already started typing; then drop it.
+                        if draft.trimmingCharacters(in: .whitespaces).isEmpty { draft = message.text }
+                        store.cancelQueuedMessage(sessionID, message.id)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!store.connectivity.isLive)
+                }
+            }
+            .font(.footnote)
+            if !message.attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(message.attachments) { attachment in
+                            Label(attachment.filename, systemImage: "doc")
+                                .font(.caption2)
+                                .lineLimit(1)
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(.quaternary, in: .capsule)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 10))
+    }
+
+    /// The one-line label for a queued pill: the message text, or — for an attachment-only
+    /// message — the attachment names (the chips below repeat them), so it's never blank.
+    private func queuedRowText(_ message: QueuedMessage) -> String {
+        if !message.text.isEmpty { return message.text }
+        return message.attachments.map(\.filename).joined(separator: ", ")
     }
 }
 
@@ -241,6 +307,112 @@ struct TranscriptList: View {
                 if let last = items.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
             }
         }
+    }
+}
+
+/// The Diff tab with the real patch (the Mac Diff tab, phone form): a per-file summary list
+/// over the unified patch, colored +/− per line, fetched on demand via `fetchDiff`.
+struct SessionDiffView: View {
+    let diff: WireSessionDiff?
+    let loading: Bool
+
+    var body: some View {
+        if let diff, diff.stat.filesChanged > 0 {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    fileList(diff)
+                    PatchText(patch: diff.patch)
+                    if diff.truncated {
+                        Label("Patch truncated — open the Mac for the rest.",
+                              systemImage: "scissors")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding()
+            }
+        } else if loading {
+            ProgressView("Fetching diff…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView("No changes yet", systemImage: "doc")
+        }
+    }
+
+    private func fileList(_ diff: WireSessionDiff) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("\(diff.stat.filesChanged) file\(diff.stat.filesChanged == 1 ? "" : "s") changed · +\(diff.stat.added) −\(diff.stat.removed)")
+                .font(.subheadline.weight(.semibold))
+            ForEach(diff.files) { file in
+                HStack(spacing: 8) {
+                    Image(systemName: statusIcon(file.status))
+                        .font(.caption)
+                        .foregroundStyle(statusColor(file.status))
+                    Text(file.path)
+                        .font(.caption.monospaced())
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Text("+\(file.added)").font(.caption2.monospacedDigit()).foregroundStyle(Palette.success)
+                    Text("−\(file.removed)").font(.caption2.monospacedDigit()).foregroundStyle(Palette.danger)
+                }
+            }
+        }
+        .card()
+    }
+
+    private func statusIcon(_ status: String) -> String {
+        switch status {
+        case "added", "untracked": "plus.circle"
+        case "deleted": "minus.circle"
+        case "renamed": "arrow.right.circle"
+        default: "pencil.circle"
+        }
+    }
+
+    private func statusColor(_ status: String) -> Color {
+        switch status {
+        case "added", "untracked": Palette.success
+        case "deleted": Palette.danger
+        default: .secondary
+        }
+    }
+}
+
+/// The unified patch, one `Text` per line with the classic +/− coloring. Lines scroll
+/// horizontally as a block so long lines don't wrap into noise.
+private struct PatchText: View {
+    let patch: String
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(patch.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                    Text(line.isEmpty ? " " : line)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(lineColor(line))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(lineBackground(line))
+                }
+            }
+            .textSelection(.enabled)
+            .padding(8)
+        }
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func lineColor(_ line: String) -> Color {
+        if line.hasPrefix("+++") || line.hasPrefix("---") { return .secondary }
+        if line.hasPrefix("+") { return Palette.success }
+        if line.hasPrefix("-") { return Palette.danger }
+        if line.hasPrefix("@@") { return Palette.active }
+        if line.hasPrefix("diff ") { return .secondary }
+        return Palette.primaryText
+    }
+
+    private func lineBackground(_ line: String) -> Color {
+        if line.hasPrefix("+++") || line.hasPrefix("---") { return .clear }
+        if line.hasPrefix("+") { return Palette.success.opacity(0.10) }
+        if line.hasPrefix("-") { return Palette.danger.opacity(0.10) }
+        return .clear
     }
 }
 

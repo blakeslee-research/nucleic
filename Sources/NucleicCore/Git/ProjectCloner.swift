@@ -62,6 +62,25 @@ public struct ProjectCloner: Sendable {
         }
     }
 
+    /// Leftover controlled repos sitting under the control base with no live registration —
+    /// "remnants" a prior install cloned before its metadata DB was wiped/lost. Each returned
+    /// path is a directory directly under `controlBase` that carries a `.git` entry (so it's a
+    /// real checkout, not a stray file). Empty when the base doesn't exist. Used on a fresh
+    /// install to auto-enable the container service so those repos can be adopted again rather
+    /// than looking broken. Pure filesystem scan — no git invocation, safe to call on launch.
+    public static func controlledRemnants() -> [String] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: controlBase) else { return [] }
+        return names.compactMap { name in
+            let path = (controlBase as NSString).appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            // A cloned repo has a `.git` (a dir for a normal clone, a file for a worktree/submodule).
+            let git = (path as NSString).appendingPathComponent(".git")
+            return fm.fileExists(atPath: git) ? path : nil
+        }
+    }
+
     // MARK: - Clone / inspect
 
     /// Clone `url` into `destination` (which must not already exist). Creates the parent
@@ -80,6 +99,39 @@ public struct ProjectCloner: Sendable {
         let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
         try await git.checked(["clone", url, destination], in: parent, env: env)
+    }
+
+    /// Initialize a brand-new git repo at `destination` (which must already exist) on `branch`
+    /// and seed an empty initial commit, so the repo has a base commit for `git worktree add`
+    /// and autoship to branch from. Used when a *new* project is created on disk — a Nucleic
+    /// Control project, or a local project with "Create git repo" checked — so it's a working
+    /// repo immediately rather than only on its first session. This is the same setup
+    /// `GitWorktreeManager.create` applies lazily to a directory that isn't yet a repo (which
+    /// delegates here), just run eagerly at creation time.
+    ///
+    /// The seed commit is authored with the host's configured git identity, falling back to a
+    /// Nucleic placeholder so a machine with no global identity still succeeds, and with
+    /// `commit.gpgsign=false` so a configured-but-unusable signing key can't block it either.
+    public func initRepo(at destination: String, branch: GitRef = GitRef("main")) async throws {
+        let b = branch.value
+        let initResult = try await git.run(["init", "-b", b], in: destination)
+        guard initResult.ok else {
+            throw GitError.commandFailed(
+                command: "git init -b \(b)", status: initResult.status, stderr: initResult.stderr)
+        }
+
+        var commit = ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial commit"]
+        let haveName = try await git.run(["config", "user.name"], in: destination).ok
+        let haveEmail = try await git.run(["config", "user.email"], in: destination).ok
+        if !haveName || !haveEmail {
+            commit = ["-c", "user.name=Nucleic", "-c", "user.email=nucleic@blakeslee.xyz"] + commit
+        }
+        let commitResult = try await git.run(commit, in: destination)
+        guard commitResult.ok else {
+            throw GitError.commandFailed(
+                command: "git commit --allow-empty -m 'Initial commit'",
+                status: commitResult.status, stderr: commitResult.stderr)
+        }
     }
 
     /// The branch a fresh clone checked out (the remote's default branch), e.g. `main` or

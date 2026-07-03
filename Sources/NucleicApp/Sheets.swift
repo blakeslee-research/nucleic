@@ -2,82 +2,74 @@ import SwiftUI
 import AppKit
 import NucleicCore
 
-/// Register a git repository as a project. Two modes, keyed off the Git URL field:
-/// empty → register a repo already on disk (pick its path); filled → clone the URL. The
-/// "Nucleic Control" toggle (clone-only) forces the clone under `~/.nucleic/control/`,
-/// disabling the path picker.
+/// Add a project. Three modes chosen with a segmented picker:
+///   • **New** — create a brand-new project from just a name. Either under **Nucleic Control**
+///     (`~/.nucleic/control/<slug>`, always a git repo Nucleic manages) or in a parent folder
+///     you pick (`<parent>/<slug>`), with an optional "Create git repo".
+///   • **Existing** — register a git repo already on disk (pick its path).
+///   • **Clone** — clone a git URL, optionally into Nucleic Control.
+/// The "Nucleic Control" toggle (New + Clone) needs the container service and disables the
+/// path picker in favor of the managed `~/.nucleic/control/` location.
 struct AddProjectSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
+    enum Mode: String, CaseIterable, Identifiable {
+        case create = "New"
+        case existing = "Existing"
+        case clone = "Clone"
+        var id: String { rawValue }
+    }
+
+    @State private var mode: Mode = .create
     @State private var name = ""
+    /// Contextual folder path: the parent dir (New), the repo itself (Existing), or the
+    /// clone-into parent (Clone). Only one mode shows at a time, so a single field is fine.
     @State private var path = ""
     @State private var gitURL = ""
     @State private var defaultBranch = "main"
-    // Seeded from the app-wide "Enable Nucleic Control on all projects" default (which is itself
-    // gated on the container service). Only takes effect when cloning (`controlActive` gates on
-    // `cloneMode`); the user can still flip it per clone.
+    /// "Create git repo" for a new *plain* project (New mode, not under Nucleic Control).
+    @State private var createGitRepo = true
+    // Seeded from the app-wide "Enable Nucleic Control on all projects" default (itself gated on
+    // the container service). Applies to New + Clone; the user can still flip it per project.
     @State private var nucleicControl = ContainerServiceSettings.controlByDefault
 
     /// Nucleic Control requires the container service (the shared sandbox + git interceptor).
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
-    /// A git URL was entered → we clone instead of registering an on-disk path.
-    private var cloneMode: Bool {
-        !gitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Nucleic Control is offered for New + Clone — not Existing, where an on-disk repo is brought
+    /// under control via the separate "Convert to Nucleic Control" flow — and needs the service.
+    private var controlEligible: Bool { mode == .create || mode == .clone }
+    private var controlActive: Bool { controlEligible && nucleicControl && containerServiceEnabled }
+
+    /// Preview of where a controlled project lands: the URL's repo name when cloning, else a
+    /// slug of the typed name.
+    private var controlDestination: String {
+        let folder = mode == .clone
+            ? ProjectCloner.repoFolderName(fromGitURL: gitURL)
+            : Slug.sanitize(name, fallback: "project")
+        return (ProjectCloner.controlBase as NSString).appendingPathComponent(folder)
     }
 
-    /// Control only applies to clones and requires the container service; it's force-off (and
-    /// disabled) without a URL or with the service off.
-    private var controlActive: Bool { cloneMode && nucleicControl && containerServiceEnabled }
-
-    /// Preview of where a controlled clone lands, so the user sees the managed location.
-    private var controlDestination: String {
-        let folder = ProjectCloner.repoFolderName(fromGitURL: gitURL)
-        return (ProjectCloner.controlBase as NSString).appendingPathComponent(folder)
+    /// Preview of the folder a new plain project creates: `<parent>/<slug>`.
+    private var newPlainDestination: String {
+        (path as NSString).appendingPathComponent(Slug.sanitize(name, fallback: "project"))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Add Project").font(.title2).bold()
 
-            VStack(alignment: .leading, spacing: 4) {
-                TextField("Git URL to clone (optional)", text: $gitURL)
-                Text("Leave blank to register a repo already on disk. With a URL, Nucleic "
-                    + "clones it for you.")
-                    .font(.caption).foregroundStyle(.secondary)
+            Picker("Mode", selection: $mode) {
+                ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
-            Toggle(isOn: $nucleicControl) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Nucleic Control")
-                    Text("Clone into ~/.nucleic/control/ — managed by Nucleic and kept out of "
-                        + "iCloud, so it isn't edited or synced behind your back.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .disabled(!cloneMode || !containerServiceEnabled)
-
-            if cloneMode && !containerServiceEnabled {
-                Text("Nucleic Control needs the container service — turn it on in "
-                    + "Settings → Sandbox.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            if controlActive {
-                Text("Destination: \(controlDestination)")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-            } else {
-                HStack {
-                    TextField(cloneMode ? "Clone into folder" : "Repository path", text: $path)
-                    Button("Choose…") { chooseFolder() }
-                }
-            }
-
-            TextField("Name (optional when cloning)", text: $name)
-            if !cloneMode {
-                TextField("Default branch", text: $defaultBranch)
+            switch mode {
+            case .create: createFields
+            case .existing: existingFields
+            case .clone: cloneFields
             }
 
             HStack {
@@ -87,7 +79,7 @@ struct AddProjectSheet: View {
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }.disabled(store.cloning)
-                Button(cloneMode ? "Clone" : "Add") { Task { await add() } }
+                Button(submitLabel) { Task { await submit() } }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .disabled(!canSubmit)
@@ -97,14 +89,108 @@ struct AddProjectSheet: View {
         .frame(width: 460)
     }
 
+    // MARK: Mode field groups
+
+    @ViewBuilder private var createFields: some View {
+        TextField("Project name", text: $name)
+
+        controlToggle(
+            caption: "Create under ~/.nucleic/control/ — a managed repo Nucleic owns, kept out of "
+                + "iCloud and set up to run sandboxed, autoship-eligible sessions.")
+
+        if controlActive {
+            pathCaption("Destination: \(controlDestination)")
+            hint("Initialized as a git repo automatically.")
+        } else {
+            HStack {
+                TextField("Parent folder", text: $path)
+                Button("Choose…") { chooseFolder() }
+            }
+            if !name.isEmpty && !path.isEmpty { pathCaption("Creates: \(newPlainDestination)") }
+            Toggle("Create git repo", isOn: $createGitRepo)
+        }
+    }
+
+    @ViewBuilder private var existingFields: some View {
+        HStack {
+            TextField("Repository path", text: $path)
+            Button("Choose…") { chooseFolder() }
+        }
+        TextField("Name", text: $name)
+        TextField("Default branch", text: $defaultBranch)
+    }
+
+    @ViewBuilder private var cloneFields: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("Git URL to clone", text: $gitURL)
+            hint("Nucleic clones the repository for you.")
+        }
+
+        controlToggle(
+            caption: "Clone into ~/.nucleic/control/ — managed by Nucleic and kept out of iCloud, "
+                + "so it isn't edited or synced behind your back.")
+
+        if controlActive {
+            pathCaption("Destination: \(controlDestination)")
+        } else {
+            HStack {
+                TextField("Clone into folder", text: $path)
+                Button("Choose…") { chooseFolder() }
+            }
+        }
+        TextField("Name (optional)", text: $name)
+    }
+
+    // MARK: Shared bits
+
+    /// The Nucleic Control toggle plus the "needs the container service" hint, shared by New/Clone.
+    @ViewBuilder private func controlToggle(caption: String) -> some View {
+        Toggle(isOn: $nucleicControl) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Nucleic Control")
+                Text(caption).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .disabled(!containerServiceEnabled)
+
+        if !containerServiceEnabled {
+            hint("Nucleic Control needs the container service — turn it on in Settings → Sandbox.")
+        }
+    }
+
+    /// A wrapping secondary caption (hints / explanations).
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
+    }
+
+    /// A single-line, middle-truncated secondary caption for file paths.
+    private func pathCaption(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+    }
+
+    private var submitLabel: String {
+        switch mode {
+        case .create: return "Create"
+        case .existing: return "Add"
+        case .clone: return "Clone"
+        }
+    }
+
     private var canSubmit: Bool {
         if store.cloning { return false }
-        if cloneMode {
-            // Name is derived from the URL when blank; a destination is only needed when
-            // not under Nucleic Control.
+        switch mode {
+        case .create:
+            if name.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+            // A destination folder is only needed when not under Nucleic Control.
+            return controlActive || !path.isEmpty
+        case .existing:
+            return !name.isEmpty && !path.isEmpty && !defaultBranch.isEmpty
+        case .clone:
+            if gitURL.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+            // Name is derived from the URL when blank; a destination is only needed off-control.
             return controlActive || !path.isEmpty
         }
-        return !name.isEmpty && !path.isEmpty && !defaultBranch.isEmpty
     }
 
     private func chooseFolder() {
@@ -114,17 +200,23 @@ struct AddProjectSheet: View {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             path = url.path
-            if name.isEmpty && !cloneMode { name = url.lastPathComponent }
+            // In Existing mode the chosen folder *is* the repo, so default the name to it.
+            if name.isEmpty && mode == .existing { name = url.lastPathComponent }
         }
     }
 
-    private func add() async {
-        if cloneMode {
-            _ = await store.addClonedProject(
-                name: name, gitURL: gitURL, nucleicControl: nucleicControl,
-                destinationParent: controlActive ? nil : path)
-        } else {
+    private func submit() async {
+        switch mode {
+        case .create:
+            _ = await store.createProject(
+                name: name, parentDir: controlActive ? nil : path,
+                nucleicControl: controlActive, initGitRepo: createGitRepo)
+        case .existing:
             _ = await store.addProject(name: name, rootPath: path, defaultBranch: GitRef(defaultBranch))
+        case .clone:
+            _ = await store.addClonedProject(
+                name: name, gitURL: gitURL, nucleicControl: controlActive,
+                destinationParent: controlActive ? nil : path)
         }
         dismiss()
     }

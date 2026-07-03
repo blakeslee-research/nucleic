@@ -5,13 +5,13 @@ import NucleicCore
 /// holds no canonical state, just observes the store and sends intents (RUNTIME §3).
 ///
 /// Runs as a SwiftPM executable; launch with
-/// `swift run --build-system native NucleicApp`. The store persists under
+/// `swift run NucleicApp`. The store persists under
 /// `~/Library/Application Support/Nucleic`.
 @main
 struct NucleicApp: App {
     @State private var store: AppStore
     // In-app auto-update for direct (non-App-Store) distribution. Dormant unless the build
-    // embeds an appcast feed (packaged beta/rc/stable); see AppUpdater.
+    // embeds an appcast feed (packaged canary/beta/rc/stable); see AppUpdater.
     @StateObject private var updater = AppUpdater()
 
     init() {
@@ -111,6 +111,10 @@ struct NucleicApp: App {
             // and unviewed, false once the user opens it (or it resolves). `ChatAlarm` honors
             // the off-by-default Settings switch and owns the repeating "Submarine" pulse.
             store.chatAlarmHook = { ChatAlarm.shared.setActive($0) }
+            // Bounce the Dock icon once a chat has needed the user for a full minute, calling
+            // them back until they foreground the app. Same blocked-and-unviewed edge as the
+            // alarm; `DockBounce` owns the one-minute delay and the on-by-default switch.
+            store.chatDockBounceHook = { DockBounce.shared.setPending($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
             store.defaultAuto = ModelCatalog.storedDefaultAuto
@@ -157,6 +161,9 @@ struct NucleicApp: App {
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
                     await store.activateConflictArbitration()
+                    // loadProjects() also reconciles the container-service lock: it pins the
+                    // service on when a Control project exists and, on a fresh install, adopts any
+                    // leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
                     await store.loadSessions()
                     await store.loadTodos()
@@ -173,12 +180,17 @@ struct NucleicApp: App {
             // "Check for Updates…" lives in Settings ▸ General now (see GeneralSettingsTab), not
             // the app menu — background updates surface as an unobtrusive sidebar banner instead.
             CommandGroup(replacing: .newItem) {
-                // Cmd-N goes to the home dashboard — the surface for starting a new
-                // chat (its chat bar picks the project, model, and effort).
-                Button("New Chat") {
-                    store.goHome()
+                // Cmd-N floats the quick-launch composer and, on start, leaves you on your
+                // current view — the new chat runs in the background.
+                Button("New Chat in Background") {
+                    store.presentNewChatComposer(background: true)
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                // Cmd-Shift-N floats the same composer but jumps to the new session once it starts.
+                Button("New Chat…") {
+                    store.presentNewChatComposer(background: false)
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
                 // Cmd-T captures a quick idea into the home to-do inbox from anywhere.
                 Button("New To-Do") {
                     store.presentQuickTodo()

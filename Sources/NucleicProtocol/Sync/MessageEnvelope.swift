@@ -32,6 +32,13 @@ public enum ClientMsg: Sendable, Equatable {
     case setSessionAuto(SessionID, Bool)
     case setSessionAutoShip(SessionID, Bool)
     case setSessionShipBranch(SessionID, String?)
+    /// Cancel one queued (not-yet-sent) follow-up by id — matches the Mac composer's per-message
+    /// ✕. The `UUID` is the `QueuedMessage.id` from the session summary.
+    case cancelQueuedMessage(SessionID, UUID)
+    /// Ask for the session's full worktree diff (`HostMsg.sessionDiff`) — the Mac Diff tab's
+    /// patch, on demand. Read-only (scope ≥ view). Send only when
+    /// `WireCapabilities.canFetchDiff`; an older host treats it as an undecodable frame.
+    case fetchDiff(SessionID)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -46,6 +53,8 @@ public enum HostMsg: Sendable, Equatable {
     case approvalResolved(ApprovalResolved)
     case sessionUpdated(SessionSummary)
     case dashboard(DashboardSnapshot)
+    /// The full worktree diff a `fetchDiff` asked for.
+    case sessionDiff(WireSessionDiff)
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -57,7 +66,7 @@ public enum HostMsg: Sendable, Equatable {
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
     case request, todoID, projectID, todoStatus, title, flag, mode
-    case model, effort, branch
+    case model, effort, branch, messageID
 }
 
 extension ClientMsg: Codable {
@@ -128,6 +137,12 @@ extension ClientMsg: Codable {
             self = .setSessionShipBranch(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decodeIfPresent(String.self, forKey: .branch))
+        case "cancelQueuedMessage":
+            self = .cancelQueuedMessage(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(UUID.self, forKey: .messageID))
+        case "fetchDiff":
+            self = .fetchDiff(try c.decode(SessionID.self, forKey: .sessionID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -213,6 +228,12 @@ extension ClientMsg: Codable {
             try c.encode("setSessionShipBranch", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encodeIfPresent(branch, forKey: .branch)
+        case .cancelQueuedMessage(let id, let messageID):
+            try c.encode("cancelQueuedMessage", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(messageID, forKey: .messageID)
+        case .fetchDiff(let id):
+            try c.encode("fetchDiff", forKey: .t); try c.encode(id, forKey: .sessionID)
         }
     }
 }
@@ -230,6 +251,7 @@ extension HostMsg: Codable {
         case "approvalResolved": self = .approvalResolved(try ApprovalResolved(from: decoder))
         case "sessionUpdated": self = .sessionUpdated(try SessionSummary(from: decoder))
         case "dashboard": self = .dashboard(try DashboardSnapshot(from: decoder))
+        case "sessionDiff": self = .sessionDiff(try WireSessionDiff(from: decoder))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -255,6 +277,8 @@ extension HostMsg: Codable {
             try c.encode("sessionUpdated", forKey: .t); try s.encode(to: encoder)
         case .dashboard(let d):
             try c.encode("dashboard", forKey: .t); try d.encode(to: encoder)
+        case .sessionDiff(let d):
+            try c.encode("sessionDiff", forKey: .t); try d.encode(to: encoder)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

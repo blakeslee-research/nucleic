@@ -85,6 +85,7 @@ private struct GeneralSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
+    @AppStorage(DockBounce.enabledKey) private var bounceDock = true
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
@@ -133,6 +134,15 @@ private struct GeneralSettingsTab: View {
                     .settingsCaption()
             }
 
+            Section("Dock") {
+                Toggle("Bounce the Dock icon until you return", isOn: $bounceDock)
+                    .onChange(of: bounceDock) { _, isOn in
+                        if !isOn { DockBounce.shared.setPending(false) }  // stop any bounce in progress
+                    }
+                Text("If a chat has needed you — an approval, a question, a reply — for more than a minute while Nucleic is in the background, its Dock icon bounces until you switch back to it. On by default.")
+                    .settingsCaption()
+            }
+
             Section("To-dos") {
                 Toggle("Encouraging to-do labels", isOn: $encouragingTriageLabels)
                 Text(encouragingTriageLabels
@@ -178,7 +188,7 @@ private struct GeneralSettingsTab: View {
 
             // Manual update check. Background updates surface as an unobtrusive sidebar banner;
             // this is the on-demand check. Shown only for builds wired for auto-update (a packaged
-            // beta/rc/stable embeds an appcast feed — dev/local builds keep the updater dormant).
+            // canary/beta/rc/stable embeds an appcast feed — dev/local builds keep the updater dormant).
             if updater.isConfigured {
                 Section("Updates") {
                     HStack(spacing: 8) {
@@ -243,6 +253,7 @@ private struct GeneralSettingsTab: View {
 /// Sandbox containers: the app-wide container service and per-session sandbox containers (for
 /// non-control projects). Nucleic Control settings live in their own tab.
 private struct SandboxSettingsTab: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
@@ -257,7 +268,10 @@ private struct SandboxSettingsTab: View {
     var body: some View {
         Form {
             Section("Sandbox containers") {
+                // A Nucleic Control project pins the service on — it can't run without it — so the
+                // toggle is forced on and locked while one exists (reconcileContainerService).
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
+                    .disabled(store.containerServiceLockedOn)
                 Text("Lets sessions run inside an isolated Linux VM (built directly on Apple's "
                      + "containerization framework) instead of on the host. This doesn't sandbox "
                      + "anything by itself — it makes the option available, and is required for "
@@ -265,6 +279,16 @@ private struct SandboxSettingsTab: View {
                      + "automatically the first time it's used (no setup). Note: each VM adds 2+ GB "
                      + "of memory overhead, and sandboxes are torn down when Nucleic quits.")
                     .settingsCaption()
+
+                if store.containerServiceLockedOn {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "lock.fill")
+                            .foregroundStyle(.secondary)
+                        Text("Required by your Nucleic Control projects, so it stays on. Remove or "
+                             + "convert every Control project to turn it off.")
+                            .font(.caption)
+                    }
+                }
 
                 if let unsupportedReason {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {

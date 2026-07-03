@@ -214,14 +214,24 @@ public actor SessionController {
             """
         if allowHostExec {
             return base + " " + """
-                To build, compile, run, or test a Swift package or macOS app, use the `host_exec` \
-                tool — it runs a shell command on the macOS host (in this session's worktree) \
-                where Swift and Xcode live; each call is approval-gated. For example, build and \
-                test with `host_exec` running `swift build` / `swift test` (or the project's \
-                Makefile targets, e.g. `make` / `make test`, which themselves invoke swift). Do \
-                NOT run `swift`, `xcodebuild`, or swift-backed `make` targets directly in the \
-                container — those tools are not installed there and will fail with "command not \
-                found".
+                A `host_exec` tool can run a command on the macOS host (in this session's \
+                worktree) where Swift and Xcode live, but treat it as a LAST RESORT, not a normal \
+                tool. It escapes this sandbox onto the shared macOS host and every call needs \
+                explicit user approval, so reach for it ONLY when the goal is genuinely impossible \
+                in the container. Almost nothing qualifies: the container already builds and tests \
+                JavaScript/TypeScript, Python, and C/C++, and handles all ordinary shell, file, \
+                search, and network-free work — do that work here. The one thing it cannot do is \
+                the macOS-only toolchain, so `host_exec` is warranted ONLY to compile or run such a \
+                target: a Swift package, a SwiftUI/AppKit app, or an `xcodebuild`/`codesign`/`xcrun` \
+                step. Before calling it, confirm the task truly cannot run in the container. Do NOT \
+                use `host_exec` for convenience, for anything that would run fine in the container, \
+                to install software, to fetch from the network, or to run `git`/`gh` (host git/gh is \
+                blocked — it bypasses the shared-trunk version control; run git inside the \
+                container instead). When it IS genuinely required, prefer one combined command, \
+                e.g. `swift build && swift test` (or the project's Makefile targets, e.g. `make` / \
+                `make test`, which themselves invoke swift). Do NOT run `swift`, `xcodebuild`, or \
+                swift-backed `make` targets directly in the container — those tools are not \
+                installed there and will fail with "command not found".
                 """
         }
         return base + " " + """
