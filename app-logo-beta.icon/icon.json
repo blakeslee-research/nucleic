@@ -1,46 +1,11 @@
 {
   "fill" : {
-    "automatic-gradient" : "extended-srgb:0.13000,0.40000,0.86000,1.00000"
+    "solid" : "display-p3:0.07419,0.16952,0.28237,1.00000"
   },
   "groups" : [
     {
-      "hidden" : false,
       "layers" : [
         {
-          "blend-mode" : "normal",
-          "fill-specializations" : [
-            {
-              "value" : "none"
-            },
-            {
-              "appearance" : "tinted",
-              "value" : {
-                "solid" : "extended-gray:1.00000,1.00000"
-              }
-            }
-          ],
-          "glass-specializations" : [
-            {
-              "value" : true
-            },
-            {
-              "appearance" : "tinted",
-              "value" : true
-            }
-          ],
-          "hidden-specializations" : [
-            {
-              "value" : false
-            },
-            {
-              "idiom" : "iOS",
-              "value" : false
-            },
-            {
-              "idiom" : "macOS",
-              "value" : false
-            }
-          ],
           "image-name" : "logo-v1-beta.png",
           "name" : "logo-v1-beta",
           "position" : {
@@ -54,18 +19,18 @@
       ],
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.6
+        "opacity" : 0.5
       },
       "translucency" : {
         "enabled" : true,
-        "value" : 0.2
+        "value" : 0.5
       }
     }
   ],
   "supported-platforms" : {
-    "squares" : [
-      "iOS",
-      "macOS"
-    ]
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
   }
 }

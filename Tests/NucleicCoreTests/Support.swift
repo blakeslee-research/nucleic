@@ -26,9 +26,20 @@ enum Fixtures {
     }
 }
 
-/// Locates sibling executable products (fake-claude) next to the test bundle.
-/// The test resources bundle (Bundle.module) sits in the build products
-/// directory alongside the executables for both XCTest and swift-testing runs.
+/// Locates executable products (fake-claude, fake-grok) for the current build.
+/// Under the native SwiftPM backend Bundle.module sits directly in the products
+/// directory; under the SwiftBuild backend it is nested inside the xctest bundle
+/// (NucleicCoreTests.xctest/Contents/Resources/), so walk up from the bundle
+/// until a directory containing the executables is found.
 var productsDirectory: URL {
-    Bundle.module.bundleURL.deletingLastPathComponent()
+    var dir = Bundle.module.bundleURL.deletingLastPathComponent()
+    for _ in 0..<8 {
+        if FileManager.default.fileExists(atPath: dir.appendingPathComponent("fake-claude").path) {
+            return dir
+        }
+        let parent = dir.deletingLastPathComponent()
+        if parent.path == dir.path { break }
+        dir = parent
+    }
+    return Bundle.module.bundleURL.deletingLastPathComponent()
 }
