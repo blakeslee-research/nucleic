@@ -492,6 +492,7 @@ final class RemoteStore: ObservableObject {
     // MARK: - Plumbing
 
     private func send(_ msg: ClientMsg) {
+        if demoMode { demoHandle(msg); return }
         guard let client else { return }
         Task { await client.send(msg) }
     }
