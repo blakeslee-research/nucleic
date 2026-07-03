@@ -32,7 +32,7 @@ export interface Env {
   APNS_KEY_P8?: string;
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
-  /** APNS topic = the iOS bundle id, `xyz.blakeslee.nucleic.remote`. */
+  /** APNS topic = the iOS bundle id, `xyz.blakeslee.nucleic-remote`. */
   APNS_TOPIC?: string;
   /** `sandbox` (default) | `production`. */
   APNS_ENV?: string;
