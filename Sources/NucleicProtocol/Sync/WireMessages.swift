@@ -130,21 +130,26 @@ public struct Welcome: Sendable, Codable, Equatable {
     /// a phone talking to a host that predates the field decodes it as an empty catalog and falls
     /// back to its built-in effort list.
     public let modelCatalog: WireModelCatalog
+    /// The host's build channel, so the remote can confirm compatibility from its side too
+    /// (`ReleaseChannel.isCompatible`). Optional on the wire so a remote talking to a host that
+    /// predates the field decodes it as `nil` and skips the gate.
+    public let channel: ReleaseChannel?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities,
-        modelCatalog: WireModelCatalog = .empty
+        modelCatalog: WireModelCatalog = .empty, channel: ReleaseChannel? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.grantedScope = grantedScope
         self.host = host
         self.capabilities = capabilities
         self.modelCatalog = modelCatalog
+        self.channel = channel
     }
 
     private enum CodingKeys: String, CodingKey {
-        case protocolVersion, grantedScope, host, capabilities, modelCatalog
+        case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +159,7 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.host = try c.decode(HostInfo.self, forKey: .host)
         self.capabilities = try c.decode(WireCapabilities.self, forKey: .capabilities)
         self.modelCatalog = try c.decodeIfPresent(WireModelCatalog.self, forKey: .modelCatalog) ?? .empty
+        self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
     }
 }
 
