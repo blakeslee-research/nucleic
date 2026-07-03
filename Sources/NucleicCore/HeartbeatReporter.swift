@@ -84,9 +84,17 @@ public enum HeartbeatReporter {
     // MARK: - Anonymous install id (Keychain; separate from the Noise identity)
 
     private static let installAccount = "com.nucleic.host.installid"
+    private static let reownKey = "nucleic.keychain.reowned.installID"
 
     private static func installID() -> String {
         if let data = keychainRead(installAccount), let id = String(data: data, encoding: .utf8) {
+            // An older Nucleic stored this without an app-owned ACL, so it re-prompts across app
+            // updates; give it the app-owned ACL once so Nucleic reads it silently thereafter.
+            KeychainOwnedAccess.reownOnce(
+                identity: [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrAccount as String: installAccount,
+                ], migrationKey: reownKey)
             return id
         }
         let id = UUID().uuidString
@@ -111,11 +119,11 @@ public enum HeartbeatReporter {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
         ] as CFDictionary)
-        SecItemAdd([
+        // App-owned ACL so Nucleic reads its own install id back without an authorization panel.
+        KeychainOwnedAccess.add([
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ] as CFDictionary, nil)
+        ])
     }
 }

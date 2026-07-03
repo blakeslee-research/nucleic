@@ -35,6 +35,7 @@ public actor SyncClient {
     private let deviceLabel: String
     private let scopeClaim: DeviceScope
     private let pushToken: String?
+    private let releaseChannel: ReleaseChannel?
 
     private var session: SecureSession?
     private var emit: AsyncStream<Event>.Continuation?
@@ -47,7 +48,8 @@ public actor SyncClient {
     public init(
         channel: any FrameChannel, identity: DeviceIdentity, hostStaticKey: Data,
         mode: Mode, deviceID: String, deviceLabel: String,
-        scopeClaim: DeviceScope = .control, pushToken: String? = nil
+        scopeClaim: DeviceScope = .control, pushToken: String? = nil,
+        releaseChannel: ReleaseChannel? = nil
     ) {
         self.channel = channel
         self.identity = identity
@@ -57,6 +59,7 @@ public actor SyncClient {
         self.deviceLabel = deviceLabel
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
+        self.releaseChannel = releaseChannel
     }
 
     /// The session's static public key once established — pin this at pairing.
@@ -124,15 +127,28 @@ public actor SyncClient {
     private func helloWelcome() async throws {
         let hello = Hello(
             deviceID: deviceID, deviceLabel: deviceLabel,
-            scopeClaim: scopeClaim, pushToken: pushToken)
+            scopeClaim: scopeClaim, pushToken: pushToken, channel: releaseChannel)
         send(.hello(hello))
         guard let frame = await nextFrame() else { throw WireError(code: .unauthorized, message: "closed before welcome") }
         guard let session else { throw WireError(code: .malformed, message: "no session") }
         let msg = try session.open(HostMsg.self, from: frame)
-        guard case .welcome(let welcome) = msg else {
+        switch msg {
+        case .welcome(let welcome):
+            // Confirm the host's channel from this side too. The host has already gated the
+            // hello, so an incompatible host normally replies with `.error` below; this also
+            // covers a host that predates the host-side gate.
+            if let mine = releaseChannel, let theirs = welcome.channel, !mine.isCompatible(with: theirs) {
+                throw WireError(
+                    code: .channelMismatch,
+                    message: "host is a \(theirs.rawValue) build; this remote is \(mine.rawValue)")
+            }
+            emit?.yield(.ready(welcome))
+        case .error(let wire):
+            // Surface the host's rejection (e.g. a channel mismatch) instead of masking it.
+            throw wire
+        default:
             throw WireError(code: .malformed, message: "expected welcome")
         }
-        emit?.yield(.ready(welcome))
     }
 
     private func messageLoop() async throws {

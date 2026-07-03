@@ -145,6 +145,15 @@ actor ConnectionHandler {
         guard hello.protocolVersion == SyncProtocol.version else {
             throw WireError(code: .protocolVersion, message: "protocol mismatch")
         }
+        // Channel gate: the remote must be built from a channel compatible with this host's
+        // (`ReleaseChannel.isCompatible`). Skipped when either side hasn't declared one (a
+        // host without a channel, or a remote that predates the field).
+        let hostChannel = await bridge.releaseChannel
+        if let hostChannel, let deviceChannel = hello.channel, !hostChannel.isCompatible(with: deviceChannel) {
+            throw WireError(
+                code: .channelMismatch,
+                message: "remote is a \(deviceChannel.rawValue) build; this host is \(hostChannel.rawValue)")
+        }
         let now = Date()
         if let existing = await store.device(deviceID) {
             // Reconnect: refresh metadata, keep the pin + granted scope.
@@ -175,7 +184,8 @@ actor ConnectionHandler {
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
             capabilities: await bridge.capabilities,
-            modelCatalog: await bridge.modelCatalog)
+            modelCatalog: await bridge.modelCatalog,
+            channel: hostChannel)
         send(.welcome(welcome))
     }
 

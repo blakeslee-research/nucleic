@@ -108,12 +108,14 @@ one-time setup (certificates, App Store Connect API key, Sparkle key, App Store 
     `/beta/latest`) 302-redirects to the newest channel DMG — a fixed URL for the website/docs that
     always points at the current build. Served by the `cloud/nucleic-updates/` Worker (deployed
     once; self-updating per release). See `docs/CLOUD_INFRA.md` §1.1.
-- **iOS — App Store / TestFlight:** two coexisting channels, mirroring the Mac's app/canary split.
-  `make ios-release-beta` uploads the public beta (bundle `xyz.blakeslee.nucleic-remote`, "Nucleic",
-  default `minor` bump); `make ios-release-canary` uploads the canary (bundle
-  `…nucleic-remote.canary`, "Nucleic Canary", the `./app-logo-canary.icon` icon, default `build`
-  bump). Both share `ios/VERSION` and archive+upload to App Store Connect (→ **TestFlight**); a store
-  release is a promoted TestFlight build. `make ios-release` is an alias for the beta channel.
+- **iOS — App Store / TestFlight:** two coexisting channels, each its own app, mirroring the Mac's
+  separate beta/canary apps. `make ios-release-beta` uploads the public beta (bundle
+  `…nucleic-remote.beta`, "Nucleic Beta", the `./app-logo-beta.icon` icon, default `minor` bump);
+  `make ios-release-canary` uploads the canary (bundle `…nucleic-remote.canary`, "Nucleic Canary",
+  the `./app-logo-canary.icon` icon, default `build` bump). Both share `ios/VERSION` and
+  archive+upload to App Store Connect (→ **TestFlight**). The bare `xyz.blakeslee.nucleic-remote` /
+  "Nucleic" identity (the Xcode project defaults) is reserved for the separate stable App Store
+  release, so beta no longer shares stable's record. `make ios-release` is an alias for the beta channel.
 
   App Store / TestFlight reviewers have no Mac to pair with, so the app ships an in-app **demo
   mode** ("Explore a demo" on the first screen) that seeds sample data and simulates the agent
