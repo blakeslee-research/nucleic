@@ -106,6 +106,10 @@
   .btn:link,.btn:visited,.btn:hover,.btn:focus,.btn:active{color:#fff}
   .btn:hover{opacity:.9;transform:translateY(-1px)}
   .btn.ghost,.btn.ghost:link,.btn.ghost:visited{background:transparent;color:var(--ink);border:1px solid var(--line)}
+  /* App Store button — placeholder until the listing is live: grayed out, inert */
+  .btn.appstore{display:inline-flex;align-items:center;gap:8px}
+  .btn.appstore svg{width:16px;height:16px;flex:none;margin-top:-2px}
+  .btn.appstore.soon{opacity:.38;pointer-events:none;cursor:default}
   @media (max-width:720px){ .nav .lk{display:none} .brand .tag{display:none} .bar{gap:12px} }
 
   /* ---------- hero ---------- */
