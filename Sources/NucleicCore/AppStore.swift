@@ -3127,7 +3127,7 @@ public final class AppStore: ConflictArbiter {
     func fireNvrsionAutoIntegration(_ projectID: ProjectID) async {
         nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
         guard nvrsionIntegrationAvailable(projectID) else { return }
-        await promoteNvrsionTrunk(projectID)
+        await promoteNvrsionTrunk(projectID, manual: false)
     }
 
     /// Whether an auto-integrate countdown is currently armed for `projectID` (test hook).
