@@ -16,9 +16,12 @@
 	],
 	// Path-scoped routes — NOT a custom_domain. The updates hostname already exists as the R2
 	// bucket's custom domain; Worker routes take precedence over that custom domain for matching
-	// paths, so only these four "latest" aliases hit the Worker. Every other path (appcast-*.xml,
+	// paths, so only these alias paths hit the Worker. Every other path (appcast-*.xml,
 	// Nucleic-*.dmg) keeps being served straight from R2 and stays fully CDN-cacheable.
 	// Requires the blakeslee.xyz zone on this account.
+	//
+	// Four "latest" aliases resolve the newest macOS DMG per channel from the appcast; two
+	// "/ios/<channel>/testflight" aliases are static redirects to the iOS TestFlight invite links.
 	"routes": [
 		{
 			"pattern": "updates.nucleic.blakeslee.xyz/canary/latest",
@@ -34,6 +37,14 @@
 		},
 		{
 			"pattern": "updates.nucleic.blakeslee.xyz/stable/latest",
+			"zone_name": "blakeslee.xyz"
+		},
+		{
+			"pattern": "updates.nucleic.blakeslee.xyz/ios/canary/testflight",
+			"zone_name": "blakeslee.xyz"
+		},
+		{
+			"pattern": "updates.nucleic.blakeslee.xyz/ios/beta/testflight",
 			"zone_name": "blakeslee.xyz"
 		}
 	]
