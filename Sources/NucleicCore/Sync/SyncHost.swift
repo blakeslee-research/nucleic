@@ -103,13 +103,19 @@ public actor SyncHost {
 
     /// Begin a pairing window: mint a one-time secret and return the QR payload to display.
     /// The secret stays active until a device completes pairing (`didPair`) or `cancelPairing`.
-    public func beginPairing(lanHost: String? = nil, lanPort: UInt16? = nil) async -> PairingPayload {
+    /// The connection hints describe whichever transport the host's listener is bound to.
+    public func beginPairing(
+        lanHost: String? = nil, lanPort: UInt16? = nil,
+        transport: SyncTransportHint? = nil,
+        tailnetHost: String? = nil, tailnetPort: UInt16? = nil
+    ) async -> PairingPayload {
         let secret = PairingPayload.freshSecret()
         pairingSecret = secret
         return PairingPayload(
             hostName: await bridge.hostInfo.hostName,
             hostStaticKey: identity.staticPublicKey,
-            pairingSecret: secret, lanHost: lanHost, lanPort: lanPort)
+            pairingSecret: secret, lanHost: lanHost, lanPort: lanPort,
+            transport: transport?.rawValue, tailnetHost: tailnetHost, tailnetPort: tailnetPort)
     }
 
     public func cancelPairing() { pairingSecret = nil }

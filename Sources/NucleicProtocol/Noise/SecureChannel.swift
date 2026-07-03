@@ -87,8 +87,14 @@ public final class SecureSession {
 // MARK: - Pairing QR payload (SYNC §4.2)
 
 /// What the Mac encodes into the pairing QR: its static public key, a one-time pairing
-/// secret (the Noise PSK), a human label, and a LAN hint. The phone scans this to bootstrap
-/// the `xxpsk0` pairing handshake bound to exactly this QR.
+/// secret (the Noise PSK), a human label, and a connection hint for whichever transport the
+/// host is listening on — LAN (`lanHost`/`lanPort`) or tailnet (`tailnetHost`/`tailnetPort`).
+/// The phone scans this to bootstrap the `xxpsk0` pairing handshake bound to exactly this QR.
+///
+/// `transport` is a raw string (see `SyncTransportHint`), not an enum, so an old phone
+/// scanning a newer QR — or this build scanning a future transport — still decodes the
+/// payload and can say "unsupported" instead of failing the scan. All hint fields are
+/// optional; a payload from an older host simply decodes them as nil (LAN).
 public struct PairingPayload: Sendable, Codable, Equatable {
     public let protocolVersion: Int
     public let hostName: String
@@ -96,11 +102,17 @@ public struct PairingPayload: Sendable, Codable, Equatable {
     public let pairingSecret: Data   // 32 bytes; the Noise PSK
     public let lanHost: String?
     public let lanPort: UInt16?
+    /// Which transport the host is listening on (`SyncTransportHint` raw value); nil = LAN.
+    public let transport: String?
+    /// The host's tailnet IP (v4 preferred) when `transport == .tailnet`.
+    public let tailnetHost: String?
+    public let tailnetPort: UInt16?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         hostName: String, hostStaticKey: Data, pairingSecret: Data,
-        lanHost: String? = nil, lanPort: UInt16? = nil
+        lanHost: String? = nil, lanPort: UInt16? = nil,
+        transport: String? = nil, tailnetHost: String? = nil, tailnetPort: UInt16? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.hostName = hostName
@@ -108,6 +120,17 @@ public struct PairingPayload: Sendable, Codable, Equatable {
         self.pairingSecret = pairingSecret
         self.lanHost = lanHost
         self.lanPort = lanPort
+        self.transport = transport
+        self.tailnetHost = tailnetHost
+        self.tailnetPort = tailnetPort
+    }
+
+    /// The transport hint: `.lan` when absent (pre-transport hosts), nil when the QR names
+    /// a transport this build doesn't know — callers surface "update the app" rather than
+    /// silently dialing the wrong way.
+    public var transportHint: SyncTransportHint? {
+        guard let transport else { return .lan }
+        return SyncTransportHint(rawValue: transport)
     }
 
     public static func freshSecret() -> Data {

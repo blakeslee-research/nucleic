@@ -1,9 +1,12 @@
 import SwiftUI
 import NucleicProtocol
+import NucleicTailnet
 
 struct SettingsView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var showScanner = false
+    @State private var tailscaleAuthKey: String = TailnetAuthStore.loadAuthKey() ?? ""
+    @FocusState private var tailscaleKeyFocused: Bool
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
     @AppStorage("nucleic.showLockEvents") private var showLockEvents = true
     @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
@@ -53,8 +56,36 @@ struct SettingsView: View {
                     if !store.hostName.isEmpty {
                         LabeledContent("Mac", value: store.hostName)
                     }
+                    if let transport = IdentityStore.loadPairedHost()?.transportHint {
+                        LabeledContent("Transport", value: transport.label)
+                    }
                     Button("Reconnect") { store.reconnect() }
                         .disabled(!store.isPaired)
+                }
+
+                Section {
+                    if TailnetSupport.isBuiltIn {
+                        // Commit on editing end, not per keystroke — a per-change save would
+                        // clear the valid Keychain key on the first backspace of an edit.
+                        SecureField("Auth key (tskey-auth-…)", text: $tailscaleAuthKey)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .focused($tailscaleKeyFocused)
+                            .onSubmit { TailnetAuthStore.saveAuthKey(tailscaleAuthKey) }
+                            .onChange(of: tailscaleKeyFocused) {
+                                if !tailscaleKeyFocused { TailnetAuthStore.saveAuthKey(tailscaleAuthKey) }
+                            }
+                        if let status = store.tailnetStatus {
+                            LabeledContent("Node", value: status)
+                        }
+                    } else {
+                        Text("This build doesn't include Tailscale support.")
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Tailscale")
+                } footer: {
+                    Text("Needed only when your Mac shares over Tailscale (Mac ▸ Settings ▸ Remote ▸ Connect via). Create an auth key in the Tailscale admin console (Settings ▸ Keys); it's kept in the Keychain and used once to join your tailnet — after that the phone stays registered.")
                 }
 
                 Section("This device") {
