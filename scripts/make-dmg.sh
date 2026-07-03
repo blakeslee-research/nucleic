@@ -36,7 +36,10 @@ BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
 
 DMG="$ROOT/dist/${SLUG}-${SHORT_VERSION}.${BUILD_NUMBER}.dmg"
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+RW_DMG="$(mktemp -u).dmg"     # intermediate read/write image
+MNT="$(mktemp -d)"            # explicit mountpoint for the read/write image
+# Always tear down: detach the mount (if still attached) and remove the temp dirs/image.
+trap 'diskutil unmount force "$MNT" >/dev/null 2>&1 || hdiutil detach "$MNT" -force >/dev/null 2>&1 || true; rm -rf "$STAGE" "$MNT" "$RW_DMG"' EXIT
 
 echo "▸ Staging $APP_NAME.app for DMG"
 cp -R "$APP" "$STAGE/"
@@ -44,13 +47,32 @@ ln -s /Applications "$STAGE/Applications"
 
 echo "▸ Building DMG → $DMG"
 rm -f "$DMG"
+
+# Build the image in explicit steps rather than the one-shot `hdiutil create -srcfolder … -format
+# UDZO`: that convenience form internally mounts the image through the deprecated
+# `hdiutil attach -mountpoint -nobrowse` path, which warns on recent macOS. Instead:
+#   1) create a blank read/write image sized to the staged payload (no -srcfolder → nothing to
+#      mount, so no deprecated attach),
+#   2) mount it with the modern `diskutil image attach` (falling back to hdiutil on older macOS
+#      that lacks that verb), copy the payload in, and detach,
+#   3) convert the populated image to the final compressed UDZO artifact (convert never mounts).
+SIZE_MB=$(( $(du -sm "$STAGE" | cut -f1) * 140 / 100 + 32 ))   # staged size + 40% headroom, ≥ ~32M
 hdiutil create \
   -volname "$APP_NAME" \
-  -srcfolder "$STAGE" \
   -fs HFS+ \
-  -format UDZO \
+  -size "${SIZE_MB}m" \
+  -format UDRW \
   -ov \
-  "$DMG" >/dev/null
+  "$RW_DMG" >/dev/null
+
+if ! diskutil image attach --mountPoint "$MNT" --mountOptions nobrowse "$RW_DMG" >/dev/null 2>&1; then
+  hdiutil attach "$RW_DMG" -mountpoint "$MNT" -nobrowse >/dev/null   # pre-`diskutil image` fallback
+fi
+cp -R "$STAGE/." "$MNT/"          # the .app plus the /Applications drop-target symlink
+sync
+diskutil unmount "$MNT" >/dev/null 2>&1 || hdiutil detach "$MNT" >/dev/null
+
+hdiutil convert "$RW_DMG" -format UDZO -o "$DMG" >/dev/null
 
 # Sign the DMG container itself (a real identity gets a secure timestamp; ad-hoc can't).
 if [ "$SIGN_ID" = "-" ]; then

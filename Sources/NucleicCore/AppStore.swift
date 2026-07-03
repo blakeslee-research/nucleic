@@ -353,11 +353,16 @@ public final class AppStore: ConflictArbiter {
     /// Changing the message clears any deep-link (`lastErrorSessionID`) so a generic
     /// error never inherits a stale chat target — set the link *after* the message.
     public var lastError: String? {
-        didSet { if lastError != oldValue { lastErrorSessionID = nil } }
+        didSet { if lastError != oldValue { lastErrorSessionID = nil; lastErrorIsBenign = false } }
     }
     /// When `lastError` was raised by a specific chat (e.g. autoship), the session it
     /// belongs to — lets the error banner deep-link straight to the responsible chat.
     public internal(set) var lastErrorSessionID: SessionID?
+    /// True when the current `lastError` is really an informational note (e.g. "nothing on
+    /// the trunk to promote"), not a failure — the banner renders it green instead of red.
+    /// Reset to false whenever `lastError` changes, so it never leaks onto the next real error;
+    /// set it *after* assigning `lastError`.
+    public internal(set) var lastErrorIsBenign: Bool = false
     /// The conflict currently shown to the user (head of `conflictQueue`), or nil. The
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
@@ -2937,8 +2942,13 @@ public final class AppStore: ConflictArbiter {
     /// the explicit "ship everything on the trunk" action. Squashes the trunk into the base as one
     /// commit, captioned with the running change summary built up as sessions landed work. Returns
     /// true on success; reports nothing-to-promote / conflicts / failure via `lastError`.
+    ///
+    /// `manual` is true for an explicit user press (settings/sidebar/chat button) and false for the
+    /// background auto-integrate countdown. A *nothing-to-promote* outcome is only surfaced as a
+    /// banner for a manual press — an automatic pass that finds the trunk already in sync stays
+    /// silent, so the app doesn't flash "nothing to promote" on launch when the timer fires.
     @discardableResult
-    public func promoteNvrsionTrunk(_ projectID: ProjectID) async -> Bool {
+    public func promoteNvrsionTrunk(_ projectID: ProjectID, manual: Bool = true) async -> Bool {
         guard let project = projectsByID[projectID], project.nvrsionActive, let nvrsion = project.nvrsion
         else { lastError = "nvrsion is not active for this project."; return false }
         let base = project.defaultBranch.value
@@ -2966,7 +2976,13 @@ public final class AppStore: ConflictArbiter {
             nvrsionPendingByID[projectID] = false
             nvrsionIntegrateFailureByID[projectID] = nil
             reconsiderNvrsionAutoIntegration(projectID)
-            lastError = "Nothing on the nvrsion trunk to promote to \(base)."
+            // Being already in sync isn't a failure. A background pass says nothing at all (else the
+            // banner flashes on launch when the timer fires); an explicit press gets a green,
+            // informational note rather than the red error styling.
+            if manual {
+                lastError = "Nothing on the nvrsion trunk to promote to \(base)."
+                lastErrorIsBenign = true
+            }
             return false
         case .conflicted(let files):
             // Can't integrate automatically — flag the project so the sidebar shows a red ✗ and the
@@ -3111,7 +3127,7 @@ public final class AppStore: ConflictArbiter {
     func fireNvrsionAutoIntegration(_ projectID: ProjectID) async {
         nvrsionAutoIntegrateTasks.removeValue(forKey: projectID)?.cancel()
         guard nvrsionIntegrationAvailable(projectID) else { return }
-        await promoteNvrsionTrunk(projectID)
+        await promoteNvrsionTrunk(projectID, manual: false)
     }
 
     /// Whether an auto-integrate countdown is currently armed for `projectID` (test hook).
