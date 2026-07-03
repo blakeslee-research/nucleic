@@ -1,17 +1,23 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 import NucleicCore
+import NucleicProtocol
+import NucleicTailnet
 
 /// Settings section to run the iPhone sync server and pair devices (UX_IOS §7, host side).
 /// Toggling on starts the LAN listener; "Add iPhone" shows the pairing QR the phone scans.
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
+    @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
 
     var body: some View {
         Section("iPhone remote access") {
+            // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
+            // browser login can take minutes) instead of snapping back; toggling off
+            // mid-start is honored at the start's commit point.
             Toggle("Allow iPhone to monitor and approve", isOn: Binding(
-                get: { store.syncRunning },
+                get: { store.syncRunning || store.syncStartInFlight },
                 set: { on in Task { on ? await store.startSyncServer() : await store.stopSyncServer() } }
             ))
 
@@ -40,7 +46,9 @@ struct RemoteAccessSection: View {
                 }
             }
 
-            Text("Code and transcripts are end-to-end encrypted (Noise). Pair over the same Wi‑Fi.")
+            Text(transportRaw == SyncTransportHint.tailnet.rawValue
+                ? "Code and transcripts are end-to-end encrypted (Noise). Pair from anywhere on your tailnet."
+                : "Code and transcripts are end-to-end encrypted (Noise). Pair over the same Wi‑Fi.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -48,7 +56,96 @@ struct RemoteAccessSection: View {
             PairingQRSheet()
         }
 
+        ConnectionTransportSection()
+
         PushRelaySection()
+    }
+}
+
+/// Settings ▸ Remote ▸ Connection: which transport paired iPhones reach this Mac over.
+/// LAN is the zero-config default. Tailnet runs an embedded Tailscale node (TailscaleKit)
+/// so the phone can connect from anywhere on the user's tailnet — no relay in the path,
+/// same Noise E2EE. Relay (SYNC_PROTOCOL §3.2) isn't built yet, so its row is disabled.
+private struct ConnectionTransportSection: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
+    @State private var authKey: String = TailnetAuthStore.loadAuthKey() ?? ""
+    @FocusState private var authKeyFocused: Bool
+
+    private var transport: SyncTransportHint { SyncTransportHint(rawValue: transportRaw) ?? .lan }
+
+    var body: some View {
+        Section("Connection") {
+            Picker("Connect via", selection: $transportRaw) {
+                Text("Local network (LAN)").tag(SyncTransportHint.lan.rawValue)
+                Text("Tailscale (tailnet)").tag(SyncTransportHint.tailnet.rawValue)
+                Text("Relay — coming soon").tag(SyncTransportHint.relay.rawValue)
+                    .selectionDisabled()
+            }
+            .onChange(of: transportRaw) { restartIfRunning() }
+
+            if transport == .tailnet {
+                if TailnetSupport.isBuiltIn {
+                    // Commit on editing end, not per keystroke — a per-change save would
+                    // clear the valid Keychain key on the first backspace of an edit.
+                    SecureField("Tailscale auth key (optional)", text: $authKey, prompt: Text("tskey-auth-…"))
+                        .autocorrectionDisabled()
+                        .focused($authKeyFocused)
+                        .onSubmit { TailnetAuthStore.saveAuthKey(authKey) }
+                        .onChange(of: authKeyFocused) {
+                            if !authKeyFocused { TailnetAuthStore.saveAuthKey(authKey) }
+                        }
+                    if let status = store.tailnetStatus {
+                        LabeledContent("Tailscale node", value: status)
+                    }
+                    if let loginURL = store.tailnetLoginURL {
+                        Button {
+                            NSWorkspace.shared.open(loginURL)
+                        } label: {
+                            Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
+                        }
+                    }
+                } else {
+                    Text("This build doesn't include Tailscale support — run scripts/build-tailscalekit.sh and rebuild.")
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Text(caption)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        // First tailnet start with no auth key: the node mints a browser-login URL — take
+        // the user straight there once; the button above covers re-opening.
+        .onChange(of: store.tailnetLoginURL) {
+            if let url = store.tailnetLoginURL { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    private var caption: String {
+        switch transport {
+        case .lan:
+            "iPhones connect directly to this Mac over the same Wi‑Fi or LAN."
+        case .tailnet:
+            "This Mac joins your Tailscale tailnet as its own device, and paired iPhones "
+            + "connect from anywhere the tailnet reaches — the local network stays on too, "
+            + "and nearby iPhones prefer it. Leave the key empty to approve the Mac in your "
+            + "browser when remote access starts, or paste an auth key from the Tailscale "
+            + "admin console (kept in the Keychain, used once to register)."
+        case .relay:
+            "Relay connections through Nucleic's cloud aren't available yet."
+        }
+    }
+
+    /// Settings are read when the sync server starts; make a transport change take effect
+    /// immediately by bouncing remote access when it's running (same as the Relay toggle).
+    private func restartIfRunning() {
+        guard store.syncRunning else { return }
+        Task {
+            await store.stopSyncServer()
+            await store.startSyncServer()
+        }
     }
 }
 

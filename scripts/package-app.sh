@@ -131,6 +131,20 @@ else
   echo "  • Sparkle.framework not found in build products — auto-update will be inert"
 fi
 
+# TailscaleKit.framework — the embedded tsnet node behind the Tailnet sync transport. Present
+# only when the build linked the local binary artifact (scripts/build-tailscalekit.sh); a build
+# without it simply reports "not built in" from the Settings transport picker. Signed by the
+# generic embedded-frameworks pass below.
+for cand in "$BIN_DIR/TailscaleKit.framework" "$BIN_DIR/../TailscaleKit.framework"; do
+  if [ -d "$cand" ]; then
+    mkdir -p "$CONTENTS/Frameworks"
+    cp -R "$cand" "$CONTENTS/Frameworks/"
+    install_name_tool -add_rpath "@executable_path/../Frameworks" "$CONTENTS/MacOS/$PRODUCT" 2>/dev/null || true
+    echo "  • embedded TailscaleKit.framework (Tailnet transport)"
+    break
+  fi
+done
+
 # Container runtime: NOTHING is required to be bundled. The kernel, the vminitd initfs, and the
 # sandbox image all download + cache automatically on first use. Optionally, a kernel staged at
 # Resources/vmlinux-arm64 (scripts/fetch-kernel.sh) is bundled here as an offline/dev fast-path so

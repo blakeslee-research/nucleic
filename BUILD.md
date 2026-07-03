@@ -66,6 +66,30 @@ These builds use SwiftPM's default (SwiftBuild) backend. This repo used to force
 `com.apple.provenance` xattrs iCloud stamped on files; the repo no longer lives in
 iCloud, so that workaround (and the now-deprecated `native` flag) is no longer needed.
 
+### Tailscale (Tailnet transport) — optional
+
+The Remote settings' Tailnet transport embeds a Tailscale (tsnet) node via
+**TailscaleKit**, which has no SwiftPM distribution — it's built from a pinned
+[libtailscale](https://github.com/tailscale/libtailscale) commit into an untracked local
+binary artifact:
+
+```sh
+scripts/build-tailscalekit.sh   # needs Xcode + a Go toolchain (brew install go)
+```
+
+Output: `third_party/TailscaleKit/TailscaleKit.xcframework` (macOS + iOS + simulator
+slices, ~100 MB, gitignored). Package.swift links it only when it exists; without it
+everything still builds and the transport picker reports Tailscale support as not built
+in. The macOS packaging step embeds the framework in the `.app` automatically; the iOS
+app links it through the `NucleicTailnet` package product.
+
+One sharp edge: SwiftPM caches the *evaluated* manifest by content, so Package.swift's
+artifact-exists check is not re-run when the xcframework appears or disappears with no
+manifest change. The build script clears the cache itself, but if you add or remove the
+artifact any other way (`git clean -fdx`, deleting it to reclaim space), run
+`rm -rf ~/Library/Caches/org.swift.swiftpm/manifests` before the next `swift build`
+(in Xcode: File ▸ Packages ▸ Reset Package Caches).
+
 ## Packaging `.app` bundles
 
 The channels build as bare SwiftPM executables; `scripts/package-app.sh` wraps one in
