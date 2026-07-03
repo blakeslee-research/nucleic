@@ -19,6 +19,14 @@ DMGs are foldered by channel (`<channel>/<file>.dmg`) for tidy, predictable down
 appcast feeds stay at the bucket root (`appcast-<channel>.xml`), where each build's baked-in
 `SUFeedURL` points them.
 
+The Worker also fronts the iOS companion (NucleicRemote), which ships via TestFlight rather than
+Sparkle/R2. Two more aliases are **static** redirects to the fixed TestFlight invite links:
+
+```
+GET https://updates.nucleic.blakeslee.xyz/ios/canary/testflight → 302 → https://testflight.apple.com/join/nFnHdmAU
+GET https://updates.nucleic.blakeslee.xyz/ios/beta/testflight   → 302 → https://testflight.apple.com/join/AaBZpbkp
+```
+
 ## How it works
 
 - **Routing.** Four path-scoped Worker routes (`/<channel>/latest`) sit on the updates hostname.
