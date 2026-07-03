@@ -41,6 +41,13 @@ const APPCAST: Record<string, string> = {
   stable: "appcast-stable.xml",
 };
 
+// iOS channel → its fixed TestFlight public invite link. Static (not release-derived): the target
+// only changes if an invite link is deliberately regenerated, so edit it here and redeploy.
+const TESTFLIGHT: Record<string, string> = {
+  canary: "https://testflight.apple.com/join/nFnHdmAU",
+  beta: "https://testflight.apple.com/join/AaBZpbkp",
+};
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url);
