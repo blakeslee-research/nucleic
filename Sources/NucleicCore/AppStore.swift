@@ -2942,7 +2942,7 @@ public final class AppStore: ConflictArbiter {
     /// the explicit "ship everything on the trunk" action. Squashes the trunk into the base as one
     /// commit, captioned with the running change summary built up as sessions landed work. Returns
     /// true on success; reports nothing-to-promote / conflicts / failure via `lastError`.
-    @discardableResult
+    ///
     /// `manual` is true for an explicit user press (settings/sidebar/chat button) and false for the
     /// background auto-integrate countdown. A *nothing-to-promote* outcome is only surfaced as a
     /// banner for a manual press — an automatic pass that finds the trunk already in sync stays
