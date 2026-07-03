@@ -601,7 +601,8 @@ final class RemoteStore: ObservableObject {
             guard let self else { return }
             func pause(_ ms: Int) async -> Bool {
                 try? await Task.sleep(for: .milliseconds(ms))
-                return !Task.isCancelled && self.demoMode
+                if Task.isCancelled { return false }
+                return self.demoMode
             }
             guard await pause(600) else { return }
             self.demoAppend(sessionID, .assistantText(TextChunk(
