@@ -142,6 +142,14 @@ TestFlight after processing; assign it to a tester group, or submit for review t
 release. Override the version bump with `BUMP=major|minor|patch|build`. `scripts/ios-release.sh
 {beta|canary} --archive-only` builds the archive without uploading (then use Xcode Organizer).
 
+**rsync gotcha (auto-handled):** Xcode's `exportArchive` IPA-packaging step runs the system
+openrsync (`/usr/bin/rsync`) with Apple's `--extended-attributes` flag, but openrsync resolves its
+copy "server" as `rsync` on `PATH`. If a Homebrew/samba rsync (e.g. `brew install rsync`, 3.4.x —
+no `--extended-attributes`) is ahead on `PATH`, the export dies with `rsync: … --extended-attributes:
+unknown option … Copy failed`. `ios-release.sh` works around this by pinning `rsync` to
+`/usr/bin/rsync` for its xcodebuild subprocesses; if you invoke `xcodebuild -exportArchive` by hand
+and hit "Copy failed", `brew unlink rsync` (or run with `/usr/bin` ahead on `PATH`).
+
 ---
 
 ## Credentials: local vs CI

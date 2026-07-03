@@ -83,6 +83,14 @@ IOS_VERSION_FILE="$ROOT/ios/VERSION"
 BUMP="${NUCLEIC_BUMP:-$DEFAULT_BUMP}"
 BUMPED=0
 SUCCEEDED=0
+RSYNC_SHIM=""
+# Single EXIT handler: restore an unspent version bump on failure (so a failed upload doesn't
+# skip a build number), and remove the rsync shim dir (set up before the export, below).
+cleanup() {
+  [ "$SUCCEEDED" = 1 ] || [ "$BUMPED" = 0 ] || git checkout -- ios/VERSION 2>/dev/null || true
+  [ -n "$RSYNC_SHIM" ] && rm -rf "$RSYNC_SHIM" 2>/dev/null || true
+}
+trap cleanup EXIT
 if [ -n "${NUCLEIC_VERSION:-}" ] || [ -n "${NUCLEIC_IOS_BUILD:-}" ]; then
   NUCLEIC_MARKETING_VERSION=0.1.0; NUCLEIC_BUILD_NUMBER=0
   # shellcheck source=/dev/null
@@ -91,12 +99,25 @@ if [ -n "${NUCLEIC_VERSION:-}" ] || [ -n "${NUCLEIC_IOS_BUILD:-}" ]; then
   BUILD_NUMBER="${NUCLEIC_IOS_BUILD:-$NUCLEIC_BUILD_NUMBER}"
   echo "▸ Version (pinned): $MARKETING_VERSION (build $BUILD_NUMBER)"
 else
-  trap '[ "$SUCCEEDED" = 1 ] || git checkout -- ios/VERSION 2>/dev/null || true' EXIT
   read -r MARKETING_VERSION BUILD_NUMBER <<EOF
 $(NUCLEIC_VERSION_FILE="$IOS_VERSION_FILE" scripts/bump-version.sh "$BUMP")
 EOF
   BUMPED=1
   echo "▸ Version: $MARKETING_VERSION (build $BUILD_NUMBER)   [channel=$CHANNEL bump=$BUMP]"
+fi
+
+# rsync pin (Xcode exportArchive workaround). Xcode's IPA-packaging step runs the system openrsync
+# (/usr/bin/rsync) with Apple's --extended-attributes flag, but openrsync spawns its local copy
+# "server" by resolving `rsync` on PATH. If a Homebrew/samba rsync (which doesn't support
+# --extended-attributes) is ahead on PATH, the copy dies with
+#   rsync: on remote machine: --extended-attributes: unknown option … Copy failed
+# and the export fails. Pin `rsync` to the system binary for our xcodebuild subprocesses so both
+# ends of the copy are openrsync. Only kicks in when a different rsync is currently shadowing it.
+if [ -x /usr/bin/rsync ] && [ "$(command -v rsync 2>/dev/null)" != /usr/bin/rsync ]; then
+  RSYNC_SHIM="$(mktemp -d)"
+  ln -sf /usr/bin/rsync "$RSYNC_SHIM/rsync"
+  echo "▸ Pinning rsync → /usr/bin/rsync (shadowing $(command -v rsync)) for the Xcode export"
+  PATH="$RSYNC_SHIM:$PATH"; export PATH
 fi
 
 # App Store Connect API-key flags for xcodebuild (provisioning updates + upload).
