@@ -17,6 +17,9 @@ public actor TailnetNode {
     public enum Status: Sendable, Equatable {
         case stopped
         case starting
+        /// Interactive (browser) login: the user must approve this device at `url`.
+        /// Reached only on a first start with no auth key and no existing state.
+        case needsLogin(url: String)
         case running(ip4: String?, ip6: String?)
         case failed(String)
 
@@ -25,6 +28,7 @@ public actor TailnetNode {
             switch self {
             case .stopped: "Off"
             case .starting: "Starting…"
+            case .needsLogin: "Waiting for browser login…"
             case .running(let ip4, let ip6): "Connected · \(ip4 ?? ip6 ?? "no address")"
             case .failed(let message): message
             }
@@ -32,6 +36,30 @@ public actor TailnetNode {
     }
 
     public private(set) var status: Status = .stopped
+    private var statusContinuations: [UUID: AsyncStream<Status>.Continuation] = [:]
+
+    /// Live status updates, current value first — how a caller awaiting `ensureRunning`
+    /// still sees the `.needsLogin` URL appear mid-start. Each caller gets its own stream;
+    /// it detaches when the caller stops iterating.
+    public func statusStream() -> AsyncStream<Status> {
+        let (stream, continuation) = AsyncStream<Status>.makeStream()
+        let id = UUID()
+        statusContinuations[id] = continuation
+        continuation.yield(status)
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in await self?.removeStatusContinuation(id) }
+        }
+        return stream
+    }
+
+    private func removeStatusContinuation(_ id: UUID) {
+        statusContinuations[id] = nil
+    }
+
+    private func setStatus(_ new: Status) {
+        status = new
+        for continuation in statusContinuations.values { continuation.yield(new) }
+    }
 
     #if canImport(TailscaleKit)
     private var node: TailscaleNode?
@@ -52,9 +80,13 @@ public actor TailnetNode {
 
     /// Start the node (or join an in-flight start) and wait until it's usable on the
     /// tailnet. Idempotent for an unchanged config; a changed config restarts the node.
-    /// `up()` normally returns in a couple of seconds; the deadline exists because with a
-    /// bad/missing auth key tsnet waits forever for an interactive login that never comes.
-    public func ensureRunning(config: TailnetConfig, upTimeout: TimeInterval = 45) async throws {
+    /// With an auth key (or existing state) `up()` normally returns in a couple of
+    /// seconds — `upTimeout` exists because with a bad key tsnet waits forever. A first
+    /// start with no key goes through the interactive browser flow first (`.needsLogin`
+    /// on `statusStream()`), human-paced, bounded by `loginTimeout`.
+    public func ensureRunning(
+        config: TailnetConfig, upTimeout: TimeInterval = 45, loginTimeout: TimeInterval = 240
+    ) async throws {
         #if canImport(TailscaleKit)
         if let startTask, activeConfig == config {
             return try await startTask.value
@@ -62,7 +94,11 @@ public actor TailnetNode {
         await shutdownNode()
         activeConfig = config
         let generation = startGeneration
-        let task = Task { try await self.performStart(config: config, upTimeout: upTimeout, generation: generation) }
+        let task = Task {
+            try await self.performStart(
+                config: config, upTimeout: upTimeout, loginTimeout: loginTimeout,
+                generation: generation)
+        }
         startTask = task
         do {
             try await task.value
@@ -81,7 +117,7 @@ public actor TailnetNode {
         #if canImport(TailscaleKit)
         await shutdownNode()
         #endif
-        status = .stopped
+        setStatus(.stopped)
     }
 
     /// Dial `host:port` over the tailnet and wrap the resulting fd as a `FrameChannel`.
@@ -137,9 +173,11 @@ public actor TailnetNode {
     // MARK: - Internals
 
     #if canImport(TailscaleKit)
-    private func performStart(config: TailnetConfig, upTimeout: TimeInterval, generation: Int) async throws {
+    private func performStart(
+        config: TailnetConfig, upTimeout: TimeInterval, loginTimeout: TimeInterval, generation: Int
+    ) async throws {
         guard generation == startGeneration else { throw TailnetError.nodeFailed("stopped during startup") }
-        status = .starting
+        setStatus(.starting)
         do {
             try FileManager.default.createDirectory(
                 at: config.stateDirectory, withIntermediateDirectories: true)
@@ -152,6 +190,22 @@ public actor TailnetNode {
                 controlURL: config.controlURL ?? kDefaultControlURL,
                 ephemeral: config.ephemeral)
             let node = try TailscaleNode(config: tsConfig, logger: verbose ? StderrLogSink() : nil)
+            // No auth key: ask the backend whether it actually needs a login, and drive the
+            // browser flow if so — `up()` alone would block forever on a login nothing
+            // initiated. This must key off IPN state, not the state directory: tsnet writes
+            // logs + a machine key on every start, registered or not, so "directory
+            // non-empty" says nothing about whether an identity exists.
+            if config.authKey == nil {
+                do {
+                    let client = LocalAPIClient(localNode: node, logger: nil)
+                    if try await needsInteractiveLogin(client: client, generation: generation) {
+                        try await interactiveLogin(client: client, generation: generation, timeout: loginTimeout)
+                    }
+                } catch {
+                    Task.detached { try? await node.close() }
+                    throw error
+                }
+            }
             do {
                 try await Self.withDeadline(
                     seconds: upTimeout,
@@ -174,14 +228,57 @@ public actor TailnetNode {
             }
             self.node = node
             self.handle = handle
-            status = .running(ip4: addrs.ip4, ip6: addrs.ip6)
+            setStatus(.running(ip4: addrs.ip4, ip6: addrs.ip6))
         } catch {
             let message = (error as? TailnetError)?.errorDescription ?? "\(error)"
             // A superseded start must not clobber the current attempt's status either.
-            if generation == startGeneration { status = .failed(message) }
+            if generation == startGeneration { setStatus(.failed(message)) }
             if error is TailnetError { throw error }
             throw TailnetError.nodeFailed(message)
         }
+    }
+
+    /// Whether the freshly started backend is waiting for a login. Right after start the
+    /// state is briefly NoState/Starting — wait for a decisive NeedsLogin/Running answer.
+    /// Indecision falls through to `up()`, which carries its own deadline.
+    private func needsInteractiveLogin(client: LocalAPIClient, generation: Int) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while ContinuousClock.now < deadline {
+            guard generation == startGeneration else {
+                throw TailnetError.nodeFailed("stopped during startup")
+            }
+            if let backend = try? await client.backendStatus() {
+                if backend.BackendState == "NeedsLogin" { return true }
+                if backend.BackendState == "Running" { return false }
+            }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        return false
+    }
+
+    /// Drive the tsnet interactive (browser) login: ask control for an auth URL, surface
+    /// it as `.needsLogin` (the UIs open it), and wait for the backend to reach Running.
+    /// Polling `backendStatus` is deliberately simple — the IPN-bus watcher is the push
+    /// alternative, but a 1.5s poll for a human-paced flow isn't worth its machinery.
+    private func interactiveLogin(client: LocalAPIClient, generation: Int, timeout: TimeInterval) async throws {
+        try await client.startLoginInteractive()
+        var surfacedURL: String?
+        let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
+        while ContinuousClock.now < deadline {
+            guard generation == startGeneration else {
+                throw TailnetError.nodeFailed("stopped during startup")
+            }
+            if let backend = try? await client.backendStatus() {
+                if backend.BackendState == "Running" { return }
+                if !backend.AuthURL.isEmpty, backend.AuthURL != surfacedURL {
+                    surfacedURL = backend.AuthURL
+                    setStatus(.needsLogin(url: backend.AuthURL))
+                }
+            }
+            try? await Task.sleep(for: .seconds(1.5))
+        }
+        throw TailnetError.timedOut(
+            "Tailscale login wasn't completed — try again, or paste an auth key instead.")
     }
 
     private func shutdownNode() async {

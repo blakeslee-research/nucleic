@@ -708,6 +708,10 @@ public final class AppStore: ConflictArbiter {
     /// The running sync server (nil when remote access is off).
     private var syncHost: SyncHost?
     private var syncListener: (any SyncListener)?
+    /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
+    /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
+    private var syncLANListener: LANListener?
+    private var syncTailnetListener: TailnetListener?
     /// Which transport the running listener is bound to (drives the pairing QR's hints).
     /// Snapshotted from Settings at `startSyncServer`; changing the picker restarts the server.
     private var syncTransport: SyncTransportHint = .lan
@@ -715,10 +719,15 @@ public final class AppStore: ConflictArbiter {
     public private(set) var syncRunning = false
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
     public private(set) var tailnetStatus: String?
+    /// The Tailscale interactive-login URL while the node waits for a browser login (a
+    /// first tailnet start with no auth key). Settings auto-opens it and shows a button.
+    public private(set) var tailnetLoginURL: URL?
     /// Single-flight guard for `startSyncServer`: the tailnet path can await for many
-    /// seconds (node login), and the `syncHost == nil` check alone doesn't cover that
-    /// window. A stop requested mid-start is honored at the commit point.
-    private var syncStartInFlight = false
+    /// seconds (node login — minutes for a browser login), and the `syncHost == nil` check
+    /// alone doesn't cover that window. A stop requested mid-start is honored at the
+    /// commit points. Public read-only so the Settings toggle can show the in-flight start
+    /// as ON instead of snapping back for the whole login window.
+    public private(set) var syncStartInFlight = false
     private var syncStopRequested = false
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
     public private(set) var pairingQR: String?
@@ -5162,10 +5171,18 @@ public final class AppStore: ConflictArbiter {
             let listener: any SyncListener
             switch transport {
             case .lan:
-                listener = LANListener(identityFingerprint: identity.fingerprint)
+                let lanListener = LANListener(identityFingerprint: identity.fingerprint)
+                syncLANListener = lanListener
+                listener = lanListener
             case .tailnet:
                 do {
-                    listener = try await startTailnetListener()
+                    let tailnetListener = try await startTailnetListener()
+                    // LAN stays on alongside the tailnet: the QR carries both hints, and
+                    // the phone prefers LAN when it's reachable, falling back to tailnet.
+                    let lanListener = LANListener(identityFingerprint: identity.fingerprint)
+                    syncTailnetListener = tailnetListener
+                    syncLANListener = lanListener
+                    listener = CompositeSyncListener([tailnetListener, lanListener])
                 } catch {
                     tailnetStatus = await TailnetNode.shared.status.label
                     // A half-started node must not outlive its failed start — nothing
@@ -5184,6 +5201,8 @@ public final class AppStore: ConflictArbiter {
             // Release whatever this pass brought up without committing it.
             func abandon() async {
                 listener.stop()
+                syncLANListener = nil
+                syncTailnetListener = nil
                 if transport == .tailnet {
                     await TailnetNode.shared.stop()
                     tailnetStatus = nil
@@ -5199,6 +5218,14 @@ public final class AppStore: ConflictArbiter {
             }
             do {
                 try await host.start(listener: listener)
+                // A stop may also have landed during the host.start suspension — honoring
+                // it only before that await would commit a server the user turned off
+                // (with its child-listener refs already cleared by stopSyncServer).
+                if syncStopRequested {
+                    await host.stop()
+                    await abandon()
+                    return
+                }
                 syncHost = host
                 syncListener = listener
                 syncTransport = transport
@@ -5212,17 +5239,29 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Bring the embedded Tailscale node up (first run needs the Keychain auth key; after
-    /// that the node's on-disk state carries the registration) and bind the sync listener
-    /// to it on the fixed tailnet port.
+    /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
+    /// tailnet port. With a Keychain auth key (or existing node state) this is silent; a
+    /// first start with neither goes through the interactive browser login — the node's
+    /// status stream carries the login URL, mirrored here so Settings can open it.
     private func startTailnetListener() async throws -> TailnetListener {
         guard TailnetSupport.isBuiltIn else { throw TailnetError.notBuiltIn }
         let config = SyncTransportSetting.nodeConfig(hostName: syncHostName)
-        if config.authKey == nil, !config.hasExistingState {
-            throw TailnetError.notConfigured(
-                "Add a Tailscale auth key in Settings ▸ Remote first (Tailscale admin console ▸ Keys).")
-        }
         tailnetStatus = "Starting…"
+        let watcher = Task { [weak self] in
+            for await status in await TailnetNode.shared.statusStream() {
+                guard let self, !Task.isCancelled else { break }
+                self.tailnetStatus = status.label
+                if case .needsLogin(let url) = status {
+                    self.tailnetLoginURL = URL(string: url)
+                } else {
+                    self.tailnetLoginURL = nil
+                }
+            }
+        }
+        defer {
+            watcher.cancel()
+            tailnetLoginURL = nil
+        }
         try await TailnetNode.shared.ensureRunning(config: config)
         tailnetStatus = await TailnetNode.shared.status.label
         return try await TailnetNode.shared.makeListener(port: SyncTransportSetting.tailnetPort)
@@ -5235,6 +5274,8 @@ public final class AppStore: ConflictArbiter {
         await syncHost?.stop()
         syncHost = nil
         syncListener = nil
+        syncLANListener = nil
+        syncTailnetListener = nil
         syncRunning = false
         pairingQR = nil
         if syncTransport == .tailnet {
@@ -5244,8 +5285,9 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
-    /// The QR carries the active transport's connection hint — the Mac's LAN IP + port
-    /// (Bonjour is only a fallback) or its tailnet IP + fixed port.
+    /// The QR carries every active transport's connection hint: always the Mac's LAN
+    /// IP + port (Bonjour is only a fallback), plus the tailnet IP + fixed port when the
+    /// tailnet is on — the phone tries LAN first and falls back to the tailnet.
     public func beginPairing() async {
         guard let syncHost else { return }
         let payload: PairingPayload
@@ -5253,13 +5295,15 @@ public final class AppStore: ConflictArbiter {
         case .tailnet:
             let addrs = await TailnetNode.shared.addresses
             payload = await syncHost.beginPairing(
+                lanHost: LANAddress.primaryIPv4(),
+                lanPort: syncLANListener?.assignedPort,
                 transport: .tailnet,
                 tailnetHost: addrs?.ip4 ?? addrs?.ip6,
-                tailnetPort: (syncListener as? TailnetListener)?.port)
+                tailnetPort: syncTailnetListener?.port)
         case .lan, .relay:
             payload = await syncHost.beginPairing(
                 lanHost: LANAddress.primaryIPv4(),
-                lanPort: (syncListener as? LANListener)?.assignedPort)
+                lanPort: syncLANListener?.assignedPort)
         }
         pairingQR = try? payload.qrString()
     }

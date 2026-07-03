@@ -56,8 +56,9 @@ struct SettingsView: View {
                     if !store.hostName.isEmpty {
                         LabeledContent("Mac", value: store.hostName)
                     }
-                    if let transport = IdentityStore.loadPairedHost()?.transportHint {
-                        LabeledContent("Transport", value: transport.label)
+                    // What this pairing can dial — the live transport is in Status above.
+                    if let host = IdentityStore.loadPairedHost() {
+                        LabeledContent("Transports", value: host.tailnetHost != nil ? "LAN + Tailnet" : "LAN")
                     }
                     Button("Reconnect") { store.reconnect() }
                         .disabled(!store.isPaired)
@@ -78,6 +79,11 @@ struct SettingsView: View {
                         if let status = store.tailnetStatus {
                             LabeledContent("Node", value: status)
                         }
+                        if let loginURL = store.tailnetLoginURL {
+                            Link(destination: loginURL) {
+                                Label("Open Tailscale login", systemImage: "arrow.up.forward.app")
+                            }
+                        }
                     } else {
                         Text("This build doesn't include Tailscale support.")
                             .foregroundStyle(.secondary)
@@ -85,7 +91,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Tailscale")
                 } footer: {
-                    Text("Needed only when your Mac shares over Tailscale (Mac ▸ Settings ▸ Remote ▸ Connect via). Create an auth key in the Tailscale admin console (Settings ▸ Keys); it's kept in the Keychain and used once to join your tailnet — after that the phone stays registered.")
+                    Text("Needed only when your Mac shares over Tailscale (Mac ▸ Settings ▸ Remote ▸ Connect via). Leave the key empty to approve this iPhone in your browser on first connect, or create an auth key in the Tailscale admin console (kept in the Keychain, used once to join your tailnet).")
                 }
 
                 Section("This device") {

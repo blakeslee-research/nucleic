@@ -84,12 +84,6 @@ public struct TailnetConfig: Sendable, Equatable {
         return "nucleic-\(collapsed.isEmpty ? "device" : collapsed)\(suffix)"
     }
 
-    /// Whether the state directory already holds a registered node identity (tsnet state),
-    /// i.e. the node can come up without an auth key.
-    public var hasExistingState: Bool {
-        let contents = try? FileManager.default.contentsOfDirectory(atPath: stateDirectory.path)
-        return !(contents ?? []).isEmpty
-    }
 }
 
 /// Keychain persistence for the user's Tailscale auth key — a real credential (it can

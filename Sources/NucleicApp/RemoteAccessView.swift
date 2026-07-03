@@ -13,8 +13,11 @@ struct RemoteAccessSection: View {
 
     var body: some View {
         Section("iPhone remote access") {
+            // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
+            // browser login can take minutes) instead of snapping back; toggling off
+            // mid-start is honored at the start's commit point.
             Toggle("Allow iPhone to monitor and approve", isOn: Binding(
-                get: { store.syncRunning },
+                get: { store.syncRunning || store.syncStartInFlight },
                 set: { on in Task { on ? await store.startSyncServer() : await store.stopSyncServer() } }
             ))
 
@@ -85,7 +88,7 @@ private struct ConnectionTransportSection: View {
                 if TailnetSupport.isBuiltIn {
                     // Commit on editing end, not per keystroke — a per-change save would
                     // clear the valid Keychain key on the first backspace of an edit.
-                    SecureField("Tailscale auth key", text: $authKey, prompt: Text("tskey-auth-…"))
+                    SecureField("Tailscale auth key (optional)", text: $authKey, prompt: Text("tskey-auth-…"))
                         .autocorrectionDisabled()
                         .focused($authKeyFocused)
                         .onSubmit { TailnetAuthStore.saveAuthKey(authKey) }
@@ -94,6 +97,13 @@ private struct ConnectionTransportSection: View {
                         }
                     if let status = store.tailnetStatus {
                         LabeledContent("Tailscale node", value: status)
+                    }
+                    if let loginURL = store.tailnetLoginURL {
+                        Button {
+                            NSWorkspace.shared.open(loginURL)
+                        } label: {
+                            Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
+                        }
                     }
                 } else {
                     Text("This build doesn't include Tailscale support — run scripts/build-tailscalekit.sh and rebuild.")
@@ -106,6 +116,11 @@ private struct ConnectionTransportSection: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        // First tailnet start with no auth key: the node mints a browser-login URL — take
+        // the user straight there once; the button above covers re-opening.
+        .onChange(of: store.tailnetLoginURL) {
+            if let url = store.tailnetLoginURL { NSWorkspace.shared.open(url) }
+        }
     }
 
     private var caption: String {
@@ -114,9 +129,10 @@ private struct ConnectionTransportSection: View {
             "iPhones connect directly to this Mac over the same Wi‑Fi or LAN."
         case .tailnet:
             "This Mac joins your Tailscale tailnet as its own device, and paired iPhones "
-            + "connect from anywhere the tailnet reaches. Create an auth key in the Tailscale "
-            + "admin console (Settings ▸ Keys); it's kept in the Keychain and only needed "
-            + "until the Mac has registered."
+            + "connect from anywhere the tailnet reaches — the local network stays on too, "
+            + "and nearby iPhones prefer it. Leave the key empty to approve the Mac in your "
+            + "browser when remote access starts, or paste an auth key from the Tailscale "
+            + "admin console (kept in the Keychain, used once to register)."
         case .relay:
             "Relay connections through Nucleic's cloud aren't available yet."
         }
