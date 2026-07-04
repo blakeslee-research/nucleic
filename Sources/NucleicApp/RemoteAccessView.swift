@@ -32,6 +32,14 @@ struct RemoteAccessSection: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            // Canary Macs only pair with the Canary iOS build, which is trusted-tester–gated.
+            // Drop the warning once a phone has paired — that pairing already proves access.
+            if isCanaryBuild && store.pairedDevices.isEmpty {
+                Text("The Canary iOS build is required to connect, and only Trusted Testers can access it.")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
