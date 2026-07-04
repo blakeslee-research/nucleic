@@ -25,11 +25,13 @@ keychain — it's unrelated to distribution and isn't used by any of this.)
 
 (Optionally **Developer ID Installer** if you ever ship a `.pkg` instead of a DMG.)
 
-> The macOS app's only entitlement, `com.apple.security.virtualization` (booting Linux VMs
-> in-process), is **not** a restricted/managed entitlement — it needs no special Apple
-> approval and **no provisioning profile**. Developer ID + notarization is sufficient. (The
-> restricted entitlement we deliberately avoid is `com.apple.vm.networking`.) Developer ID
-> distribution needs no App ID registration or provisioning profiles at all — that's only the
+> The macOS app's two entitlements — `com.apple.security.virtualization` (booting Linux VMs
+> in-process) and `keychain-access-groups` (`L7UDTQ6F5W.xyz.blakeslee.nucleic`, so Nucleic reads
+> its own data-protection-Keychain secrets silently) — are **neither** restricted/managed. They
+> need no special Apple approval and **no provisioning profile**. Developer ID + notarization is
+> sufficient. (The restricted entitlement we deliberately avoid is `com.apple.vm.networking`.) The
+> keychain group is team-prefixed with the paid team above and shared across all channels. Developer
+> ID distribution needs no App ID registration or provisioning profiles at all — that's only the
 > iOS/App Store side.
 
 ### 2. App Store Connect API key (used by notarization **and** iOS upload)

@@ -161,11 +161,16 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
   sets the macOS deployment target to 26 and `package-app.sh` sets `LSMinimumSystemVersion` to 26.
   (`containerization` is a dependency of `NucleicCore` only, never of the iOS-linked
   `NucleicProtocol`, so the iPhone client's build is unaffected.)
-- **Virtualization entitlement.** Booting a VM requires `com.apple.security.virtualization`
-  (`signing/nucleic.entitlements`), applied at codesign time by `package-app.sh`. It is honored by
-  ad-hoc signing for local dev. It is **not** a restricted/managed entitlement, so distribution needs
-  no special Apple approval and no provisioning profile — a Developer ID cert + notarization is
-  enough. (The restricted entitlement we deliberately avoid is `com.apple.vm.networking`.)
+- **Entitlements.** Two, both in `signing/nucleic.entitlements`, applied at codesign time by
+  `package-app.sh`. Neither is restricted/managed, so distribution needs no special Apple approval
+  and no provisioning profile — a Developer ID cert + notarization is enough.
+  - `com.apple.security.virtualization` — booting a VM requires it; honored by ad-hoc signing for
+    local dev. (The restricted entitlement we deliberately avoid is `com.apple.vm.networking`.)
+  - `keychain-access-groups` (`L7UDTQ6F5W.xyz.blakeslee.nucleic`) — lets Nucleic keep its own
+    secrets in the data-protection Keychain and read them back silently (no authorization panel);
+    see `KeychainOwnedAccess`. The team prefix is literal (codesign does no `$(AppIdentifierPrefix)`
+    substitution). Ad-hoc local builds can't claim it and transparently fall back to the login
+    Keychain.
 - **Nothing is bundled — the kernel, vminitd, and sandbox image all download + cache automatically
   on first use, so the user runs no setup.**
   - **Kernel**: published as a GHCR *package* — an OCI artifact carrying the single `vmlinux-arm64`
