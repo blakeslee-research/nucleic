@@ -83,8 +83,62 @@ import Testing
             .setSessionShipBranch(sid, nil),
             .cancelQueuedMessage(sid, UUID(uuidString: "11111111-1111-1111-1111-111111111111")!),
             .fetchDiff(sid),
+            .listPeers,  // mesh P4
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    // MARK: Mesh P4 — peer model, deviceKind, listPeers/peerList
+
+    @Test func helloCarriesDeviceKindAndClientCaps() throws {
+        let hello = Hello(
+            deviceID: "mac-b", deviceLabel: "Work Mac",
+            scopeClaim: .control, deviceKind: PeerKind.mac.rawValue,
+            clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
+        let decoded = try roundTrip(hello)
+        #expect(decoded.deviceKind == "mac")
+        #expect(decoded.kind == .mac)
+        #expect(decoded.clientCaps?.mesh == 1)
+        #expect(decoded.clientCaps?.canHost == true)
+    }
+
+    @Test func helloWithoutMeshFieldsDefaultsToIPhone() throws {
+        // A pre-mesh iPhone omits deviceKind/clientCaps.
+        let decoded = try roundTrip(Hello(deviceID: "phone", deviceLabel: "iPhone"))
+        #expect(decoded.deviceKind == nil)
+        #expect(decoded.kind == .iphone)
+        #expect(decoded.clientCaps == nil)
+    }
+
+    @Test func capabilitiesCarryCanListPeers() throws {
+        let caps = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [], canListPeers: true)
+        #expect(try roundTrip(caps).canListPeers == true)
+    }
+
+    /// A host that predates `canListPeers` decodes it as false (client won't send `listPeers`).
+    @Test func capabilitiesTolerateMissingCanListPeers() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let data = try CBOREncoder().encode(LegacyCaps())
+        let decoded = try CBORDecoder().decode(WireCapabilities.self, from: data)
+        #expect(decoded.canListPeers == false)
+        #expect(decoded.canFetchDiff == false)
+    }
+
+    @Test func peerListRoundTrips() throws {
+        let peers = [
+            PeerSummary(deviceID: "mac-b", label: "Work Mac", kind: .mac,
+                        capabilities: .hostAndAgents, online: true,
+                        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_000)),
+            PeerSummary(deviceID: "phone", label: "iPhone", kind: .iphone),
+        ]
+        let decoded = try roundTrip(HostMsg.peerList(peers))
+        #expect(decoded == .peerList(peers))
+    }
+
+    @Test func peerKindIsForwardCompatible() throws {
+        // An unknown future kind decodes to its raw value, not a throw.
+        let future = PeerSummary(deviceID: "x", label: "Watch", kind: PeerKind(rawValue: "watch"))
+        #expect(try roundTrip(future).kind.rawValue == "watch")
     }
 
     private let catalog = WireModelCatalog(

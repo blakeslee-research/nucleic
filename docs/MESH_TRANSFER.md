@@ -1,0 +1,146 @@
+# Nucleic — Multi-Device Mesh + Session Transfer
+
+> **Status (2026-07-04): in progress.** Phase 1 done; Phase 2 core done (deploy-gated remainder
+> pending); Phase 4 foundation done; Phases 3 & 5 not started. Test counts below are green as of
+> this writing (Swift: 724 core + 91 protocol; edge: 50). Design derived from a 6-lane code explore
+> + 3 design passes + adversarial critique; full working notes in the session plan
+> `lively-puzzling-cloud.md`.
+
+## Goal
+
+Any Nucleic device (Mac, iPhone, future cloud `nucleicd`) connects to any other over the
+user-selected set of connection methods, picking the best available path automatically — the user
+chooses methods via multi-select (Local network / Tailnet / Nucleic Private Relay), and the UI
+strongly recommends at least Tailnet or Relay. Plus **session transfer between Macs** (take the
+laptop to work → hand sessions to a Mac that stays home). A stepping stone toward Nucleic Cloud
+([CLOUD_RUNTIME.md](CLOUD_RUNTIME.md)), not a fork.
+
+## Locked invariants
+
+1. **N hosts × M viewers over the one wire protocol.** No replication/consensus; each session has
+   exactly one owning host (single-writer `SessionController`). A Mac is both a host (existing
+   `SyncHost`) and a client (dials sibling Macs with the same `SyncClient` the iPhone uses).
+2. **`SyncProtocol.version` stays 1.** Everything additive + capability-gated. `ClientMsg` decoding
+   throws on unknown tags → a client must not send a new verb unless the host advertised the
+   matching `WireCapabilities` flag. New `HostMsg` tags are safe (`.unknown` fallback). New struct
+   fields use `decodeIfPresent` defaults (the `canFetchDiff` pattern).
+3. **`HostID` = full SHA-256 hex of the host static key** (`DeviceIdentity.hostID`), never the
+   display name. Multi-host clients key all state by `(hostID, sessionID)`; the wire stays
+   unqualified (one connection = one host). The relay `roomId` is the same string.
+4. **Transfer = 2-phase commit, tombstone-before-commit.** Git state moves as a `git bundle` over
+   the E2EE channel (no shared-remote requirement). Tombstone = `moved_to_device_id` columns +
+   `archived`, **not** a new `SessionStatus` case (that would silently break shipped iPhones' list
+   decode). Agent-memory carry (native transcript + `backendSessionID`) is best-effort with a
+   fresh-context fallback; credentials never transfer.
+5. **Every difference is a declared capability, never an assumption.**
+
+### Canonical names
+
+`PeerKind` (raw-string: mac/iphone/cloud) · `PeerCapabilities {canHost, canRunAgents}` ·
+`PeerAddresses {lanHint, tailnet, relayRoomID}` · `SyncTransportSet` (key `nucleic.sync.transports`)
+· `Hello.deviceKind` + `Hello.clientCaps: WireClientCapabilities {mesh, canHost, canRunAgents}` ·
+`WireCapabilities.canListPeers` / `.canReceiveSessionTransfer` · Mac dialer `PeerClient` · iOS store
+key `nucleic.pairedHosts`.
+
+---
+
+## Phase status
+
+### ✅ Phase 1 — Multi-select connection methods (Mac) — DONE, tested
+
+- `SyncTransportSet` in [TailnetTransport.swift](../Sources/NucleicCore/Sync/TailnetTransport.swift)
+  (`resolveEnabled`/`saveEnabled`, key `nucleic.sync.transports`, env `NUCLEIC_SYNC_TRANSPORTS`),
+  migrates the legacy single-choice value (`tailnet` → `{lan, tailnet}`).
+- `CompositeSyncListener` ([SyncTransport.swift](../Sources/NucleicCore/Sync/SyncTransport.swift))
+  is now **partial-failure tolerant** with an `onChildStartFailure` callback; only a total failure
+  throws. A pending Tailscale login no longer takes down LAN.
+- [AppStore.swift](../Sources/NucleicCore/AppStore.swift) `startSyncServer` listens on every enabled
+  method at once; per-method health in `syncActiveTransports` / `syncTransportHealth`; pairing QR
+  carries all live hints; `HostInfo.hostID` fixed to `DeviceIdentity.hostID`.
+- [RemoteAccessView.swift](../Sources/NucleicApp/RemoteAccessView.swift): three method toggles
+  (Local network / Tailnet / Nucleic Private Relay — relay disabled until Phase 2), status dots, a
+  non-removable last method, and a persistent **LAN-only recommendation banner**.
+- Tests: `SyncTransportSettingTests`, `CompositeSyncListenerTests`.
+
+### ◐ Phase 2 — Relay data path — CORE DONE + tested; socket/iOS DEPLOY-GATED
+
+**Done + verified (security-critical):**
+- Worker hardening in `cloud/nucleic-edge`:
+  [relayEnroll.ts](../cloud/nucleic-edge/src/relayEnroll.ts) adds **X25519 proof-of-possession**
+  enrollment — a host must prove it holds the static private key that derives its `roomId`, closing
+  the hole where anyone holding the *public* host key could enroll and evict the real host.
+  Server-side `roomId = sha256(staticKey)` derivation; token minting bound to the PoP-proven room.
+  [room.ts](../cloud/nucleic-edge/src/room.ts) replaces broadcast-to-all with **role-routed per-peer
+  forwarding** (a `[0x01][8-byte deviceId tag]` envelope, one-host-per-room eviction, 20 MiB frame
+  cap). Tests: `test/relayEnroll.test.ts`, `test/room.test.ts` (edge suite 50 green, typecheck +
+  wrangler dry-run clean).
+- Cross-stack contracts pinned to test vectors so a deploy can't silently break:
+  [RelayEnrollment.swift](../Sources/NucleicProtocol/Sync/RelayEnrollment.swift) (PoP proof matches
+  the Worker byte-for-byte), [RelayEnvelope.swift](../Sources/NucleicProtocol/Sync/RelayEnvelope.swift)
+  (routing tag + wrap/unwrap match `room.ts`), `PairingPayload` relay fields (roomID / token / URL,
+  additive). Tests: `RelayEnrollmentTests`, `RelayEnvelopeTests`, `PairingPayloadTransportTests`.
+
+**Deploy-gated remainder (cannot validate without a live relay):**
+- `RelayFrameChannel` (URLSessionWebSocketTask `FrameChannel`, membership→connection token trade,
+  keep `WireFraming` prefix), host `RelayListener` demuxing the room socket into per-tag virtual
+  channels via `RelayEnvelope`, `PushRelayClient.enrollForRelay` (PoP flow) + `mintMembershipToken`,
+  iOS `RemoteStore` relay candidate un-gated, then deploy `nucleic-edge` (KV, secrets, APNS .p8,
+  custom domains per [PUSH_SETUP.md](PUSH_SETUP.md)) and smoke test.
+
+### ◐ Phase 4 — Peer model + `listPeers` presence — FOUNDATION DONE + tested
+
+**Done + verified:**
+- [PeerTypes.swift](../Sources/NucleicProtocol/Sync/PeerTypes.swift): `PeerKind`,
+  `PeerCapabilities`, `WireClientCapabilities`, `PeerSummary`.
+- `Hello.deviceKind` + `clientCaps` (optional); `WireCapabilities.canListPeers`;
+  `ClientMsg.listPeers` → `HostMsg.peerList([PeerSummary])`; `PairedDevice.kind` + `capabilities`
+  (decode-defaulted custom `init(from:)`, so pre-mesh JSON stores load unchanged).
+- `ConnectionHandler` records `deviceKind` at pairing; `SyncHost.connectedDeviceIDs()`;
+  `AppStore.peerSummaries()` advertising `canListPeers`; `SyncClient` threads
+  `deviceKind`/`clientCaps` + surfaces a `.peerList` event; iOS `RemoteStore.meshPeers`.
+- Tests: `WireMessageTests` (codec + backcompat), `SyncHostTests` (loopback `listPeers` + device-kind
+  at pairing), `FilePairedDeviceStoreTests` (pre-mesh decode defaults).
+
+**Remainder (not started):** `PeerClient` (Mac dials peer Macs via `SyncClient`, claims `.control`),
+Mac↔Mac pairing UI in `RemoteAccessView` ("Pair another Mac…" via pasted `nucleic://pair` URL) +
+peers list, `SyncHost` per-`deviceID` connection dedup (keep-newest, 2 s grace), optional
+`Hello.addresses`/`Welcome.addresses` (`PeerAddresses`) + an `addressUpdate` verb.
+
+### ☐ Phase 3 — iOS multi-host — NOT STARTED
+
+Prerequisite spike (~1 h): confirm one `TailnetNode.shared` dials two Macs on the same tailnet.
+Then: `IdentityStore` single slot → `nucleic.pairedHosts` registry (+ migration); `RemoteStore`
+`[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)`; notifications /
+Live Activity host-qualified; host switcher UI; demo mode with N mock hosts.
+
+### ☐ Phase 5 — Session transfer Mac→Mac — NOT STARTED (depends on P4 remainder)
+
+Prerequisite spike (~1 day): hand-copy a native Claude transcript between two Macs with recomputed
+cwd-dirname (incl. the sandboxed in-container-path case), try `claude --resume` — decides whether
+memory-carry ships or falls back to fresh context. Then: `session_transfer` table +
+`moved_to_device_id` columns; quiesce + `WorktreeManager.finalize`; `TransferMessages` verbs gated on
+`canReceiveSessionTransfer` (+ `.control` + mac peer); git bundle over E2EE with typed rejects
+(shallow/partial, LFS, submodules, nvrsion, nested); 2-phase commit tombstone-before-commit
+(`reconcile()`-visible transfer lock); `SessionTransferCoordinator`/`Importer`/`Package`; per-session
+"Move to <Mac>…" + bulk "Hand off active sessions…" UI. See the session plan for the full inventory.
+
+---
+
+## Compatibility & migrations
+
+| Store | Old → New | Phase |
+|---|---|---|
+| Mac transport | `nucleic.sync.transport` single → `nucleic.sync.transports` set | 1 ✅ |
+| PairedDevice JSON | + `kind` / `capabilities`, decode-defaulted | 4 ✅ |
+| PairingPayload | + optional relay `roomID`/`token`/`URL` CBOR keys | 2 ✅ |
+| iOS hosts | `nucleic.pairedHost` single → `nucleic.pairedHosts` registry | 3 ☐ |
+| GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table | 5 ☐ |
+
+## Known test-isolation note
+
+Headless `swift test` could deadlock: `AppStore` first-launch set the global
+`nucleic.container.serviceEnabled`, flipping parallel `SessionController` tests into the sandboxed
+path → a real Keychain read → an invisible ACL prompt → hang holding `ClaudeLoginKeychain.lock`. A
+proper fix (task-local container settings + Keychain guard) has since landed on `dev`. If a run still
+hangs, pre-seed the `swiftpm-testing-helper` defaults domain (`serviceEnabled=0`,
+`firstLaunchCompleted=1`).

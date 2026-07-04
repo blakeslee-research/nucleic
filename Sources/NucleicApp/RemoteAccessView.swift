@@ -9,7 +9,12 @@ import NucleicTailnet
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
-    @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
+    @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
+
+    private var tailnetEnabled: Bool {
+        let parsed = SyncTransportSetting.parseEnabled(transportsRaw)
+        return (parsed.isEmpty ? SyncTransportSetting.resolveEnabled() : parsed).contains(.tailnet)
+    }
 
     /// The Canary iOS companion is gated to trusted testers, so surface that requirement — but only
     /// until an iPhone actually pairs, which itself proves the user already has trusted-tester access.
@@ -76,7 +81,7 @@ struct RemoteAccessSection: View {
                 }
             }
 
-            Text(transportRaw == SyncTransportHint.tailnet.rawValue
+            Text(tailnetEnabled
                 ? "Code and transcripts are end-to-end encrypted (Noise). Pair from anywhere on your tailnet."
                 : "Code and transcripts are end-to-end encrypted (Noise). Pair over the same Wi‑Fi.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -92,83 +97,156 @@ struct RemoteAccessSection: View {
     }
 }
 
-/// Settings ▸ Remote ▸ Connection: which transport paired iPhones reach this Mac over.
-/// LAN is the zero-config default. Tailnet runs an embedded Tailscale node (TailscaleKit)
-/// so the phone can connect from anywhere on the user's tailnet — no relay in the path,
-/// same Noise E2EE. Relay (SYNC_PROTOCOL §3.2) isn't built yet, so its row is disabled.
+/// Settings ▸ Remote ▸ Connection methods: which methods paired devices reach this Mac
+/// over — a multi-select, not a picker; the sync server listens on every enabled method
+/// at once and clients dial whichever they can reach. Local network is the zero-config
+/// default. Tailnet runs an embedded Tailscale node (TailscaleKit) so devices connect
+/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Nucleic
+/// Private Relay (SYNC_PROTOCOL §3.2) isn't built yet, so its row is disabled. When only
+/// Local network is on, a banner strongly recommends adding Tailnet or Relay — devices
+/// lose each other off-network otherwise.
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
+    @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
     @State private var authKey: String = TailnetAuthStore.loadAuthKey() ?? ""
     @FocusState private var authKeyFocused: Bool
 
-    private var transport: SyncTransportHint { SyncTransportHint(rawValue: transportRaw) ?? .lan }
+    /// The enabled method set; an empty stored string defers to `resolveEnabled`, which
+    /// migrates the legacy single-choice picker value.
+    private var enabled: Set<SyncTransportHint> {
+        let parsed = SyncTransportSetting.parseEnabled(transportsRaw)
+        return parsed.isEmpty ? SyncTransportSetting.resolveEnabled() : parsed
+    }
 
     var body: some View {
-        Section("Connection") {
-            Picker("Connect via", selection: $transportRaw) {
-                Text("Local network (LAN)").tag(SyncTransportHint.lan.rawValue)
-                Text("Tailscale (tailnet)").tag(SyncTransportHint.tailnet.rawValue)
-                Text("Relay — coming soon").tag(SyncTransportHint.relay.rawValue)
-                    .selectionDisabled()
-            }
-            .onChange(of: transportRaw) { restartIfRunning() }
+        Section("Connection methods") {
+            methodToggle(.lan, title: "Local network",
+                caption: "Devices on the same Wi‑Fi find this Mac over Bonjour and connect directly.")
 
-            if transport == .tailnet {
-                if TailnetSupport.isBuiltIn {
-                    // Commit on editing end, not per keystroke — a per-change save would
-                    // clear the valid Keychain key on the first backspace of an edit.
-                    SecureField("Tailscale auth key (optional)", text: $authKey, prompt: Text("tskey-auth-…"))
-                        .autocorrectionDisabled()
-                        .focused($authKeyFocused)
-                        .onSubmit { TailnetAuthStore.saveAuthKey(authKey) }
-                        .onChange(of: authKeyFocused) {
-                            if !authKeyFocused { TailnetAuthStore.saveAuthKey(authKey) }
-                        }
-                    if let status = store.tailnetStatus {
-                        LabeledContent("Tailscale node", value: status)
-                    }
-                    if let loginURL = store.tailnetLoginURL {
-                        Button {
-                            NSWorkspace.shared.open(loginURL)
-                        } label: {
-                            Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
-                        }
-                    }
-                } else {
-                    Text("This build doesn't include Tailscale support — run scripts/build-tailscalekit.sh and rebuild.")
-                        .font(.caption).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            methodToggle(.tailnet, title: "Tailnet",
+                caption: "This Mac joins your Tailscale tailnet as its own device, so paired "
+                    + "devices reach it from anywhere the tailnet does — nearby ones still "
+                    + "prefer the local network.")
+            if enabled.contains(.tailnet) {
+                tailnetDetails
             }
 
-            Text(caption)
+            methodToggle(.relay, title: "Nucleic Private Relay",
+                caption: "A zero-config fallback for when your devices can't reach each other. "
+                    + "Coming soon — the relay only ever sees ciphertext.",
+                comingSoon: true)
+
+            if enabled == [.lan] {
+                lanOnlyWarning
+            }
+
+            Text("End-to-end encrypted on every path.")
                 .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         // First tailnet start with no auth key: the node mints a browser-login URL — take
-        // the user straight there once; the button above covers re-opening.
+        // the user straight there once; the button below covers re-opening.
         .onChange(of: store.tailnetLoginURL) {
             if let url = store.tailnetLoginURL { NSWorkspace.shared.open(url) }
         }
     }
 
-    private var caption: String {
-        switch transport {
-        case .lan:
-            "iPhones connect directly to this Mac over the same Wi‑Fi or LAN."
-        case .tailnet:
-            "This Mac joins your Tailscale tailnet as its own device, and paired iPhones "
-            + "connect from anywhere the tailnet reaches — the local network stays on too, "
-            + "and nearby iPhones prefer it. Leave the key empty to approve the Mac in your "
-            + "browser when remote access starts, or paste an auth key from the Tailscale "
-            + "admin console (kept in the Keychain, used once to register)."
-        case .relay:
-            "Relay connections through Nucleic's cloud aren't available yet."
+    @ViewBuilder
+    private func methodToggle(_ hint: SyncTransportHint, title: String, caption: String,
+                              comingSoon: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle(isOn: methodBinding(hint)) {
+                HStack(spacing: 6) {
+                    Text(title)
+                    statusDot(hint)
+                }
+            }
+            .disabled(comingSoon || enabled == [hint])  // the last method can't be unchecked
+            Text(caption)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let failure = store.syncTransportHealth[hint], enabled.contains(hint) || hint == .relay {
+                Text(failure)
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
-    /// Settings are read when the sync server starts; make a transport change take effect
+    /// Green = listener up, orange = enabled but failed to start; nothing when the sync
+    /// server is off or the method is unchecked.
+    @ViewBuilder
+    private func statusDot(_ hint: SyncTransportHint) -> some View {
+        if store.syncRunning, enabled.contains(hint) {
+            Circle()
+                .fill(store.syncActiveTransports.contains(hint) ? Color.green : Color.orange)
+                .frame(width: 7, height: 7)
+        }
+    }
+
+    private var tailnetDetails: some View {
+        Group {
+            if TailnetSupport.isBuiltIn {
+                // Commit on editing end, not per keystroke — a per-change save would
+                // clear the valid Keychain key on the first backspace of an edit.
+                SecureField("Tailscale auth key (optional)", text: $authKey, prompt: Text("tskey-auth-…"))
+                    .autocorrectionDisabled()
+                    .focused($authKeyFocused)
+                    .onSubmit { TailnetAuthStore.saveAuthKey(authKey) }
+                    .onChange(of: authKeyFocused) {
+                        if !authKeyFocused { TailnetAuthStore.saveAuthKey(authKey) }
+                    }
+                if let status = store.tailnetStatus {
+                    LabeledContent("Tailscale node", value: status)
+                }
+                if let loginURL = store.tailnetLoginURL {
+                    Button {
+                        NSWorkspace.shared.open(loginURL)
+                    } label: {
+                        Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
+                    }
+                }
+                Text("Leave the key empty to approve the Mac in your browser when remote "
+                     + "access starts, or paste an auth key from the Tailscale admin console "
+                     + "(kept in the Keychain, used once to register).")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("This build doesn't include Tailscale support — run scripts/build-tailscalekit.sh and rebuild.")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// The strong recommendation (mesh P1): LAN-only means devices lose each other the
+    /// moment they leave the network. Persistent while the condition holds.
+    private var lanOnlyWarning: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Local network only", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text("Your devices will lose each other the moment they leave this network. "
+                 + "Add Tailnet or Nucleic Private Relay so they can always reconnect.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Use my Tailnet") { methodBinding(.tailnet).wrappedValue = true }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func methodBinding(_ hint: SyncTransportHint) -> Binding<Bool> {
+        Binding(
+            get: { enabled.contains(hint) },
+            set: { on in
+                var set = enabled
+                if on { set.insert(hint) } else { set.remove(hint) }
+                guard !set.isEmpty else { return }  // at least one method stays enabled
+                transportsRaw = SyncTransportSetting.serializeEnabled(set)
+                restartIfRunning()
+            })
+    }
+
+    /// Settings are read when the sync server starts; make a method change take effect
     /// immediately by bouncing remote access when it's running (same as the Relay toggle).
     private func restartIfRunning() {
         guard store.syncRunning else { return }

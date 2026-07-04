@@ -51,12 +51,19 @@ public struct Hello: Sendable, Codable, Equatable {
     /// is incompatible with its own (`ReleaseChannel.isCompatible`). Optional on the wire so a
     /// host talking to a remote that predates the field decodes it as `nil` and skips the gate.
     public let channel: ReleaseChannel?
+    /// What kind of device this is (mesh P4): `SyncTransportHint`-style raw string ("mac" /
+    /// "iphone" / "cloud"). Optional on the wire — absent means a pre-mesh iPhone.
+    public let deviceKind: String?
+    /// What the connecting client advertises about itself (mesh feature level + host/agent
+    /// capabilities). Optional; absent means pre-mesh (mesh level 0).
+    public let clientCaps: WireClientCapabilities?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .approve, pushToken: String? = nil,
-        channel: ReleaseChannel? = nil
+        channel: ReleaseChannel? = nil,
+        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.deviceID = deviceID
@@ -64,10 +71,13 @@ public struct Hello: Sendable, Codable, Equatable {
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
         self.channel = channel
+        self.deviceKind = deviceKind
+        self.clientCaps = clientCaps
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, channel
+        case deviceKind, clientCaps
     }
 
     public init(from decoder: Decoder) throws {
@@ -79,7 +89,13 @@ public struct Hello: Sendable, Codable, Equatable {
         self.pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
         // Tolerate a remote that predates the channel gate.
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
+        // Mesh P4 — absent on a pre-mesh iPhone.
+        self.deviceKind = try c.decodeIfPresent(String.self, forKey: .deviceKind)
+        self.clientCaps = try c.decodeIfPresent(WireClientCapabilities.self, forKey: .clientCaps)
     }
+
+    /// The device kind, defaulting to iPhone for pre-mesh clients.
+    public var kind: PeerKind { deviceKind.map(PeerKind.init(rawValue:)) ?? .iphone }
 }
 
 public struct HostInfo: Sendable, Codable, Equatable {
@@ -101,23 +117,32 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// offers the full-diff view when set; an older host that omits the key decodes as
     /// `false` and the phone keeps its summary fallback.
     public let canFetchDiff: Bool
+    /// Whether the host answers `ClientMsg.listPeers` with its mesh peer list (mesh P4). A
+    /// client must not send `listPeers` unless this is set — an older host would reject the
+    /// unknown tag. Omitted ⇒ `false`.
+    public let canListPeers: Bool
 
-    public init(canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope], canFetchDiff: Bool = false) {
+    public init(
+        canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
+        canFetchDiff: Bool = false, canListPeers: Bool = false
+    ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
         self.canFetchDiff = canFetchDiff
+        self.canListPeers = canListPeers
     }
 
     private enum CodingKeys: String, CodingKey {
-        case canModifyToolInput, allowAlwaysScopes, canFetchDiff
+        case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.canModifyToolInput = try c.decode(Bool.self, forKey: .canModifyToolInput)
         self.allowAlwaysScopes = try c.decode([AlwaysScope].self, forKey: .allowAlwaysScopes)
-        // Tolerate a host that predates on-demand diff fetch.
+        // Tolerate a host that predates on-demand diff fetch / peer listing.
         self.canFetchDiff = try c.decodeIfPresent(Bool.self, forKey: .canFetchDiff) ?? false
+        self.canListPeers = try c.decodeIfPresent(Bool.self, forKey: .canListPeers) ?? false
     }
 }
 

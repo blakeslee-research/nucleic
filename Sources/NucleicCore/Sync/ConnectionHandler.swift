@@ -155,12 +155,19 @@ actor ConnectionHandler {
                 message: "remote is a \(deviceChannel.rawValue) build; this host is \(hostChannel.rawValue)")
         }
         let now = Date()
+        // What the peer says it is (mesh P4). A pre-mesh iPhone omits it → `.iphone`.
+        let peerKind = hello.kind
+        let peerCaps = PeerCapabilities(
+            canHost: hello.clientCaps?.canHost ?? false,
+            canRunAgents: hello.clientCaps?.canRunAgents ?? false)
         if let existing = await store.device(deviceID) {
             // Reconnect: refresh metadata, keep the pin + granted scope.
             var updated = existing
             updated.label = hello.deviceLabel
             updated.pushToken = hello.pushToken ?? existing.pushToken
             updated.lastSeenAt = now
+            updated.kind = peerKind
+            updated.capabilities = peerCaps
             await store.upsert(updated)
             grantedScope = existing.scope
         } else {
@@ -170,7 +177,8 @@ actor ConnectionHandler {
             await store.upsert(PairedDevice(
                 deviceID: deviceID, label: hello.deviceLabel,
                 staticPublicKey: session!.remoteStaticKey, scope: grantedScope,
-                pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now))
+                pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now,
+                kind: peerKind, capabilities: peerCaps))
             await host?.didPair()  // pairing consumed; host can drop the QR
         }
 
@@ -232,6 +240,10 @@ actor ConnectionHandler {
             await guardedCall(sessionID: id) { try await self.bridge.interrupt(id) }
         case .listDashboard:
             send(.dashboard(await bridge.dashboardSnapshot()))
+        case .listPeers:
+            // Read-only mesh presence (scope ≥ view). Gated client-side on
+            // `WireCapabilities.canListPeers`; a client that predates the flag never sends it.
+            send(.peerList(await bridge.peerSummaries()))
         case .fetchDiff(let id):
             // Read-only (every scope may read diffs — DeviceScope.view's charter).
             if let diff = await bridge.sessionDiff(id) {
