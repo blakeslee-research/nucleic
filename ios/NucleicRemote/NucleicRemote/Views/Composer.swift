@@ -92,6 +92,7 @@ struct StartChatComposer: View {
                     Image(systemName: "arrow.up.circle.fill").font(.title)
                 }
                 .disabled(selected == nil || draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.canControl)
+                .keyboardShortcut(.return, modifiers: .command)
             }
             if !store.canControl {
                 Text("This device is view-only.").font(.caption2).foregroundStyle(.secondary)

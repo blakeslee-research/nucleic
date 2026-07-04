@@ -223,6 +223,9 @@ struct SessionDetailView: View {
                                 .font(.title2)
                         }
                         .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.connectivity.isLive)
+                        // Hardware-keyboard send (Magic Keyboard on iPad), mirroring the Mac —
+                        // plain Return stays newline in the multiline field.
+                        .keyboardShortcut(.return, modifiers: .command)
                     }
                 }
             }
@@ -408,6 +411,7 @@ private struct SplitDiffView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                 }
                 if diff.truncated { TruncatedPatchNote().padding(12) }
             }
