@@ -78,6 +78,27 @@ import Testing
         #expect(other == nil)
     }
 
+    @Test func destructiveCallNeverAutoResolvesFromBlanketRule() async {
+        let coordinator = ApprovalCoordinator()
+        let request = makeRequest(toolName: "Bash", input: ["command": "git status"])
+
+        async let resolved = coordinator.waitForDecision(request)
+        try? await Task.sleep(for: .milliseconds(20))
+        // A blanket "Allow Always" was granted earlier on a benign Bash call…
+        await coordinator.resolve(request.id, .allowAlways(.toolName), by: "mac-ui")
+        _ = await resolved
+
+        // …but a later *destructive* Bash call must still surface, not sail through.
+        let destructive = await coordinator.cachedDecision(
+            toolName: "Bash", input: ["command": "rm -rf build/"])
+        #expect(destructive == nil)
+
+        // A benign call under the same rule still auto-resolves.
+        let benign = await coordinator.cachedDecision(
+            toolName: "Bash", input: ["command": "git diff"])
+        #expect(benign?.decidedBy == "always-rule")
+    }
+
     @Test func sessionScopeOnlyMatchesIdenticalInput() async {
         let coordinator = ApprovalCoordinator()
         let input: JSONValue = ["command": "make test"]

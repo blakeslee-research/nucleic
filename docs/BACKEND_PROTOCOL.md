@@ -290,6 +290,9 @@ emphasis and any auto-policy; it never *decides* on its own in interactive mode.
 - Where it doesn't (Claude calls the permission tool *every* time), the **adapter caches** the
   rule locally and auto-answers subsequent matching requests without surfacing them. Either
   way, the UI behavior is identical — that's the point of normalizing here.
+- **`destructive` requests are never auto-answered.** The UI offers no "Allow always" on a
+  destructive call, and `ApprovalCoordinator.cachedDecision` refuses to satisfy one from a
+  pre-existing broader rule — every destructive action is a deliberate, one-off `Allow`.
 
 ### 4.1 Approval mapping per backend
 

@@ -1836,7 +1836,10 @@ struct ApprovalBar: View {
                         // Host execution escapes the sandbox: the only "remember" option is a
                         // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
                         Button("Allow for Session") { respond(.allowAlways(.session)) }
-                    } else {
+                    } else if request.risk != .destructive {
+                        // A destructive action (rm, force-push, reset --hard, …) offers no
+                        // remembered allow: every one must be a deliberate, one-off approval,
+                        // never granted in a way that lets the next one through unseen.
                         Button("Allow Always") { respond(.allowAlways(.toolName)) }
                     }
                     Button("Allow") { respond(.allow()) }
