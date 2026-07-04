@@ -4,35 +4,6 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Which iOS NucleicRemote build pairs with this Mac, and where to get it. The companion ships
-/// as one TestFlight app per channel (`signing/README.md` §5) — only `canary` and `beta` exist
-/// today, so the Mac's five channels collapse onto those two. We link the re-pointable
-/// `nucleic-updates` Worker alias (`cloud/nucleic-updates/src/index.ts`) rather than a raw
-/// `testflight.apple.com/join/…` URL, so the invite target can be rotated server-side without
-/// shipping a new Mac build.
-private struct IOSRemoteLink {
-    /// Display name of the matching iOS channel ("Canary" / "Beta").
-    let name: String
-    /// The updates-host alias that 302-redirects to that channel's TestFlight join page.
-    let url: URL
-
-    static func forCurrentBuild() -> IOSRemoteLink {
-        // slug ∈ {canary, beta} — the only two iOS remotes that exist.
-        let (slug, name): (String, String)
-        switch BuildInfo.current.channel {
-        case .local, .canary:
-            (slug, name) = ("canary", "Canary")   // local is dev-interchangeable with canary
-        case .beta, .releaseCandidate, .release:
-            // rc/stable iOS aren't live yet; beta is the nearest public track.
-            // TODO: point .release at the App Store product URL once the stable iOS app ships.
-            (slug, name) = ("beta", "Beta")
-        }
-        return IOSRemoteLink(
-            name: name,
-            url: URL(string: "https://updates.nucleic.blakeslee.xyz/ios/\(slug)/testflight")!)
-    }
-}
-
 /// Settings section to run the iPhone sync server and pair devices (UX_IOS §7, host side).
 /// Toggling on starts the LAN listener; "Add iPhone" shows the pairing QR the phone scans.
 struct RemoteAccessSection: View {
