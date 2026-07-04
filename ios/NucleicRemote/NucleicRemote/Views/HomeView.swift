@@ -6,6 +6,8 @@ import NucleicProtocol
 /// start-chat composer (control scope).
 struct HomeView: View {
     @EnvironmentObject var store: RemoteStore
+    /// Set by the iPad `Cmd+N` shortcut to focus the start-chat composer below (consumed there).
+    var focusNewChat: Binding<Bool> = .constant(false)
 
     private var counts: DashboardCounts { store.dashboard.counts }
 
@@ -83,7 +85,7 @@ struct HomeView: View {
 
                     QuickTodos()
 
-                    StartChatComposer()
+                    StartChatComposer(focusNewChat: focusNewChat)
                 }
                 .padding()
                 // Cap + center the dashboard on a wide iPad so it reads like the Mac home rather
@@ -138,6 +140,7 @@ private struct InProgressSessions: View {
                     SessionRow(summary: summary)
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -74,14 +74,17 @@ struct SplitRootView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var selection: SidebarItem? = .home
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// One-shot: a Cmd+N sets this, the Home composer consumes it to grab focus.
+    @State private var focusNewChat = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            SplitSidebar(selection: $selection)
+            SplitSidebar(selection: $selection, focusNewChat: $focusNewChat)
         } detail: {
-            SplitDetail(selection: selection)
+            SplitDetail(selection: selection, focusNewChat: $focusNewChat)
         }
         .navigationSplitViewStyle(.balanced)
+        .background { keyboardShortcuts }
         // Notification tap → select its session directly (the regular-width analogue of the
         // compact path's jump-to-Sessions-tab). Then clear the request so it isn't re-consumed.
         .onChange(of: store.pendingRoute) { _, route in
@@ -96,6 +99,23 @@ struct SplitRootView: View {
             }
         }
     }
+
+    /// Hardware-keyboard shortcuts (Magic Keyboard on iPad), the remote's echo of the Mac's menu
+    /// commands: ⌘N new chat, ⌘1–4 jump to a destination, ⌘R refresh. Carried by hidden buttons —
+    /// SwiftUI still routes a shortcut to a zero-opacity button that's in the hierarchy.
+    private var keyboardShortcuts: some View {
+        Group {
+            Button("New chat") { selection = .home; focusNewChat = true }
+                .keyboardShortcut("n", modifiers: .command)
+            Button("Home") { selection = .home }.keyboardShortcut("1", modifiers: .command)
+            Button("Projects") { selection = .projects }.keyboardShortcut("2", modifiers: .command)
+            Button("To-dos") { selection = .todos }.keyboardShortcut("3", modifiers: .command)
+            Button("Settings") { selection = .settings }.keyboardShortcut("4", modifiers: .command)
+            Button("Refresh") { store.refreshSessions() }.keyboardShortcut("r", modifiers: .command)
+        }
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
 }
 
 /// The leading column: global destinations, then the live sessions grouped under their projects
@@ -104,6 +124,7 @@ struct SplitRootView: View {
 private struct SplitSidebar: View {
     @EnvironmentObject var store: RemoteStore
     @Binding var selection: SidebarItem?
+    var focusNewChat: Binding<Bool> = .constant(false)
 
     /// Live sessions grouped under their project (dashboard order), with anything whose project
     /// isn't in the dashboard collected into a trailing "Other" group. Attention-first sort.
@@ -174,10 +195,20 @@ private struct SplitSidebar: View {
         .navigationTitle(store.hostName.isEmpty ? "Nucleic" : store.hostName)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
+                Button {
+                    selection = .home
+                    focusNewChat.wrappedValue = true
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .help("New chat (⌘N)")
+                .disabled(!store.canControl)
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button { store.refreshSessions() } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .help("Refresh")
+                .help("Refresh (⌘R)")
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -192,11 +223,12 @@ private struct SplitSidebar: View {
 /// their own `NavigationStack`, so they're shown directly.
 private struct SplitDetail: View {
     let selection: SidebarItem?
+    var focusNewChat: Binding<Bool> = .constant(false)
 
     var body: some View {
         switch selection {
         case .home, .none:
-            HomeView()
+            HomeView(focusNewChat: focusNewChat)
         case .projects:
             ProjectsView()
         case .todos:

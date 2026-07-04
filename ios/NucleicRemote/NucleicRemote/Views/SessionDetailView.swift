@@ -74,6 +74,19 @@ struct SessionDetailView: View {
         // Pass our own id so an iPad split-view A→B switch (which may mount B before A
         // disappears) unsubscribes A without tearing down B's just-opened state.
         .onDisappear { store.closeOpen(sessionID) }
+        .background { interruptShortcut }
+    }
+
+    /// ⌘. interrupts a running session (the Mac's "stop" convention) — the action is otherwise
+    /// only in the ⋯ menu. A hidden button carries the shortcut; present only when it applies.
+    @ViewBuilder
+    private var interruptShortcut: some View {
+        if store.canControl, summary?.status == .running {
+            Button("Interrupt") { store.interrupt(sessionID) }
+                .keyboardShortcut(".", modifiers: .command)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
     }
 
     /// Whether this session's project is under Nucleic Control (gates Orchestra + autoship).

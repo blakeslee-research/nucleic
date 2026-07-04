@@ -14,7 +14,9 @@ struct ToolCallCard: View {
 
     var body: some View {
         let content = VStack(alignment: .leading, spacing: 8) {
-            Button { expanded.toggle() } label: { header }.buttonStyle(.plain)
+            Button { expanded.toggle() } label: { header }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
             if expanded { details }
         }
         if inGroup {
@@ -98,6 +100,7 @@ struct ToolBlockCard: View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .contentShape(Rectangle())
+                .hoverEffect(.highlight)
                 .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
             if expanded {
                 ForEach(groups, id: \.toolCallID) { group in

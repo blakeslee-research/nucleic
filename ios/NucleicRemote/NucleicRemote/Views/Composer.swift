@@ -5,11 +5,16 @@ import NucleicProtocol
 /// composer). Picks a project, types a prompt, optionally toggles Auto.
 struct StartChatComposer: View {
     @EnvironmentObject var store: RemoteStore
+    /// A one-shot request from the iPad `Cmd+N` shortcut to focus the prompt so a keyboard user can
+    /// start typing a new chat immediately. Consumed (reset to false) once handled, so it never
+    /// steals focus on a later Home appearance. `.constant(false)` for the iPhone/compact path.
+    var focusNewChat: Binding<Bool> = .constant(false)
     @State private var projectID: ProjectID?
     @State private var draft = ""
     @State private var auto = false
     @State private var model: String?
     @State private var effort = MobileEfforts.fallback
+    @FocusState private var draftFocused: Bool
     // Advanced options (the Mac new-session sheet's base branch + worktree fields).
     @State private var showOptions = false
     @State private var baseBranch = ""
@@ -79,6 +84,7 @@ struct StartChatComposer: View {
                     .lineLimit(1...5)
                     .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
                     .keyboardDismissable()
+                    .focused($draftFocused)
                 Button {
                     if let project = selected {
                         let branch = baseBranch.trimmingCharacters(in: .whitespaces)
@@ -107,6 +113,18 @@ struct StartChatComposer: View {
                 effort = levels.last ?? MobileEfforts.fallback
             }
         }
+        // A Cmd+N (iPad) focuses the prompt so the keyboard user can type a new chat immediately.
+        // onAppear handles the case where Cmd+N switched to Home from a session (composer just
+        // mounted); onChange handles Cmd+N while Home is already on screen. Consumed either way.
+        .onAppear { consumeFocusRequest() }
+        .onChange(of: focusNewChat.wrappedValue) { consumeFocusRequest() }
+    }
+
+    private func consumeFocusRequest() {
+        guard focusNewChat.wrappedValue else { return }
+        if projectID == nil { projectID = store.dashboard.projects.first?.id }
+        draftFocused = true
+        focusNewChat.wrappedValue = false
     }
 }
 
