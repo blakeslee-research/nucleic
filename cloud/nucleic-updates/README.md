@@ -37,7 +37,7 @@ GET https://updates.nucleic.blakeslee.xyz/testflight/beta   → 302 → https://
   bound R2 bucket and redirects to the enclosure with the highest `sparkle:version` (the monotonic
   build number `release-macos.sh` bumps every release). It's the same XML the in-app updater reads,
   so the alias and the updater always agree — and there is **no per-release config to update**.
-- **TestFlight aliases.** The two `/ios/<channel>/testflight` paths are static redirects to fixed
+- **TestFlight aliases.** The two `/testflight/<channel>` paths are static redirects to fixed
   TestFlight invite links (`TESTFLIGHT` in `src/index.ts`) — no appcast, no R2 read. Edit the map
   and redeploy if a link is ever rotated.
 - **302, short TTL.** The `latest` redirect is a temporary `302` (the target changes each release)
