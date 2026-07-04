@@ -11,9 +11,15 @@ extension TailnetListener: SyncListener {}
 /// (Settings ▸ Remote ▸ Connection; SYNC_PROTOCOL §3). Mirrors `PushRelayConfig.resolve`:
 /// env var first (scripted runs), then the defaults key the Settings picker writes.
 public enum SyncTransportSetting {
-    /// Settings picker storage: `lan` | `tailnet` | `relay` (`SyncTransportHint` raw values).
+    /// Legacy single-choice storage: `lan` | `tailnet` | `relay` (`SyncTransportHint` raw
+    /// values). Seeds the multi-select set on first read; retained one release for rollback.
     public static let defaultsKey = "nucleic.sync.transport"
     public static let envKey = "NUCLEIC_SYNC_TRANSPORT"
+
+    /// Multi-select storage: comma-joined raw values ("lan,tailnet"). The Settings
+    /// checkboxes write this; the sync server listens on every enabled method at once.
+    public static let setDefaultsKey = "nucleic.sync.transports"
+    public static let setEnvKey = "NUCLEIC_SYNC_TRANSPORTS"
 
     /// The tailnet listener's fixed port. Unlike LAN (OS-assigned, carried in the QR
     /// because it changes), a tailnet port has no collision pressure — the IP is private to
@@ -26,6 +32,39 @@ public enum SyncTransportSetting {
     ) -> SyncTransportHint {
         let raw = environment[envKey] ?? defaults.string(forKey: defaultsKey)
         return raw.flatMap(SyncTransportHint.init(rawValue:)) ?? .lan
+    }
+
+    /// The set of connection methods the user enabled (Settings ▸ Remote ▸ Connection
+    /// methods). Env first, then the multi-select defaults key; a missing/empty set falls
+    /// back to the legacy single-choice value — `tailnet` historically ran LAN alongside,
+    /// and a stale `relay` value (the picker never enabled it) degrades to LAN.
+    public static func resolveEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> Set<SyncTransportHint> {
+        if let raw = environment[setEnvKey] ?? defaults.string(forKey: setDefaultsKey) {
+            let parsed = parseEnabled(raw)
+            if !parsed.isEmpty { return parsed }
+        }
+        switch resolve(environment: environment, defaults: defaults) {
+        case .tailnet: return [.lan, .tailnet]
+        case .lan, .relay: return [.lan]
+        }
+    }
+
+    public static func parseEnabled(_ raw: String) -> Set<SyncTransportHint> {
+        Set(raw.split(separator: ",").compactMap {
+            SyncTransportHint(rawValue: $0.trimmingCharacters(in: .whitespaces))
+        })
+    }
+
+    /// Stable serialization (allCases order) so the stored string doesn't churn.
+    public static func serializeEnabled(_ set: Set<SyncTransportHint>) -> String {
+        SyncTransportHint.allCases.filter(set.contains).map(\.rawValue).joined(separator: ",")
+    }
+
+    public static func saveEnabled(_ set: Set<SyncTransportHint>, defaults: UserDefaults = .standard) {
+        defaults.set(serializeEnabled(set), forKey: setDefaultsKey)
     }
 
     /// This Mac's embedded-node config. The state directory is the node's identity on the

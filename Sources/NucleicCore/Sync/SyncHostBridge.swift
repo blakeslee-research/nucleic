@@ -66,10 +66,16 @@ public protocol SyncHostBridge: Sendable {
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
+
+    /// The mesh peers this host knows (mesh P4) — for the device list and the transfer
+    /// destination picker (`ClientMsg.listPeers`). Defaulted to empty so bridges that don't
+    /// participate in the mesh keep compiling; they just shouldn't advertise `canListPeers`.
+    func peerSummaries() async -> [PeerSummary]
 }
 
 extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
+    public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
 }

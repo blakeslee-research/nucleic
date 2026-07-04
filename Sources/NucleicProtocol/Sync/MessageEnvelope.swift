@@ -39,6 +39,10 @@ public enum ClientMsg: Sendable, Equatable {
     /// patch, on demand. Read-only (scope ≥ view). Send only when
     /// `WireCapabilities.canFetchDiff`; an older host treats it as an undecodable frame.
     case fetchDiff(SessionID)
+    /// Ask the host for its mesh peer list (`HostMsg.peerList`) — the other devices it knows,
+    /// for the mesh device list and the transfer destination picker (mesh P4). Read-only. Send
+    /// only when `WireCapabilities.canListPeers`; an older host rejects the unknown tag.
+    case listPeers
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -55,6 +59,8 @@ public enum HostMsg: Sendable, Equatable {
     case dashboard(DashboardSnapshot)
     /// The full worktree diff a `fetchDiff` asked for.
     case sessionDiff(WireSessionDiff)
+    /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
+    case peerList([PeerSummary])
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -143,6 +149,7 @@ extension ClientMsg: Codable {
                 try c.decode(UUID.self, forKey: .messageID))
         case "fetchDiff":
             self = .fetchDiff(try c.decode(SessionID.self, forKey: .sessionID))
+        case "listPeers": self = .listPeers
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -234,6 +241,8 @@ extension ClientMsg: Codable {
             try c.encode(messageID, forKey: .messageID)
         case .fetchDiff(let id):
             try c.encode("fetchDiff", forKey: .t); try c.encode(id, forKey: .sessionID)
+        case .listPeers:
+            try c.encode("listPeers", forKey: .t)
         }
     }
 }
@@ -252,6 +261,7 @@ extension HostMsg: Codable {
         case "sessionUpdated": self = .sessionUpdated(try SessionSummary(from: decoder))
         case "dashboard": self = .dashboard(try DashboardSnapshot(from: decoder))
         case "sessionDiff": self = .sessionDiff(try WireSessionDiff(from: decoder))
+        case "peerList": self = .peerList(try c.decode([PeerSummary].self, forKey: .input))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -279,6 +289,8 @@ extension HostMsg: Codable {
             try c.encode("dashboard", forKey: .t); try d.encode(to: encoder)
         case .sessionDiff(let d):
             try c.encode("sessionDiff", forKey: .t); try d.encode(to: encoder)
+        case .peerList(let peers):
+            try c.encode("peerList", forKey: .t); try c.encode(peers, forKey: .input)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

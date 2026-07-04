@@ -69,6 +69,7 @@ actor FakeSyncBridge: SyncHostBridge {
 
     private var sessions: [WireSessionSummary]
     private var snapshots: [SessionID: SessionSnapshot]
+    private var peers: [PeerSummary]
     private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
 
     private(set) var respondedApprovals: [(ApprovalID, Decision)] = []
@@ -82,6 +83,7 @@ actor FakeSyncBridge: SyncHostBridge {
         modelCatalog: WireModelCatalog = .empty,
         sessions: [WireSessionSummary] = [],
         snapshots: [SessionID: SessionSnapshot] = [:],
+        peers: [PeerSummary] = [],
         releaseChannel: ReleaseChannel? = nil
     ) {
         self.hostInfo = hostInfo
@@ -90,10 +92,12 @@ actor FakeSyncBridge: SyncHostBridge {
         self.releaseChannel = releaseChannel
         self.sessions = sessions
         self.snapshots = snapshots
+        self.peers = peers
     }
 
     func sessionSummaries() async -> [WireSessionSummary] { sessions }
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { snapshots[id] }
+    func peerSummaries() async -> [PeerSummary] { peers }
 
     func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
         if let failApprovalWith { throw failApprovalWith }

@@ -12,11 +12,17 @@ public struct PairedDevice: Sendable, Codable, Equatable {
     public var pushToken: String?
     public var pairedAt: Date
     public var lastSeenAt: Date?
+    /// What kind of device this is (mesh P4). Defaults to `.iphone` — every pin written before
+    /// the field existed is a phone — so existing JSON stores load unchanged.
+    public var kind: PeerKind
+    /// What the peer can do (host / run agents). Defaults to none for pre-mesh pins.
+    public var capabilities: PeerCapabilities
 
     public init(
         deviceID: String, label: String, staticPublicKey: Data,
         scope: DeviceScope = .approve, pushToken: String? = nil,
-        pairedAt: Date, lastSeenAt: Date? = nil
+        pairedAt: Date, lastSeenAt: Date? = nil,
+        kind: PeerKind = .iphone, capabilities: PeerCapabilities = .none
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -25,6 +31,27 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.pushToken = pushToken
         self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt
+        self.kind = kind
+        self.capabilities = capabilities
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceID, label, staticPublicKey, scope, pushToken, pairedAt, lastSeenAt
+        case kind, capabilities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.deviceID = try c.decode(String.self, forKey: .deviceID)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.staticPublicKey = try c.decode(Data.self, forKey: .staticPublicKey)
+        self.scope = try c.decode(DeviceScope.self, forKey: .scope)
+        self.pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
+        self.pairedAt = try c.decode(Date.self, forKey: .pairedAt)
+        self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)
+        // Mesh P4 — pins from before these fields default to an iPhone with no capabilities.
+        self.kind = try c.decodeIfPresent(PeerKind.self, forKey: .kind) ?? .iphone
+        self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
     }
 }
 

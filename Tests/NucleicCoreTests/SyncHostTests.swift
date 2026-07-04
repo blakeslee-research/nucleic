@@ -109,6 +109,54 @@ import NucleicProtocol
         await host.stop()
     }
 
+    @Test func listPeersReturnsTheHostsMeshPeers() async throws {
+        // Mesh P4: a client asks for the host's peer list; the host answers from the bridge.
+        let peers = [
+            PeerSummary(deviceID: "mac-b", label: "Work Mac", kind: .mac,
+                        capabilities: .hostAndAgents, online: true),
+            PeerSummary(deviceID: "iphone-2", label: "iPhone", kind: .iphone),
+        ]
+        let bridge = FakeSyncBridge(peers: peers)
+        let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        // The host advertises the capability so a real client would know it may ask.
+        #expect(await bridge.capabilities.canListPeers == false)  // FakeSyncBridge default; real host sets true
+
+        await client.send(.listPeers)
+        let event = await recorder.waitFor { if case .peerList = $0 { return true } else { return false } }
+        guard case .peerList(let got) = event else { Issue.record("no peerList"); return }
+        #expect(got == peers)
+        await host.stop()
+    }
+
+    @Test func peerRecordedWithDeviceKindAtPairing() async throws {
+        // A Mac peer pairs advertising deviceKind=mac + host capabilities; the host pins it.
+        let bridge = FakeSyncBridge()
+        let hostIdentity = DeviceIdentity()
+        let peerIdentity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let (clientCh, serverCh) = MemoryChannel.pair()
+        try await host.start(listener: OneShotListener(serverCh))
+        let payload = await host.beginPairing()
+
+        let client = SyncClient(
+            channel: clientCh, identity: peerIdentity, hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "mac-b",
+            deviceLabel: "Work Mac", scopeClaim: .control,
+            deviceKind: PeerKind.mac.rawValue,
+            clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        let devices = await host.pairedDevices()
+        #expect(devices.first?.kind == .mac)
+        #expect(devices.first?.capabilities.canHost == true)
+        #expect(devices.first?.capabilities.canRunAgents == true)
+        await host.stop()
+    }
+
     @Test func approvalBroadcastAndFirstResponderWins() async throws {
         let sid = SessionID(rawValue: "s1")
         let bridge = FakeSyncBridge(sessions: [summary("s1")], snapshots: [sid: snapshot(for: "s1")])

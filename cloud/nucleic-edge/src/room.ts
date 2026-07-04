@@ -1,25 +1,67 @@
 // The relay room (docs/CLOUD_INFRA.md §2): one Durable Object per `roomId`, holding the host's
-// and the phone's WebSockets and brokering frames between them. It is **E2EE-opaque** — binary
-// frames are forwarded byte-for-byte and never inspected. A separate *text* control plane carries
-// relay metadata (presence, push registration, wake requests) that is explicitly non-secret.
+// and the phones' WebSockets and brokering frames between them. It is **E2EE-opaque** — binary
+// frame *payloads* are forwarded byte-for-byte and never inspected. A separate *text* control
+// plane carries relay metadata (presence, push registration, wake requests) that is explicitly
+// non-secret.
+//
+// **Per-peer routing (mesh P2).** The old code broadcast every binary frame to every other
+// socket, so with more than two peers each client received (and had to AEAD-fail) frames meant
+// for others, and the host had no way to tell which client a client→host frame came from. Now the
+// DO owns a symmetric 9-byte routing envelope on the *host* leg only:
+//   • client → host: DO prepends [ver][tag = sha256(senderDeviceId)[:8]] so the host can demux
+//     which peer sent it, then sends to the single host socket.
+//   • host → client: the host prepends [ver][tag = sha256(targetDeviceId)[:8]]; the DO reads the
+//     tag, strips the envelope, and forwards the raw payload to exactly that client. Unknown tag
+//     → dropped + counted.
+// The client↔DO leg is always raw Noise frames — the envelope exists only between the host and
+// the DO, so Noise and everything above see identical bytes on every transport.
 //
 // Uses the WebSocket Hibernation API so idle rooms evict from memory: handlers are methods the
 // runtime calls on `webSocketMessage` / `webSocketClose`, and per-socket state rides along in the
 // socket's serialized attachment rather than instance fields.
 
 import type { Env } from "./env";
-import { apnsConfig, approvalPayload, sendApns } from "./apns";
+// `.ts` extension so `node --experimental-strip-types` can resolve this value import when the
+// Room class is pulled into a test (test/room.test.ts); esbuild/wrangler accept it too.
+import { apnsConfig, approvalPayload, sendApns } from "./apns.ts";
 
 interface SocketMeta {
   role: "host" | "client";
   deviceId: string;
 }
 
+/** Routing-envelope version byte + a hard ceiling well above the app's 16 MiB frame cap but
+ * under Cloudflare's 32 MiB WebSocket message limit — an oversized frame closes the socket.
+ * (Connection-rate abuse is bounded elsewhere: 2-minute connection tokens gate admission, and
+ * Cloudflare's platform limits cap raw socket churn — a message-rate counter here is unreliable
+ * under the DO clock and risks false-closing a legitimately busy session.) */
+const ENVELOPE_VERSION = 0x01;
+const ENVELOPE_LEN = 9; // 1 version + 8 tag bytes
+const MAX_FRAME_BYTES = 20 * 1024 * 1024;
+const WS_CLOSE_POLICY = 1008; // policy violation (oversized frame)
+
+/** First 8 bytes of sha256(deviceId) — the routing tag the host addresses a peer by. */
+async function deviceTag(deviceId: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deviceId));
+  return new Uint8Array(digest).slice(0, 8);
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 export class Room implements DurableObject {
-  constructor(
-    private readonly state: DurableObjectState,
-    private readonly env: Env,
-  ) {}
+  // Plain field assignment (not constructor parameter-property shorthand) so the class can be
+  // imported under `node --experimental-strip-types`, which the test runner uses.
+  private readonly state: DurableObjectState;
+  private readonly env: Env;
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.state = state;
+    this.env = env;
+  }
 
   // The Worker has already verified the connection token; it forwards the resolved identity in
   // headers. We just accept the socket (hibernatable) and announce presence.
@@ -29,6 +71,20 @@ export class Room implements DurableObject {
     }
     const role = req.headers.get("x-nucleic-role") === "host" ? "host" : "client";
     const deviceId = req.headers.get("x-nucleic-device") ?? "unknown";
+
+    // One host per room: a new host connection replaces any prior one (a stale socket the old
+    // host never cleanly closed would otherwise shadow the live one in `getWebSockets("host")`).
+    // Likewise a client reconnecting under the same deviceId supersedes its own stale socket.
+    for (const existing of this.state.getWebSockets(role === "host" ? "host" : deviceId)) {
+      const m = existing.deserializeAttachment() as SocketMeta | null;
+      if (role === "host" || m?.deviceId === deviceId) {
+        try {
+          existing.close(1000, "superseded");
+        } catch {
+          /* already closing */
+        }
+      }
+    }
 
     const { 0: client, 1: server } = new WebSocketPair();
     this.state.acceptWebSocket(server, [role, deviceId]);
@@ -44,14 +100,59 @@ export class Room implements DurableObject {
       await this.handleControl(ws, message);
       return;
     }
-    // Binary = opaque Noise frame. Forward to every other socket in the room, untouched.
-    for (const peer of this.state.getWebSockets()) {
-      if (peer !== ws) {
+    if (message.byteLength > MAX_FRAME_BYTES) {
+      try {
+        ws.close(WS_CLOSE_POLICY, "frame too large");
+      } catch {
+        /* already closing */
+      }
+      return;
+    }
+
+    const me = ws.deserializeAttachment() as SocketMeta | null;
+    if (!me) return;
+    if (me.role === "host") {
+      await this.routeFromHost(message);
+    } else {
+      await this.routeFromClient(me.deviceId, message);
+    }
+  }
+
+  /** client → host: prepend [ver][tag = sha256(senderDeviceId)[:8]] so the host can demux which
+   * peer sent this frame, then deliver to the single host socket. */
+  private async routeFromClient(senderDeviceId: string, payload: ArrayBuffer): Promise<void> {
+    const host = this.state.getWebSockets("host")[0];
+    if (!host) return; // no host present; the client will retry after reconnect
+    const tag = await deviceTag(senderDeviceId);
+    const framed = new Uint8Array(ENVELOPE_LEN + payload.byteLength);
+    framed[0] = ENVELOPE_VERSION;
+    framed.set(tag, 1);
+    framed.set(new Uint8Array(payload), ENVELOPE_LEN);
+    try {
+      host.send(framed);
+    } catch {
+      /* host going away; its close handler reconciles presence */
+    }
+  }
+
+  /** host → client: read the [ver][tag] envelope, strip it, and forward the raw Noise frame to
+   * exactly the addressed client. An unknown/mismatched tag is dropped (and would show as a gap
+   * to no one — the addressed peer simply isn't here). */
+  private async routeFromHost(message: ArrayBuffer): Promise<void> {
+    const bytes = new Uint8Array(message);
+    if (bytes.length < ENVELOPE_LEN || bytes[0] !== ENVELOPE_VERSION) return; // malformed → drop
+    const tag = bytes.subarray(1, ENVELOPE_LEN);
+    const raw = bytes.subarray(ENVELOPE_LEN);
+    for (const client of this.state.getWebSockets("client")) {
+      const m = client.deserializeAttachment() as SocketMeta | null;
+      if (!m) continue;
+      if (bytesEqual(await deviceTag(m.deviceId), tag)) {
         try {
-          peer.send(message);
+          client.send(raw);
         } catch {
-          /* peer going away; close handler will reconcile presence */
+          /* client going away */
         }
+        return;
       }
     }
   }

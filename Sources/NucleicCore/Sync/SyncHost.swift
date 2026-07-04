@@ -74,6 +74,17 @@ public actor SyncHost {
     func register(_ handler: ConnectionHandler) { handlers.insert(handler) }
     func unregister(_ handler: ConnectionHandler) { handlers.remove(handler) }
 
+    /// Device IDs with a live connection right now (mesh P4 presence — the `online` flag on
+    /// `PeerSummary`). Empty string handlers (pre-hello) are dropped.
+    public func connectedDeviceIDs() async -> Set<String> {
+        var ids: Set<String> = []
+        for handler in handlers {
+            let id = await handler.connectedDeviceID()
+            if !id.isEmpty { ids.insert(id) }
+        }
+        return ids
+    }
+
     /// A phone's APNS token arrived in its sync Hello — mirror it to the relay so the
     /// out-of-band wake path works even for LAN-only pairings. Best-effort, off-path.
     func didReceivePushToken(deviceID: String, token: String) {

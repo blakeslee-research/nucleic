@@ -712,9 +712,16 @@ public final class AppStore: ConflictArbiter {
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
     private var syncLANListener: LANListener?
     private var syncTailnetListener: TailnetListener?
-    /// Which transport the running listener is bound to (drives the pairing QR's hints).
-    /// Snapshotted from Settings at `startSyncServer`; changing the picker restarts the server.
-    private var syncTransport: SyncTransportHint = .lan
+    /// The connection methods whose listeners actually came up (⊆ the Settings selection).
+    /// Snapshotted at `startSyncServer`; changing the checkboxes restarts the server.
+    public private(set) var syncActiveTransports: Set<SyncTransportHint> = []
+    /// Per-method start failures for the Settings status rows ("Tailnet: login pending…").
+    /// A method missing here and present in `syncActiveTransports` is healthy.
+    public private(set) var syncTransportHealth: [SyncTransportHint: String] = [:]
+    /// The canonical host identifier (full SHA-256 of the host static key) advertised in
+    /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
+    /// server loads the host identity.
+    public private(set) var syncHostID: String?
     /// Whether the iPhone remote server is currently listening.
     public private(set) var syncRunning = false
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
@@ -5145,10 +5152,13 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync server lifecycle (iPhone remote access)
 
-    /// Start advertising + listening for iPhone clients (SYNC §3.1) on the transport the
-    /// Settings picker selects — LAN (Bonjour + TCP) or the user's tailnet. Idempotent;
-    /// single-flight (the tailnet path awaits a node login for seconds, and a toggle-off or
-    /// picker change during that window is honored at the commit point).
+    /// Start advertising + listening for remote clients (SYNC §3.1) on **every** connection
+    /// method the Settings checkboxes enable — LAN (Bonjour + TCP) and/or the user's
+    /// tailnet — merged by `CompositeSyncListener`. A method that fails to start degrades
+    /// to a per-method status row instead of taking the server down; only when nothing can
+    /// listen does the start fail. Idempotent; single-flight (the tailnet path awaits a
+    /// node login for seconds, and a toggle-off or method change during that window is
+    /// honored at the commit point).
     public func startSyncServer() async {
         guard syncHost == nil, !syncStartInFlight else { return }
         syncStartInFlight = true
@@ -5158,6 +5168,7 @@ public final class AppStore: ConflictArbiter {
         }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
         let identity = HostIdentityStore.loadOrCreate()
+        syncHostID = identity.hostID
         // Persist paired-device pins to disk so they survive a sync-server restart (notably a
         // canary auto-update relaunch); an in-memory store forgot every phone on each launch,
         // which broke reconnects with an unrecoverable "handshake closed" (see FilePairedDeviceStore).
@@ -5172,43 +5183,58 @@ public final class AppStore: ConflictArbiter {
         let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: pushRelay)
 
         while true {
-            let transport = SyncTransportSetting.resolve()
-            let listener: any SyncListener
-            switch transport {
-            case .lan:
-                let lanListener = LANListener(identityFingerprint: identity.fingerprint)
-                syncLANListener = lanListener
-                listener = lanListener
-            case .tailnet:
+            let enabled = SyncTransportSetting.resolveEnabled()
+            var health: [SyncTransportHint: String] = [:]
+            var children: [(transport: SyncTransportHint, listener: any SyncListener)] = []
+
+            if enabled.contains(.tailnet) {
                 do {
                     let tailnetListener = try await startTailnetListener()
-                    // LAN stays on alongside the tailnet: the QR carries both hints, and
-                    // the phone prefers LAN when it's reachable, falling back to tailnet.
-                    let lanListener = LANListener(identityFingerprint: identity.fingerprint)
                     syncTailnetListener = tailnetListener
-                    syncLANListener = lanListener
-                    listener = CompositeSyncListener([tailnetListener, lanListener])
+                    children.append((.tailnet, tailnetListener))
                 } catch {
                     tailnetStatus = await TailnetNode.shared.status.label
                     // A half-started node must not outlive its failed start — nothing
                     // else would own (or ever stop) it.
                     await TailnetNode.shared.stop()
-                    lastError = "Couldn't start remote access over Tailscale: \(error.localizedDescription)"
-                    return
+                    health[.tailnet] = "Tailscale: \(error.localizedDescription)"
                 }
-            case .relay:
-                // SYNC_PROTOCOL §3.2 — the relay data transport doesn't exist yet; the picker
-                // disables this choice, so only a stale defaults value lands here.
-                lastError = "Relay connections aren't available yet — choose LAN or Tailnet."
+            }
+            if enabled.contains(.lan) {
+                let lanListener = LANListener(identityFingerprint: identity.fingerprint)
+                syncLANListener = lanListener
+                children.append((.lan, lanListener))
+            }
+            if enabled.contains(.relay) {
+                // SYNC_PROTOCOL §3.2 — the relay data transport doesn't exist yet; the
+                // checkbox is disabled, so only a stale defaults value lands here.
+                health[.relay] = "Relay connections aren't available yet."
+            }
+            guard !children.isEmpty else {
+                syncTransportHealth = health
+                lastError = "Couldn't start remote access: "
+                    + (health.values.first ?? "no connection methods are enabled.")
                 return
             }
+
+            // Child start failures inside the composite (e.g. the LAN port) degrade to a
+            // status row, matching the tailnet handling above. The callback fires on the
+            // sync host's executor mid-`start`, so it records into a locked box the commit
+            // point below reads — not directly into observable state (ordering race).
+            let transports = children.map(\.transport)
+            let startFailures = TransportFailureBox()
+            let listener: any SyncListener = children.count == 1
+                ? children[0].listener
+                : CompositeSyncListener(children.map(\.listener)) { index, error in
+                    startFailures.record(transports[index], "\(error.localizedDescription)")
+                }
 
             // Release whatever this pass brought up without committing it.
             func abandon() async {
                 listener.stop()
                 syncLANListener = nil
                 syncTailnetListener = nil
-                if transport == .tailnet {
+                if children.contains(where: { $0.transport == .tailnet }) {
                     await TailnetNode.shared.stop()
                     tailnetStatus = nil
                 }
@@ -5217,7 +5243,7 @@ public final class AppStore: ConflictArbiter {
                 await abandon()
                 return
             }
-            if SyncTransportSetting.resolve() != transport {  // picker changed mid-start
+            if SyncTransportSetting.resolveEnabled() != enabled {  // methods changed mid-start
                 await abandon()
                 continue
             }
@@ -5233,11 +5259,17 @@ public final class AppStore: ConflictArbiter {
                 }
                 syncHost = host
                 syncListener = listener
-                syncTransport = transport
+                let failed = startFailures.snapshot()
+                for (transport, message) in failed {
+                    health[transport] = "\(transport.label): \(message)"
+                }
+                syncActiveTransports = Set(transports).subtracting(failed.keys)
+                syncTransportHealth = health
                 syncRunning = true
                 await refreshPairedDevices()
             } catch {
                 await abandon()
+                syncTransportHealth = health
                 lastError = "Couldn't start remote access: \(error)"
             }
             return
@@ -5276,40 +5308,36 @@ public final class AppStore: ConflictArbiter {
         // A start may be mid-flight (node login); it checks this at its commit point and
         // abandons what it brought up.
         if syncStartInFlight { syncStopRequested = true }
+        let hadTailnet = syncTailnetListener != nil
         await syncHost?.stop()
         syncHost = nil
         syncListener = nil
         syncLANListener = nil
         syncTailnetListener = nil
+        syncActiveTransports = []
+        syncTransportHealth = [:]
         syncRunning = false
         pairingQR = nil
-        if syncTransport == .tailnet {
+        if hadTailnet {
             await TailnetNode.shared.stop()
             tailnetStatus = nil
         }
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
-    /// The QR carries every active transport's connection hint: always the Mac's LAN
-    /// IP + port (Bonjour is only a fallback), plus the tailnet IP + fixed port when the
+    /// The QR carries every active method's connection hint: the Mac's LAN IP + port when
+    /// LAN is up (Bonjour is only a fallback), plus the tailnet IP + fixed port when the
     /// tailnet is on — the phone tries LAN first and falls back to the tailnet.
     public func beginPairing() async {
         guard let syncHost else { return }
-        let payload: PairingPayload
-        switch syncTransport {
-        case .tailnet:
-            let addrs = await TailnetNode.shared.addresses
-            payload = await syncHost.beginPairing(
-                lanHost: LANAddress.primaryIPv4(),
-                lanPort: syncLANListener?.assignedPort,
-                transport: .tailnet,
-                tailnetHost: addrs?.ip4 ?? addrs?.ip6,
-                tailnetPort: syncTailnetListener?.port)
-        case .lan, .relay:
-            payload = await syncHost.beginPairing(
-                lanHost: LANAddress.primaryIPv4(),
-                lanPort: syncLANListener?.assignedPort)
-        }
+        let tailnetActive = syncActiveTransports.contains(.tailnet) && syncTailnetListener != nil
+        let addrs = tailnetActive ? await TailnetNode.shared.addresses : nil
+        let payload = await syncHost.beginPairing(
+            lanHost: LANAddress.primaryIPv4(),
+            lanPort: syncLANListener?.assignedPort,
+            transport: tailnetActive ? .tailnet : .lan,
+            tailnetHost: addrs?.ip4 ?? addrs?.ip6,
+            tailnetPort: tailnetActive ? syncTailnetListener?.port : nil)
         pairingQR = try? payload.qrString()
     }
 
@@ -5326,6 +5354,26 @@ public final class AppStore: ConflictArbiter {
 
     private func refreshPairedDevices() async {
         pairedDevices = (await syncHost?.pairedDevices() ?? []).sorted { $0.pairedAt < $1.pairedAt }
+    }
+
+    /// Collects per-transport start failures from `CompositeSyncListener`, which reports on
+    /// the sync host's executor mid-`start` — the commit point reads the snapshot back on
+    /// the main actor instead of racing observable state.
+    private final class TransportFailureBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var failures: [SyncTransportHint: String] = [:]
+
+        func record(_ transport: SyncTransportHint, _ message: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            failures[transport] = message
+        }
+
+        func snapshot() -> [SyncTransportHint: String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return failures
+        }
     }
 
     // MARK: - Sync host bridge support
@@ -5376,7 +5424,10 @@ public final class AppStore: ConflictArbiter {
 /// `@MainActor`, satisfying the protocol's `async` requirements via cross-actor hops.
 extension AppStore: SyncHostBridge {
     public var hostInfo: HostInfo {
-        HostInfo(hostID: syncHostName, hostName: syncHostName)
+        // hostID is the key hash (rename-proof, collision-free) — never the display name.
+        // `startSyncServer` sets it before any connection can ask; the name fallback covers
+        // only tests that drive the bridge without the server.
+        HostInfo(hostID: syncHostID ?? syncHostName, hostName: syncHostName)
     }
 
     public var capabilities: WireCapabilities {
@@ -5386,7 +5437,20 @@ extension AppStore: SyncHostBridge {
         WireCapabilities(
             canModifyToolInput: true,
             allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],
-            canFetchDiff: true)
+            canFetchDiff: true,
+            canListPeers: true)
+    }
+
+    /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
+    /// live connection. Feeds the phone's mesh device list and the transfer destination picker.
+    public func peerSummaries() async -> [PeerSummary] {
+        let online = await syncHost?.connectedDeviceIDs() ?? []
+        return pairedDevices.map { device in
+            PeerSummary(
+                deviceID: device.deviceID, label: device.label, kind: device.kind,
+                capabilities: device.capabilities, online: online.contains(device.deviceID),
+                lastSeenAt: device.lastSeenAt)
+        }
     }
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }

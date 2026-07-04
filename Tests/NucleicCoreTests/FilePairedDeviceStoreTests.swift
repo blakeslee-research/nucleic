@@ -67,4 +67,34 @@ import NucleicProtocol
         await store.upsert(device("fresh"))
         #expect(await store.device("fresh") != nil)
     }
+
+    /// Mesh P4: a store file written before `kind`/`capabilities` existed must load, defaulting
+    /// to an iPhone with no capabilities — no migration, no data loss.
+    @Test func preMeshPinDecodesWithDefaults() throws {
+        // The exact JSON a pre-mesh host wrote (no kind / capabilities keys).
+        let legacyJSON = """
+        [{"deviceID":"iphone-1","label":"iPhone","staticPublicKey":"\(Data(repeating: 0xAB, count: 32).base64EncodedString())",\
+        "scope":"control","pushToken":"tok","pairedAt":760000000,"lastSeenAt":760000500}]
+        """
+        let devices = try JSONDecoder().decode([PairedDevice].self, from: Data(legacyJSON.utf8))
+        #expect(devices.count == 1)
+        #expect(devices[0].kind == .iphone)
+        #expect(devices[0].capabilities == .none)
+        #expect(devices[0].deviceID == "iphone-1")
+    }
+
+    @Test func meshFieldsRoundTripThroughTheStore() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var mac = device("mac-b")
+        mac.kind = .mac
+        mac.capabilities = .hostAndAgents
+        let store = FilePairedDeviceStore(url: url)
+        await store.upsert(mac)
+
+        let reopened = FilePairedDeviceStore(url: url)
+        let loaded = await reopened.device("mac-b")
+        #expect(loaded?.kind == .mac)
+        #expect(loaded?.capabilities == .hostAndAgents)
+    }
 }
