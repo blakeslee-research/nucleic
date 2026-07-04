@@ -591,8 +591,11 @@ public actor SessionController {
     }
 
     /// The raw `Claude Code-credentials` Keychain generic-password value (the OAuth JSON),
-    /// or nil if there's no such item (e.g. API-key auth, or not logged in).
+    /// or nil if there's no such item (e.g. API-key auth, or not logged in). Honors the same
+    /// kill switch as ``ClaudeLoginKeychain``: `security find-generic-password` triggers the
+    /// very ACL prompt that can't be shown headless, and `waitUntilExit` would block on it.
     private static func readKeychainCredentials() -> String? {
+        guard !ClaudeLoginKeychain.disabled else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]

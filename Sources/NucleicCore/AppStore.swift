@@ -842,7 +842,7 @@ public final class AppStore: ConflictArbiter {
     /// Called at the end of `loadProjects()`, so it re-runs after every project create/convert/
     /// delete (all of which reload). Idempotent — safe to run repeatedly.
     public func reconcileContainerService() {
-        let defaults = UserDefaults.standard
+        let defaults = ContainerServiceSettings.defaults
         // First-install remnant scan runs exactly once, before the marker is set.
         if !defaults.bool(forKey: ContainerServiceSettings.didCompleteFirstLaunchKey) {
             if !ProjectCloner.controlledRemnants().isEmpty {

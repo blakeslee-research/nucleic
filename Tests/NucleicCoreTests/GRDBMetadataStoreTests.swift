@@ -3,7 +3,9 @@ import Testing
 
 @testable import NucleicCore
 
-@Suite("GRDBMetadataStore — in-memory SQLite")
+// `.isolatedContainerSettings`: `controllerPersistsThroughPipeline` starts a SessionController
+// turn, whose spawn gate reads ContainerServiceSettings — pin it to a clean task-local suite.
+@Suite("GRDBMetadataStore — in-memory SQLite", .isolatedContainerSettings)
 struct GRDBMetadataStoreTests {
     let now = Date(timeIntervalSince1970: 1_700_000_000)
 
