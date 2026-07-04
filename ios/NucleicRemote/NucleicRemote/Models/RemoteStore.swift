@@ -290,6 +290,17 @@ final class RemoteStore: ObservableObject {
             +  if (!token) throw new AuthError("missing bearer token")
                return verify(token)
              }
+            diff --git a/auth/session.ts b/auth/session.ts
+            new file mode 100644
+            --- /dev/null
+            +++ b/auth/session.ts
+            @@ -0,0 +1,6 @@
+            +export interface Session {
+            +  userId: string
+            +  issuedAt: number
+            +}
+            +
+            +export const SESSION_TTL = 3600
             """)
     }
 
@@ -648,11 +659,17 @@ final class RemoteStore: ObservableObject {
         ApprovalID(rawValue: "demo-appr-\(sessionID.rawValue)")
     }
 
-    func closeOpen() {
-        if let id = openSessionID {
-            send(.unsubscribe(id))
-            markOpened(id)  // everything up to now has been seen
-        }
+    /// Close a session's live subscription. `id` names *which* session is closing — the detail
+    /// view passes its own. On iPad's split view, switching session A→B can mount B (which calls
+    /// `open(B)`, setting `openSessionID = B`) *before* A's detail disappears; so we always
+    /// unsubscribe the named session but only tear down the shared open-state when it still
+    /// belongs to that session — otherwise we'd wipe B's freshly-loaded transcript. Called with
+    /// no argument it closes whatever is currently open (the iPhone push/pop path, unchanged).
+    func closeOpen(_ id: SessionID? = nil) {
+        guard let target = id ?? openSessionID else { return }
+        send(.unsubscribe(target))
+        markOpened(target)  // everything up to now has been seen
+        guard openSessionID == target else { return }
         openSessionID = nil
         openEvents = []
         openApprovals = []
