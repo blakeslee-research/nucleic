@@ -11,8 +11,22 @@ struct RemoteAccessSection: View {
     @State private var showPairing = false
     @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
 
+    private var iosRemote: IOSRemoteLink { IOSRemoteLink.forCurrentBuild() }
+
     var body: some View {
         Section("iPhone remote access") {
+            // Step 0 — get the companion app. Shown regardless of channel and regardless of
+            // whether remote access is running, so someone who hasn't installed NucleicRemote
+            // yet can grab the build that matches this Mac before there's anything to pair.
+            Link(destination: iosRemote.url) {
+                Label("Get NucleicRemote (\(iosRemote.name)) for iPhone",
+                      systemImage: "iphone.and.arrow.forward")
+            }
+            Text("The iPhone companion ships through TestFlight, one app per channel. This opens "
+                 + "the TestFlight invite for the \(iosRemote.name) build that pairs with this Mac.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
