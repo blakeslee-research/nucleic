@@ -40,7 +40,14 @@ struct RemoteAccessSection: View {
     @State private var showPairing = false
     @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
 
-    private var iosRemote: IOSRemoteLink { IOSRemoteLink.forCurrentBuild() }
+    /// The Canary iOS companion is gated to trusted testers, so surface that requirement — but only
+    /// until an iPhone actually pairs, which itself proves the user already has trusted-tester access.
+    private var isCanaryBuild: Bool {
+        switch BuildInfo.current.channel {
+        case .local, .canary: true          // local is dev-interchangeable with canary
+        case .beta, .releaseCandidate, .release: false
+        }
+    }
 
     var body: some View {
         Section("iPhone remote access") {
