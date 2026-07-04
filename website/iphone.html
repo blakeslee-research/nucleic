@@ -110,6 +110,14 @@
   .btn.appstore{display:inline-flex;align-items:center;gap:8px}
   .btn.appstore svg{width:16px;height:16px;flex:none;margin-top:-2px}
   .btn.appstore.soon{opacity:.38;pointer-events:none;cursor:default}
+  /* Mac link + App Store CTA are hidden until the hero's App Store button has
+     scrolled out of view above the viewport — until then the hero carries the
+     CTA and the bar stays uncluttered (mirrors index.html's top bar). The .soon
+     placeholder keeps its grayed, inert look even once revealed. */
+  #nav-mac,#nav-dl{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
+  #nav-mac.show,#nav-dl.show{visibility:visible;transform:none}
+  #nav-mac.show,#nav-dl.show:not(.soon){opacity:1;pointer-events:auto}
+  #nav-dl.show.soon{opacity:.38}
   @media (max-width:720px){ .nav .lk{display:none} .brand .tag{display:none} .bar{gap:12px} }
 
   /* ---------- hero ---------- */
