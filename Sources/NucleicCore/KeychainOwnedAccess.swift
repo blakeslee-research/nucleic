@@ -1,40 +1,155 @@
 import Foundation
 import Security
 
-/// Shared helper for storing Nucleic's **own** secrets in the login Keychain so the app reads them
-/// back *silently* — without the "Nucleic wants to use your confidential information stored in
-/// <item>" authorization panel.
+/// Shared persistence for Nucleic's **own** secrets so the app reads them back *silently* — without
+/// the "Nucleic wants to use your confidential information stored in <item>" authorization panel —
+/// while keeping every other process gated out.
 ///
-/// **Why the panel appears at all.** On the macOS login Keychain, an item's access control list
-/// (ACL) — not its `kSecAttrAccessible` attribute — is what decides between a silent read and the
-/// authorization panel: an application named in the item's trusted-application list reads it with no
-/// prompt; every other process is gated behind the panel. A generic-password item added with no
-/// explicit `kSecAttrAccess` gets a *default* ACL whose lone trusted app is captured from the
-/// creating binary at add-time, and that capture is brittle across app updates — a new version, a
-/// re-sign, or a move can leave the running Nucleic no longer matching the stored trust, so the
-/// system prompts the user to re-authorize Nucleic's access to a secret Nucleic itself owns.
+/// **Why the old login-Keychain approach couldn't stay silent.** The login Keychain gates each item
+/// on *two independent* things: its access-control list (ACL, which names trusted applications) and,
+/// since macOS Sierra, its **ACL partition list** (`teamid:…` / `apple:` partitions). Even when
+/// Nucleic is named in the trusted-application list, an item whose partition list doesn't include
+/// Nucleic's partition still triggers the panel — and there is *no public API* to set the partition
+/// list when creating an item (it's what the `security set-key-partition-list` CLI exists to patch).
+/// So a login-Keychain item created programmatically can't be made reliably silent for the very app
+/// that owns it: exactly the "the app is asking permission to read its own secret" symptom.
 ///
-/// **The fix.** Attach an ACL built from `SecTrustedApplicationCreateFromPath(nil, …)`, which trusts
-/// *this* application by its code-signing designated requirement (stable across versions for a
-/// Developer-ID-signed app). Nucleic then reads its own items with no prompt, while any unrelated
-/// process still hits the panel — the secret stays gated against everything that isn't Nucleic.
+/// **The fix: the data-protection Keychain.** `kSecUseDataProtectionKeychain` selects the modern
+/// Keychain, where access is governed by the app's **access group** (derived from its code signature
+/// / the `keychain-access-groups` entitlement in `signing/nucleic.entitlements`), *not* by ACLs or
+/// partition lists. The owning app reads its items silently and permanently — surviving Sparkle
+/// updates and re-signs — while any other process still can't reach them. All channels share one
+/// team-prefixed access group (`L7UDTQ6F5W.xyz.blakeslee.nucleic`), so a canary and a stable install
+/// see the same items, exactly as the shared login Keychain did before.
 ///
-/// This is the pattern `GitHubCredentialStore` established; centralizing it here lets every
-/// Nucleic-owned store (`HostIdentityStore`, `ControlAPIKeyStore`, `RelayCredentialStore`, the
-/// heartbeat install-id) share one implementation and one migration.
+/// **Ad-hoc / unsigned fallback.** A local dev build is ad-hoc signed (no Team ID), so it can't claim
+/// a team-prefixed access group and the data-protection Keychain reports `errSecMissingEntitlement`.
+/// `dataProtectionAvailable` probes for that once and, when it's missing, every operation falls back
+/// to the login Keychain with the app-owned ACL — the prior behavior — so local builds keep working
+/// (they just don't get the silent guarantee, which they never could across constant re-signs anyway).
 ///
-/// Not for the `Claude Code-credentials` item: that one is deliberately *shared* with Claude Code
-/// and other clients and only ever updated in place (see ``ClaudeLoginKeychain``), so it must keep
-/// whatever ACL its creator gave it — owning it would lock the other clients out.
+/// **One-time migration.** An install that predates this change kept its secret in the login Keychain.
+/// `copyData` notices the data-protection Keychain is empty, reads the legacy item across (this one
+/// read may show the panel a final time if the user never clicked "Always Allow"), writes it into the
+/// data-protection Keychain, and drops the legacy copy — silent from then on. No secret is deleted
+/// until its data-protection copy is confirmed, so a failed migration can't lose it.
+///
+/// Not for the `Claude Code-credentials` item: that one is deliberately *shared* with Claude Code and
+/// other clients (see ``ClaudeLoginKeychain``) and must keep whatever ACL its creator gave it —
+/// owning it would lock the other clients out.
 enum KeychainOwnedAccess {
-    /// An access object naming the running app as the sole trusted application, or `nil` if the
-    /// platform can't vend one (in which case callers should fall back to a plain add rather than
-    /// dropping the secret). `label` is only the human-readable name shown in Keychain Access.
+    /// Whether this build can use the data-protection Keychain. A signed build carrying the
+    /// `keychain-access-groups` entitlement can; an ad-hoc/unsigned build can't (the platform
+    /// answers `errSecMissingEntitlement`), and then callers fall back to the login Keychain.
     ///
-    /// Uses the legacy `SecTrustedApplication`/`SecAccess` API. It's deprecated (SecKeychain is), but
-    /// it remains the only way to set a *login-Keychain ACL* — the data-protection keychain has no
-    /// per-app trusted-application concept — so it's still current on the macOS 26 floor.
-    static func appOwned(label: String = "Nucleic") -> SecAccess? {
+    /// Probed once (thread-safe lazy `let`) with a harmless lookup for a nonexistent account: any
+    /// answer other than `errSecMissingEntitlement` means the data-protection Keychain is reachable.
+    private static let dataProtectionAvailable: Bool = {
+        let status = SecItemCopyMatching([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrAccount as String: "com.nucleic.__dp_probe__",
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnData as String: true,
+        ] as CFDictionary, nil)
+        return status != errSecMissingEntitlement
+    }()
+
+    // MARK: - Store API (used by every Nucleic-owned Keychain store)
+
+    /// Read the secret selected by `identity` (a query naming exactly one item by class +
+    /// account [+ service], with *no* return/limit/value keys). Prefers the data-protection
+    /// Keychain; migrates a legacy login-Keychain copy across on first use. Returns `nil` only when
+    /// the secret is genuinely absent (or an existing one couldn't be read).
+    static func copyData(_ identity: [String: Any]) -> Data? {
+        guard dataProtectionAvailable else { return rawRead(identity) }
+        if let data = rawRead(dataProtection(identity)) { return data }
+        // Empty in the data-protection Keychain — an older install kept it in the login Keychain.
+        // Migrate it once (this legacy read is the last that can surface the panel), then delete the
+        // login copy so future reads hit the data-protection Keychain silently.
+        guard let legacy = rawRead(identity) else { return nil }
+        var add = dataProtection(identity)
+        add[kSecValueData as String] = legacy
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        if SecItemAdd(add as CFDictionary, nil) == errSecSuccess {
+            SecItemDelete(identity as CFDictionary)  // confirmed; drop the panel-prone login copy
+        }
+        return legacy
+    }
+
+    /// Store (replacing any prior copy) the secret. `base` carries the class, the identifying
+    /// attributes, and `kSecValueData`. Writes to the data-protection Keychain when available, else
+    /// the login Keychain with the app-owned ACL. Returns the `OSStatus` of whichever add ran.
+    @discardableResult
+    static func set(_ base: [String: Any], label: String = "Nucleic") -> OSStatus {
+        var identity = base
+        identity.removeValue(forKey: kSecValueData as String)
+        if dataProtectionAvailable {
+            SecItemDelete(dataProtection(identity) as CFDictionary)
+            var add = dataProtection(base)
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            let status = SecItemAdd(add as CFDictionary, nil)
+            if status == errSecSuccess {
+                SecItemDelete(identity as CFDictionary)  // clear any legacy login copy too
+                return status
+            }
+            // Fall through to the login Keychain if the data-protection add was rejected.
+        }
+        SecItemDelete(identity as CFDictionary)
+        return addLoginKeychain(base, label: label)
+    }
+
+    /// Remove the secret from both Keychains. Succeeds whether or not one was present.
+    static func remove(_ identity: [String: Any]) {
+        SecItemDelete(dataProtection(identity) as CFDictionary)
+        SecItemDelete(identity as CFDictionary)
+    }
+
+    // MARK: - Data-protection Keychain helpers
+
+    /// `query` with the data-protection Keychain selected. The access group is left implicit: the
+    /// single `keychain-access-groups` entitlement is the app's default group, so adds land there
+    /// and reads search it — no need to name it (or duplicate the string) here.
+    private static func dataProtection(_ query: [String: Any]) -> [String: Any] {
+        var q = query
+        q[kSecUseDataProtectionKeychain as String] = true
+        return q
+    }
+
+    /// Fetch one item's data for `query` (any Keychain), adding the return/limit keys.
+    private static func rawRead(_ query: [String: Any]) -> Data? {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess else { return nil }
+        return item as? Data
+    }
+
+    // MARK: - Login-Keychain fallback (ad-hoc / unsigned builds)
+
+    /// `SecItemAdd` `base` into the login Keychain with an ACL naming *this* app as the sole trusted
+    /// application, so it reads back with no prompt where the platform honors it. Falls back to a
+    /// plain `kSecAttrAccessibleAfterFirstUnlock` add if the ACL can't be built or is rejected.
+    @discardableResult
+    private static func addLoginKeychain(_ base: [String: Any], label: String) -> OSStatus {
+        if let access = appOwned(label: label) {
+            var owned = base
+            owned[kSecAttrAccess as String] = access
+            let status = SecItemAdd(owned as CFDictionary, nil)
+            if status == errSecSuccess { return status }
+            // ACL-bearing add rejected — fall through rather than lose the secret. (kSecAttrAccess
+            // and kSecAttrAccessible are mutually exclusive, so swap them.)
+        }
+        var plain = base
+        plain[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(plain as CFDictionary, nil)
+    }
+
+    /// An access object naming the running app as the sole trusted application, or `nil` if the
+    /// platform can't vend one. Uses the legacy `SecTrustedApplication`/`SecAccess` API — deprecated,
+    /// but still the only way to set a login-Keychain ACL, and only reached on the ad-hoc fallback.
+    private static func appOwned(label: String) -> SecAccess? {
         var trustedApp: SecTrustedApplication?
         // A nil path means "the application calling this function" — i.e. Nucleic itself.
         guard SecTrustedApplicationCreateFromPath(nil, &trustedApp) == errSecSuccess,
@@ -44,47 +159,5 @@ enum KeychainOwnedAccess {
         guard SecAccessCreate(label as CFString, [trustedApp] as CFArray, &access) == errSecSuccess
         else { return nil }
         return access
-    }
-
-    /// `SecItemAdd` `base` (which must already carry the class / identifying attributes / value)
-    /// with the app-owned ACL attached, so Nucleic reads the new item without a prompt. If the ACL
-    /// can't be built or the ACL-bearing add is rejected, falls back to a plain
-    /// `kSecAttrAccessibleAfterFirstUnlock` add — the prior behavior — rather than failing the
-    /// write. Returns the `OSStatus` of whichever add ran.
-    @discardableResult
-    static func add(_ base: [String: Any], label: String = "Nucleic") -> OSStatus {
-        if let access = appOwned(label: label) {
-            var owned = base
-            owned[kSecAttrAccess as String] = access
-            let status = SecItemAdd(owned as CFDictionary, nil)
-            if status == errSecSuccess { return status }
-            // The ACL-bearing add was rejected — fall through to a plain add rather than losing the
-            // secret. (kSecAttrAccess and kSecAttrAccessible are mutually exclusive, so swap them.)
-        }
-        var plain = base
-        plain[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(plain as CFDictionary, nil)
-    }
-
-    /// Best-effort, one-time migration for an item an *older* Nucleic stored with no app-owned ACL:
-    /// give the existing item the app-owned ACL so it stops re-prompting on future app updates.
-    ///
-    /// `identity` selects exactly one item (class + account/service, no value). Uses `SecItemUpdate`
-    /// to set `kSecAttrAccess` in place — the item and its secret are never deleted, so a failed
-    /// migration can't lose the secret. Guarded by a `UserDefaults` flag keyed on `migrationKey` so
-    /// it runs at most once per install (and only flips the flag when the update actually succeeds,
-    /// so a transient failure is retried next launch). A no-op when the item doesn't exist.
-    static func reownOnce(identity: [String: Any], migrationKey: String, label: String = "Nucleic") {
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: migrationKey) else { return }
-        guard let access = appOwned(label: label) else { return }
-        let status = SecItemUpdate(
-            identity as CFDictionary,
-            [kSecAttrAccess as String: access] as CFDictionary)
-        // errSecItemNotFound → nothing stored yet; the next add() owns it from birth, so consider
-        // the migration settled either way and don't keep re-checking on every launch.
-        if status == errSecSuccess || status == errSecItemNotFound {
-            defaults.set(true, forKey: migrationKey)
-        }
     }
 }
