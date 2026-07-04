@@ -1,8 +1,9 @@
 # Nucleic — Multi-Device Mesh + Session Transfer
 
-> **Status (2026-07-04): in progress.** Phase 1 done; Phase 2 core done (deploy-gated remainder
-> pending); Phase 4 foundation done; Phases 3 & 5 not started. Test counts below are green as of
-> this writing (Swift: 724 core + 91 protocol; edge: 50). Design derived from a 6-lane code explore
+> **Status (2026-07-04): in progress.** Phases 1 & 4 done; Phase 2 core done (deploy-gated
+> remainder pending); Phase 5 engine + destination integration done (source-side driver + UI
+> pending); Phase 3 not started. Test counts below are green as of this writing
+> (Swift: 766 core + 105 protocol; edge: 50). Design derived from a 6-lane code explore
 > + 3 design passes + adversarial critique; full working notes in the session plan
 > `lively-puzzling-cloud.md`.
 
@@ -87,9 +88,9 @@ key `nucleic.pairedHosts`.
   iOS `RemoteStore` relay candidate un-gated, then deploy `nucleic-edge` (KV, secrets, APNS .p8,
   custom domains per [PUSH_SETUP.md](PUSH_SETUP.md)) and smoke test.
 
-### ◐ Phase 4 — Peer model + `listPeers` presence — FOUNDATION DONE + tested
+### ✅ Phase 4 — Peer model, Mac↔Mac pairing, presence — DONE, tested
 
-**Done + verified:**
+**Foundation (P4a):**
 - [PeerTypes.swift](../Sources/NucleicProtocol/Sync/PeerTypes.swift): `PeerKind`,
   `PeerCapabilities`, `WireClientCapabilities`, `PeerSummary`.
 - `Hello.deviceKind` + `clientCaps` (optional); `WireCapabilities.canListPeers`;
@@ -101,10 +102,63 @@ key `nucleic.pairedHosts`.
 - Tests: `WireMessageTests` (codec + backcompat), `SyncHostTests` (loopback `listPeers` + device-kind
   at pairing), `FilePairedDeviceStoreTests` (pre-mesh decode defaults).
 
-**Remainder (not started):** `PeerClient` (Mac dials peer Macs via `SyncClient`, claims `.control`),
-Mac↔Mac pairing UI in `RemoteAccessView` ("Pair another Mac…" via pasted `nucleic://pair` URL) +
-peers list, `SyncHost` per-`deviceID` connection dedup (keep-newest, 2 s grace), optional
-`Hello.addresses`/`Welcome.addresses` (`PeerAddresses`) + an `addressUpdate` verb.
+**Remainder (P4b) — done + verified:**
+- **Addresses on the wire:** `PeerAddresses {lanHint, tailnet, relayRoomID, updatedAt}`
+  ([PeerTypes.swift](../Sources/NucleicProtocol/Sync/PeerTypes.swift)); optional
+  `Hello.addresses` / `Welcome.addresses`; `ClientMsg.addressUpdate(PeerAddresses)` gated on new
+  `WireCapabilities.canUpdateAddresses` (the sender refreshes its *own* store row);
+  `PairedDevice.addresses` (decode-defaulted). The relay hint stays nil until P2 deploys.
+- **`PeerClient`** ([PeerClient.swift](../Sources/NucleicCore/Sync/PeerClient.swift)): the Mac
+  dials paired sibling Macs with the same `SyncClient` the iPhone uses — `.control` claim,
+  `deviceKind: mac`, `clientCaps {mesh: 1, canHost, canRunAgents}` — serial LAN→tailnet dial
+  with per-candidate timeout, capped backoff, live presence stream, `listPeers` only when
+  advertised. Dial seam ([PeerDialer.swift](../Sources/NucleicCore/Sync/PeerDialer.swift)):
+  `MacPeerDialer` = new outbound `LANDialChannel` (dial-side `LANChannel` with a TCP-ready
+  timeout) + `TailnetNode.shared.dial` off the node the listener already runs.
+- **Symmetric pairing, one store.** `pair(with:)` (pasted `nucleic://pair` link) pins the
+  remote Mac into the *same* `PairedDeviceStore` the host pins inbound devices into — and the
+  accepting Mac's ordinary hello path pins the joiner — so one paste makes **both directions**
+  dialable (what P5's "source dials destination" needs regardless of who pasted). Records with
+  `kind.canOwnSessions && capabilities.canHost` are the dial targets; revoke = one store row.
+- **Accepting-Mac confirm (locked decision #4):** mac-kind first pairings consult
+  `SyncHostBridge.approveMacPairing` (defaulted true for tests/minimal hosts); `AppStore`
+  publishes `pendingMacPairRequest` → confirm dialog on the QR sheet, 120 s fail-closed
+  timeout, denied on sheet close/server stop. Phones keep pure TOFU.
+- **`SyncHost` per-deviceID dedup:** keep-newest with a configurable grace
+  (default 2 s) — the old handler is closed after the grace; registry keyed post-hello only.
+- **UI** ([RemoteAccessView.swift](../Sources/NucleicApp/RemoteAccessView.swift)): "Paired
+  Macs" section (presence dot, transport, revoke, per-peer error), "Pair another Mac…"
+  paste-link sheet, QR sheet doubles as copy-link ("Add device…"), confirm dialog.
+  `AppStore.meshPeers` / `inboundConnectedDeviceIDs` publish live presence
+  (`SyncHostBridge.meshPeersChanged` fires on pair/connect/disconnect/addressUpdate, which
+  also fixed the stale `pairedDevices` list).
+- Tests: `WireMessageTests` (PeerAddresses codec, legacy tolerance, addressUpdate, capability
+  flag), `SyncHostTests` (dedup keep-newest + distinct-device coexistence, hello/welcome
+  address exchange, addressUpdate → store, mac-confirm decline/phone-skip),
+  `PeerClientTests` (pair-via-link pins both sides, IK reconnect after drop, `listPeers`
+  gating vs a non-advertising host, unpair, self-pair/garbage-code rejects, endpoint
+  derivation incl. bracketed IPv6), `FilePairedDeviceStoreTests` (foundation-era JSON without
+  addresses still loads).
+
+**Hardening (adversarial review pass):** a 4-dimension × 2-refuter review surfaced and fixed —
+the mac-pairing confirm is now enforced on the *reconnect* promotion path too (a device can't
+pair as a phone then reconnect claiming `deviceKind: mac` to skip the confirm), and the
+existing-device hello branch requires the just-authenticated static key to match the pin (a
+pairing party can't claim another device's `deviceID` to hijack its record/registry slot); the
+`startPeerClient` post-commit awaits are guarded against a racing `stopSyncServer` (host-token
+check); the mac-pairing confirm timer is stored and cancelled on resolve (no stale timer denying
+a later attempt); `pair()` treats a pre-welcome `wireError` as terminal (no re-prompting the
+accepting user per hinted endpoint) and classifies decline vs unreachable; `consume()`/`pair()`
+have a handshake deadline (a silent endpoint no longer wedges the manage loop); `setPresence`
+won't resurrect an unpaired peer from an in-flight event; `meshPeersChanged` no-ops once the
+server is down (a closing handler no longer wipes `pairedDevices`); the pairing UI cancels an
+in-flight `pair()` on dismiss; `LANDialChannel` cancels on `.failed` and enables TCP keepalive.
+
+**Known limits:** `addressUpdate` fires only when this Mac's own addresses change (the pre-pair
+refresh + `setLocalAddresses`); it's not yet wired to a live listener-port watcher. Mac↔Mac
+revoke is one-sided — the revoked Mac keeps dialing and reads as offline (it can't distinguish
+revocation from the host being down). Half-open detection is TCP-keepalive on the LAN path only;
+a tailnet session's liveness is the tsnet layer's concern.
 
 ### ☐ Phase 3 — iOS multi-host — NOT STARTED
 
@@ -113,16 +167,73 @@ Then: `IdentityStore` single slot → `nucleic.pairedHosts` registry (+ migratio
 `[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)`; notifications /
 Live Activity host-qualified; host switcher UI; demo mode with N mock hosts.
 
-### ☐ Phase 5 — Session transfer Mac→Mac — NOT STARTED (depends on P4 remainder)
+### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
-Prerequisite spike (~1 day): hand-copy a native Claude transcript between two Macs with recomputed
-cwd-dirname (incl. the sandboxed in-container-path case), try `claude --resume` — decides whether
-memory-carry ships or falls back to fresh context. Then: `session_transfer` table +
-`moved_to_device_id` columns; quiesce + `WorktreeManager.finalize`; `TransferMessages` verbs gated on
-`canReceiveSessionTransfer` (+ `.control` + mac peer); git bundle over E2EE with typed rejects
-(shallow/partial, LFS, submodules, nvrsion, nested); 2-phase commit tombstone-before-commit
-(`reconcile()`-visible transfer lock); `SessionTransferCoordinator`/`Importer`/`Package`; per-session
-"Move to <Mac>…" + bulk "Hand off active sessions…" UI. See the session plan for the full inventory.
+**Engine (done + tested):** the full 2-phase-commit transfer engine, proven end-to-end by a
+loopback test (real temp git repos + real GRDB + in-memory channel):
+- **Wire** ([TransferMessages.swift](../Sources/NucleicProtocol/Sync/TransferMessages.swift)):
+  `TransferOffer`/`Accept`/`Reject`/`Chunk`/`ChunkAck` payloads, `SessionTransferRecord`,
+  `ProjectDescriptor` (matches by UUID / root commit / normalized remote), `TransferRejectReason`
+  (raw-string, forward-compatible). `ClientMsg` source→dest verbs + `HostMsg` dest→source replies;
+  the replies **also** map to `SyncClient.Event` + `messageLoop` (the source receives them as a
+  client). `WireCapabilities.canReceiveSessionTransfer` gates every source send.
+- **Persistence (v23):** `moved_to_device_id`/`moved_at` tombstone columns (rides the existing
+  `archived` read/sweep path — **not** a new `SessionStatus` case) + a `session_transfer` table with
+  a UNIQUE-while-active index; store methods `beginTransfer`/`updateTransferState`/`activeTransfer`/
+  `allActiveTransfers`/`tombstoneSession`/`activateTransferredSession` (atomic + idempotent).
+- **Git** ([TransferGit.swift](../Sources/NucleicCore/Transfer/TransferGit.swift) +
+  [WorktreeManager.swift](../Sources/NucleicCore/Git/WorktreeManager.swift)): `createTransferBundle`
+  (prereq-based, prereq-free fallback), `createFromTransfer` (verify + fetch + worktree add),
+  `discardAfterTransfer`, `presentSHAs`/`branchExists`; `TransferGitProbe` for repo shape
+  (shallow/partial/LFS/submodule) + identity. git-bundle round-trip verified against real repos.
+- **Transcript:** `SessionHeader.maxSupported` + `TranscriptHeaderRewriter` (repoint paths / drop
+  `backendSessionID` for the fresh-context fallback) — the first consumer of transcript versioning.
+- **Coordinator/Importer/Package** ([Transfer/](../Sources/NucleicCore/Transfer/)):
+  `SessionTransferCoordinator` (source, tombstone-before-commit, windowed chunk acks, typed
+  errors), `SessionTransferImporter` (dest, stage-non-runnable → activate-on-commit, best-effort
+  native memory carry with fresh-context fallback), `SessionTransferPackage` (items + per-item
+  sha256, bundle built post-accept vs `haveSHAs`).
+
+**Destination integration (done + tested):** `ConnectionHandler` dispatches the transfer verbs
+gated on `.control` + mac peer (`peerKind` now persisted); `AppStore` owns the importer via a
+`StandardTransferImportEnvironment` (project resolution by UUID/identity, native-path computation,
+`activateTransferredSession` → reconstruct controller + broadcast), advertises the capability, and
+teaches the archived-worktree sweep to skip a mid-transfer session. Tested through the real
+`AppStore` bridge (capability advertised, unknown-project reject, known-project accept w/ haveSHAs).
+
+**Hardening (adversarial review, 4 dims × 2 refuters):** fixed the critical
+"never-runs-in-two-places" gap — a DB tombstone alone didn't make the source session inert, so
+during the post-tombstone commit round-trip a connected peer could still `sendInput`/list/snapshot
+it. Now a moving session is held in `transferringSessions` (hidden from `sessionSummaries`/
+`snapshot`, refuses `sendInput`) for the whole transfer, `loadSessions` never rebuilds a controller
+for a `movedToDeviceID != nil` session (relaunch safety), and any post-tombstone commit failure
+surfaces as `committedButUnconfirmed` — which tears the source down (inert) and keeps the lock at
+`.tombstoned` (worktree preserved) for recovery, never reviving or double-running it. Also fixed:
+path-traversal in the importer (validate `transferID`/`sessionID`/branch as safe components before
+building any filesystem path), the source now checks `canReceiveSessionTransfer` before sending,
+`tearDownMovedSession` fully shuts the controller + reaps its container (no leak), and
+`resolveTransferProject`'s UUID fast-path no longer matches an archived project.
+
+**Source driver + UI (done + tested):** `PeerClient.openTransferChannel(to:)` binds a
+`PeerClientTransferChannel` to the destination's live `SyncClient`, routing the transfer-reply
+`SyncClient.Event`s through per-peer sinks (and `.disconnected` on a mid-transfer drop);
+`PeerPresence.canReceiveSessionTransfer` is learned from the welcome. `AppStore.moveSession(_:to:)`
+classifies transferability (`TransferClassifier` for status / nvrsion / nested-or-parent /
+no-worktree + `TransferGitProbe` repo shape), quiesces via `finalize(.auto("nucleic: transfer
+snapshot"))`, packages the branch + transcript (+ best-effort native memory) and the
+`ProjectDescriptor`, then runs the coordinator over the peer channel; on success the source is
+tombstoned + torn down. A "Move to Mac" submenu on the sidebar row lists connected peer Macs that
+advertise the capability. Tested end-to-end over a **real** `PeerClient` channel + `SyncHost`
+(`PeerTransferChannelTests`), not just the in-memory loopback.
+
+**Remaining:** bulk "Hand off active sessions…" flow and moved-row / "Arrived from <Mac>"
+rendering (the moved session currently just leaves the source's list; `WireSessionSummary` has no
+moved-to field yet, so phones can't show "Moved to <Mac>"). Relaunch recovery (scan
+`session_transfer` states; re-send commit for a `tombstoned` source; "Activate anyway" for a
+`ready` dest whose source vanished) is scaffolded in the store + importer
+(`discardStaleInboundTransfers`) but not yet driven from launch. The prerequisite spike (hand-copy
+a native transcript between two Macs, try `claude --resume`) still gates whether memory carry stays
+on by default or the importer forces the fresh-context fallback.
 
 ---
 
@@ -132,9 +243,10 @@ memory-carry ships or falls back to fresh context. Then: `session_transfer` tabl
 |---|---|---|
 | Mac transport | `nucleic.sync.transport` single → `nucleic.sync.transports` set | 1 ✅ |
 | PairedDevice JSON | + `kind` / `capabilities`, decode-defaulted | 4 ✅ |
+| PairedDevice JSON | + `addresses` (`PeerAddresses`), decode-defaulted | 4 ✅ |
 | PairingPayload | + optional relay `roomID`/`token`/`URL` CBOR keys | 2 ✅ |
 | iOS hosts | `nucleic.pairedHost` single → `nucleic.pairedHosts` registry | 3 ☐ |
-| GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table | 5 ☐ |
+| GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table | 5 ✅ |
 
 ## Known test-isolation note
 

@@ -39,6 +39,47 @@ public struct PeerCapabilities: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Where a mesh peer can be dialed (mesh P4). Rides optionally in `Hello` (the client's own
+/// addresses) and `Welcome` (the host's), and is persisted per peer so a Mac can dial a sibling
+/// Mac later without a fresh pairing QR. Every field is optional — a peer advertises only the
+/// paths it actually has (no LAN listener → no `lanHint`), and a record from a build that
+/// predates a field reads it as nil.
+public struct PeerAddresses: Sendable, Codable, Equatable, Hashable {
+    /// Last-known LAN endpoint as "host:port". The port is the OS-assigned listener port, so
+    /// this hint goes stale across restarts — fresh values arrive on every connect.
+    public var lanHint: String?
+    /// The peer's tailnet IP (v4 preferred). The sync port on a tailnet is fixed
+    /// (`SyncTransportSetting.tailnetPort`), so the host alone is enough to dial.
+    public var tailnet: String?
+    /// The peer's relay room (hex SHA-256 of its static key — same string as its `HostID`).
+    /// Populated once the relay data path ships (mesh P2 deploy-gated).
+    public var relayRoomID: String?
+    /// When these addresses were computed, so a reader can prefer the freshest record.
+    public var updatedAt: Date?
+
+    public init(
+        lanHint: String? = nil, tailnet: String? = nil,
+        relayRoomID: String? = nil, updatedAt: Date? = nil
+    ) {
+        self.lanHint = lanHint
+        self.tailnet = tailnet
+        self.relayRoomID = relayRoomID
+        self.updatedAt = updatedAt
+    }
+
+    /// Whether there is anything here to dial.
+    public var isEmpty: Bool { lanHint == nil && tailnet == nil && relayRoomID == nil }
+
+    private enum CodingKeys: String, CodingKey { case lanHint, tailnet, relayRoomID, updatedAt }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.lanHint = try c.decodeIfPresent(String.self, forKey: .lanHint)
+        self.tailnet = try c.decodeIfPresent(String.self, forKey: .tailnet)
+        self.relayRoomID = try c.decodeIfPresent(String.self, forKey: .relayRoomID)
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
+    }
+}
+
 /// What a connecting client advertises about itself in `Hello` (mesh P4). `mesh` is a feature
 /// level (0 = pre-mesh); a host only pushes mesh-only `HostMsg`s to a client that advertised
 /// `mesh >= 1`. Optional on the wire, so an old client that omits it reads as pre-mesh.

@@ -340,4 +340,103 @@ struct GRDBMetadataStoreTests {
         try await store.deleteSession(id: session.id)
         #expect(try await store.loadActivityCache().isEmpty)
     }
+
+    // MARK: - Session transfer (v23)
+
+    @Test func movedColumnsRoundTrip() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        var session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == nil)  // v23 default null
+
+        // Tombstone in one write: archived + moved columns.
+        try await store.tombstoneSession(id: session.id, movedToDeviceID: "host-B", at: now.addingTimeInterval(60))
+        let tombstoned = try await store.loadSession(id: session.id)
+        #expect(tombstoned?.archived == true)
+        #expect(tombstoned?.archivedAt == now.addingTimeInterval(60))
+        #expect(tombstoned?.movedToDeviceID == "host-B")
+        #expect(tombstoned?.movedAt == now.addingTimeInterval(60))
+
+        // A moved session still round-trips its columns through the normal save path.
+        session.movedToDeviceID = "host-C"
+        session.movedAt = now
+        session.archived = true
+        try await store.saveSession(session)
+        #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == "host-C")
+    }
+
+    @Test func transferLockLifecycle() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let sid = SessionID.generate()
+        let lock = SessionTransferLock(
+            transferID: "xfer-1", sessionID: sid, direction: .outbound,
+            peerDeviceID: "host-B", state: .offering, createdAt: now, updatedAt: now)
+        try await store.beginTransfer(lock)
+
+        #expect(try await store.transfer(transferID: "xfer-1")?.state == .offering)
+        #expect(try await store.activeTransfer(sessionID: sid)?.transferID == "xfer-1")
+        #expect(try await store.allActiveTransfers().count == 1)
+
+        // Advance through the 2-phase-commit states.
+        try await store.updateTransferState(transferID: "xfer-1", to: .tombstoned, at: now.addingTimeInterval(1))
+        #expect(try await store.transfer(transferID: "xfer-1")?.state == .tombstoned)
+        #expect(try await store.activeTransfer(sessionID: sid)?.state == .tombstoned)  // still active
+
+        // A terminal state drops it from the active set (but the row can persist for audit).
+        try await store.updateTransferState(transferID: "xfer-1", to: .committed, at: now.addingTimeInterval(2))
+        #expect(try await store.activeTransfer(sessionID: sid) == nil)
+        #expect(try await store.allActiveTransfers().isEmpty)
+
+        try await store.clearTransfer(transferID: "xfer-1")
+        #expect(try await store.transfer(transferID: "xfer-1") == nil)
+    }
+
+    @Test func transferLockRejectsSecondActiveForSameSession() async throws {
+        // The UNIQUE-while-active guard needs real FK/constraint enforcement — use a disk path.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-xfer-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try GRDBMetadataStore(path: dir.appendingPathComponent("db.sqlite").path)
+        let sid = SessionID.generate()
+        try await store.beginTransfer(SessionTransferLock(
+            transferID: "a", sessionID: sid, direction: .outbound, peerDeviceID: "B",
+            state: .offering, createdAt: now, updatedAt: now))
+
+        // A second active transfer for the SAME session is rejected.
+        await #expect(throws: SessionTransferConflict(sessionID: sid)) {
+            try await store.beginTransfer(SessionTransferLock(
+                transferID: "b", sessionID: sid, direction: .outbound, peerDeviceID: "C",
+                state: .offering, createdAt: now, updatedAt: now))
+        }
+
+        // Once the first completes (terminal), a new transfer for the session is allowed.
+        try await store.updateTransferState(transferID: "a", to: .committed, at: now)
+        try await store.beginTransfer(SessionTransferLock(
+            transferID: "c", sessionID: sid, direction: .outbound, peerDeviceID: "D",
+            state: .offering, createdAt: now, updatedAt: now))
+        #expect(try await store.activeTransfer(sessionID: sid)?.transferID == "c")
+    }
+
+    @Test func activateTransferredSessionIsAtomicAndIdempotent() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        let sid = session.id
+        try await store.beginTransfer(SessionTransferLock(
+            transferID: "x", sessionID: sid, direction: .inbound, peerDeviceID: "A",
+            state: .ready, createdAt: now, updatedAt: now))
+
+        // Activate: inserts the session row AND flips the lock to activated, atomically.
+        try await store.activateTransferredSession(session, transferID: "x")
+        #expect(try await store.loadSession(id: sid) != nil)
+        #expect(try await store.transfer(transferID: "x")?.state == .activated)
+        #expect(try await store.activeTransfer(sessionID: sid) == nil)  // no longer active
+
+        // A re-delivered commit is a no-op that still succeeds (idempotent).
+        try await store.activateTransferredSession(session, transferID: "x")
+        #expect(try await store.loadSessions(projectID: project.id).count == 1)
+    }
 }

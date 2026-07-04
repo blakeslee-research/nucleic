@@ -57,13 +57,18 @@ public struct Hello: Sendable, Codable, Equatable {
     /// What the connecting client advertises about itself (mesh feature level + host/agent
     /// capabilities). Optional; absent means pre-mesh (mesh level 0).
     public let clientCaps: WireClientCapabilities?
+    /// Where this client can itself be dialed (mesh P4) — meaningful for a mac/cloud peer
+    /// that also hosts. The host persists these so a session transfer can dial back later.
+    /// Optional; a phone (or a pre-mesh client) omits it.
+    public let addresses: PeerAddresses?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .approve, pushToken: String? = nil,
         channel: ReleaseChannel? = nil,
-        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil
+        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
+        addresses: PeerAddresses? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.deviceID = deviceID
@@ -73,11 +78,12 @@ public struct Hello: Sendable, Codable, Equatable {
         self.channel = channel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
+        self.addresses = addresses
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, channel
-        case deviceKind, clientCaps
+        case deviceKind, clientCaps, addresses
     }
 
     public init(from decoder: Decoder) throws {
@@ -92,6 +98,7 @@ public struct Hello: Sendable, Codable, Equatable {
         // Mesh P4 — absent on a pre-mesh iPhone.
         self.deviceKind = try c.decodeIfPresent(String.self, forKey: .deviceKind)
         self.clientCaps = try c.decodeIfPresent(WireClientCapabilities.self, forKey: .clientCaps)
+        self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
     }
 
     /// The device kind, defaulting to iPhone for pre-mesh clients.
@@ -121,28 +128,44 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// client must not send `listPeers` unless this is set — an older host would reject the
     /// unknown tag. Omitted ⇒ `false`.
     public let canListPeers: Bool
+    /// Whether the host accepts `ClientMsg.addressUpdate` (mesh P4) — a client refreshing the
+    /// addresses the host has on file for it mid-connection. Same gating contract as
+    /// `canListPeers`. Omitted ⇒ `false`.
+    public let canUpdateAddresses: Bool
+    /// Whether the host accepts an inbound session transfer (mesh P5) — the `transferOffer`/
+    /// `transferChunk`/`transferCommit` verbs. A source Mac must not send them unless this is
+    /// set; an older host would reject the unknown tag. Omitted ⇒ `false`.
+    public let canReceiveSessionTransfer: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
-        canFetchDiff: Bool = false, canListPeers: Bool = false
+        canFetchDiff: Bool = false, canListPeers: Bool = false,
+        canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
         self.canFetchDiff = canFetchDiff
         self.canListPeers = canListPeers
+        self.canUpdateAddresses = canUpdateAddresses
+        self.canReceiveSessionTransfer = canReceiveSessionTransfer
     }
 
     private enum CodingKeys: String, CodingKey {
         case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
+        case canUpdateAddresses, canReceiveSessionTransfer
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.canModifyToolInput = try c.decode(Bool.self, forKey: .canModifyToolInput)
         self.allowAlwaysScopes = try c.decode([AlwaysScope].self, forKey: .allowAlwaysScopes)
-        // Tolerate a host that predates on-demand diff fetch / peer listing.
+        // Tolerate a host that predates on-demand diff fetch / peer listing / address updates /
+        // session transfer.
         self.canFetchDiff = try c.decodeIfPresent(Bool.self, forKey: .canFetchDiff) ?? false
         self.canListPeers = try c.decodeIfPresent(Bool.self, forKey: .canListPeers) ?? false
+        self.canUpdateAddresses = try c.decodeIfPresent(Bool.self, forKey: .canUpdateAddresses) ?? false
+        self.canReceiveSessionTransfer =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveSessionTransfer) ?? false
     }
 }
 
@@ -159,11 +182,15 @@ public struct Welcome: Sendable, Codable, Equatable {
     /// (`ReleaseChannel.isCompatible`). Optional on the wire so a remote talking to a host that
     /// predates the field decodes it as `nil` and skips the gate.
     public let channel: ReleaseChannel?
+    /// Where this host can currently be dialed (mesh P4). Clients persist these per host so
+    /// reconnect hints stay fresh without a new pairing QR. Optional; a pre-mesh host omits it.
+    public let addresses: PeerAddresses?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities,
-        modelCatalog: WireModelCatalog = .empty, channel: ReleaseChannel? = nil
+        modelCatalog: WireModelCatalog = .empty, channel: ReleaseChannel? = nil,
+        addresses: PeerAddresses? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.grantedScope = grantedScope
@@ -171,10 +198,11 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.capabilities = capabilities
         self.modelCatalog = modelCatalog
         self.channel = channel
+        self.addresses = addresses
     }
 
     private enum CodingKeys: String, CodingKey {
-        case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel
+        case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel, addresses
     }
 
     public init(from decoder: Decoder) throws {
@@ -185,6 +213,7 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.capabilities = try c.decode(WireCapabilities.self, forKey: .capabilities)
         self.modelCatalog = try c.decodeIfPresent(WireModelCatalog.self, forKey: .modelCatalog) ?? .empty
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
+        self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
     }
 }
 

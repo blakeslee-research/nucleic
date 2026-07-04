@@ -164,6 +164,20 @@ public protocol WorktreeManaging: Sendable {
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
     func reclaim(_ worktree: Worktree, in project: Project) async throws
     func restore(_ worktree: Worktree, in project: Project) async throws
+
+    // Session transfer (mesh P5) — serialized against create/discard on the same repo.
+    /// Bundle `worktree.branch` for transfer to `url`, using whichever `haveSHAs` the destination
+    /// already has as prerequisites (smaller bundle); no shared SHA ⇒ a prerequisite-free full bundle.
+    func createTransferBundle(_ worktree: Worktree, in project: Project, haveSHAs: [String], to url: URL) async throws
+    /// Import a transferred branch on the destination: verify the bundle, fetch its head into a
+    /// local branch, then `git worktree add` at `destPath`. Returns the created worktree.
+    func createFromTransfer(bundle: URL, branch: String, baseSHA: String, destPath: String, in project: Project) async throws -> Worktree
+    /// Discard a transferred-away worktree + branch on the source after the transfer commits.
+    func discardAfterTransfer(_ worktree: Worktree, in project: Project) async throws
+    /// Which of `shas` the repo already has as objects (the destination's `haveSHAs` answer).
+    func presentSHAs(_ shas: [String], in project: Project) async throws -> [String]
+    /// Whether a local branch by `name` already exists (destination branch-collision check).
+    func branchExists(_ name: String, in project: Project) async throws -> Bool
 }
 
 // MARK: - Implementation
@@ -781,6 +795,89 @@ public actor GitWorktreeManager: WorktreeManaging {
             throw GitError.commandFailed(
                 command: "git branch -d \(worktree.branch)", status: del.status, stderr: del.stderr)
         }
+    }
+
+    // MARK: session transfer (mesh P5)
+
+    public func createTransferBundle(
+        _ worktree: Worktree, in project: Project, haveSHAs: [String], to url: URL
+    ) async throws {
+        let root = project.rootPath
+        try? FileManager.default.removeItem(at: url)
+        // The bundle carries the branch's tip; `^have` prerequisites keep it small when the
+        // destination already shares history. Only pass SHAs the source actually has as objects
+        // (a bad prereq fails the whole bundle), and only those the destination confirmed.
+        var args = ["bundle", "create", url.path, worktree.branch]
+        let usablePrereqs = try await presentSHAs(haveSHAs, in: root)
+        for sha in usablePrereqs { args.append("^\(sha)") }
+        let result = try await git.run(args, in: root)
+        if !result.ok {
+            // A rejected prerequisite (e.g. the destination's have isn't an ancestor of the
+            // branch) → fall back to a prerequisite-free full-history bundle.
+            let full = try await git.run(["bundle", "create", url.path, worktree.branch], in: root)
+            guard full.ok else {
+                throw GitError.commandFailed(
+                    command: "git bundle create \(worktree.branch)", status: full.status, stderr: full.stderr)
+            }
+        }
+    }
+
+    public func createFromTransfer(
+        bundle: URL, branch: String, baseSHA: String, destPath: String, in project: Project
+    ) async throws -> Worktree {
+        let root = project.rootPath
+        // 1. Verify the bundle is well-formed and its prerequisites are present locally.
+        let verify = try await git.run(["bundle", "verify", bundle.path], in: root)
+        guard verify.ok else {
+            throw GitError.commandFailed(
+                command: "git bundle verify", status: verify.status, stderr: verify.stderr)
+        }
+        // 2. Fetch the branch head from the bundle into a fresh local ref. (Fetch — not
+        //    worktree-add-from-bundle — because a bundle is a fetch source, not a worktree.)
+        let fetch = try await git.run(
+            ["fetch", bundle.path, "refs/heads/\(branch):refs/heads/\(branch)"], in: root)
+        guard fetch.ok else {
+            throw GitError.commandFailed(
+                command: "git fetch <bundle>", status: fetch.status, stderr: fetch.stderr)
+        }
+        // 3. Check the branch out into the destination worktree.
+        try FileManager.default.createDirectory(
+            atPath: (destPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let add = try await git.run(["worktree", "add", destPath, branch], in: root)
+        guard add.ok else {
+            _ = try? await git.run(["branch", "-D", branch], in: root)
+            throw GitError.commandFailed(
+                command: "git worktree add \(destPath)", status: add.status, stderr: add.stderr)
+        }
+        // The base SHA travels from the source as the diff anchor; keep it even though the branch
+        // now lives here, so status/diff match what the source showed.
+        return Worktree(sessionID: SessionID(rawValue: ""), path: destPath, branch: branch,
+                        baseSHA: baseSHA, createdAt: now())
+    }
+
+    public func discardAfterTransfer(_ worktree: Worktree, in project: Project) async throws {
+        // Force: the branch's work now lives on the destination, so unmerged commits here are
+        // expected and must not block cleanup.
+        try await discard(worktree, in: project, force: true)
+    }
+
+    public func presentSHAs(_ shas: [String], in project: Project) async throws -> [String] {
+        try await presentSHAs(shas, in: project.rootPath)
+    }
+
+    private func presentSHAs(_ shas: [String], in root: String) async throws -> [String] {
+        var present: [String] = []
+        for sha in shas where !sha.isEmpty {
+            let check = try await git.run(["cat-file", "-e", "\(sha)^{commit}"], in: root)
+            if check.ok { present.append(sha) }
+        }
+        return present
+    }
+
+    public func branchExists(_ name: String, in project: Project) async throws -> Bool {
+        let result = try await git.run(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/\(name)"], in: project.rootPath)
+        return result.ok
     }
 
     // MARK: reclaim / restore

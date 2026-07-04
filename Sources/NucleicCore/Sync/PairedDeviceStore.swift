@@ -17,12 +17,17 @@ public struct PairedDevice: Sendable, Codable, Equatable {
     public var kind: PeerKind
     /// What the peer can do (host / run agents). Defaults to none for pre-mesh pins.
     public var capabilities: PeerCapabilities
+    /// Where this peer can be dialed (mesh P4) — refreshed from `Hello.addresses` on every
+    /// connect and by `ClientMsg.addressUpdate`. A Mac uses these (plus the pinned static key)
+    /// to dial a sibling Mac back without a new pairing QR. Nil for phones and pre-mesh pins.
+    public var addresses: PeerAddresses?
 
     public init(
         deviceID: String, label: String, staticPublicKey: Data,
         scope: DeviceScope = .approve, pushToken: String? = nil,
         pairedAt: Date, lastSeenAt: Date? = nil,
-        kind: PeerKind = .iphone, capabilities: PeerCapabilities = .none
+        kind: PeerKind = .iphone, capabilities: PeerCapabilities = .none,
+        addresses: PeerAddresses? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -33,11 +38,12 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.lastSeenAt = lastSeenAt
         self.kind = kind
         self.capabilities = capabilities
+        self.addresses = addresses
     }
 
     private enum CodingKeys: String, CodingKey {
         case deviceID, label, staticPublicKey, scope, pushToken, pairedAt, lastSeenAt
-        case kind, capabilities
+        case kind, capabilities, addresses
     }
 
     public init(from decoder: Decoder) throws {
@@ -52,6 +58,7 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         // Mesh P4 — pins from before these fields default to an iPhone with no capabilities.
         self.kind = try c.decodeIfPresent(PeerKind.self, forKey: .kind) ?? .iphone
         self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
+        self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
     }
 }
 

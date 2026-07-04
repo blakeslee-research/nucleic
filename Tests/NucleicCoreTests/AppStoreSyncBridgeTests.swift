@@ -83,4 +83,66 @@ struct AppStoreSyncBridgeTests {
 
         await host.stop()
     }
+
+    // MARK: Session transfer — destination side (mesh P5)
+
+    @Test func bridgeAdvertisesTransferCapability() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        #expect(await store.capabilities.canReceiveSessionTransfer == true)
+    }
+
+    @Test func offerForUnknownProjectIsRejected() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)  // no projects added → nothing resolves
+
+        let offer = TransferOffer(
+            transferID: "x",
+            record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s1"), backend: .claudeCode, backendSessionID: nil,
+                title: "t", branch: "nucleic/feature", baseSHA: "abc",
+                model: nil, effort: nil, lastSeq: 0, createdAt: Date(timeIntervalSince1970: 1)),
+            project: ProjectDescriptor(
+                projectID: ProjectID(rawValue: "unknown"), name: "ghost",
+                rootCommitSHA: "nope", normalizedRemote: nil, defaultBranch: "main"),
+            transcriptHeaderVersion: SessionHeader.currentVersion,
+            availableBaseSHAs: ["abc"], knownItems: [])
+        let replies = await store.receiveTransferOffer(offer, from: "host-A")
+        guard case .transferReject(let reject) = replies.first else {
+            Issue.record("expected a reject, got \(replies)"); return
+        }
+        #expect(reject.reason == .projectNotFound)
+    }
+
+    @Test func offerForAKnownProjectIsAcceptedWithHaveSHAs() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let baseSHA = try await repo.revParse("HEAD")
+
+        let offer = TransferOffer(
+            transferID: "x",
+            record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s1"), backend: .claudeCode, backendSessionID: nil,
+                title: "t", branch: "nucleic/never-seen", baseSHA: baseSHA,
+                model: nil, effort: nil, lastSeq: 0, createdAt: Date(timeIntervalSince1970: 1)),
+            project: ProjectDescriptor(
+                projectID: project.id, name: "demo", rootCommitSHA: nil,
+                normalizedRemote: nil, defaultBranch: "main"),
+            transcriptHeaderVersion: SessionHeader.currentVersion,
+            availableBaseSHAs: [baseSHA], knownItems: [
+                TransferItemDescriptor(kind: .transcript, byteCount: 10, sha256: "z", chunkCount: 1)])
+        let replies = await store.receiveTransferOffer(offer, from: "host-A")
+        guard case .transferAccept(let accept) = replies.first else {
+            Issue.record("expected accept, got \(replies)"); return
+        }
+        #expect(accept.resolvedProjectID == project.id)
+        // The destination shares the base commit (its own HEAD) → it's offered as a have.
+        #expect(accept.haveSHAs.contains(baseSHA))
+        // Clean up the staging the offer opened.
+        await store.receiveTransferCancel("x")
+    }
 }

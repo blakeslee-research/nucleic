@@ -43,6 +43,22 @@ public enum ClientMsg: Sendable, Equatable {
     /// for the mesh device list and the transfer destination picker (mesh P4). Read-only. Send
     /// only when `WireCapabilities.canListPeers`; an older host rejects the unknown tag.
     case listPeers
+    /// Refresh the addresses the host has on file for *this* device (mesh P4) — a mac peer
+    /// whose LAN endpoint or tailnet IP changed mid-connection. The host updates the sender's
+    /// own record only. Send only when `WireCapabilities.canUpdateAddresses`; an older host
+    /// rejects the unknown tag.
+    case addressUpdate(PeerAddresses)
+
+    // Session transfer (mesh P5) — the source acts as a client of the destination. All gated
+    // on `WireCapabilities.canReceiveSessionTransfer` + `.control` scope + a mac peer.
+    /// Open a transfer with the manifest; the destination replies `transferAccept`/`transferReject`.
+    case transferOffer(TransferOffer)
+    /// One ordered slice of a transfer item; the destination replies `transferChunkAck`.
+    case transferChunk(TransferChunk)
+    /// Phase-2 commit (idempotent): the source has durably tombstoned; activate the staged session.
+    case transferCommit(String)
+    /// The source is abandoning the transfer (user cancelled / error); discard any staged data.
+    case transferCancel(String)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -61,6 +77,19 @@ public enum HostMsg: Sendable, Equatable {
     case sessionDiff(WireSessionDiff)
     /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
     case peerList([PeerSummary])
+
+    // Session transfer replies (mesh P5), dest→source. Safe as new tags (`.unknown` fallback),
+    // but each ALSO needs a `SyncClient.Event` case + `messageLoop` branch, or the source —
+    // which receives these as a client — silently drops them.
+    case transferAccept(TransferAccept)
+    case transferReject(TransferReject)
+    /// The destination staged the session non-runnable and verified every item hash.
+    case transferReady(String)
+    /// The destination activated the staged session (answers `transferCommit`, idempotent).
+    case transferCommitted(String)
+    /// Flow-control ack for one persisted chunk.
+    case transferChunkAck(TransferChunkAck)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -72,7 +101,9 @@ public enum HostMsg: Sendable, Equatable {
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
     case request, todoID, projectID, todoStatus, title, flag, mode
-    case model, effort, branch, messageID
+    case model, effort, branch, messageID, addresses
+    // Session transfer (mesh P5).
+    case transferID, offer, chunk, accept, reject, ack
 }
 
 extension ClientMsg: Codable {
@@ -150,6 +181,16 @@ extension ClientMsg: Codable {
         case "fetchDiff":
             self = .fetchDiff(try c.decode(SessionID.self, forKey: .sessionID))
         case "listPeers": self = .listPeers
+        case "addressUpdate":
+            self = .addressUpdate(try c.decode(PeerAddresses.self, forKey: .addresses))
+        case "transferOffer":
+            self = .transferOffer(try c.decode(TransferOffer.self, forKey: .offer))
+        case "transferChunk":
+            self = .transferChunk(try c.decode(TransferChunk.self, forKey: .chunk))
+        case "transferCommit":
+            self = .transferCommit(try c.decode(String.self, forKey: .transferID))
+        case "transferCancel":
+            self = .transferCancel(try c.decode(String.self, forKey: .transferID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -243,6 +284,17 @@ extension ClientMsg: Codable {
             try c.encode("fetchDiff", forKey: .t); try c.encode(id, forKey: .sessionID)
         case .listPeers:
             try c.encode("listPeers", forKey: .t)
+        case .addressUpdate(let addresses):
+            try c.encode("addressUpdate", forKey: .t)
+            try c.encode(addresses, forKey: .addresses)
+        case .transferOffer(let offer):
+            try c.encode("transferOffer", forKey: .t); try c.encode(offer, forKey: .offer)
+        case .transferChunk(let chunk):
+            try c.encode("transferChunk", forKey: .t); try c.encode(chunk, forKey: .chunk)
+        case .transferCommit(let id):
+            try c.encode("transferCommit", forKey: .t); try c.encode(id, forKey: .transferID)
+        case .transferCancel(let id):
+            try c.encode("transferCancel", forKey: .t); try c.encode(id, forKey: .transferID)
         }
     }
 }
@@ -262,6 +314,11 @@ extension HostMsg: Codable {
         case "dashboard": self = .dashboard(try DashboardSnapshot(from: decoder))
         case "sessionDiff": self = .sessionDiff(try WireSessionDiff(from: decoder))
         case "peerList": self = .peerList(try c.decode([PeerSummary].self, forKey: .input))
+        case "transferAccept": self = .transferAccept(try c.decode(TransferAccept.self, forKey: .accept))
+        case "transferReject": self = .transferReject(try c.decode(TransferReject.self, forKey: .reject))
+        case "transferReady": self = .transferReady(try c.decode(String.self, forKey: .transferID))
+        case "transferCommitted": self = .transferCommitted(try c.decode(String.self, forKey: .transferID))
+        case "transferChunkAck": self = .transferChunkAck(try c.decode(TransferChunkAck.self, forKey: .ack))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -291,6 +348,16 @@ extension HostMsg: Codable {
             try c.encode("sessionDiff", forKey: .t); try d.encode(to: encoder)
         case .peerList(let peers):
             try c.encode("peerList", forKey: .t); try c.encode(peers, forKey: .input)
+        case .transferAccept(let a):
+            try c.encode("transferAccept", forKey: .t); try c.encode(a, forKey: .accept)
+        case .transferReject(let r):
+            try c.encode("transferReject", forKey: .t); try c.encode(r, forKey: .reject)
+        case .transferReady(let id):
+            try c.encode("transferReady", forKey: .t); try c.encode(id, forKey: .transferID)
+        case .transferCommitted(let id):
+            try c.encode("transferCommitted", forKey: .t); try c.encode(id, forKey: .transferID)
+        case .transferChunkAck(let ack):
+            try c.encode("transferChunkAck", forKey: .t); try c.encode(ack, forKey: .ack)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

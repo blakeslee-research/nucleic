@@ -198,6 +198,36 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // treats every session as stale and rebuilds it (off-main) with token data folded in.
             try db.execute(sql: "DELETE FROM session_activity;")
         }
+        migrator.registerMigration("v23-transfer") { db in
+            // Session transfer Mac→Mac (mesh P5). Tombstone columns on `session`: a moved session
+            // is `archived = true` PLUS these, so it rides the existing archived read/sweep path
+            // (NOT a new SessionStatus case, which would break shipped iPhones' strict decode).
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN moved_to_device_id TEXT;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN moved_at DATETIME;")
+            // The in-flight transfer lock — one row per active transfer. Visible to sweeps/reconcile
+            // so a mid-transfer session is never pruned, and scanned on relaunch to reconcile
+            // deterministically (a `tombstoned` source re-sends commit; a `ready` dest awaits it).
+            // No FK to session(id): the destination stages a transfer BEFORE the session row exists.
+            try db.execute(sql: """
+                CREATE TABLE session_transfer (
+                  transfer_id TEXT PRIMARY KEY,
+                  session_id TEXT NOT NULL,
+                  direction TEXT NOT NULL,
+                  peer_device_id TEXT NOT NULL,
+                  state TEXT NOT NULL,
+                  created_at DATETIME NOT NULL,
+                  updated_at DATETIME NOT NULL
+                );
+                """)
+            // A session may have at most one active transfer at a time (quiesce/2-phase-commit
+            // safety). Terminal states (committed/activated) are excluded so a completed transfer
+            // doesn't block a future one; the lock row is cleared on completion anyway.
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX idx_session_transfer_active
+                  ON session_transfer(session_id)
+                  WHERE state NOT IN ('committed', 'activated');
+                """)
+        }
         return migrator
     }
 
@@ -332,9 +362,114 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         encoder.dateEncodingStrategy = .iso8601
         return String(decoding: try encoder.encode(decision), as: UTF8.self)
     }
+
+    // MARK: - Session transfer (mesh P5)
+
+    public func beginTransfer(_ lock: SessionTransferLock) async throws {
+        do {
+            try await writer.write { db in try TransferRow(lock).insert(db) }
+        } catch let error as DatabaseError where error.resultCode == .SQLITE_CONSTRAINT {
+            // The UNIQUE-while-active index rejected a second active transfer for this session.
+            throw SessionTransferConflict(sessionID: lock.sessionID)
+        }
+    }
+
+    public func updateTransferState(transferID: String, to state: SessionTransferState, at: Date) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
+                arguments: [state.rawValue, at, transferID])
+        }
+    }
+
+    public func clearTransfer(transferID: String) async throws {
+        _ = try await writer.write { db in
+            try TransferRow.deleteOne(db, key: transferID)
+        }
+    }
+
+    public func transfer(transferID: String) async throws -> SessionTransferLock? {
+        try await writer.read { db in
+            try TransferRow.fetchOne(db, key: transferID)?.toLock()
+        }
+    }
+
+    public func activeTransfer(sessionID: SessionID) async throws -> SessionTransferLock? {
+        try await writer.read { db in
+            try TransferRow
+                .filter(Column("session_id") == sessionID.rawValue)
+                .fetchAll(db)
+                .map { $0.toLock() }
+                .first { $0.state.isActive }
+        }
+    }
+
+    public func allActiveTransfers() async throws -> [SessionTransferLock] {
+        try await writer.read { db in
+            try TransferRow.fetchAll(db).map { $0.toLock() }.filter { $0.state.isActive }
+        }
+    }
+
+    public func tombstoneSession(id: SessionID, movedToDeviceID: String, at: Date) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE session
+                    SET archived = 1, archived_at = ?, moved_to_device_id = ?, moved_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                arguments: [at, movedToDeviceID, at, at, id.rawValue])
+        }
+    }
+
+    public func activateTransferredSession(_ session: Session, transferID: String) async throws {
+        try await writer.write { db in
+            // Idempotent: if the session already exists (a re-delivered commit), leave it and just
+            // ensure the lock is terminal.
+            if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
+                try SessionRow(session).insert(db)
+            }
+            try db.execute(
+                sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
+                arguments: [SessionTransferState.activated.rawValue, session.updatedAt, transferID])
+        }
+    }
 }
 
 // MARK: - Row records (1:1 with columns; converted to/from domain types)
+
+private struct TransferRow: Codable, FetchableRecord, PersistableRecord {
+    static let databaseTableName = "session_transfer"
+    var transfer_id: String
+    var session_id: String
+    var direction: String
+    var peer_device_id: String
+    var state: String
+    var created_at: Date
+    var updated_at: Date
+
+    init(_ lock: SessionTransferLock) {
+        transfer_id = lock.transferID
+        session_id = lock.sessionID.rawValue
+        direction = lock.direction.rawValue
+        peer_device_id = lock.peerDeviceID
+        state = lock.state.rawValue
+        created_at = lock.createdAt
+        updated_at = lock.updatedAt
+    }
+
+    func toLock() -> SessionTransferLock {
+        SessionTransferLock(
+            transferID: transfer_id,
+            sessionID: SessionID(rawValue: session_id),
+            direction: TransferDirection(rawValue: direction) ?? .outbound,
+            peerDeviceID: peer_device_id,
+            state: SessionTransferState(rawValue: state) ?? .offering,
+            createdAt: created_at,
+            updatedAt: updated_at)
+    }
+}
 
 private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     static let databaseTableName = "project"
@@ -424,6 +559,8 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var favorite: Bool
     var archived: Bool
     var archived_at: Date?
+    var moved_to_device_id: String?
+    var moved_at: Date?
     var unseen_completion: Bool
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
@@ -463,6 +600,8 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         favorite = s.favorite
         archived = s.archived
         archived_at = s.archivedAt
+        moved_to_device_id = s.movedToDeviceID
+        moved_at = s.movedAt
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
@@ -505,6 +644,8 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             favorite: favorite,
             archived: archived,
             archivedAt: archived_at,
+            movedToDeviceID: moved_to_device_id,
+            movedAt: moved_at,
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,

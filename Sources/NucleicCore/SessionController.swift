@@ -855,6 +855,12 @@ public actor SessionController {
     /// each against the raw and symlink-resolved worktree path (Claude names the project dir by
     /// replacing every non-alphanumeric character of its cwd with `-`). Returns the first that
     /// exists, else `nil`.
+    /// The native agent transcript file for this session, if one exists on disk — for
+    /// session-transfer memory carry (mesh P5). Wraps the private locator.
+    public func nativeTranscriptURL() -> URL? {
+        locateNativeTranscript().map { URL(fileURLWithPath: $0) }
+    }
+
     private func locateNativeTranscript() -> String? {
         guard let sid = session.backendSessionID, !sid.isEmpty else { return nil }
         let fm = FileManager.default

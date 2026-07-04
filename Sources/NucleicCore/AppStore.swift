@@ -740,6 +740,34 @@ public final class AppStore: ConflictArbiter {
     public private(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
     public private(set) var pairedDevices: [PairedDevice] = []
+    /// The Mac-side mesh dialer (mesh P4): keeps outbound connections to paired sibling Macs
+    /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
+    private var peerClient: PeerClient?
+    private var peerPresenceTask: Task<Void, Never>?
+    /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
+    public private(set) var meshPeers: [PeerClient.PeerPresence] = []
+    /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
+    /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
+    public private(set) var inboundConnectedDeviceIDs: Set<String> = []
+    /// The destination-side session-transfer importer (mesh P5), built lazily on first inbound
+    /// transfer verb. Stages incoming sessions non-runnable and activates them on commit.
+    private var _transferImporter: SessionTransferImporter?
+    /// Sessions currently being moved away (mesh P5). While a session is in this set it is inert
+    /// on the source — hidden from the sync session list and refusing input — so a connected peer
+    /// can't run it during the transfer window (before the controller is torn down). This upholds
+    /// the "never runs in two places" invariant across the post-tombstone commit round-trip.
+    private var transferringSessions: Set<SessionID> = []
+    /// Sessions with a delete in progress (mesh P5) — a synchronous claim so a concurrent
+    /// `moveSession` can't grab a session that's about to be deleted (and vice versa).
+    private var deletingSessions: Set<SessionID> = []
+    /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
+    /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
+    /// pairing sheet; `resolveMacPairing` answers it.
+    public private(set) var pendingMacPairRequest: MacPairRequest?
+    private var macPairContinuation: CheckedContinuation<Bool, Never>?
+    /// The fail-closed timer for the pending confirm, cancelled the instant it resolves so a
+    /// stale timer from a prior attempt can never answer a later one.
+    private var macPairTimeoutTask: Task<Void, Never>?
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
@@ -887,7 +915,10 @@ public final class AppStore: ConflictArbiter {
         var pending: [Session] = []
         var normalized: Set<SessionID> = []  // status was reset → needs a persist in Phase 2
         for var session in allSessions
-        where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID) {
+        where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID)
+            // A session moved to another Mac (mesh P5) is a tombstone — never rebuild a live,
+            // runnable controller for it, or a relaunch would resurrect it on the source.
+            && session.movedToDeviceID == nil {
             // A session that was mid-run when the app last quit has no live process now;
             // make it resumable rather than stuck "running". The interrupted turn's outcome
             // is unknown, so drop any stale disposition — but a session already idle at
@@ -4136,6 +4167,21 @@ public final class AppStore: ConflictArbiter {
     /// Delete a chat (any row, not just the open one): stop it, remove its worktree +
     /// branch + records.
     public func deleteSession(_ id: SessionID) async {
+        // Never delete a session that's mid-transfer or a still-pending moved tombstone (mesh P5):
+        // deleting the worktree/branch/row out from under the coordinator would race it, and
+        // destroying the `.tombstoned` recovery state would strand a moved-but-unconfirmed session.
+        guard !transferringSessions.contains(id) else {
+            lastError = "This session is being moved to another Mac — try again once that finishes."
+            return
+        }
+        // Claim the delete SYNCHRONOUSLY (before any await) so a `moveSession` for the same id can't
+        // slip in during the async checks below and start a transfer we then delete out from under.
+        deletingSessions.insert(id)
+        defer { deletingSessions.remove(id) }
+        if (try? await database.activeTransfer(sessionID: id)) != nil {
+            lastError = "This session is being moved to another Mac — try again once that finishes."
+            return
+        }
         await cascadeChildren(of: id)  // re-target nested children before this parent goes away
         if let controller = controllers[id] {
             do { try await controller.discard(force: true) }
@@ -4399,9 +4445,13 @@ public final class AppStore: ConflictArbiter {
     func sweepArchivedWorktrees() async {
         guard let interval = archivedWorktreeCleanupInterval else { return }
         let cutoff = now().addingTimeInterval(-interval)
+        // A session mid-transfer must never have its worktree reclaimed/committed-WIP under it
+        // (mesh P5) — the transfer owns the worktree until it discards it post-commit.
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
-            guard session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
+            guard !transferring.contains(session.id),
+                  session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   let path = session.worktreePath, let branch = session.branch,
                   let baseSHA = session.baseSHA,
                   FileManager.default.fileExists(atPath: path),
@@ -5267,6 +5317,7 @@ public final class AppStore: ConflictArbiter {
                 syncTransportHealth = health
                 syncRunning = true
                 await refreshPairedDevices()
+                await startPeerClient(identity: identity, store: store, host: host)
             } catch {
                 await abandon()
                 syncTransportHealth = health
@@ -5309,6 +5360,12 @@ public final class AppStore: ConflictArbiter {
         // abandons what it brought up.
         if syncStartInFlight { syncStopRequested = true }
         let hadTailnet = syncTailnetListener != nil
+        resolveMacPairing(false)  // a confirm can't outlive the server it arrived on
+        peerPresenceTask?.cancel()
+        peerPresenceTask = nil
+        await peerClient?.stop()
+        peerClient = nil
+        meshPeers = []
         await syncHost?.stop()
         syncHost = nil
         syncListener = nil
@@ -5322,6 +5379,78 @@ public final class AppStore: ConflictArbiter {
             await TailnetNode.shared.stop()
             tailnetStatus = nil
         }
+    }
+
+    /// Bring up the mesh dialer alongside the sync server (mesh P4): this Mac is a host to
+    /// its phones *and* a client of its paired sibling Macs, sharing one identity and one
+    /// paired-device store across both roles. `host` is the just-committed `SyncHost` — the
+    /// commit token: if a `stopSyncServer` raced our post-commit awaits (`syncHost` is no longer
+    /// this one), the client we built is orphaned, so we stop it instead of publishing it.
+    private func startPeerClient(
+        identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
+    ) async {
+        let client = PeerClient(
+            identity: identity, store: store, dialer: MacPeerDialer(),
+            config: PeerClient.Config(
+                deviceID: identity.hostID, deviceLabel: syncHostName,
+                releaseChannel: releaseChannel))
+        // Do all the actor hops on the *local* client first, before publishing it, so a stop
+        // landing in these awaits can't observe (or race) a half-installed peerClient.
+        await client.setLocalAddresses(await currentLocalAddresses())
+        let presenceStream = await client.start()
+        guard syncHost === host, !syncStopRequested else {
+            await client.stop()
+            return
+        }
+        // Commit synchronously — no await between the guard and here.
+        peerClient = client
+        peerPresenceTask = Task { [weak self] in
+            for await peers in presenceStream {
+                guard let self, !Task.isCancelled else { break }
+                self.meshPeers = peers
+            }
+        }
+    }
+
+    /// Where this Mac can be dialed right now — the LAN listener's live endpoint plus the
+    /// tailnet IP when that method is up. Sent in `Welcome.addresses` and in the peer
+    /// dialer's hellos so sibling Macs keep fresh reconnect hints.
+    private func currentLocalAddresses() async -> PeerAddresses? {
+        var lanHint: String?
+        if syncActiveTransports.contains(.lan),
+           let host = LANAddress.primaryIPv4(), let port = syncLANListener?.assignedPort {
+            lanHint = "\(host):\(port)"
+        }
+        var tailnetHost: String?
+        if syncActiveTransports.contains(.tailnet), syncTailnetListener != nil {
+            let addrs = await TailnetNode.shared.addresses
+            tailnetHost = addrs?.ip4 ?? addrs?.ip6
+        }
+        let addresses = PeerAddresses(
+            lanHint: lanHint, tailnet: tailnetHost, relayRoomID: nil, updatedAt: Date())
+        return addresses.isEmpty ? nil : addresses
+    }
+
+    /// Answer (or clear) a pending Mac-pairing confirm. `approved: false` also runs when the
+    /// pairing window closes or the server stops, so the waiting handshake fails closed.
+    public func resolveMacPairing(_ approved: Bool) {
+        macPairTimeoutTask?.cancel()
+        macPairTimeoutTask = nil
+        pendingMacPairRequest = nil
+        macPairContinuation?.resume(returning: approved)
+        macPairContinuation = nil
+    }
+
+    /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
+    /// `PeerPairError` with user-facing text; success starts a managed connection.
+    public func pairPeerMac(code: String) async throws {
+        guard let peerClient else { throw PeerPairError.meshOffline }
+        // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
+        // isn't bound the instant the server starts, so the snapshot from `startPeerClient` may
+        // be stale; by the time the user pastes a link it's live.
+        await peerClient.setLocalAddresses(await currentLocalAddresses())
+        try await peerClient.pair(with: code)
+        await refreshPairedDevices()
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
@@ -5344,16 +5473,20 @@ public final class AppStore: ConflictArbiter {
     public func endPairing() async {
         await syncHost?.cancelPairing()
         pairingQR = nil
+        resolveMacPairing(false)  // closing the window answers a pending confirm with "no"
         await refreshPairedDevices()
     }
 
     public func revokeDevice(_ deviceID: String) async {
         await syncHost?.revoke(deviceID: deviceID)
+        // A revoked Mac also stops being dialed (the pin is gone from the shared store).
+        await peerClient?.reconcile()
         await refreshPairedDevices()
     }
 
     private func refreshPairedDevices() async {
         pairedDevices = (await syncHost?.pairedDevices() ?? []).sorted { $0.pairedAt < $1.pairedAt }
+        inboundConnectedDeviceIDs = await syncHost?.connectedDeviceIDs() ?? []
     }
 
     /// Collects per-transport start failures from `CompositeSyncListener`, which reports on
@@ -5419,6 +5552,19 @@ public final class AppStore: ConflictArbiter {
     }
 }
 
+/// A Mac mid-pairing awaiting the user's confirm (mesh P4) — what the accepting Mac's
+/// pairing sheet renders in its allow/deny dialog.
+public struct MacPairRequest: Sendable, Equatable, Identifiable {
+    public var id: String { deviceID }
+    public let deviceID: String
+    public let label: String
+
+    public init(deviceID: String, label: String) {
+        self.deviceID = deviceID
+        self.label = label
+    }
+}
+
 /// `AppStore` is the host authority the iPhone projects (SYNC_PROTOCOL §1). Conformance lives
 /// in this file so it can reach `controllers` and the broadcast continuation; everything is
 /// `@MainActor`, satisfying the protocol's `async` requirements via cross-actor hops.
@@ -5438,20 +5584,291 @@ extension AppStore: SyncHostBridge {
             canModifyToolInput: true,
             allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],
             canFetchDiff: true,
-            canListPeers: true)
+            canListPeers: true,
+            canUpdateAddresses: true,
+            canReceiveSessionTransfer: true)
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
-    /// live connection. Feeds the phone's mesh device list and the transfer destination picker.
+    /// live connection — inbound (they dialed us) or outbound (our peer dialer holds one).
+    /// Feeds the phone's mesh device list and the transfer destination picker.
     public func peerSummaries() async -> [PeerSummary] {
-        let online = await syncHost?.connectedDeviceIDs() ?? []
+        let inbound = await syncHost?.connectedDeviceIDs() ?? []
+        let outbound = Set(meshPeers.filter(\.connected).map(\.deviceID))
         return pairedDevices.map { device in
             PeerSummary(
                 deviceID: device.deviceID, label: device.label, kind: device.kind,
-                capabilities: device.capabilities, online: online.contains(device.deviceID),
+                capabilities: device.capabilities,
+                online: inbound.contains(device.deviceID) || outbound.contains(device.deviceID),
                 lastSeenAt: device.lastSeenAt)
         }
     }
+
+    /// Where this host can be dialed, for `Welcome.addresses` (mesh P4).
+    public var localAddresses: PeerAddresses? {
+        get async { await currentLocalAddresses() }
+    }
+
+    /// A Mac completed the pairing handshake and wants in (mesh P4 locked decision: control
+    /// scope needs an explicit confirm on the accepting Mac, not just QR possession). Publishes
+    /// the request for the pairing sheet's dialog and waits for `resolveMacPairing` — or fails
+    /// closed after a timeout, when another confirm is already pending, or when it can't be
+    /// shown (no pairing window open).
+    public func approveMacPairing(deviceID: String, label: String) async -> Bool {
+        guard macPairContinuation == nil, pairingQR != nil else { return false }
+        pendingMacPairRequest = MacPairRequest(deviceID: deviceID, label: label)
+        // The timer is stored and cancelled by `resolveMacPairing` the moment this confirm is
+        // answered, so it can only ever resolve the request it was armed for — no value-equality
+        // guard that a later, identical attempt could trip.
+        macPairTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(120))
+            guard !Task.isCancelled else { return }
+            self?.resolveMacPairing(false)
+        }
+        return await withCheckedContinuation { continuation in
+            macPairContinuation = continuation
+        }
+    }
+
+    /// The peer table or presence changed (a device paired, connected, disconnected, or moved).
+    /// Refresh the published list and let the dialer pick up new/removed peer Macs. A no-op once
+    /// the server is down — a stray change from a closing handler must not wipe `pairedDevices`
+    /// (which the Settings banners read even while remote access is off).
+    public func meshPeersChanged() async {
+        guard syncHost != nil else { return }
+        await refreshPairedDevices()
+        await peerClient?.reconcile()
+    }
+
+    // MARK: Session transfer — destination side (mesh P5)
+
+    /// The lazily-built importer. One per host, sharing this Mac's store + worktree manager, with
+    /// this `AppStore` as its `TransferImportEnvironment`.
+    private func transferImporter() -> SessionTransferImporter {
+        if let existing = _transferImporter { return existing }
+        let environment = StandardTransferImportEnvironment(
+            transcriptsDir: transcriptsDir,
+            resolveProject: { [weak self] descriptor in
+                await self?.resolveTransferProject(descriptor) ?? nil
+            },
+            didActivate: { [weak self] session in
+                await self?.activateTransferredSession(session)
+            })
+        let importer = SessionTransferImporter(
+            store: database, worktrees: worktrees, environment: environment,
+            stagingRoot: transcriptsDir.deletingLastPathComponent()
+                .appendingPathComponent("transfers", isDirectory: true),
+            now: { [now] in now() })
+        _transferImporter = importer
+        return importer
+    }
+
+    /// Match an incoming project descriptor to a local project (mesh P5): by UUID first, then by
+    /// repo identity (root commit / normalized remote), so a project the user added separately on
+    /// each Mac still matches. Nil ⇒ the user must add the project here first.
+    func resolveTransferProject(_ descriptor: ProjectDescriptor) async -> Project? {
+        // Only match an *active* project — importing into an archived one hides the session
+        // (the identity fallback below already excludes archived, so keep the UUID path consistent).
+        if let byID = projectsByID[descriptor.projectID], byID.archivedAt == nil { return byID }
+        let probe = TransferGitProbe()
+        for project in projects where project.archivedAt == nil {
+            guard let identity = try? await probe.repoIdentity(rootPath: project.rootPath) else { continue }
+            let local = ProjectDescriptor(
+                projectID: project.id, name: project.name,
+                rootCommitSHA: identity.rootCommitSHA, normalizedRemote: identity.normalizedRemote,
+                defaultBranch: project.defaultBranch.value)
+            if descriptor.matches(local) { return project }
+        }
+        return nil
+    }
+
+    /// A transferred session was committed here (mesh P5): build its controller, register it, and
+    /// broadcast its arrival so the sidebar and any connected phones show it. The row is already
+    /// persisted by the importer's atomic activate.
+    func activateTransferredSession(_ session: Session) async {
+        guard controllers[session.id] == nil, let project = projectsByID[session.projectID] else { return }
+        let events = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath)).read().events) ?? []
+        guard let controller = reconstructController(for: session, in: project, events: events) else { return }
+        controllers[session.id] = controller
+        namedSessions.insert(session.id)
+        observe(controller, session.id)
+        let summary = SessionSummary(session, pendingApprovalCount: 0)
+        upsertSummary(summary)
+        broadcast(.sessionUpdated(wireSummary(for: session)))
+    }
+
+    public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
+        await transferImporter().receiveOffer(offer, from: deviceID)
+    }
+    public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
+        await transferImporter().receiveChunk(chunk)
+    }
+    public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+        await transferImporter().receiveCommit(transferID)
+    }
+    public func receiveTransferCancel(_ transferID: String) async {
+        await transferImporter().receiveCancel(transferID)
+    }
+
+    // MARK: Session transfer — source side (mesh P5)
+
+    /// Peer Macs this session could be moved to right now: connected mac peers that advertised the
+    /// transfer capability. Feeds the "Move to <Mac>…" picker.
+    public func transferDestinations() -> [PeerClient.PeerPresence] {
+        meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind == .mac }
+    }
+
+    /// Move an idle session to a paired peer Mac (mesh P5). Classifies transferability, quiesces
+    /// (auto-commits uncommitted work), packages the branch + transcript (+ best-effort native
+    /// memory), and runs the 2-phase-commit coordinator over the peer connection. On success the
+    /// session is tombstoned here and leaves the live list. Throws `SessionTransferError`
+    /// (including a typed classification reject) on failure, leaving the session untouched.
+    public func moveSession(_ id: SessionID, to peerDeviceID: String) async throws {
+        guard !transferringSessions.contains(id), !deletingSessions.contains(id),
+              let controller = controllers[id] else {
+            throw SessionTransferError.rejected(.internalError, message: "Session not found or already moving.")
+        }
+        // Detach the controller SYNCHRONOUSLY, up front, before any `await`. This is the single
+        // chokepoint that makes the session inert on EVERY path — local composer, approval resume,
+        // remote sendInput/interrupt/integrate/setSession*/delete — because they all resolve
+        // `controllers[id]` and now find nothing. No new turn can start while it's being moved, so
+        // it can't run in two places. If we bail before the tombstone, `restore()` reattaches it.
+        transferringSessions.insert(id)
+        let removedSummary = summaries.first { $0.id == id }
+        let wasOpen = openSessionID == id
+        observers[id]?.cancel(); observers[id] = nil
+        controllers[id] = nil
+        summaries.removeAll { $0.id == id }
+        if wasOpen { openSessionID = nil }
+        func restore() {
+            transferringSessions.remove(id)
+            controllers[id] = controller
+            observe(controller, id)
+            if let removedSummary { upsertSummary(removedSummary) }
+            if wasOpen { openSessionID = id }  // a failed move returns the user to the open chat
+        }
+
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID] else {
+            restore(); throw SessionTransferError.rejected(.internalError, message: "Project not found.")
+        }
+
+        // Classify: session-level first, then repo shape (a git probe). An in-flight turn started
+        // before the detach is caught here (notQuiescent) and the session is restored.
+        let isParent = await isParentOfLiveChild(id)
+        if let reason = TransferClassifier.sessionReject(
+            session: session, project: project, isParentOfLiveChild: isParent) {
+            restore(); throw SessionTransferError.rejected(reason, message: reason.message)
+        }
+        let probe = TransferGitProbe()
+        if let reason = (try? await probe.repoShape(rootPath: project.rootPath))?.rejectReason {
+            restore(); throw SessionTransferError.rejected(reason, message: reason.message)
+        }
+
+        // Only send transfer verbs to a peer that advertised it can receive them (the locked
+        // capability-gating invariant) and is a connected mac.
+        guard let peerClient, await peerClient.canTransfer(to: peerDeviceID) else {
+            restore(); throw SessionTransferError.disconnected("The other Mac isn't connected or can't receive transfers.")
+        }
+        guard let channel = await peerClient.openTransferChannel(to: peerDeviceID) else {
+            restore(); throw SessionTransferError.disconnected("The other Mac isn't connected.")
+        }
+        func close() async { await peerClient.closeTransferChannel(to: peerDeviceID) }
+
+        guard let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA else {
+            await close(); restore()
+            throw SessionTransferError.rejected(.noWorktree, message: TransferRejectReason.noWorktree.message)
+        }
+        let worktree = Worktree(sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
+        // Quiesce: capture any uncommitted work into the branch so the bundle is complete.
+        try? await worktrees.finalize(worktree, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
+
+        let tip = (try? await GitRunner().checked(["rev-parse", "HEAD"], in: path)) ?? baseSHA
+        let identity = try? await probe.repoIdentity(rootPath: project.rootPath)
+        let descriptor = ProjectDescriptor(
+            projectID: project.id, name: project.name,
+            rootCommitSHA: identity?.rootCommitSHA, normalizedRemote: identity?.normalizedRemote,
+            defaultBranch: project.defaultBranch.value)
+        let nativeURL = await controller.nativeTranscriptURL()
+        let stagingRoot = transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("transfers", isDirectory: true)
+
+        let package: SessionTransferPackage
+        do {
+            package = try SessionTransferPackage.prepare(
+                transferID: UUID().uuidString, session: session, project: project,
+                projectDescriptor: descriptor, worktree: worktree,
+                transcriptURL: URL(fileURLWithPath: session.transcriptPath),
+                nativeTranscriptURL: nativeURL, branchTipSHA: tip,
+                transcriptHeaderVersion: SessionHeader.currentVersion,
+                stagingRoot: stagingRoot, worktrees: worktrees)
+        } catch {
+            await close(); restore()  // pre-tombstone failure — the session lives here again
+            throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
+        }
+
+        let coordinator = SessionTransferCoordinator(
+            session: session, project: project, worktree: worktree,
+            destinationDeviceID: peerDeviceID, package: package, channel: channel,
+            store: database, worktrees: worktrees)
+        do {
+            try await coordinator.run(now: now())
+        } catch SessionTransferError.committedButUnconfirmed {
+            // Past the tombstone: the session is durably moved. Shut the (already-detached) source
+            // controller down for good, regardless of the missing ack — the destination will
+            // activate on the redelivered commit. The DB tombstone + transfer lock survive.
+            await close()
+            await finalizeMovedTeardown(id, controller: controller)
+            throw SessionTransferError.committedButUnconfirmed
+        } catch {
+            await close(); restore()  // pre-tombstone failure — the session lives here again
+            throw error
+        }
+        await close()
+        await finalizeMovedTeardown(id, controller: controller)
+    }
+
+    /// Finish tearing down an already-detached moved session: broadcast the archived departure,
+    /// shut the controller down (backend + transcript handle), reap its container, clear the flag.
+    private func finalizeMovedTeardown(_ id: SessionID, controller: SessionController) async {
+        if let moved = try? await database.loadSession(id: id) {
+            broadcast(.sessionUpdated(wireSummary(for: moved)))
+        }
+        await controller.shutdown()
+        if let name = await containerManager?.teardown(id, waitForActive: false) {
+            reportSandboxCleanupFailures([name])
+        }
+        transferringSessions.remove(id)
+        if openSessionID == id { openSessionID = nil }
+    }
+
+    /// UI-friendly `moveSession`: reports failures via `lastError` instead of throwing, so the
+    /// sidebar's "Move to <Mac>…" menu can fire it in a plain `Task`.
+    public func moveSessionToPeer(_ id: SessionID, to peerDeviceID: String, label: String) async {
+        do {
+            try await moveSession(id, to: peerDeviceID)
+        } catch let error as SessionTransferError {
+            switch error {
+            case .rejected(_, let message): lastError = message
+            case .disconnected(let why): lastError = "Couldn't move to \(label): \(why)"
+            case .alreadyTransferring: lastError = "That session is already being moved."
+            case .committedButUnconfirmed:
+                lastError = "The session moved to \(label), but it hasn't confirmed yet."
+            case .unexpectedReply: lastError = "\(label) sent an unexpected response; the move was cancelled."
+            }
+        } catch {
+            lastError = "Move to \(label) failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Whether any live session has `id` as its parent (a stack member can't move alone).
+    private func isParentOfLiveChild(_ id: SessionID) async -> Bool {
+        for (cid, controller) in controllers where cid != id {
+            if await controller.snapshot.session.parentSessionID == id { return true }
+        }
+        return false
+    }
+
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }
 
@@ -5474,7 +5891,7 @@ extension AppStore: SyncHostBridge {
 
     public func sessionSummaries() async -> [WireSessionSummary] {
         var result: [WireSessionSummary] = []
-        for (_, controller) in controllers {
+        for (id, controller) in controllers where !transferringSessions.contains(id) {
             let snap = await controller.snapshot
             result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count))
         }
@@ -5482,7 +5899,8 @@ extension AppStore: SyncHostBridge {
     }
 
     public func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
-        guard let controller = controllers[id] else { return nil }
+        // A session mid-transfer is inert here (mesh P5) — don't hand out a subscribable snapshot.
+        guard !transferringSessions.contains(id), let controller = controllers[id] else { return nil }
         let snap = await controller.snapshot
         let all = await controller.transcriptSoFar()
         let events: [AgentEvent]
@@ -5670,6 +6088,11 @@ extension AppStore: SyncHostBridge {
     }
 
     public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
+        // A session mid-transfer (or already moved) is inert here — it must not accept a turn
+        // while the destination owns it (mesh P5 "never runs in two places").
+        guard !transferringSessions.contains(id) else {
+            throw WireError(code: .unsupported, message: "session is being moved to another Mac", sessionID: id)
+        }
         guard let controller = controllers[id] else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }

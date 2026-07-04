@@ -24,6 +24,13 @@ public actor SyncClient {
         case sessionDiff(WireSessionDiff)
         /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
         case peerList([PeerSummary])
+        // Session transfer replies (mesh P5) — the source drives a transfer as a client of the
+        // destination and observes the destination's answers through these events.
+        case transferAccept(TransferAccept)
+        case transferReject(TransferReject)
+        case transferReady(String)
+        case transferCommitted(String)
+        case transferChunkAck(TransferChunkAck)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -40,6 +47,7 @@ public actor SyncClient {
     private let releaseChannel: ReleaseChannel?
     private let deviceKind: String?
     private let clientCaps: WireClientCapabilities?
+    private let addresses: PeerAddresses?
 
     private var session: SecureSession?
     private var emit: AsyncStream<Event>.Continuation?
@@ -54,7 +62,8 @@ public actor SyncClient {
         mode: Mode, deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .control, pushToken: String? = nil,
         releaseChannel: ReleaseChannel? = nil,
-        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil
+        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
+        addresses: PeerAddresses? = nil
     ) {
         self.channel = channel
         self.identity = identity
@@ -67,6 +76,7 @@ public actor SyncClient {
         self.releaseChannel = releaseChannel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
+        self.addresses = addresses
     }
 
     /// The session's static public key once established — pin this at pairing.
@@ -135,7 +145,7 @@ public actor SyncClient {
         let hello = Hello(
             deviceID: deviceID, deviceLabel: deviceLabel,
             scopeClaim: scopeClaim, pushToken: pushToken, channel: releaseChannel,
-            deviceKind: deviceKind, clientCaps: clientCaps)
+            deviceKind: deviceKind, clientCaps: clientCaps, addresses: addresses)
         send(.hello(hello))
         guard let frame = await nextFrame() else { throw WireError(code: .unauthorized, message: "closed before welcome") }
         guard let session else { throw WireError(code: .malformed, message: "no session") }
@@ -174,6 +184,11 @@ public actor SyncClient {
             case .dashboard(let d): emit?.yield(.dashboard(d))
             case .sessionDiff(let d): emit?.yield(.sessionDiff(d))
             case .peerList(let peers): emit?.yield(.peerList(peers))
+            case .transferAccept(let a): emit?.yield(.transferAccept(a))
+            case .transferReject(let r): emit?.yield(.transferReject(r))
+            case .transferReady(let id): emit?.yield(.transferReady(id))
+            case .transferCommitted(let id): emit?.yield(.transferCommitted(id))
+            case .transferChunkAck(let ack): emit?.yield(.transferChunkAck(ack))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

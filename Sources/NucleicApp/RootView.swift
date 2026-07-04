@@ -884,6 +884,18 @@ struct RootView: View {
                        systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
                     Task { await store.setSessionArchived(summary.id, !summary.archived) }
                 }
+                // Move to a connected peer Mac (mesh P5). Only offered for a live (non-archived)
+                // session when at least one peer Mac is connected and advertising the capability.
+                let destinations = store.transferDestinations()
+                if !summary.archived, !destinations.isEmpty {
+                    Menu("Move to Mac", systemImage: "macbook") {
+                        ForEach(destinations, id: \.deviceID) { peer in
+                            Button(peer.label) {
+                                Task { await store.moveSessionToPeer(summary.id, to: peer.deviceID, label: peer.label) }
+                            }
+                        }
+                    }
+                }
                 Divider()
                 Button("Delete", systemImage: "trash", role: .destructive) {
                     Task { await store.deleteSession(summary.id) }
