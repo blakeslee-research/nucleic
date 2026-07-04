@@ -22,7 +22,18 @@
 
 BUILDSYS :=
 
-.PHONY: dev run canary beta rc stable test clean app-dev app-canary app-beta app-rc app-stable apps \
+# TailscaleKit (the embedded tsnet node behind the Tailnet sync transport) has no SwiftPM
+# distribution — scripts/build-tailscalekit.sh builds it from a pinned libtailscale commit into
+# third_party/TailscaleKit/ (untracked, ~100 MB, needs Go + Xcode). Package.swift declares the
+# binary target only when the xcframework exists; without it the app builds but reports "not
+# built in" from the Settings transport picker. Treat it as a build prerequisite so every
+# channel links Tailscale support; the file target means it's built once and skipped thereafter.
+TAILSCALE_XCFRAMEWORK := third_party/TailscaleKit/TailscaleKit.xcframework
+
+$(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
+	./scripts/build-tailscalekit.sh
+
+.PHONY: dev run canary beta rc stable test clean tailscalekit app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable \
         ios-release ios-release-beta ios-release-canary \
         sync-versions edge-deps edge-build edge-test edge-deploy
