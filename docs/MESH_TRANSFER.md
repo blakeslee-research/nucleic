@@ -1,8 +1,8 @@
 # Nucleic — Multi-Device Mesh + Session Transfer
 
-> **Status (2026-07-04): in progress.** Phase 1 done; Phase 2 core done (deploy-gated remainder
-> pending); Phase 4 foundation done; Phases 3 & 5 not started. Test counts below are green as of
-> this writing (Swift: 724 core + 91 protocol; edge: 50). Design derived from a 6-lane code explore
+> **Status (2026-07-04): in progress.** Phases 1 & 4 done; Phase 2 core done (deploy-gated
+> remainder pending); Phases 3 & 5 not started. Test counts below are green as of this writing
+> (Swift: 740 core + 98 protocol; edge: 50). Design derived from a 6-lane code explore
 > + 3 design passes + adversarial critique; full working notes in the session plan
 > `lively-puzzling-cloud.md`.
 
@@ -87,9 +87,9 @@ key `nucleic.pairedHosts`.
   iOS `RemoteStore` relay candidate un-gated, then deploy `nucleic-edge` (KV, secrets, APNS .p8,
   custom domains per [PUSH_SETUP.md](PUSH_SETUP.md)) and smoke test.
 
-### ◐ Phase 4 — Peer model + `listPeers` presence — FOUNDATION DONE + tested
+### ✅ Phase 4 — Peer model, Mac↔Mac pairing, presence — DONE, tested
 
-**Done + verified:**
+**Foundation (P4a):**
 - [PeerTypes.swift](../Sources/NucleicProtocol/Sync/PeerTypes.swift): `PeerKind`,
   `PeerCapabilities`, `WireClientCapabilities`, `PeerSummary`.
 - `Hello.deviceKind` + `clientCaps` (optional); `WireCapabilities.canListPeers`;
@@ -101,10 +101,63 @@ key `nucleic.pairedHosts`.
 - Tests: `WireMessageTests` (codec + backcompat), `SyncHostTests` (loopback `listPeers` + device-kind
   at pairing), `FilePairedDeviceStoreTests` (pre-mesh decode defaults).
 
-**Remainder (not started):** `PeerClient` (Mac dials peer Macs via `SyncClient`, claims `.control`),
-Mac↔Mac pairing UI in `RemoteAccessView` ("Pair another Mac…" via pasted `nucleic://pair` URL) +
-peers list, `SyncHost` per-`deviceID` connection dedup (keep-newest, 2 s grace), optional
-`Hello.addresses`/`Welcome.addresses` (`PeerAddresses`) + an `addressUpdate` verb.
+**Remainder (P4b) — done + verified:**
+- **Addresses on the wire:** `PeerAddresses {lanHint, tailnet, relayRoomID, updatedAt}`
+  ([PeerTypes.swift](../Sources/NucleicProtocol/Sync/PeerTypes.swift)); optional
+  `Hello.addresses` / `Welcome.addresses`; `ClientMsg.addressUpdate(PeerAddresses)` gated on new
+  `WireCapabilities.canUpdateAddresses` (the sender refreshes its *own* store row);
+  `PairedDevice.addresses` (decode-defaulted). The relay hint stays nil until P2 deploys.
+- **`PeerClient`** ([PeerClient.swift](../Sources/NucleicCore/Sync/PeerClient.swift)): the Mac
+  dials paired sibling Macs with the same `SyncClient` the iPhone uses — `.control` claim,
+  `deviceKind: mac`, `clientCaps {mesh: 1, canHost, canRunAgents}` — serial LAN→tailnet dial
+  with per-candidate timeout, capped backoff, live presence stream, `listPeers` only when
+  advertised. Dial seam ([PeerDialer.swift](../Sources/NucleicCore/Sync/PeerDialer.swift)):
+  `MacPeerDialer` = new outbound `LANDialChannel` (dial-side `LANChannel` with a TCP-ready
+  timeout) + `TailnetNode.shared.dial` off the node the listener already runs.
+- **Symmetric pairing, one store.** `pair(with:)` (pasted `nucleic://pair` link) pins the
+  remote Mac into the *same* `PairedDeviceStore` the host pins inbound devices into — and the
+  accepting Mac's ordinary hello path pins the joiner — so one paste makes **both directions**
+  dialable (what P5's "source dials destination" needs regardless of who pasted). Records with
+  `kind.canOwnSessions && capabilities.canHost` are the dial targets; revoke = one store row.
+- **Accepting-Mac confirm (locked decision #4):** mac-kind first pairings consult
+  `SyncHostBridge.approveMacPairing` (defaulted true for tests/minimal hosts); `AppStore`
+  publishes `pendingMacPairRequest` → confirm dialog on the QR sheet, 120 s fail-closed
+  timeout, denied on sheet close/server stop. Phones keep pure TOFU.
+- **`SyncHost` per-deviceID dedup:** keep-newest with a configurable grace
+  (default 2 s) — the old handler is closed after the grace; registry keyed post-hello only.
+- **UI** ([RemoteAccessView.swift](../Sources/NucleicApp/RemoteAccessView.swift)): "Paired
+  Macs" section (presence dot, transport, revoke, per-peer error), "Pair another Mac…"
+  paste-link sheet, QR sheet doubles as copy-link ("Add device…"), confirm dialog.
+  `AppStore.meshPeers` / `inboundConnectedDeviceIDs` publish live presence
+  (`SyncHostBridge.meshPeersChanged` fires on pair/connect/disconnect/addressUpdate, which
+  also fixed the stale `pairedDevices` list).
+- Tests: `WireMessageTests` (PeerAddresses codec, legacy tolerance, addressUpdate, capability
+  flag), `SyncHostTests` (dedup keep-newest + distinct-device coexistence, hello/welcome
+  address exchange, addressUpdate → store, mac-confirm decline/phone-skip),
+  `PeerClientTests` (pair-via-link pins both sides, IK reconnect after drop, `listPeers`
+  gating vs a non-advertising host, unpair, self-pair/garbage-code rejects, endpoint
+  derivation incl. bracketed IPv6), `FilePairedDeviceStoreTests` (foundation-era JSON without
+  addresses still loads).
+
+**Hardening (adversarial review pass):** a 4-dimension × 2-refuter review surfaced and fixed —
+the mac-pairing confirm is now enforced on the *reconnect* promotion path too (a device can't
+pair as a phone then reconnect claiming `deviceKind: mac` to skip the confirm), and the
+existing-device hello branch requires the just-authenticated static key to match the pin (a
+pairing party can't claim another device's `deviceID` to hijack its record/registry slot); the
+`startPeerClient` post-commit awaits are guarded against a racing `stopSyncServer` (host-token
+check); the mac-pairing confirm timer is stored and cancelled on resolve (no stale timer denying
+a later attempt); `pair()` treats a pre-welcome `wireError` as terminal (no re-prompting the
+accepting user per hinted endpoint) and classifies decline vs unreachable; `consume()`/`pair()`
+have a handshake deadline (a silent endpoint no longer wedges the manage loop); `setPresence`
+won't resurrect an unpaired peer from an in-flight event; `meshPeersChanged` no-ops once the
+server is down (a closing handler no longer wipes `pairedDevices`); the pairing UI cancels an
+in-flight `pair()` on dismiss; `LANDialChannel` cancels on `.failed` and enables TCP keepalive.
+
+**Known limits:** `addressUpdate` fires only when this Mac's own addresses change (the pre-pair
+refresh + `setLocalAddresses`); it's not yet wired to a live listener-port watcher. Mac↔Mac
+revoke is one-sided — the revoked Mac keeps dialing and reads as offline (it can't distinguish
+revocation from the host being down). Half-open detection is TCP-keepalive on the LAN path only;
+a tailnet session's liveness is the tsnet layer's concern.
 
 ### ☐ Phase 3 — iOS multi-host — NOT STARTED
 
@@ -113,7 +166,7 @@ Then: `IdentityStore` single slot → `nucleic.pairedHosts` registry (+ migratio
 `[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)`; notifications /
 Live Activity host-qualified; host switcher UI; demo mode with N mock hosts.
 
-### ☐ Phase 5 — Session transfer Mac→Mac — NOT STARTED (depends on P4 remainder)
+### ☐ Phase 5 — Session transfer Mac→Mac — NOT STARTED (P4 dependency now met)
 
 Prerequisite spike (~1 day): hand-copy a native Claude transcript between two Macs with recomputed
 cwd-dirname (incl. the sandboxed in-container-path case), try `claude --resume` — decides whether
@@ -132,6 +185,7 @@ memory-carry ships or falls back to fresh context. Then: `session_transfer` tabl
 |---|---|---|
 | Mac transport | `nucleic.sync.transport` single → `nucleic.sync.transports` set | 1 ✅ |
 | PairedDevice JSON | + `kind` / `capabilities`, decode-defaulted | 4 ✅ |
+| PairedDevice JSON | + `addresses` (`PeerAddresses`), decode-defaulted | 4 ✅ |
 | PairingPayload | + optional relay `roomID`/`token`/`URL` CBOR keys | 2 ✅ |
 | iOS hosts | `nucleic.pairedHost` single → `nucleic.pairedHosts` registry | 3 ☐ |
 | GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table | 5 ☐ |

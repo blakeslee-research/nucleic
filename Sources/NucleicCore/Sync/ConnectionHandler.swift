@@ -73,7 +73,7 @@ actor ConnectionHandler {
             let secure = try await handshake()
             self.session = secure
             try await helloWelcome()
-            await host?.register(self)
+            await host?.register(self, deviceID: deviceID)
             try await messageLoop()
         } catch let error as WireError {
             sendIfPossible(.error(error))
@@ -86,7 +86,7 @@ actor ConnectionHandler {
     func close() async {
         guard !closed else { return }
         closed = true
-        await host?.unregister(self)
+        await host?.unregister(self, deviceID: deviceID)
         connection.close()
     }
 
@@ -161,6 +161,22 @@ actor ConnectionHandler {
             canHost: hello.clientCaps?.canHost ?? false,
             canRunAgents: hello.clientCaps?.canRunAgents ?? false)
         if let existing = await store.device(deviceID) {
+            // The deviceID is the client's plaintext preamble claim; only the pinned static key
+            // is authenticated. A reconnect (IK) already proved key possession above, but a
+            // *pairing* (XXpsk0) party may put any deviceID in the preamble — so before touching
+            // an existing record, require the just-authenticated key to match its pin. Otherwise
+            // a QR holder could claim a paired device's ID and hijack its record + registry slot.
+            guard session!.remoteStaticKey == existing.staticPublicKey else {
+                throw WireError(code: .unauthorized, message: "device key mismatch")
+            }
+            // A peer may not silently promote itself to a session-owning kind (mac/cloud) on a
+            // later hello — that grant needs the same accepting-side confirm as a fresh mac
+            // pairing (locked decision #4). A same-or-lower kind change is harmless.
+            if peerKind.canOwnSessions, !existing.kind.canOwnSessions {
+                guard await bridge.approveMacPairing(deviceID: deviceID, label: hello.deviceLabel) else {
+                    throw WireError(code: .unauthorized, message: MeshPairing.declinedMessage)
+                }
+            }
             // Reconnect: refresh metadata, keep the pin + granted scope.
             var updated = existing
             updated.label = hello.deviceLabel
@@ -168,9 +184,18 @@ actor ConnectionHandler {
             updated.lastSeenAt = now
             updated.kind = peerKind
             updated.capabilities = peerCaps
+            updated.addresses = hello.addresses ?? existing.addresses
             await store.upsert(updated)
             grantedScope = existing.scope
         } else {
+            // Pairing a peer that can own sessions (a Mac) hands it control of this one —
+            // QR-secret possession alone isn't enough; the accepting Mac's user confirms
+            // (mesh P4 locked decision). Phones keep the existing pure-TOFU flow.
+            if peerKind.canOwnSessions {
+                guard await bridge.approveMacPairing(deviceID: deviceID, label: hello.deviceLabel) else {
+                    throw WireError(code: .unauthorized, message: MeshPairing.declinedMessage)
+                }
+            }
             // First pairing (TOFU): pin the peer static we just authenticated. The phone is
             // a full control-scope client (parity with the Mac), so grant up to control.
             grantedScope = min(hello.scopeClaim, .control)
@@ -178,9 +203,10 @@ actor ConnectionHandler {
                 deviceID: deviceID, label: hello.deviceLabel,
                 staticPublicKey: session!.remoteStaticKey, scope: grantedScope,
                 pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now,
-                kind: peerKind, capabilities: peerCaps))
+                kind: peerKind, capabilities: peerCaps, addresses: hello.addresses))
             await host?.didPair()  // pairing consumed; host can drop the QR
         }
+        await bridge.meshPeersChanged()
 
         // Mirror a fresh APNS token to the relay's out-of-band wake path (no-op when the
         // relay isn't configured).
@@ -193,7 +219,8 @@ actor ConnectionHandler {
             host: await bridge.hostInfo,
             capabilities: await bridge.capabilities,
             modelCatalog: await bridge.modelCatalog,
-            channel: hostChannel)
+            channel: hostChannel,
+            addresses: await bridge.localAddresses)
         send(.welcome(welcome))
     }
 
@@ -244,6 +271,16 @@ actor ConnectionHandler {
             // Read-only mesh presence (scope ≥ view). Gated client-side on
             // `WireCapabilities.canListPeers`; a client that predates the flag never sends it.
             send(.peerList(await bridge.peerSummaries()))
+        case .addressUpdate(let addresses):
+            // The authenticated device refreshing where *it* can be dialed (mesh P4). Only
+            // its own record changes, so no extra scope beyond authentication is needed.
+            // Gated client-side on `WireCapabilities.canUpdateAddresses`.
+            if var device = await store.device(deviceID) {
+                device.addresses = addresses
+                device.lastSeenAt = Date()
+                await store.upsert(device)
+                await bridge.meshPeersChanged()
+            }
         case .fetchDiff(let id):
             // Read-only (every scope may read diffs — DeviceScope.view's charter).
             if let diff = await bridge.sessionDiff(id) {

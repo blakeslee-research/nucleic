@@ -740,6 +740,23 @@ public final class AppStore: ConflictArbiter {
     public private(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
     public private(set) var pairedDevices: [PairedDevice] = []
+    /// The Mac-side mesh dialer (mesh P4): keeps outbound connections to paired sibling Macs
+    /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
+    private var peerClient: PeerClient?
+    private var peerPresenceTask: Task<Void, Never>?
+    /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
+    public private(set) var meshPeers: [PeerClient.PeerPresence] = []
+    /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
+    /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
+    public private(set) var inboundConnectedDeviceIDs: Set<String> = []
+    /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
+    /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
+    /// pairing sheet; `resolveMacPairing` answers it.
+    public private(set) var pendingMacPairRequest: MacPairRequest?
+    private var macPairContinuation: CheckedContinuation<Bool, Never>?
+    /// The fail-closed timer for the pending confirm, cancelled the instant it resolves so a
+    /// stale timer from a prior attempt can never answer a later one.
+    private var macPairTimeoutTask: Task<Void, Never>?
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
@@ -5267,6 +5284,7 @@ public final class AppStore: ConflictArbiter {
                 syncTransportHealth = health
                 syncRunning = true
                 await refreshPairedDevices()
+                await startPeerClient(identity: identity, store: store, host: host)
             } catch {
                 await abandon()
                 syncTransportHealth = health
@@ -5309,6 +5327,12 @@ public final class AppStore: ConflictArbiter {
         // abandons what it brought up.
         if syncStartInFlight { syncStopRequested = true }
         let hadTailnet = syncTailnetListener != nil
+        resolveMacPairing(false)  // a confirm can't outlive the server it arrived on
+        peerPresenceTask?.cancel()
+        peerPresenceTask = nil
+        await peerClient?.stop()
+        peerClient = nil
+        meshPeers = []
         await syncHost?.stop()
         syncHost = nil
         syncListener = nil
@@ -5322,6 +5346,78 @@ public final class AppStore: ConflictArbiter {
             await TailnetNode.shared.stop()
             tailnetStatus = nil
         }
+    }
+
+    /// Bring up the mesh dialer alongside the sync server (mesh P4): this Mac is a host to
+    /// its phones *and* a client of its paired sibling Macs, sharing one identity and one
+    /// paired-device store across both roles. `host` is the just-committed `SyncHost` — the
+    /// commit token: if a `stopSyncServer` raced our post-commit awaits (`syncHost` is no longer
+    /// this one), the client we built is orphaned, so we stop it instead of publishing it.
+    private func startPeerClient(
+        identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
+    ) async {
+        let client = PeerClient(
+            identity: identity, store: store, dialer: MacPeerDialer(),
+            config: PeerClient.Config(
+                deviceID: identity.hostID, deviceLabel: syncHostName,
+                releaseChannel: releaseChannel))
+        // Do all the actor hops on the *local* client first, before publishing it, so a stop
+        // landing in these awaits can't observe (or race) a half-installed peerClient.
+        await client.setLocalAddresses(await currentLocalAddresses())
+        let presenceStream = await client.start()
+        guard syncHost === host, !syncStopRequested else {
+            await client.stop()
+            return
+        }
+        // Commit synchronously — no await between the guard and here.
+        peerClient = client
+        peerPresenceTask = Task { [weak self] in
+            for await peers in presenceStream {
+                guard let self, !Task.isCancelled else { break }
+                self.meshPeers = peers
+            }
+        }
+    }
+
+    /// Where this Mac can be dialed right now — the LAN listener's live endpoint plus the
+    /// tailnet IP when that method is up. Sent in `Welcome.addresses` and in the peer
+    /// dialer's hellos so sibling Macs keep fresh reconnect hints.
+    private func currentLocalAddresses() async -> PeerAddresses? {
+        var lanHint: String?
+        if syncActiveTransports.contains(.lan),
+           let host = LANAddress.primaryIPv4(), let port = syncLANListener?.assignedPort {
+            lanHint = "\(host):\(port)"
+        }
+        var tailnetHost: String?
+        if syncActiveTransports.contains(.tailnet), syncTailnetListener != nil {
+            let addrs = await TailnetNode.shared.addresses
+            tailnetHost = addrs?.ip4 ?? addrs?.ip6
+        }
+        let addresses = PeerAddresses(
+            lanHint: lanHint, tailnet: tailnetHost, relayRoomID: nil, updatedAt: Date())
+        return addresses.isEmpty ? nil : addresses
+    }
+
+    /// Answer (or clear) a pending Mac-pairing confirm. `approved: false` also runs when the
+    /// pairing window closes or the server stops, so the waiting handshake fails closed.
+    public func resolveMacPairing(_ approved: Bool) {
+        macPairTimeoutTask?.cancel()
+        macPairTimeoutTask = nil
+        pendingMacPairRequest = nil
+        macPairContinuation?.resume(returning: approved)
+        macPairContinuation = nil
+    }
+
+    /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
+    /// `PeerPairError` with user-facing text; success starts a managed connection.
+    public func pairPeerMac(code: String) async throws {
+        guard let peerClient else { throw PeerPairError.meshOffline }
+        // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
+        // isn't bound the instant the server starts, so the snapshot from `startPeerClient` may
+        // be stale; by the time the user pastes a link it's live.
+        await peerClient.setLocalAddresses(await currentLocalAddresses())
+        try await peerClient.pair(with: code)
+        await refreshPairedDevices()
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
@@ -5344,16 +5440,20 @@ public final class AppStore: ConflictArbiter {
     public func endPairing() async {
         await syncHost?.cancelPairing()
         pairingQR = nil
+        resolveMacPairing(false)  // closing the window answers a pending confirm with "no"
         await refreshPairedDevices()
     }
 
     public func revokeDevice(_ deviceID: String) async {
         await syncHost?.revoke(deviceID: deviceID)
+        // A revoked Mac also stops being dialed (the pin is gone from the shared store).
+        await peerClient?.reconcile()
         await refreshPairedDevices()
     }
 
     private func refreshPairedDevices() async {
         pairedDevices = (await syncHost?.pairedDevices() ?? []).sorted { $0.pairedAt < $1.pairedAt }
+        inboundConnectedDeviceIDs = await syncHost?.connectedDeviceIDs() ?? []
     }
 
     /// Collects per-transport start failures from `CompositeSyncListener`, which reports on
@@ -5419,6 +5519,19 @@ public final class AppStore: ConflictArbiter {
     }
 }
 
+/// A Mac mid-pairing awaiting the user's confirm (mesh P4) — what the accepting Mac's
+/// pairing sheet renders in its allow/deny dialog.
+public struct MacPairRequest: Sendable, Equatable, Identifiable {
+    public var id: String { deviceID }
+    public let deviceID: String
+    public let label: String
+
+    public init(deviceID: String, label: String) {
+        self.deviceID = deviceID
+        self.label = label
+    }
+}
+
 /// `AppStore` is the host authority the iPhone projects (SYNC_PROTOCOL §1). Conformance lives
 /// in this file so it can reach `controllers` and the broadcast continuation; everything is
 /// `@MainActor`, satisfying the protocol's `async` requirements via cross-actor hops.
@@ -5438,19 +5551,59 @@ extension AppStore: SyncHostBridge {
             canModifyToolInput: true,
             allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],
             canFetchDiff: true,
-            canListPeers: true)
+            canListPeers: true,
+            canUpdateAddresses: true)
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
-    /// live connection. Feeds the phone's mesh device list and the transfer destination picker.
+    /// live connection — inbound (they dialed us) or outbound (our peer dialer holds one).
+    /// Feeds the phone's mesh device list and the transfer destination picker.
     public func peerSummaries() async -> [PeerSummary] {
-        let online = await syncHost?.connectedDeviceIDs() ?? []
+        let inbound = await syncHost?.connectedDeviceIDs() ?? []
+        let outbound = Set(meshPeers.filter(\.connected).map(\.deviceID))
         return pairedDevices.map { device in
             PeerSummary(
                 deviceID: device.deviceID, label: device.label, kind: device.kind,
-                capabilities: device.capabilities, online: online.contains(device.deviceID),
+                capabilities: device.capabilities,
+                online: inbound.contains(device.deviceID) || outbound.contains(device.deviceID),
                 lastSeenAt: device.lastSeenAt)
         }
+    }
+
+    /// Where this host can be dialed, for `Welcome.addresses` (mesh P4).
+    public var localAddresses: PeerAddresses? {
+        get async { await currentLocalAddresses() }
+    }
+
+    /// A Mac completed the pairing handshake and wants in (mesh P4 locked decision: control
+    /// scope needs an explicit confirm on the accepting Mac, not just QR possession). Publishes
+    /// the request for the pairing sheet's dialog and waits for `resolveMacPairing` — or fails
+    /// closed after a timeout, when another confirm is already pending, or when it can't be
+    /// shown (no pairing window open).
+    public func approveMacPairing(deviceID: String, label: String) async -> Bool {
+        guard macPairContinuation == nil, pairingQR != nil else { return false }
+        pendingMacPairRequest = MacPairRequest(deviceID: deviceID, label: label)
+        // The timer is stored and cancelled by `resolveMacPairing` the moment this confirm is
+        // answered, so it can only ever resolve the request it was armed for — no value-equality
+        // guard that a later, identical attempt could trip.
+        macPairTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(120))
+            guard !Task.isCancelled else { return }
+            self?.resolveMacPairing(false)
+        }
+        return await withCheckedContinuation { continuation in
+            macPairContinuation = continuation
+        }
+    }
+
+    /// The peer table or presence changed (a device paired, connected, disconnected, or moved).
+    /// Refresh the published list and let the dialer pick up new/removed peer Macs. A no-op once
+    /// the server is down — a stray change from a closing handler must not wipe `pairedDevices`
+    /// (which the Settings banners read even while remote access is off).
+    public func meshPeersChanged() async {
+        guard syncHost != nil else { return }
+        await refreshPairedDevices()
+        await peerClient?.reconcile()
     }
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }

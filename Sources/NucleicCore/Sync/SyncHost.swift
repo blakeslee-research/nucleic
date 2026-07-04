@@ -16,8 +16,15 @@ public actor SyncHost {
     /// keeps the key in Worker secrets.
     private let pushRelay: PushRelayClient?
 
+    /// How long a superseded connection lingers before it's closed when the same device
+    /// connects again (mesh P4 dedup — keep the newest, close the old after a grace period
+    /// so an in-flight reply on the old socket can still flush). Tests shrink it.
+    private let dedupGrace: Duration
+
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
+    /// The newest authenticated connection per device (mesh P4 dedup).
+    private var handlersByDevice: [String: ConnectionHandler] = [:]
     private var pairingSecret: Data?
     private var acceptTask: Task<Void, Never>?
     private var broadcastTask: Task<Void, Never>?
@@ -26,12 +33,14 @@ public actor SyncHost {
         identity: DeviceIdentity,
         bridge: any SyncHostBridge,
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(),
-        pushRelay: PushRelayClient? = nil
+        pushRelay: PushRelayClient? = nil,
+        dedupGrace: Duration = .seconds(2)
     ) {
         self.identity = identity
         self.bridge = bridge
         self.store = store
         self.pushRelay = pushRelay
+        self.dedupGrace = dedupGrace
     }
 
     // MARK: - Lifecycle
@@ -59,6 +68,7 @@ public actor SyncHost {
         listener?.stop(); listener = nil
         for handler in handlers { await handler.close() }
         handlers.removeAll()
+        handlersByDevice.removeAll()
         pairingSecret = nil
     }
 
@@ -71,8 +81,30 @@ public actor SyncHost {
 
     // MARK: - Handler registry (called by ConnectionHandler)
 
-    func register(_ handler: ConnectionHandler) { handlers.insert(handler) }
-    func unregister(_ handler: ConnectionHandler) { handlers.remove(handler) }
+    /// Register an authenticated connection. If the same device already holds a live
+    /// connection, the newer one wins: the older handler is closed after `dedupGrace`
+    /// (mesh P4 — a reconnecting peer must not end up fanned out twice forever).
+    func register(_ handler: ConnectionHandler, deviceID: String) {
+        handlers.insert(handler)
+        guard !deviceID.isEmpty else { return }
+        if let old = handlersByDevice[deviceID], old != handler {
+            let grace = dedupGrace
+            Task { [weak old] in
+                try? await Task.sleep(for: grace)
+                await old?.close()
+            }
+        }
+        handlersByDevice[deviceID] = handler
+        Task { [bridge] in await bridge.meshPeersChanged() }
+    }
+
+    func unregister(_ handler: ConnectionHandler, deviceID: String) {
+        handlers.remove(handler)
+        if !deviceID.isEmpty, handlersByDevice[deviceID] == handler {
+            handlersByDevice[deviceID] = nil
+        }
+        Task { [bridge] in await bridge.meshPeersChanged() }
+    }
 
     /// Device IDs with a live connection right now (mesh P4 presence — the `online` flag on
     /// `PeerSummary`). Empty string handlers (pre-hello) are dropped.

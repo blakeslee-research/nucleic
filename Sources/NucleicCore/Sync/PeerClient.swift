@@ -1,0 +1,545 @@
+import Foundation
+import NucleicProtocol
+
+/// Shared vocabulary between the accepting host (`ConnectionHandler`) and the joining client
+/// (`PeerClient`) for the Mac-pairing ceremony.
+public enum MeshPairing {
+    /// The exact `WireError.message` the host seals when its user declines a Mac pairing. The
+    /// joining side matches on it to tell a real decline apart from a pre-session transport
+    /// close (which can't be sealed and looks like a generic "handshake closed").
+    public static let declinedMessage = "pairing declined on the host"
+    /// How long the dialing side waits for a peer to answer the handshake + hello before giving
+    /// up on an endpoint, so a silent host (a stale port now owned by another service) can't
+    /// wedge the manage loop forever — the only stage `SyncClient` has no deadline for.
+    public static let handshakeTimeout: Duration = .seconds(10)
+    /// The pairing-side deadline. Longer than `handshakeTimeout` because pairing additionally
+    /// waits on the accepting Mac's user to answer the confirm dialog (its own 120 s fail-closed
+    /// timeout) — this backstops only a peer that accepts TCP but never speaks the protocol.
+    public static let pairTimeout: Duration = .seconds(130)
+}
+
+/// Why a Mac↔Mac pairing attempt failed, in words the pairing sheet can show.
+public enum PeerPairError: Error, LocalizedError, Equatable {
+    /// The pasted text isn't a `nucleic://pair` code.
+    case invalidCode
+    /// The code names only transports this build can't dial (e.g. relay before P2 deploys).
+    case unsupportedTransport
+    /// The code carries no dialable connection hint at all.
+    case noEndpoints
+    /// Every hinted endpoint failed to connect or complete the handshake. A wrong or expired
+    /// code fails the Noise handshake *silently* (the host can't seal an error pre-session),
+    /// so this is also what an expired pairing window looks like.
+    case unreachable
+    /// The other Mac rejected the pairing (its user declined, or the build channels clash).
+    case declined(String)
+    /// The pasted code is this Mac's own pairing code.
+    case selfPairing
+    /// This Mac's mesh isn't running (remote access is off).
+    case meshOffline
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidCode:
+            "That isn't a Nucleic pairing code."
+        case .unsupportedTransport:
+            "This pairing code needs a connection method this build doesn't support yet."
+        case .noEndpoints:
+            "This pairing code has no connection details. Make sure remote access is on for the other Mac."
+        case .unreachable:
+            "Couldn't reach the other Mac. Check it's reachable and its pairing window is still open."
+        case .declined(let reason):
+            reason
+        case .selfPairing:
+            "That's this Mac's own pairing code — paste it on the other Mac instead."
+        case .meshOffline:
+            "Turn on remote access first."
+        }
+    }
+}
+
+/// The Mac-side mesh dialer (mesh P4): keeps an outbound connection to every paired sibling
+/// Mac, using the same platform-neutral `SyncClient` the iPhone uses — this Mac is a host to
+/// its phones *and* a `.control`-scope client of its peer Macs, over the one wire protocol.
+///
+/// Peers live in the same `PairedDeviceStore` the host side pins inbound devices into: a
+/// record with a kind that can own sessions plus `canHost` is dialable (the pinned static key
+/// is the IK target; `addresses` say where). Pairing is symmetric — `pair(with:)` pins the
+/// remote Mac here, and the remote Mac pins this one via the ordinary hello path — so one
+/// pasted code makes both directions dialable, which session transfer (P5) relies on.
+public actor PeerClient {
+    public struct Config: Sendable {
+        /// This Mac's device id on peers — its `HostID` (SHA-256 hex of the static key), so
+        /// records about this Mac are keyed identically everywhere.
+        public var deviceID: String
+        public var deviceLabel: String
+        public var releaseChannel: ReleaseChannel?
+        /// Reconnect backoff cap. Attempts grow 1.5 s per consecutive failure up to this.
+        public var maxReconnectDelay: Duration
+        /// How long a peer with no known addresses waits before re-checking the store.
+        public var idleRecheckDelay: Duration
+
+        public init(
+            deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
+            maxReconnectDelay: Duration = .seconds(30),
+            idleRecheckDelay: Duration = .seconds(30)
+        ) {
+            self.deviceID = deviceID
+            self.deviceLabel = deviceLabel
+            self.releaseChannel = releaseChannel
+            self.maxReconnectDelay = maxReconnectDelay
+            self.idleRecheckDelay = idleRecheckDelay
+        }
+    }
+
+    /// One peer Mac as the UI sees it: the stored record plus live connection truth.
+    public struct PeerPresence: Sendable, Equatable, Identifiable {
+        public var id: String { deviceID }
+        public let deviceID: String
+        public var label: String
+        public var kind: PeerKind
+        public var connected: Bool
+        /// Which method the live connection went over (nil while disconnected).
+        public var transport: SyncTransportHint?
+        /// What the peer granted us in its welcome (nil until first connect).
+        public var grantedScope: DeviceScope?
+        /// The peer's own mesh peer list, when it advertises `canListPeers`.
+        public var remotePeers: [PeerSummary]
+        public var lastError: String?
+
+        public init(
+            deviceID: String, label: String, kind: PeerKind = .mac,
+            connected: Bool = false, transport: SyncTransportHint? = nil,
+            grantedScope: DeviceScope? = nil, remotePeers: [PeerSummary] = [],
+            lastError: String? = nil
+        ) {
+            self.deviceID = deviceID
+            self.label = label
+            self.kind = kind
+            self.connected = connected
+            self.transport = transport
+            self.grantedScope = grantedScope
+            self.remotePeers = remotePeers
+            self.lastError = lastError
+        }
+    }
+
+    private let identity: DeviceIdentity
+    private let store: any PairedDeviceStore
+    private let dialer: any PeerDialer
+    private let config: Config
+
+    private var running = false
+    private var localAddresses: PeerAddresses?
+    private var loops: [String: Task<Void, Never>] = [:]
+    private var liveClients: [String: SyncClient] = [:]
+    private var peerCapabilities: [String: WireCapabilities] = [:]
+    private var presence: [String: PeerPresence] = [:]
+    private var emit: AsyncStream<[PeerPresence]>.Continuation?
+
+    public init(
+        identity: DeviceIdentity, store: any PairedDeviceStore,
+        dialer: any PeerDialer, config: Config
+    ) {
+        self.identity = identity
+        self.store = store
+        self.dialer = dialer
+        self.config = config
+    }
+
+    // MARK: - Lifecycle
+
+    /// Start dialing every stored peer Mac; the stream publishes the full presence list on
+    /// every change (the app mirrors it into observable state).
+    public func start() -> AsyncStream<[PeerPresence]> {
+        running = true
+        let stream = AsyncStream<[PeerPresence]> { continuation in
+            self.emit = continuation
+        }
+        Task { await self.reconcile() }
+        return stream
+    }
+
+    public func stop() {
+        running = false
+        for task in loops.values { task.cancel() }
+        loops.removeAll()
+        for client in liveClients.values {
+            Task { await client.disconnect() }
+        }
+        liveClients.removeAll()
+        peerCapabilities.removeAll()
+        for id in presence.keys {
+            presence[id]?.connected = false
+            presence[id]?.transport = nil
+        }
+        publish()
+        emit?.finish()
+        emit = nil
+    }
+
+    /// Current presence list (pull companion to the `start()` stream).
+    public func presences() -> [PeerPresence] { sortedPresence() }
+
+    /// This Mac's own dialable addresses — sent in every hello, and pushed to connected peers
+    /// that accept `addressUpdate` when they change (e.g. the LAN listener moved ports).
+    public func setLocalAddresses(_ addresses: PeerAddresses?) {
+        localAddresses = addresses
+        guard let addresses else { return }
+        for (deviceID, client) in liveClients
+        where peerCapabilities[deviceID]?.canUpdateAddresses == true {
+            Task { await client.send(.addressUpdate(addresses)) }
+        }
+    }
+
+    /// Re-read the store and start/stop per-peer dial loops to match it. Call after anything
+    /// that changes the peer table (pairing, revoking, an inbound mac pairing to our host).
+    public func reconcile() async {
+        guard running else { return }
+        let records = await store.all()
+        var dialable: Set<String> = []
+        for record in records where record.kind.canOwnSessions && record.capabilities.canHost {
+            guard record.deviceID != config.deviceID else { continue }  // never dial ourselves
+            dialable.insert(record.deviceID)
+            if presence[record.deviceID] == nil {
+                presence[record.deviceID] = PeerPresence(
+                    deviceID: record.deviceID, label: record.label, kind: record.kind)
+            }
+            if loops[record.deviceID] == nil {
+                let id = record.deviceID
+                loops[id] = Task { await self.manage(deviceID: id) }
+            }
+        }
+        for (id, task) in loops where !dialable.contains(id) {
+            task.cancel()
+            loops[id] = nil
+            presence[id] = nil
+        }
+        publish()
+    }
+
+    // MARK: - Pairing (the joining Mac's side of "Pair another Mac…")
+
+    /// Pair this Mac to a sibling by its pasted `nucleic://pair?d=…` code (the same payload
+    /// the QR encodes). Dials the code's hints, runs the XXpsk0 handshake, waits for the
+    /// accepting Mac's user to confirm, pins the peer, and starts managing the connection.
+    @discardableResult
+    public func pair(with pastedCode: String) async throws -> PeerPresence {
+        let trimmed = pastedCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let payload = try? PairingPayload(qrString: trimmed) else {
+            throw PeerPairError.invalidCode
+        }
+        guard payload.hostStaticKey != identity.staticPublicKey else {
+            throw PeerPairError.selfPairing
+        }
+        let endpoints = Self.endpoints(fromPayload: payload)
+        guard !endpoints.isEmpty else {
+            // Distinguish "no hints at all" from "hints we can't dial yet" (relay-only).
+            if payload.transportHint == nil || payload.relayRoomID != nil {
+                throw PeerPairError.unsupportedTransport
+            }
+            throw PeerPairError.noEndpoints
+        }
+
+        // A `.wireError` before a welcome is terminal for this whole pairing, not a per-endpoint
+        // failure: the host either sealed a rejection (its user declined / channels clash) or the
+        // handshake died pre-session. Redialing the next hint just re-runs the ceremony — and for
+        // a decline, re-prompts the accepting user. So we stop after the first one.
+        var terminalError: WireError?
+        dialLoop: for endpoint in endpoints {
+            guard let channel = try? await dialer.dial(endpoint) else { continue }
+            let client = SyncClient(
+                channel: channel, identity: identity,
+                hostStaticKey: payload.hostStaticKey,
+                mode: .pair(secret: payload.pairingSecret),
+                deviceID: config.deviceID, deviceLabel: config.deviceLabel,
+                scopeClaim: .control,
+                releaseChannel: config.releaseChannel,
+                deviceKind: PeerKind.mac.rawValue,
+                clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true),
+                addresses: localAddresses)
+            let events = await client.start()
+            // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while the
+            // `for await` is parked between events) — `disconnect` ends the stream so this loop
+            // observes the cancellation / falls through, instead of hanging headless.
+            let deadline = Task { [weak client] in
+                try? await Task.sleep(for: MeshPairing.pairTimeout)
+                if !Task.isCancelled { await client?.disconnect() }
+            }
+            defer { deadline.cancel() }
+            for await event in events {
+                if Task.isCancelled {
+                    await client.disconnect()
+                    throw CancellationError()
+                }
+                switch event {
+                case .ready(let welcome):
+                    let record = await pin(welcome: welcome, client: client, payload: payload)
+                    // Drop the pairing socket and let the manage loop reconnect over IK —
+                    // one code path for live connections, and the pin is validated end-to-end
+                    // right away.
+                    await client.disconnect()
+                    await reconcile()
+                    return presence[record.deviceID]
+                        ?? PeerPresence(deviceID: record.deviceID, label: record.label)
+                case .wireError(let wire):
+                    terminalError = wire
+                    await client.disconnect()
+                    break dialLoop
+                default:
+                    break
+                }
+            }
+            // Stream ended without a welcome or a wireError — a bare transport drop; try the
+            // next hinted endpoint.
+        }
+        if let terminalError {
+            // A sealed host decline / channel clash is a definitive "no"; a client-synthesized
+            // pre-session close ("handshake closed") means the window is gone or the peer is
+            // unreachable — surface each as the fitting, actionable error.
+            if terminalError.message == MeshPairing.declinedMessage
+                || terminalError.code == .channelMismatch {
+                throw PeerPairError.declined(terminalError.message)
+            }
+            throw PeerPairError.unreachable
+        }
+        throw PeerPairError.unreachable
+    }
+
+    /// Forget a peer Mac: stop dialing it and drop its pin. (Its record of *us* survives on
+    /// the other side; its dials will fail our host's pin check once we also revoke there.)
+    public func unpair(_ deviceID: String) async {
+        await store.remove(deviceID)
+        await reconcile()
+    }
+
+    /// Persist the freshly-authenticated peer from a successful pairing welcome.
+    private func pin(
+        welcome: Welcome, client: SyncClient, payload: PairingPayload
+    ) async -> PairedDevice {
+        let pinnedKey = await client.hostKey() ?? payload.hostStaticKey
+        let deviceID = DeviceIdentity.hostID(ofStaticKey: pinnedKey)
+        let now = Date()
+        var addresses = welcome.addresses ?? Self.addresses(fromPayload: payload)
+        if addresses.isEmpty { addresses = Self.addresses(fromPayload: payload) }
+        // `scope` is what *we* grant the peer when it dials us back (mutual control between
+        // Macs); what it granted us rides in presence, not the store.
+        let record = PairedDevice(
+            deviceID: deviceID, label: welcome.host.hostName, staticPublicKey: pinnedKey,
+            scope: .control, pairedAt: now, lastSeenAt: now,
+            kind: .mac, capabilities: .hostAndAgents, addresses: addresses)
+        await store.upsert(record)
+        peerCapabilities[deviceID] = welcome.capabilities
+        var current = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: record.label)
+        current.label = record.label
+        current.grantedScope = welcome.grantedScope
+        presence[deviceID] = current
+        publish()
+        return record
+    }
+
+    // MARK: - Per-peer connection management
+
+    /// One peer's dial-forever loop: serial candidates (LAN, then tailnet) with a connect
+    /// timeout each, then consume the session until it drops, then back off and redial. The
+    /// same serial-with-reorder-later shape the iPhone uses — no racing (cut from v1).
+    private func manage(deviceID: String) async {
+        var consecutiveFailures = 0
+        while running, !Task.isCancelled {
+            guard let record = await store.device(deviceID),
+                  record.kind.canOwnSessions
+            else { return }
+
+            let endpoints = Self.endpoints(for: record.addresses)
+            guard !endpoints.isEmpty else {
+                setPresence(deviceID) {
+                    $0.connected = false
+                    $0.transport = nil
+                    $0.lastError = "No known addresses yet — connect it to this Mac once, or re-pair."
+                }
+                try? await Task.sleep(for: config.idleRecheckDelay)
+                continue
+            }
+
+            var sawSession = false
+            for endpoint in endpoints {
+                guard let channel = try? await dialer.dial(endpoint) else { continue }
+                let client = SyncClient(
+                    channel: channel, identity: identity,
+                    hostStaticKey: record.staticPublicKey,
+                    mode: .reconnect,
+                    deviceID: config.deviceID, deviceLabel: config.deviceLabel,
+                    scopeClaim: .control,
+                    releaseChannel: config.releaseChannel,
+                    deviceKind: PeerKind.mac.rawValue,
+                    clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true),
+                    addresses: localAddresses)
+                if await consume(client: client, deviceID: deviceID, transport: endpoint.transport) {
+                    sawSession = true
+                    break  // session lived and died; restart the candidate list fresh
+                }
+            }
+
+            // Check cancellation *before* touching presence — a cancelled loop (unpair,
+            // stop) must not resurrect the entry reconcile() just removed.
+            if Task.isCancelled || !running { return }
+            setPresence(deviceID) {
+                $0.connected = false
+                $0.transport = nil
+            }
+            consecutiveFailures = sawSession ? 0 : consecutiveFailures + 1
+            let delay = min(
+                Duration.seconds(Double(max(consecutiveFailures, 1)) * 1.5),
+                config.maxReconnectDelay)
+            try? await Task.sleep(for: delay)
+        }
+    }
+
+    /// Run one established channel to completion. Returns whether a welcome ever arrived —
+    /// a false return means this endpoint never yielded a session (dead port, revoked pin).
+    private func consume(
+        client: SyncClient, deviceID: String, transport: SyncTransportHint
+    ) async -> Bool {
+        var becameReady = false
+        let events = await client.start()
+        // `SyncClient` has no handshake/hello deadline — a connected-but-silent host would block
+        // `for await` forever. Disconnect if no welcome lands in time; the stream then ends and
+        // the manage loop backs off and redials (or tries the next candidate).
+        let deadline = Task { [weak client] in
+            try? await Task.sleep(for: MeshPairing.handshakeTimeout)
+            if !Task.isCancelled { await client?.disconnect() }
+        }
+        for await event in events {
+            if Task.isCancelled { await client.disconnect() }
+            switch event {
+            case .ready(let welcome):
+                deadline.cancel()
+                becameReady = true
+                liveClients[deviceID] = client
+                peerCapabilities[deviceID] = welcome.capabilities
+                await refreshRecord(deviceID: deviceID, welcome: welcome)
+                setPresence(deviceID) {
+                    $0.label = welcome.host.hostName
+                    $0.connected = true
+                    $0.transport = transport
+                    $0.grantedScope = welcome.grantedScope
+                    $0.lastError = nil
+                }
+                if welcome.capabilities.canListPeers {
+                    await client.send(.listPeers)
+                }
+            case .peerList(let peers):
+                setPresence(deviceID) { $0.remotePeers = peers }
+            case .wireError(let wire):
+                // Pre-session failures ("handshake closed" from a one-sided revoke or a host
+                // mid-restart) arrive here too, not just as `.failed` — gate them the same way
+                // so a redialing-but-offline peer reads as a quiet gray dot, not a cryptic
+                // orange error. Only a fault on a *live* session is worth surfacing.
+                if becameReady {
+                    setPresence(deviceID) { $0.lastError = wire.message }
+                }
+            case .failed(let reason):
+                // Routine dial fallback shouldn't read as an error; only surface post-ready
+                // failures (a live session dying mid-flight).
+                if becameReady {
+                    setPresence(deviceID) { $0.lastError = reason }
+                }
+            case .closed:
+                break
+            default:
+                break
+            }
+        }
+        deadline.cancel()
+        // The event stream ends on disconnect *or* on our own task's cancellation — make
+        // sure the channel is really down in the second case.
+        await client.disconnect()
+        if liveClients[deviceID] === client { liveClients[deviceID] = nil }
+        return becameReady
+    }
+
+    /// Refresh the stored record from a live welcome: newest name + addresses win.
+    private func refreshRecord(deviceID: String, welcome: Welcome) async {
+        guard var record = await store.device(deviceID) else { return }
+        record.label = welcome.host.hostName
+        record.lastSeenAt = Date()
+        if let fresh = welcome.addresses, !fresh.isEmpty {
+            record.addresses = fresh
+        }
+        await store.upsert(record)
+    }
+
+    // MARK: - Presence plumbing
+
+    private func setPresence(_ deviceID: String, _ mutate: (inout PeerPresence) -> Void) {
+        // Never resurrect a peer whose dial loop is gone. After unpair/revoke, `reconcile`
+        // cancels the manage task and drops `loops[deviceID]` + `presence[deviceID]` — but a
+        // `.ready`/`.wireError` event the cancelled task's `for await` already dequeued still
+        // runs and would re-create a permanent "connected" zombie via the `?? PeerPresence(…)`
+        // fallback. The loop's presence is authoritative only while its entry exists.
+        guard loops[deviceID] != nil else { return }
+        var entry = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: deviceID)
+        mutate(&entry)
+        presence[deviceID] = entry
+        publish()
+    }
+
+    private func sortedPresence() -> [PeerPresence] {
+        presence.values.sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+    }
+
+    private func publish() {
+        emit?.yield(sortedPresence())
+    }
+
+    // MARK: - Endpoint derivation
+
+    /// Dial candidates from a stored peer record: LAN first (cheap, same network), then
+    /// tailnet (fixed sync port — the IP alone is enough).
+    static func endpoints(for addresses: PeerAddresses?) -> [PeerEndpoint] {
+        guard let addresses else { return [] }
+        var result: [PeerEndpoint] = []
+        if let lan = addresses.lanHint, let endpoint = parseHostPort(lan) {
+            result.append(.lan(host: endpoint.host, port: endpoint.port))
+        }
+        if let tailnet = addresses.tailnet, !tailnet.isEmpty {
+            result.append(.tailnet(host: tailnet, port: SyncTransportSetting.tailnetPort))
+        }
+        return result
+    }
+
+    /// Dial candidates from a pairing payload's explicit hints (ports included).
+    static func endpoints(fromPayload payload: PairingPayload) -> [PeerEndpoint] {
+        var result: [PeerEndpoint] = []
+        if let host = payload.lanHost, let port = payload.lanPort {
+            result.append(.lan(host: host, port: port))
+        }
+        if let host = payload.tailnetHost, let port = payload.tailnetPort {
+            result.append(.tailnet(host: host, port: port))
+        }
+        return result
+    }
+
+    /// Seed addresses for a fresh pin when the welcome didn't carry any.
+    static func addresses(fromPayload payload: PairingPayload) -> PeerAddresses {
+        var lanHint: String?
+        if let host = payload.lanHost, let port = payload.lanPort {
+            lanHint = "\(host):\(port)"
+        }
+        return PeerAddresses(
+            lanHint: lanHint, tailnet: payload.tailnetHost,
+            relayRoomID: payload.relayRoomID, updatedAt: Date())
+    }
+
+    /// "host:port" → parts. Splits on the *last* colon so a bracketed IPv6 host survives.
+    static func parseHostPort(_ hint: String) -> (host: String, port: UInt16)? {
+        guard let colon = hint.lastIndex(of: ":"),
+              let port = UInt16(hint[hint.index(after: colon)...])
+        else { return nil }
+        var host = String(hint[..<colon])
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        guard !host.isEmpty else { return nil }
+        return (host, port)
+    }
+}

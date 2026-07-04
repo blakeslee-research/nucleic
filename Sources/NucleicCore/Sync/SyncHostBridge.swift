@@ -71,6 +71,22 @@ public protocol SyncHostBridge: Sendable {
     /// destination picker (`ClientMsg.listPeers`). Defaulted to empty so bridges that don't
     /// participate in the mesh keep compiling; they just shouldn't advertise `canListPeers`.
     func peerSummaries() async -> [PeerSummary]
+
+    /// Where this host can currently be dialed (mesh P4) — sent in `Welcome.addresses` so
+    /// clients keep fresh reconnect hints. Defaulted nil for bridges that don't mesh.
+    var localAddresses: PeerAddresses? { get async }
+
+    /// Whether to accept a *Mac* peer's first pairing (mesh P4). Consulted only on the TOFU
+    /// path when the hello claims a device kind that can own sessions — pairing a Mac grants
+    /// it control of this one, so the plan requires an explicit confirm on the accepting Mac
+    /// on top of QR-secret possession. Phones keep the existing pure-TOFU flow. Defaulted to
+    /// accept, so test/minimal bridges pair without UI.
+    func approveMacPairing(deviceID: String, label: String) async -> Bool
+
+    /// The mesh peer table or presence just changed (a device paired, connected, disconnected,
+    /// or refreshed its addresses). A hook for the host app to refresh its published peer
+    /// state; defaulted no-op.
+    func meshPeersChanged() async
 }
 
 extension SyncHostBridge {
@@ -78,6 +94,9 @@ extension SyncHostBridge {
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
+    public var localAddresses: PeerAddresses? { get async { nil } }
+    public func approveMacPairing(deviceID: String, label: String) async -> Bool { true }
+    public func meshPeersChanged() async {}
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's

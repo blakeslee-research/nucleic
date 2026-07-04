@@ -43,6 +43,11 @@ public enum ClientMsg: Sendable, Equatable {
     /// for the mesh device list and the transfer destination picker (mesh P4). Read-only. Send
     /// only when `WireCapabilities.canListPeers`; an older host rejects the unknown tag.
     case listPeers
+    /// Refresh the addresses the host has on file for *this* device (mesh P4) — a mac peer
+    /// whose LAN endpoint or tailnet IP changed mid-connection. The host updates the sender's
+    /// own record only. Send only when `WireCapabilities.canUpdateAddresses`; an older host
+    /// rejects the unknown tag.
+    case addressUpdate(PeerAddresses)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -72,7 +77,7 @@ public enum HostMsg: Sendable, Equatable {
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
     case request, todoID, projectID, todoStatus, title, flag, mode
-    case model, effort, branch, messageID
+    case model, effort, branch, messageID, addresses
 }
 
 extension ClientMsg: Codable {
@@ -150,6 +155,8 @@ extension ClientMsg: Codable {
         case "fetchDiff":
             self = .fetchDiff(try c.decode(SessionID.self, forKey: .sessionID))
         case "listPeers": self = .listPeers
+        case "addressUpdate":
+            self = .addressUpdate(try c.decode(PeerAddresses.self, forKey: .addresses))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -243,6 +250,9 @@ extension ClientMsg: Codable {
             try c.encode("fetchDiff", forKey: .t); try c.encode(id, forKey: .sessionID)
         case .listPeers:
             try c.encode("listPeers", forKey: .t)
+        case .addressUpdate(let addresses):
+            try c.encode("addressUpdate", forKey: .t)
+            try c.encode(addresses, forKey: .addresses)
         }
     }
 }

@@ -84,6 +84,7 @@ import Testing
             .cancelQueuedMessage(sid, UUID(uuidString: "11111111-1111-1111-1111-111111111111")!),
             .fetchDiff(sid),
             .listPeers,  // mesh P4
+            .addressUpdate(PeerAddresses(lanHint: "10.0.0.4:51000", tailnet: "100.64.0.9")),  // mesh P4
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
     }
@@ -139,6 +140,76 @@ import Testing
         // An unknown future kind decodes to its raw value, not a throw.
         let future = PeerSummary(deviceID: "x", label: "Watch", kind: PeerKind(rawValue: "watch"))
         #expect(try roundTrip(future).kind.rawValue == "watch")
+    }
+
+    // MARK: Mesh P4 remainder — PeerAddresses, Hello/Welcome addresses, addressUpdate
+
+    private let addresses = PeerAddresses(
+        lanHint: "192.168.1.20:52341", tailnet: "100.64.0.7",
+        relayRoomID: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+
+    @Test func peerAddressesRoundTrip() throws {
+        let back = try roundTrip(addresses)
+        #expect(back == addresses)
+        #expect(!back.isEmpty)
+        #expect(PeerAddresses().isEmpty)
+    }
+
+    @Test func helloCarriesAddresses() throws {
+        let hello = Hello(
+            deviceID: "mac-b", deviceLabel: "Work Mac",
+            deviceKind: PeerKind.mac.rawValue, addresses: addresses)
+        #expect(try roundTrip(hello).addresses == addresses)
+        // A client that predates the field omits it.
+        #expect(try roundTrip(Hello(deviceID: "d", deviceLabel: "i")).addresses == nil)
+    }
+
+    @Test func welcomeCarriesAddresses() throws {
+        let welcome = Welcome(
+            grantedScope: .control, host: HostInfo(hostID: "h", hostName: "Mac"),
+            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: []),
+            addresses: addresses)
+        #expect(try roundTrip(welcome).addresses == addresses)
+    }
+
+    /// A hello/welcome from a build that predates `addresses` decodes with nil (never throws).
+    @Test func helloAndWelcomeTolerateMissingAddresses() throws {
+        struct LegacyHello: Encodable {
+            let protocolVersion = SyncProtocol.version
+            let deviceID = "d"
+            let deviceLabel = "iPhone"
+            let scopeClaim = DeviceScope.approve
+        }
+        let hello = try CBORDecoder().decode(Hello.self, from: CBOREncoder().encode(LegacyHello()))
+        #expect(hello.addresses == nil)
+
+        struct LegacyWelcome: Encodable {
+            let protocolVersion = SyncProtocol.version
+            let grantedScope = DeviceScope.control
+            let host = HostInfo(hostID: "h", hostName: "Mac")
+            let capabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
+        }
+        let welcome = try CBORDecoder().decode(Welcome.self, from: CBOREncoder().encode(LegacyWelcome()))
+        #expect(welcome.addresses == nil)
+    }
+
+    @Test func addressUpdateRoundTrips() throws {
+        let msg = ClientMsg.addressUpdate(addresses)
+        #expect(try roundTrip(msg) == msg)
+    }
+
+    @Test func capabilitiesCarryCanUpdateAddresses() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canUpdateAddresses: true)
+        #expect(try roundTrip(caps).canUpdateAddresses == true)
+    }
+
+    /// A host that predates `canUpdateAddresses` decodes it as false (client never sends it).
+    @Test func capabilitiesTolerateMissingCanUpdateAddresses() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let decoded = try CBORDecoder().decode(
+            WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
+        #expect(decoded.canUpdateAddresses == false)
     }
 
     private let catalog = WireModelCatalog(

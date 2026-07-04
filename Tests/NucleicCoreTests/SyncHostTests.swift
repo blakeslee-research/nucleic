@@ -157,6 +157,258 @@ import NucleicProtocol
         await host.stop()
     }
 
+    // MARK: Mesh P4 remainder — dedup, addresses, addressUpdate, mac-pairing confirm
+
+    /// A second authenticated connection from the same device evicts the first after the
+    /// grace period (keep-newest), while the new one stays up.
+    @Test func duplicateConnectionForSameDeviceClosesTheOlder() async throws {
+        let bridge = FakeSyncBridge()
+        let hostIdentity = DeviceIdentity()
+        let phoneIdentity = DeviceIdentity()
+        let host = SyncHost(
+            identity: hostIdentity, bridge: bridge, store: InMemoryPairedDeviceStore(),
+            dedupGrace: .milliseconds(50))
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        let (c1, s1) = MemoryChannel.pair()
+        listener.push(s1)
+        let payload = await host.beginPairing()
+        let first = SyncClient(
+            channel: c1, identity: phoneIdentity, hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "iphone-1", deviceLabel: "iPhone")
+        let rec1 = EventRecorder()
+        await rec1.consume(first.start())
+        _ = await rec1.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        // Same device reconnects over a new socket (Wi-Fi blip, path change).
+        let (c2, s2) = MemoryChannel.pair()
+        listener.push(s2)
+        let second = SyncClient(
+            channel: c2, identity: phoneIdentity, hostStaticKey: hostIdentity.staticPublicKey,
+            mode: .reconnect, deviceID: "iphone-1", deviceLabel: "iPhone")
+        let rec2 = EventRecorder()
+        await rec2.consume(second.start())
+        _ = await rec2.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        // The older connection is closed once the grace elapses…
+        _ = await rec1.waitFor { if case .closed = $0 { return true } else { return false } }
+        // …and the newer one still answers.
+        await second.send(.ping)
+        await second.send(.listSessions)
+        _ = await rec2.waitFor { if case .sessionList = $0 { return true } else { return false } }
+        #expect(await host.connectedDeviceIDs() == ["iphone-1"])
+        await host.stop()
+    }
+
+    /// Different devices coexist — dedup keys strictly on deviceID.
+    @Test func distinctDevicesKeepBothConnections() async throws {
+        let bridge = FakeSyncBridge()
+        let hostIdentity = DeviceIdentity()
+        let host = SyncHost(
+            identity: hostIdentity, bridge: bridge, store: InMemoryPairedDeviceStore(),
+            dedupGrace: .milliseconds(50))
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        var recorders: [EventRecorder] = []
+        for name in ["iphone-1", "mac-b"] {
+            let (clientCh, serverCh) = MemoryChannel.pair()
+            listener.push(serverCh)
+            let payload = await host.beginPairing()
+            let client = SyncClient(
+                channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+                mode: .pair(secret: payload.pairingSecret), deviceID: name, deviceLabel: name)
+            let recorder = EventRecorder()
+            await recorder.consume(client.start())
+            _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+            recorders.append(recorder)
+        }
+
+        // Outlive the dedup grace, then check both still hold connections.
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(await host.connectedDeviceIDs() == ["iphone-1", "mac-b"])
+        await host.stop()
+    }
+
+    /// `Hello.addresses` lands in the store at pairing; `Welcome.addresses` comes from the
+    /// bridge — both ends refresh reconnect hints on every connect.
+    @Test func addressesExchangedAtHello() async throws {
+        let hostAddresses = PeerAddresses(lanHint: "192.168.1.5:52000", tailnet: "100.64.0.1")
+        let clientAddresses = PeerAddresses(lanHint: "192.168.1.9:53111")
+        let bridge = FakeSyncBridge(localAddresses: hostAddresses)
+        let hostIdentity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let (clientCh, serverCh) = MemoryChannel.pair()
+        try await host.start(listener: OneShotListener(serverCh))
+        let payload = await host.beginPairing()
+
+        let client = SyncClient(
+            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "mac-b", deviceLabel: "Work Mac",
+            deviceKind: PeerKind.mac.rawValue,
+            clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true),
+            addresses: clientAddresses)
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        let ready = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        guard case .ready(let welcome) = ready else { Issue.record("no welcome"); return }
+        #expect(welcome.addresses == hostAddresses)
+        let pinned = await poll { await store.all() }
+        #expect(pinned.first?.addresses == clientAddresses)
+        await host.stop()
+    }
+
+    /// `addressUpdate` refreshes the sender's own stored addresses mid-connection.
+    @Test func addressUpdateRefreshesTheStore() async throws {
+        let bridge = FakeSyncBridge()
+        let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        let fresh = PeerAddresses(lanHint: "10.0.1.4:50123", tailnet: "100.64.0.2")
+        await client.send(.addressUpdate(fresh))
+        let updated = await poll { (await host.pairedDevices()).filter { $0.addresses == fresh } }
+        #expect(updated.first?.deviceID == "iphone-1")
+        await host.stop()
+    }
+
+    /// Pairing a Mac consults the bridge (the accepting Mac's user confirms); a decline
+    /// rejects the pairing and pins nothing. Phones never hit the gate.
+    @Test func macPairingDeclinedByBridgePinsNothing() async throws {
+        let bridge = FakeSyncBridge()
+        await bridge.setApproveMacPairing(false)
+        let hostIdentity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let (clientCh, serverCh) = MemoryChannel.pair()
+        try await host.start(listener: OneShotListener(serverCh))
+        let payload = await host.beginPairing()
+
+        let client = SyncClient(
+            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "mac-b", deviceLabel: "Work Mac",
+            scopeClaim: .control, deviceKind: PeerKind.mac.rawValue,
+            clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        let outcome = await recorder.waitFor {
+            if case .wireError = $0 { return true }
+            if case .ready = $0 { return true }
+            return false
+        }
+        guard case .wireError(let wire) = outcome else { Issue.record("expected a decline"); return }
+        #expect(wire.code == .unauthorized)
+        #expect(await store.all().isEmpty)
+        let asked = await bridge.macPairingRequests
+        #expect(asked.first?.deviceID == "mac-b")
+        await host.stop()
+    }
+
+    @Test func phonePairingSkipsTheMacConfirm() async throws {
+        let bridge = FakeSyncBridge()
+        await bridge.setApproveMacPairing(false)  // would fail a Mac; phones must not care
+        let (host, _, _, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        #expect(await bridge.macPairingRequests.isEmpty)
+        #expect(await host.pairedDevices().count == 1)
+        await host.stop()
+    }
+
+    /// A pairing party may put any deviceID in the plaintext preamble. Claiming an *existing*
+    /// device's id with a different key must be rejected, not silently rewrite that record.
+    @Test func pairingWithAnExistingDeviceIDButDifferentKeyIsRejected() async throws {
+        let bridge = FakeSyncBridge()
+        let hostIdentity = DeviceIdentity()
+        let victim = DeviceIdentity()
+        let attacker = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        // Victim pairs normally as "iphone-1".
+        let (c1, s1) = MemoryChannel.pair()
+        listener.push(s1)
+        let p1 = await host.beginPairing()
+        let victimClient = SyncClient(
+            channel: c1, identity: victim, hostStaticKey: p1.hostStaticKey,
+            mode: .pair(secret: p1.pairingSecret), deviceID: "iphone-1", deviceLabel: "iPhone")
+        let rec1 = EventRecorder()
+        await rec1.consume(victimClient.start())
+        _ = await rec1.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        // Attacker with the (fresh) QR secret claims the same deviceID under a different key.
+        let (c2, s2) = MemoryChannel.pair()
+        listener.push(s2)
+        let p2 = await host.beginPairing()
+        let attackerClient = SyncClient(
+            channel: c2, identity: attacker, hostStaticKey: p2.hostStaticKey,
+            mode: .pair(secret: p2.pairingSecret), deviceID: "iphone-1", deviceLabel: "Evil")
+        let rec2 = EventRecorder()
+        await rec2.consume(attackerClient.start())
+        let outcome = await rec2.waitFor {
+            if case .wireError = $0 { return true }
+            if case .ready = $0 { return true }
+            return false
+        }
+        guard case .wireError(let wire) = outcome else { Issue.record("expected key-mismatch reject"); return }
+        #expect(wire.code == .unauthorized)
+        // The victim's pin is untouched — still the victim's key, still labelled "iPhone".
+        let record = await store.device("iphone-1")
+        #expect(record?.staticPublicKey == victim.staticPublicKey)
+        #expect(record?.label == "iPhone")
+        await host.stop()
+    }
+
+    /// A device that paired as a phone can't silently promote itself to a session-owning mac on
+    /// a later hello — that grant needs the same accepting-side confirm as a fresh mac pairing.
+    @Test func reconnectPromotingToMacRequiresConfirm() async throws {
+        let bridge = FakeSyncBridge()
+        let hostIdentity = DeviceIdentity()
+        let peer = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        // Pair as a plain phone (no confirm, granted control).
+        let (c1, s1) = MemoryChannel.pair()
+        listener.push(s1)
+        let payload = await host.beginPairing()
+        let phone = SyncClient(
+            channel: c1, identity: peer, hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "dev", deviceLabel: "iPhone")
+        let rec1 = EventRecorder()
+        await rec1.consume(phone.start())
+        _ = await rec1.waitFor { if case .ready = $0 { return true } else { return false } }
+        #expect(await bridge.macPairingRequests.isEmpty)
+
+        // Reconnect over IK claiming to be a mac; the accepting side declines the promotion.
+        await bridge.setApproveMacPairing(false)
+        let (c2, s2) = MemoryChannel.pair()
+        listener.push(s2)
+        let asMac = SyncClient(
+            channel: c2, identity: peer, hostStaticKey: hostIdentity.staticPublicKey,
+            mode: .reconnect, deviceID: "dev", deviceLabel: "Sneaky Mac",
+            deviceKind: PeerKind.mac.rawValue,
+            clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
+        let rec2 = EventRecorder()
+        await rec2.consume(asMac.start())
+        let outcome = await rec2.waitFor {
+            if case .wireError = $0 { return true }
+            if case .ready = $0 { return true }
+            return false
+        }
+        guard case .wireError = outcome else { Issue.record("expected promotion to be declined"); return }
+        #expect(await bridge.macPairingRequests.first?.deviceID == "dev")
+        // The record stays a phone with no host capabilities.
+        let record = await store.device("dev")
+        #expect(record?.kind == .iphone)
+        #expect(record?.capabilities == PeerCapabilities.none)
+        await host.stop()
+    }
+
     @Test func approvalBroadcastAndFirstResponderWins() async throws {
         let sid = SessionID(rawValue: "s1")
         let bridge = FakeSyncBridge(sessions: [summary("s1")], snapshots: [sid: snapshot(for: "s1")])

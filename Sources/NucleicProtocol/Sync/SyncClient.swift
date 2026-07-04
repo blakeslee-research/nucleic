@@ -40,6 +40,7 @@ public actor SyncClient {
     private let releaseChannel: ReleaseChannel?
     private let deviceKind: String?
     private let clientCaps: WireClientCapabilities?
+    private let addresses: PeerAddresses?
 
     private var session: SecureSession?
     private var emit: AsyncStream<Event>.Continuation?
@@ -54,7 +55,8 @@ public actor SyncClient {
         mode: Mode, deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .control, pushToken: String? = nil,
         releaseChannel: ReleaseChannel? = nil,
-        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil
+        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
+        addresses: PeerAddresses? = nil
     ) {
         self.channel = channel
         self.identity = identity
@@ -67,6 +69,7 @@ public actor SyncClient {
         self.releaseChannel = releaseChannel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
+        self.addresses = addresses
     }
 
     /// The session's static public key once established — pin this at pairing.
@@ -135,7 +138,7 @@ public actor SyncClient {
         let hello = Hello(
             deviceID: deviceID, deviceLabel: deviceLabel,
             scopeClaim: scopeClaim, pushToken: pushToken, channel: releaseChannel,
-            deviceKind: deviceKind, clientCaps: clientCaps)
+            deviceKind: deviceKind, clientCaps: clientCaps, addresses: addresses)
         send(.hello(hello))
         guard let frame = await nextFrame() else { throw WireError(code: .unauthorized, message: "closed before welcome") }
         guard let session else { throw WireError(code: .malformed, message: "no session") }

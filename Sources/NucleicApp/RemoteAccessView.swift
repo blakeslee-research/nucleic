@@ -25,12 +25,17 @@ struct RemoteAccessSection: View {
         }
     }
 
+    /// Paired phones (Macs get their own section below).
+    private var pairedPhones: [PairedDevice] {
+        store.pairedDevices.filter { $0.kind != .mac }
+    }
+
     var body: some View {
-        Section("iPhone remote access") {
+        Section("Remote access") {
             // Trusted-tester application. TestFlight builds are gated behind an approved
             // application; this opens the web form (website/trusted-tester.html → the edge Worker).
             // Hidden once a phone pairs — a paired iPhone already proves trusted-tester access.
-            if store.pairedDevices.isEmpty {
+            if pairedPhones.isEmpty {
                 Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
                     Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
                 }
@@ -42,7 +47,7 @@ struct RemoteAccessSection: View {
 
             // Canary Macs only pair with the Canary iOS build, which is trusted-tester–gated.
             // Same rationale as above: drop the warning once a phone has paired.
-            if isCanaryBuild && store.pairedDevices.isEmpty {
+            if isCanaryBuild && pairedPhones.isEmpty {
                 Text("The Canary iOS build is required to connect, and only Trusted Testers can access it.")
                     .font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -51,7 +56,7 @@ struct RemoteAccessSection: View {
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
-            Toggle("Allow iPhone to monitor and approve", isOn: Binding(
+            Toggle("Allow paired devices to monitor and approve", isOn: Binding(
                 get: { store.syncRunning || store.syncStartInFlight },
                 set: { on in Task { on ? await store.startSyncServer() : await store.stopSyncServer() } }
             ))
@@ -61,14 +66,14 @@ struct RemoteAccessSection: View {
                     showPairing = true
                     Task { await store.beginPairing() }
                 } label: {
-                    Label("Add iPhone…", systemImage: "qrcode")
+                    Label("Add device…", systemImage: "qrcode")
                 }
 
-                if store.pairedDevices.isEmpty {
-                    Text("No paired devices yet.")
+                if pairedPhones.isEmpty {
+                    Text("No paired iPhones yet.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    ForEach(store.pairedDevices, id: \.deviceID) { device in
+                    ForEach(pairedPhones, id: \.deviceID) { device in
                         HStack {
                             Label(device.label, systemImage: "iphone")
                             Spacer()
@@ -91,9 +96,140 @@ struct RemoteAccessSection: View {
             PairingQRSheet()
         }
 
+        if store.syncRunning {
+            PairedMacsSection()
+        }
+
         ConnectionTransportSection()
 
         PushRelaySection()
+    }
+}
+
+/// Settings ▸ Remote ▸ Paired Macs (mesh P4): the sibling Macs this one is paired with,
+/// with live presence and the connection method in use. "Pair another Mac…" is the joining
+/// side of the ceremony — the *other* Mac opens its pairing window (Add device…), the link
+/// is copied from its QR sheet, and pasted here.
+private struct PairedMacsSection: View {
+    @Environment(AppStore.self) private var store
+    @State private var showPairMac = false
+
+    private var pairedMacs: [PairedDevice] {
+        store.pairedDevices.filter { $0.kind == .mac }
+    }
+
+    var body: some View {
+        Section("Paired Macs") {
+            Button {
+                showPairMac = true
+            } label: {
+                Label("Pair another Mac…", systemImage: "link")
+            }
+
+            ForEach(pairedMacs, id: \.deviceID) { mac in
+                let presence = store.meshPeers.first { $0.deviceID == mac.deviceID }
+                let inbound = store.inboundConnectedDeviceIDs.contains(mac.deviceID)
+                let online = (presence?.connected ?? false) || inbound
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Label {
+                            Text(mac.label)
+                        } icon: {
+                            Image(systemName: "macbook")
+                        }
+                        Circle()
+                            .fill(online ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 7, height: 7)
+                        if let transport = presence?.transport, presence?.connected == true {
+                            Text("via \(transport.label)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Revoke") { Task { await store.revokeDevice(mac.deviceID) } }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.red)
+                    }
+                    .font(.callout)
+                    if let error = presence?.lastError, !online {
+                        Text(error)
+                            .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            Text(pairedMacs.isEmpty
+                ? "Pair your Macs so they see each other — and, soon, hand sessions off between them."
+                : "Paired Macs keep an encrypted connection to each other whenever remote access is on.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .sheet(isPresented: $showPairMac) {
+            PairMacSheet()
+        }
+    }
+}
+
+/// The joining Mac's paste-a-link pairing flow (mesh P4). There is no URL-scheme handler —
+/// `nucleic://pair?d=…` is just text; `PairingPayload(qrString:)` decodes whatever is pasted.
+private struct PairMacSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var error: String?
+    @State private var pairing = false
+    @State private var pairTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Pair another Mac").font(.title2).bold()
+            Text("On the other Mac, turn on remote access, click “Add device…”, copy the "
+                 + "pairing link, and paste it here. Its user confirms the pairing over there.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Pairing link", text: $code, prompt: Text("nucleic://pair?d=…"))
+                .autocorrectionDisabled()
+                .disabled(pairing)
+            if pairing {
+                Text("Connecting — waiting for the other Mac to approve…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let error {
+                Text(error)
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if pairing { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Pair") { pairTask = Task { await pair() } }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pairing || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        // Dismissing (Cancel, Esc, click-away) aborts an in-flight attempt — otherwise pair()
+        // keeps running headless and could pin the peer after the user backed out.
+        .onDisappear { pairTask?.cancel() }
+    }
+
+    private func pair() async {
+        pairing = true
+        error = nil
+        defer { pairing = false }
+        do {
+            try await store.pairPeerMac(code: code)
+            dismiss()
+        } catch let pairError as PeerPairError {
+            error = pairError.errorDescription
+        } catch is CancellationError {
+            // Sheet dismissed mid-attempt; nothing to report.
+        } catch {
+            self.error = "Pairing failed: \(error.localizedDescription)"
+        }
     }
 }
 
@@ -309,14 +445,17 @@ private struct PushRelaySection: View {
     }
 }
 
-/// Renders the active pairing QR (`store.pairingQR`) for the phone to scan.
+/// Renders the active pairing QR (`store.pairingQR`) for the phone to scan — or, for a
+/// sibling Mac, the same payload as a copyable link (mesh P4). Also hosts the confirm
+/// dialog a Mac pairing raises: the code came from this window, so the user is right here.
 struct PairingQRSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("Scan with your iPhone").font(.headline)
+            Text("Pair a device").font(.headline)
             if let qr = store.pairingQR, let image = Self.qrImage(qr) {
                 Image(nsImage: image)
                     .interpolation(.none)
@@ -328,13 +467,39 @@ struct PairingQRSheet: View {
             } else {
                 ProgressView().frame(width: 240, height: 240)
             }
-            Text("Open Nucleic Remote on your iPhone ▸ Pair, and point it here.")
+            Text("iPhone: open Nucleic Remote ▸ Pair and point it here.\n"
+                 + "Another Mac: copy the link and paste it into “Pair another Mac…” over there.")
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            HStack {
+                Button {
+                    if let qr = store.pairingQR {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(qr, forType: .string)
+                        copied = true
+                    }
+                } label: {
+                    Label(copied ? "Copied" : "Copy link", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .disabled(store.pairingQR == nil)
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
         }
         .padding(24)
         .frame(width: 320)
+        .confirmationDialog(
+            "Pair “\(store.pendingMacPairRequest?.label ?? "another Mac")”?",
+            isPresented: Binding(
+                get: { store.pendingMacPairRequest != nil },
+                set: { if !$0 { store.resolveMacPairing(false) } }),
+            titleVisibility: .visible
+        ) {
+            Button("Pair") { store.resolveMacPairing(true) }
+            Button("Cancel", role: .cancel) { store.resolveMacPairing(false) }
+        } message: {
+            Text("It gets the same control of this Mac's sessions an iPhone does, and the "
+                 + "two Macs stay connected to each other for hand-offs.")
+        }
     }
 
     private static func qrImage(_ string: String) -> NSImage? {
