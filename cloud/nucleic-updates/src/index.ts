@@ -19,7 +19,7 @@
 // The Worker also fronts a second family of aliases for the iOS companion (NucleicRemote), which
 // ships through TestFlight rather than Sparkle/R2:
 //
-//   GET https://updates.nucleic.blakeslee.xyz/ios/<channel>/testflight  →  302  →  testflight.apple.com/join/…
+//   GET https://updates.nucleic.blakeslee.xyz/testflight/<channel>  →  302  →  testflight.apple.com/join/…
 //
 // These are fixed public invite links, not release-derived — no appcast, no R2 read — so a single
 // stable URL on the updates host can front the TestFlight join page and be re-pointed here if a
@@ -53,7 +53,7 @@ export default {
     const { pathname } = new URL(request.url);
 
     const latest = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
-    const testflight = /^\/ios\/(canary|beta)\/testflight$/.exec(pathname);
+    const testflight = /^\/testflight\/(canary|beta)$/.exec(pathname);
     if (!latest && !testflight) return new Response("not found\n", { status: 404 });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
