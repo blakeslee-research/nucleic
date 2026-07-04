@@ -129,19 +129,21 @@ Lock screen / banner:
 
 ```
 ┌─ ⚠ Permission requested ──────┐
-│ Bash · execute · destructive  │
-│   $ rm -rf build/ && npm pub… │   tap → full input sheet
+│ Bash · execute · network      │
+│   $ npm publish               │   tap → full input sheet
 │                               │
 │ [   Deny   ] [   Allow   ]    │
 │ Allow always ▾                │
 │  ├ this command, this session │
 │  ├ any Bash, this session     │
 │  └ Bash matching `npm *`      │
-│ 🔒 Face ID required (destruct.)│
+│ 🔒 Face ID required           │
 └───────────────────────────────┘
 ```
 
 - `Allow always` writes the same `always_rule` the Mac would (RUNTIME §5) at the chosen scope.
+  **Not offered on `destructive` requests** — each destructive action must be a deliberate,
+  one-off `Allow`, mirroring the Mac.
 - **Modify-and-allow** appears only if `BackendCapabilities.canModifyToolInput` (Claude) — the
   card reads capabilities just like the Mac, so Codex hides it.
 
