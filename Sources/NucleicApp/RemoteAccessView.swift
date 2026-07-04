@@ -56,6 +56,16 @@ struct RemoteAccessSection: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            // Trusted-tester application. TestFlight builds are gated behind an approved
+            // application; this opens the web form (website/trusted-tester.html → the edge Worker).
+            Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
+                Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
+            }
+            Text("Want earlier builds and a say in where the iPhone app goes? Apply for trusted-tester "
+                 + "access — we review your background and, if approved, add you to internal TestFlight.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
