@@ -79,8 +79,10 @@ struct UpdateSidebarBanner: View {
             Spacer(minLength: 0)
         }
         .modifier(BannerChrome(tint: palette.accent))
-        .padding(.horizontal, 8)
+        // Match `available(version:)` — see the note there on the 13pt inset (list's 5 + row's 8).
+        .padding(.horizontal, 13)
         .padding(.top, 8)
+        .padding(.bottom, 8)
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
