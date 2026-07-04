@@ -340,6 +340,26 @@ liability on day one.
 
 ---
 
+## 5. Trusted Tester program  *(built — `cloud/nucleic-edge/src/testers.ts`)*
+
+The iOS companion ships through TestFlight. Instead of the open public join link, outside people
+**apply** to become trusted testers; each application is gated behind the owner's one-click email
+approval, and approved applicants are hand-invited into the **internal** TestFlight group (Apple's
+API can't add an outside email to an *internal* group, so this stays manual by design).
+
+- **Intake:** `POST /v1/tester/apply` — the site form (`website/trusted-tester.html`, linked from the
+  homepage footer, the macOS Remote settings, and iOS Settings) submits an application. Open but
+  CORS-scoped to the site, coarse per-IP rate-limited, honeypot + optional Turnstile. Stored in KV
+  `NUCLEIC_TESTER_APPS` as `app:<uuid>` (`pending`), with an `email:<addr>` dedupe index.
+- **Approval:** the owner is emailed (`OWNER_EMAIL` send_email binding, pinned to
+  `accounts@abkslm.com`) with signed **Approve/Reject** links. `GET /v1/tester/review?id&action&token`
+  verifies an HMAC over `"<id>:<action>"` (`TESTER_APP_SECRET`), flips the status idempotently, and
+  renders a page that (on approve) shows the name + email to paste into App Store Connect.
+- **No applicant email** leaves the Worker — Apple sends the TestFlight invite once the owner adds
+  them, so the send binding only ever reaches the owner.
+
+---
+
 ## Cloudflare resources & wrangler bindings (target state)
 
 | Resource | Name | Used by |
