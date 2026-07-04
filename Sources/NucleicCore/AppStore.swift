@@ -5682,6 +5682,129 @@ extension AppStore: SyncHostBridge {
         await transferImporter().receiveCancel(transferID)
     }
 
+    // MARK: Session transfer — source side (mesh P5)
+
+    /// Peer Macs this session could be moved to right now: connected mac peers that advertised the
+    /// transfer capability. Feeds the "Move to <Mac>…" picker.
+    public func transferDestinations() -> [PeerClient.PeerPresence] {
+        meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind == .mac }
+    }
+
+    /// Move an idle session to a paired peer Mac (mesh P5). Classifies transferability, quiesces
+    /// (auto-commits uncommitted work), packages the branch + transcript (+ best-effort native
+    /// memory), and runs the 2-phase-commit coordinator over the peer connection. On success the
+    /// session is tombstoned here and leaves the live list. Throws `SessionTransferError`
+    /// (including a typed classification reject) on failure, leaving the session untouched.
+    public func moveSession(_ id: SessionID, to peerDeviceID: String) async throws {
+        guard let controller = controllers[id] else {
+            throw SessionTransferError.rejected(.internalError, message: "Session not found.")
+        }
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID] else {
+            throw SessionTransferError.rejected(.internalError, message: "Project not found.")
+        }
+
+        // Classify: session-level first, then repo shape (a git probe).
+        let isParent = await isParentOfLiveChild(id)
+        if let reason = TransferClassifier.sessionReject(
+            session: session, project: project, isParentOfLiveChild: isParent) {
+            throw SessionTransferError.rejected(reason, message: reason.message)
+        }
+        let probe = TransferGitProbe()
+        if let reason = (try? await probe.repoShape(rootPath: project.rootPath))?.rejectReason {
+            throw SessionTransferError.rejected(reason, message: reason.message)
+        }
+
+        guard let peerClient, let channel = await peerClient.openTransferChannel(to: peerDeviceID) else {
+            throw SessionTransferError.disconnected("The other Mac isn't connected.")
+        }
+        func close() async { await peerClient.closeTransferChannel(to: peerDeviceID) }
+
+        guard let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA else {
+            await close(); throw SessionTransferError.rejected(.noWorktree, message: TransferRejectReason.noWorktree.message)
+        }
+        let worktree = Worktree(sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
+        // Quiesce: capture any uncommitted work into the branch so the bundle is complete.
+        try? await worktrees.finalize(worktree, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
+
+        let tip = (try? await GitRunner().checked(["rev-parse", "HEAD"], in: path)) ?? baseSHA
+        let identity = try? await probe.repoIdentity(rootPath: project.rootPath)
+        let descriptor = ProjectDescriptor(
+            projectID: project.id, name: project.name,
+            rootCommitSHA: identity?.rootCommitSHA, normalizedRemote: identity?.normalizedRemote,
+            defaultBranch: project.defaultBranch.value)
+        let nativeURL = await controller.nativeTranscriptURL()
+        let stagingRoot = transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("transfers", isDirectory: true)
+
+        let package: SessionTransferPackage
+        do {
+            package = try SessionTransferPackage.prepare(
+                transferID: UUID().uuidString, session: session, project: project,
+                projectDescriptor: descriptor, worktree: worktree,
+                transcriptURL: URL(fileURLWithPath: session.transcriptPath),
+                nativeTranscriptURL: nativeURL, branchTipSHA: tip,
+                transcriptHeaderVersion: SessionHeader.currentVersion,
+                stagingRoot: stagingRoot, worktrees: worktrees)
+        } catch {
+            await close()
+            throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
+        }
+
+        let coordinator = SessionTransferCoordinator(
+            session: session, project: project, worktree: worktree,
+            destinationDeviceID: peerDeviceID, package: package, channel: channel,
+            store: database, worktrees: worktrees)
+        do {
+            try await coordinator.run(now: now())
+        } catch {
+            await close()
+            throw error
+        }
+        await close()
+        await tearDownMovedSession(id)
+    }
+
+    /// UI-friendly `moveSession`: reports failures via `lastError` instead of throwing, so the
+    /// sidebar's "Move to <Mac>…" menu can fire it in a plain `Task`.
+    public func moveSessionToPeer(_ id: SessionID, to peerDeviceID: String, label: String) async {
+        do {
+            try await moveSession(id, to: peerDeviceID)
+        } catch let error as SessionTransferError {
+            switch error {
+            case .rejected(_, let message): lastError = message
+            case .disconnected(let why): lastError = "Couldn't move to \(label): \(why)"
+            case .alreadyTransferring: lastError = "That session is already being moved."
+            case .committedButUnconfirmed:
+                lastError = "The session moved to \(label), but it hasn't confirmed yet."
+            case .unexpectedReply: lastError = "\(label) sent an unexpected response; the move was cancelled."
+            }
+        } catch {
+            lastError = "Move to \(label) failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Whether any live session has `id` as its parent (a stack member can't move alone).
+    private func isParentOfLiveChild(_ id: SessionID) async -> Bool {
+        for (cid, controller) in controllers where cid != id {
+            if await controller.snapshot.session.parentSessionID == id { return true }
+        }
+        return false
+    }
+
+    /// A session was moved away: broadcast its (now archived) departure so phones drop it, then
+    /// tear down its live controller. The DB row survives as an inert tombstone.
+    private func tearDownMovedSession(_ id: SessionID) async {
+        if let moved = try? await database.loadSession(id: id) {
+            broadcast(.sessionUpdated(wireSummary(for: moved)))
+        }
+        observers[id]?.cancel()
+        observers[id] = nil
+        controllers[id] = nil
+        summaries.removeAll { $0.id == id }
+        if openSessionID == id { openSessionID = nil }
+    }
+
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }
 
     /// This build's release channel, from the same compile-time `NUCLEIC_*` define the build

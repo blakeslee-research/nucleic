@@ -104,12 +104,16 @@ public actor PeerClient {
         public var grantedScope: DeviceScope?
         /// The peer's own mesh peer list, when it advertises `canListPeers`.
         public var remotePeers: [PeerSummary]
+        /// Whether this peer can receive a session transfer (mesh P5) — the "Move to <Mac>"
+        /// picker filters on it. Learned from the peer's welcome capabilities.
+        public var canReceiveSessionTransfer: Bool
         public var lastError: String?
 
         public init(
             deviceID: String, label: String, kind: PeerKind = .mac,
             connected: Bool = false, transport: SyncTransportHint? = nil,
             grantedScope: DeviceScope? = nil, remotePeers: [PeerSummary] = [],
+            canReceiveSessionTransfer: Bool = false,
             lastError: String? = nil
         ) {
             self.deviceID = deviceID
@@ -119,6 +123,7 @@ public actor PeerClient {
             self.transport = transport
             self.grantedScope = grantedScope
             self.remotePeers = remotePeers
+            self.canReceiveSessionTransfer = canReceiveSessionTransfer
             self.lastError = lastError
         }
     }
@@ -135,6 +140,9 @@ public actor PeerClient {
     private var peerCapabilities: [String: WireCapabilities] = [:]
     private var presence: [String: PeerPresence] = [:]
     private var emit: AsyncStream<[PeerPresence]>.Continuation?
+    /// Active session-transfer reply sinks (mesh P5), keyed by destination deviceID. A transfer
+    /// coordinator drives a `PeerClientTransferChannel` whose replies flow through here.
+    private var transferSinks: [String: AsyncStream<TransferReply>.Continuation] = [:]
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -168,6 +176,8 @@ public actor PeerClient {
         }
         liveClients.removeAll()
         peerCapabilities.removeAll()
+        for sink in transferSinks.values { sink.yield(.disconnected("mesh stopped")); sink.finish() }
+        transferSinks.removeAll()
         for id in presence.keys {
             presence[id]?.connected = false
             presence[id]?.transport = nil
@@ -189,6 +199,39 @@ public actor PeerClient {
         where peerCapabilities[deviceID]?.canUpdateAddresses == true {
             Task { await client.send(.addressUpdate(addresses)) }
         }
+    }
+
+    // MARK: - Session transfer channel (mesh P5)
+
+    /// Whether a peer is connected and advertised that it can receive a session transfer.
+    public func canTransfer(to deviceID: String) -> Bool {
+        (presence[deviceID]?.connected ?? false) && (presence[deviceID]?.canReceiveSessionTransfer ?? false)
+    }
+
+    /// Open a transfer channel over the live connection to `deviceID` (mesh P5). Returns nil if
+    /// that peer isn't connected. The returned channel sends transfer verbs over the peer's
+    /// `SyncClient` and surfaces its replies; `closeTransferChannel` when the transfer ends.
+    public func openTransferChannel(to deviceID: String) -> PeerClientTransferChannel? {
+        guard liveClients[deviceID] != nil else { return nil }
+        transferSinks[deviceID]?.finish()  // supersede any stale sink
+        let (stream, continuation) = AsyncStream<TransferReply>.makeStream()
+        transferSinks[deviceID] = continuation
+        return PeerClientTransferChannel(peerClient: self, deviceID: deviceID, stream: stream)
+    }
+
+    /// Send one transfer verb to a peer's live client (called by `PeerClientTransferChannel`).
+    func sendTransfer(_ msg: ClientMsg, to deviceID: String) async {
+        guard let client = liveClients[deviceID] else {
+            transferSinks[deviceID]?.yield(.disconnected("the other Mac is offline"))
+            return
+        }
+        await client.send(msg)
+    }
+
+    /// Tear down a peer's transfer channel when the transfer completes or aborts.
+    public func closeTransferChannel(to deviceID: String) {
+        transferSinks[deviceID]?.finish()
+        transferSinks[deviceID] = nil
     }
 
     /// Re-read the store and start/stop per-peer dial loops to match it. Call after anything
@@ -422,6 +465,7 @@ public actor PeerClient {
                     $0.connected = true
                     $0.transport = transport
                     $0.grantedScope = welcome.grantedScope
+                    $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer
                     $0.lastError = nil
                 }
                 if welcome.capabilities.canListPeers {
@@ -429,6 +473,13 @@ public actor PeerClient {
                 }
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
+            // Session transfer replies (mesh P5) — route to the active transfer channel for this
+            // peer, if one is open. Dropped otherwise (no transfer in flight).
+            case .transferAccept(let a): transferSinks[deviceID]?.yield(.accept(a))
+            case .transferReject(let r): transferSinks[deviceID]?.yield(.reject(r))
+            case .transferReady(let id): transferSinks[deviceID]?.yield(.ready(id))
+            case .transferCommitted(let id): transferSinks[deviceID]?.yield(.committed(id))
+            case .transferChunkAck(let ack): transferSinks[deviceID]?.yield(.chunkAck(ack))
             case .wireError(let wire):
                 // Pre-session failures ("handshake closed" from a one-sided revoke or a host
                 // mid-restart) arrive here too, not just as `.failed` — gate them the same way
@@ -454,6 +505,9 @@ public actor PeerClient {
         // sure the channel is really down in the second case.
         await client.disconnect()
         if liveClients[deviceID] === client { liveClients[deviceID] = nil }
+        // A transfer in flight over this connection can't survive its drop (mesh P5) — tell the
+        // coordinator so it fails cleanly instead of hanging on the next reply.
+        transferSinks[deviceID]?.yield(.disconnected("connection to the other Mac dropped"))
         return becameReady
     }
 
@@ -542,4 +596,22 @@ public actor PeerClient {
         guard !host.isEmpty else { return nil }
         return (host, port)
     }
+}
+
+/// A `TransferChannel` bound to the live `SyncClient` `PeerClient` holds for one destination Mac
+/// (mesh P5): sends transfer verbs over that client and surfaces its replies. The source
+/// coordinator drives it; `PeerClient.closeTransferChannel` ends it.
+public struct PeerClientTransferChannel: TransferChannel {
+    private let peerClient: PeerClient
+    private let deviceID: String
+    private let stream: AsyncStream<TransferReply>
+
+    init(peerClient: PeerClient, deviceID: String, stream: AsyncStream<TransferReply>) {
+        self.peerClient = peerClient
+        self.deviceID = deviceID
+        self.stream = stream
+    }
+
+    public func send(_ msg: ClientMsg) async { await peerClient.sendTransfer(msg, to: deviceID) }
+    public func replies() -> AsyncStream<TransferReply> { stream }
 }
