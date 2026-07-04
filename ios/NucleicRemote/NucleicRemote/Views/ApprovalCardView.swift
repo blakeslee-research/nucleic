@@ -40,9 +40,10 @@ struct ApprovalCardView: View {
             if let command = approval.input["command"]?.stringValue,
                let commit = GitCommitSummary.parse(command) {
                 GitCommitCard(commit: commit, rawCommand: command)
-            } else if approval.toolName == HostCommandSummary.hostExecToolName,
-                      let command = approval.input["command"]?.stringValue,
-                      let parsed = HostCommandSummary.summary(for: command) {
+            } else if let command = approval.input["command"]?.stringValue,
+                      let parsed = HostCommandSummary.summary(for: command),
+                      approval.toolName == HostCommandSummary.hostExecToolName
+                        || parsed.invocations.count > 1 || parsed.isDestructive {
                 HostCommandBreakdown(summary: parsed)
                 Text("Exact command").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                 ApprovalDetailBox(text: command)
