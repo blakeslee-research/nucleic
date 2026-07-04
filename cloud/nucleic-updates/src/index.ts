@@ -19,7 +19,7 @@
 // The Worker also fronts a second family of aliases for the iOS companion (NucleicRemote), which
 // ships through TestFlight rather than Sparkle/R2:
 //
-//   GET https://updates.nucleic.blakeslee.xyz/ios/<channel>/testflight  →  302  →  testflight.apple.com/join/…
+//   GET https://updates.nucleic.blakeslee.xyz/testflight/<channel>  →  302  →  testflight.apple.com/join/…
 //
 // These are fixed public invite links, not release-derived — no appcast, no R2 read — so a single
 // stable URL on the updates host can front the TestFlight join page and be re-pointed here if a
