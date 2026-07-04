@@ -690,6 +690,36 @@
   </div>
 </section>
 
+<!-- ===== how it connects ===== -->
+<section class="native" id="connect">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">How it reaches your Mac</div>
+      <h2>On your Wi‑Fi, or <span class="em">across the world</span>.</h2>
+      <p>The phone finds the fastest path on its own — the local network when you're near your Mac, your private tailnet when you're not — and rolls over automatically as you move. Every path runs end-to-end encrypted, with no code or diffs stored on the phone.</p>
+    </div>
+    <div class="native-grid">
+      <div class="ncard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.4 16a5 5 0 0 1 7.2 0"/><circle cx="12" cy="19.2" r="1"/></svg>
+        <h3>Local network</h3>
+        <p>On the same Wi‑Fi, the phone discovers your Mac over Bonjour and connects straight to it — no servers in between, no setup. The fastest path, taken whenever it's there.</p>
+      </div>
+      <div class="ncard feat">
+        <span class="rare">Rare in this category</span>
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.7 2.7 2.7 15.3 0 18M12 3c-2.7 2.7-2.7 15.3 0 18"/></svg>
+        <h3>Your private tailnet</h3>
+        <p>Leave the house and the phone rolls over to your own Tailscale tailnet — reaching your Mac from a café, a hotel, or the other side of the planet. A built-in node dials it directly: no port forwarding, no exposed ports, no cloud in the middle. WireGuard-grade networking, right in the app.</p>
+      </div>
+      <div class="ncard soon">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4 4 0 0 1-.4-8A5 5 0 0 1 16.5 8.6 3.7 3.7 0 0 1 18 18z"/><path d="M9.5 13.5 12 11l2.5 2.5"/></svg>
+        <h3>Cloud relay<span class="soontag">coming soon</span></h3>
+        <p>A zero-config relay through Nucleic's cloud, for when neither device can reach the other directly. Still end-to-end encrypted — the relay only shuttles sealed bytes and can never read your code or diffs.</p>
+      </div>
+    </div>
+    <p class="foot-note">tries LAN first, rolls to your tailnet automatically <span class="dotsep">·</span> end-to-end encrypted on every path</p>
+  </div>
+</section>
+
 <!-- ===== access ===== -->
 <section class="access" id="access">
   <div class="wrap">
