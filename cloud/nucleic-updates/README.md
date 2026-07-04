@@ -23,8 +23,8 @@ The Worker also fronts the iOS companion (NucleicRemote), which ships via TestFl
 Sparkle/R2. Two more aliases are **static** redirects to the fixed TestFlight invite links:
 
 ```
-GET https://updates.nucleic.blakeslee.xyz/ios/canary/testflight → 302 → https://testflight.apple.com/join/nFnHdmAU
-GET https://updates.nucleic.blakeslee.xyz/ios/beta/testflight   → 302 → https://testflight.apple.com/join/AaBZpbkp
+GET https://updates.nucleic.blakeslee.xyz/testflight/canary → 302 → https://testflight.apple.com/join/nFnHdmAU
+GET https://updates.nucleic.blakeslee.xyz/testflight/beta   → 302 → https://testflight.apple.com/join/AaBZpbkp
 ```
 
 ## How it works
