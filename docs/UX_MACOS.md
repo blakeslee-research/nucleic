@@ -128,7 +128,9 @@ if the app/session isn't foreground):
 - **Risk-aware emphasis:** `destructive`/`network` requests are visually loud and *cannot* be
   answered from the dashboard — they require opening detail (deliberate friction).
 - **`Allow always`** writes an `always_rule` (RUNTIME §5) at the chosen scope; future matches
-  auto-resolve silently.
+  auto-resolve silently. **Not offered on `destructive` requests** (rm, force-push, `reset
+  --hard`, …): each must be a deliberate, one-off `Allow`, and a destructive call is never
+  satisfied by a pre-existing broader rule either — the `ApprovalCoordinator` re-surfaces it.
 - **Modify-and-allow** (Claude only; `canModifyToolInput`) reveals an editable input field.
   Hidden for backends without the capability — the UI reads `BackendCapabilities`.
 - **Multi-client:** if the iPhone answers first, the bar collapses with "Approved on iPhone"
