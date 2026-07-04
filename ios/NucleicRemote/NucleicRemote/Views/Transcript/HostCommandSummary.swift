@@ -577,6 +577,87 @@ private enum Lexer {
     }
 }
 
+// MARK: - Git commit summary
+
+/// Pulls the commit message out of a command that runs `git commit`, so a commit reads as a
+/// structured card (subject headline + Markdown body) instead of a raw `git commit -F - <<'EOF' …`
+/// blob — the remote's echo of the desktop `GitCommandSummary`/`GitBlockCard` (which live in
+/// NucleicCore, unavailable here). Handles the two shapes agents actually use: `-m`/`--message`
+/// arguments and a `-F -`/`--file=-` heredoc body. Parsed from the command string alone, reusing
+/// the same shell-aware ``Lexer`` the host-exec summary uses.
+enum GitCommitSummary {
+    struct Commit: Equatable {
+        var subject: String
+        var body: String
+        var amend: Bool
+    }
+
+    static func parse(_ command: String) -> Commit? {
+        let (flattened, bodies) = Lexer.stripHeredocs(command)
+        guard let args = commitArguments(in: flattened) else { return nil }
+
+        let amend = args.contains("--amend")
+        var messages: [String] = []
+        var usesStdinFile = false
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if a == "-m" || a == "--message" {
+                if i + 1 < args.count { messages.append(args[i + 1]); i += 2; continue }
+            } else if a.hasPrefix("--message=") {
+                messages.append(String(a.dropFirst("--message=".count)))
+            } else if a.hasPrefix("-m"), a.count > 2 {
+                messages.append(String(a.dropFirst(2)))
+            } else if (a == "-F" || a == "--file"), i + 1 < args.count, args[i + 1] == "-" {
+                usesStdinFile = true
+            } else if a == "--file=-" || a == "-F-" {
+                usesStdinFile = true
+            }
+            i += 1
+        }
+
+        // Prefer explicit `-m` messages; otherwise a `-F -` heredoc body is the message.
+        let message: String
+        if !messages.isEmpty {
+            message = messages.joined(separator: "\n\n")
+        } else if usesStdinFile,
+                  let body = bodies.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            message = body
+        } else {
+            return nil
+        }
+
+        // Subject = first non-blank line; body = everything after it.
+        let lines = message.components(separatedBy: "\n")
+        guard let subjectIndex = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
+            return nil
+        }
+        let subject = lines[subjectIndex].trimmingCharacters(in: .whitespaces)
+        let body = lines[(subjectIndex + 1)...].joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Commit(subject: subject, body: body, amend: amend)
+    }
+
+    /// The arguments after `git commit` in whichever segment runs it (skipping env assignments and
+    /// git's global flags like `-C <dir>` / `-c k=v`), or nil when no segment is a `git commit`.
+    private static func commitArguments(in flattened: String) -> [String]? {
+        for segment in Lexer.splitSegments(flattened) {
+            var tokens = Lexer.tokenize(segment)
+            while let first = tokens.first, Lexer.isEnvAssignment(first) { tokens.removeFirst() }
+            guard tokens.first == "git" else { continue }
+            var rest = Array(tokens.dropFirst())
+            while let flag = rest.first, flag.hasPrefix("-") {
+                let takesValue = (flag == "-C" || flag == "-c")
+                rest.removeFirst()
+                if takesValue, !rest.isEmpty { rest.removeFirst() }
+            }
+            guard rest.first == "commit" else { continue }
+            return Array(rest.dropFirst())
+        }
+        return nil
+    }
+}
+
 // MARK: - ToolGroup convenience
 
 extension ToolGroup {

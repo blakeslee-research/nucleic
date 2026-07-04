@@ -43,9 +43,17 @@ struct ToolCallCard: View {
         .contentShape(Rectangle())
     }
 
+    /// Only shell tools carry a literal command worth structuring (a git commit); everything else
+    /// keeps the plain input block, so a non-shell input can't be misread as a commit.
+    private var isShellTool: Bool { group.name == "Bash" || group.name == "Shell" }
+
     @ViewBuilder private var details: some View {
         let input = group.input.approvalDetail
-        if !input.isEmpty {
+        // A git commit reads as a structured commit card (subject + Markdown body), like the Mac —
+        // the raw command stays one tap away under "Show command".
+        if isShellTool, let commit = GitCommitSummary.parse(input) {
+            GitCommitCard(commit: commit, rawCommand: input)
+        } else if !input.isEmpty {
             ToolBlock(label: "Input", text: input, mono: true)
         }
         if let result = group.result {
