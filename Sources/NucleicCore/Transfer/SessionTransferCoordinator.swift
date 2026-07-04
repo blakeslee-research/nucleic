@@ -116,13 +116,16 @@ public actor SessionTransferCoordinator {
         try await store.tombstoneSession(id: session.id, movedToDeviceID: destinationDeviceID, at: now)
         try await store.updateTransferState(transferID: package.transferID, to: .tombstoned, at: now)
 
-        // 5. Commit (idempotent) and await the destination's activation ack.
+        // 5. Commit (idempotent) and await the destination's activation ack. Past the tombstone
+        //    the source is durably moved: whatever the destination replies (or doesn't), we must
+        //    NOT revive the session here. Any failure of the commit round-trip surfaces as
+        //    `committedButUnconfirmed`, which the caller treats as "moved, awaiting confirmation"
+        //    and leaves the lock at `.tombstoned` for reconnect recovery — never clearing it or
+        //    re-listing the session on the source.
         await channel.send(.transferCommit(package.transferID))
         do {
             try await expectCommitted()
-        } catch SessionTransferError.disconnected {
-            // The session is safely tombstoned; the destination will activate on the redelivered
-            // commit. Surface a distinct state so the caller doesn't treat it as a clean failure.
+        } catch {
             throw SessionTransferError.committedButUnconfirmed
         }
         try await store.updateTransferState(transferID: package.transferID, to: .committed, at: now)

@@ -201,18 +201,39 @@ gated on `.control` + mac peer (`peerKind` now persisted); `AppStore` owns the i
 teaches the archived-worktree sweep to skip a mid-transfer session. Tested through the real
 `AppStore` bridge (capability advertised, unknown-project reject, known-project accept w/ haveSHAs).
 
-**Remaining (source-driver + UI):** the outbound driver — a `TransferChannel` adapter over the
-`SyncClient` `PeerClient` holds for the destination Mac, plus `AppStore.moveSession(_:to:)` that
-classifies transferability (status / nvrsion / nested-or-parent / repo shape via the probes),
-quiesces (`interrupt` + `finalize(.auto("nucleic: transfer snapshot"))`), builds the package
-(native-transcript location via `SessionController.locateNativeTranscript`, branch tip), and runs
-the coordinator. Then the SwiftUI: per-session "Move to <Mac>…" (picker = connected mac peers
-advertising the capability), bulk "Hand off active sessions…", and moved-row / "Arrived from <Mac>"
-rendering. Relaunch recovery (scan `session_transfer` states; re-send commit for a `tombstoned`
-source; "Activate anyway" for a `ready` dest whose source vanished) is scaffolded in the store +
-importer (`discardStaleInboundTransfers`) but not yet driven from launch. The prerequisite spike
-(hand-copy a native transcript between two Macs, try `claude --resume`) still gates whether memory
-carry stays on by default or the importer forces the fresh-context fallback.
+**Hardening (adversarial review, 4 dims × 2 refuters):** fixed the critical
+"never-runs-in-two-places" gap — a DB tombstone alone didn't make the source session inert, so
+during the post-tombstone commit round-trip a connected peer could still `sendInput`/list/snapshot
+it. Now a moving session is held in `transferringSessions` (hidden from `sessionSummaries`/
+`snapshot`, refuses `sendInput`) for the whole transfer, `loadSessions` never rebuilds a controller
+for a `movedToDeviceID != nil` session (relaunch safety), and any post-tombstone commit failure
+surfaces as `committedButUnconfirmed` — which tears the source down (inert) and keeps the lock at
+`.tombstoned` (worktree preserved) for recovery, never reviving or double-running it. Also fixed:
+path-traversal in the importer (validate `transferID`/`sessionID`/branch as safe components before
+building any filesystem path), the source now checks `canReceiveSessionTransfer` before sending,
+`tearDownMovedSession` fully shuts the controller + reaps its container (no leak), and
+`resolveTransferProject`'s UUID fast-path no longer matches an archived project.
+
+**Source driver + UI (done + tested):** `PeerClient.openTransferChannel(to:)` binds a
+`PeerClientTransferChannel` to the destination's live `SyncClient`, routing the transfer-reply
+`SyncClient.Event`s through per-peer sinks (and `.disconnected` on a mid-transfer drop);
+`PeerPresence.canReceiveSessionTransfer` is learned from the welcome. `AppStore.moveSession(_:to:)`
+classifies transferability (`TransferClassifier` for status / nvrsion / nested-or-parent /
+no-worktree + `TransferGitProbe` repo shape), quiesces via `finalize(.auto("nucleic: transfer
+snapshot"))`, packages the branch + transcript (+ best-effort native memory) and the
+`ProjectDescriptor`, then runs the coordinator over the peer channel; on success the source is
+tombstoned + torn down. A "Move to Mac" submenu on the sidebar row lists connected peer Macs that
+advertise the capability. Tested end-to-end over a **real** `PeerClient` channel + `SyncHost`
+(`PeerTransferChannelTests`), not just the in-memory loopback.
+
+**Remaining:** bulk "Hand off active sessions…" flow and moved-row / "Arrived from <Mac>"
+rendering (the moved session currently just leaves the source's list; `WireSessionSummary` has no
+moved-to field yet, so phones can't show "Moved to <Mac>"). Relaunch recovery (scan
+`session_transfer` states; re-send commit for a `tombstoned` source; "Activate anyway" for a
+`ready` dest whose source vanished) is scaffolded in the store + importer
+(`discardStaleInboundTransfers`) but not yet driven from launch. The prerequisite spike (hand-copy
+a native transcript between two Macs, try `claude --resume`) still gates whether memory carry stays
+on by default or the importer forces the fresh-context fallback.
 
 ---
 

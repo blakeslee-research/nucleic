@@ -752,6 +752,11 @@ public final class AppStore: ConflictArbiter {
     /// The destination-side session-transfer importer (mesh P5), built lazily on first inbound
     /// transfer verb. Stages incoming sessions non-runnable and activates them on commit.
     private var _transferImporter: SessionTransferImporter?
+    /// Sessions currently being moved away (mesh P5). While a session is in this set it is inert
+    /// on the source — hidden from the sync session list and refusing input — so a connected peer
+    /// can't run it during the transfer window (before the controller is torn down). This upholds
+    /// the "never runs in two places" invariant across the post-tombstone commit round-trip.
+    private var transferringSessions: Set<SessionID> = []
     /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
     /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
     /// pairing sheet; `resolveMacPairing` answers it.
@@ -907,7 +912,10 @@ public final class AppStore: ConflictArbiter {
         var pending: [Session] = []
         var normalized: Set<SessionID> = []  // status was reset → needs a persist in Phase 2
         for var session in allSessions
-        where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID) {
+        where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID)
+            // A session moved to another Mac (mesh P5) is a tombstone — never rebuild a live,
+            // runnable controller for it, or a relaunch would resurrect it on the source.
+            && session.movedToDeviceID == nil {
             // A session that was mid-run when the app last quit has no live process now;
             // make it resumable rather than stuck "running". The interrupted turn's outcome
             // is unknown, so drop any stale disposition — but a session already idle at
@@ -5641,7 +5649,9 @@ extension AppStore: SyncHostBridge {
     /// repo identity (root commit / normalized remote), so a project the user added separately on
     /// each Mac still matches. Nil ⇒ the user must add the project here first.
     func resolveTransferProject(_ descriptor: ProjectDescriptor) async -> Project? {
-        if let byID = projectsByID[descriptor.projectID] { return byID }
+        // Only match an *active* project — importing into an archived one hides the session
+        // (the identity fallback below already excludes archived, so keep the UUID path consistent).
+        if let byID = projectsByID[descriptor.projectID], byID.archivedAt == nil { return byID }
         let probe = TransferGitProbe()
         for project in projects where project.archivedAt == nil {
             guard let identity = try? await probe.repoIdentity(rootPath: project.rootPath) else { continue }
@@ -5715,7 +5725,12 @@ extension AppStore: SyncHostBridge {
             throw SessionTransferError.rejected(reason, message: reason.message)
         }
 
-        guard let peerClient, let channel = await peerClient.openTransferChannel(to: peerDeviceID) else {
+        // Only send transfer verbs to a peer that advertised it can receive them (the locked
+        // capability-gating invariant) and is a connected mac.
+        guard let peerClient, await peerClient.canTransfer(to: peerDeviceID) else {
+            throw SessionTransferError.disconnected("The other Mac isn't connected or can't receive transfers.")
+        }
+        guard let channel = await peerClient.openTransferChannel(to: peerDeviceID) else {
             throw SessionTransferError.disconnected("The other Mac isn't connected.")
         }
         func close() async { await peerClient.closeTransferChannel(to: peerDeviceID) }
@@ -5723,6 +5738,10 @@ extension AppStore: SyncHostBridge {
         guard let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA else {
             await close(); throw SessionTransferError.rejected(.noWorktree, message: TransferRejectReason.noWorktree.message)
         }
+        // Make the session inert on this Mac for the whole transfer: from here it must not accept
+        // input or appear runnable to a connected peer, even across the post-tombstone commit
+        // round-trip's suspension points.
+        transferringSessions.insert(id)
         let worktree = Worktree(sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
         // Quiesce: capture any uncommitted work into the branch so the bundle is complete.
         try? await worktrees.finalize(worktree, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
@@ -5747,6 +5766,7 @@ extension AppStore: SyncHostBridge {
                 transcriptHeaderVersion: SessionHeader.currentVersion,
                 stagingRoot: stagingRoot, worktrees: worktrees)
         } catch {
+            transferringSessions.remove(id)  // pre-tombstone failure — the session lives here again
             await close()
             throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
         }
@@ -5757,7 +5777,14 @@ extension AppStore: SyncHostBridge {
             store: database, worktrees: worktrees)
         do {
             try await coordinator.run(now: now())
+        } catch SessionTransferError.committedButUnconfirmed {
+            // Past the tombstone: the session is durably moved. Make it inert/gone here regardless
+            // of the missing ack — the destination will activate on the redelivered commit.
+            await close()
+            await tearDownMovedSession(id)
+            throw SessionTransferError.committedButUnconfirmed
         } catch {
+            transferringSessions.remove(id)  // pre-tombstone failure — the session lives here again
             await close()
             throw error
         }
@@ -5793,14 +5820,21 @@ extension AppStore: SyncHostBridge {
     }
 
     /// A session was moved away: broadcast its (now archived) departure so phones drop it, then
-    /// tear down its live controller. The DB row survives as an inert tombstone.
+    /// fully tear down its live controller — shutting down the backend + closing the transcript
+    /// handle and reaping its sandbox container (as the archive/delete paths do), not merely
+    /// dropping the reference. The DB row survives as an inert tombstone.
     private func tearDownMovedSession(_ id: SessionID) async {
         if let moved = try? await database.loadSession(id: id) {
             broadcast(.sessionUpdated(wireSummary(for: moved)))
         }
+        if let controller = controllers[id] { await controller.shutdown() }
+        if let name = await containerManager?.teardown(id, waitForActive: false) {
+            reportSandboxCleanupFailures([name])
+        }
         observers[id]?.cancel()
         observers[id] = nil
         controllers[id] = nil
+        transferringSessions.remove(id)
         summaries.removeAll { $0.id == id }
         if openSessionID == id { openSessionID = nil }
     }
@@ -5826,7 +5860,7 @@ extension AppStore: SyncHostBridge {
 
     public func sessionSummaries() async -> [WireSessionSummary] {
         var result: [WireSessionSummary] = []
-        for (_, controller) in controllers {
+        for (id, controller) in controllers where !transferringSessions.contains(id) {
             let snap = await controller.snapshot
             result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count))
         }
@@ -5834,7 +5868,8 @@ extension AppStore: SyncHostBridge {
     }
 
     public func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
-        guard let controller = controllers[id] else { return nil }
+        // A session mid-transfer is inert here (mesh P5) — don't hand out a subscribable snapshot.
+        guard !transferringSessions.contains(id), let controller = controllers[id] else { return nil }
         let snap = await controller.snapshot
         let all = await controller.transcriptSoFar()
         let events: [AgentEvent]
@@ -6022,6 +6057,11 @@ extension AppStore: SyncHostBridge {
     }
 
     public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
+        // A session mid-transfer (or already moved) is inert here — it must not accept a turn
+        // while the destination owns it (mesh P5 "never runs in two places").
+        guard !transferringSessions.contains(id) else {
+            throw WireError(code: .unsupported, message: "session is being moved to another Mac", sessionID: id)
+        }
         guard let controller = controllers[id] else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }

@@ -67,6 +67,15 @@ public actor SessionTransferImporter {
         guard offer.formatVersion <= SessionTransferFormat.version else { return reject(.unsupportedFormat) }
         guard offer.transcriptHeaderVersion <= SessionHeader.maxSupported else { return reject(.versionMismatch) }
 
+        // The identifiers below become filesystem paths (staging dir, transcript dir, worktree
+        // dir, native-transcript dir) on this Mac, and the offer comes from a paired *peer* — a
+        // compromised one could smuggle `../` to write outside our directories. Reject anything
+        // that isn't a safe path component before touching the filesystem.
+        guard Self.isSafePathComponent(offer.transferID),
+              Self.isSafePathComponent(offer.record.sessionID.rawValue),
+              Self.isSafeBranch(offer.record.branch)
+        else { return reject(.verificationFailed, "Rejected an unsafe identifier in the transfer.") }
+
         // A re-offer for an already-staging transfer → resume from where we are.
         if let existing = staging[offer.transferID] {
             return [.transferAccept(await accept(for: existing))]
@@ -309,6 +318,26 @@ public actor SessionTransferImporter {
         let handle = try FileHandle(forWritingTo: url)
         entry.handles[kind] = handle
         return handle
+    }
+
+    /// A single path component we'll trust to build a directory/file name: non-empty, no path
+    /// separators, no `..`, no leading dot, and only characters git/filesystems produce for our
+    /// ids and slugs. Blocks path traversal from a compromised peer's offer.
+    static func isSafePathComponent(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= 255, s != ".", s != ".." else { return false }
+        if s.hasPrefix(".") || s.hasPrefix("-") { return false }
+        if s.contains("/") || s.contains("\\") || s.contains("\0") || s.contains("..") { return false }
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+        return s.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    /// A branch name we'll turn into a worktree dir + a git ref: the `nucleic/<slug>` shape, whose
+    /// slug must be a safe component. Rejects anything else (arbitrary refs / traversal).
+    static func isSafeBranch(_ branch: String) -> Bool {
+        guard branch.hasPrefix("nucleic/") else { return false }
+        let slug = String(branch.dropFirst("nucleic/".count))
+        return isSafePathComponent(slug)
     }
 
     private func fileName(for kind: TransferItemKind) -> String {

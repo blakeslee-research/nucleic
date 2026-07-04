@@ -20,6 +20,9 @@ import NucleicProtocol
         private let continuation: AsyncStream<TransferReply>.Continuation
         /// Set true to drop the channel after N sends (simulate the peer going away).
         var dropAfterSends: Int?
+        /// Drop the connection exactly when the source sends `transferCommit` — modelling a crash
+        /// after the source tombstones but before it hears the destination's committed ack.
+        var dropOnCommit = false
         private var sendCount = 0
 
         init(importer: SessionTransferImporter, sourceDeviceID: String) {
@@ -30,6 +33,12 @@ import NucleicProtocol
 
         func send(_ msg: ClientMsg) async {
             sendCount += 1
+            if dropOnCommit, case .transferCommit = msg {
+                // The importer still commits (it received the verb) but the source never hears back.
+                _ = await importer.receiveCommit({ if case .transferCommit(let id) = msg { return id }; return "" }())
+                continuation.yield(.disconnected("peer offline"))
+                return
+            }
             if let drop = dropAfterSends, sendCount > drop {
                 continuation.yield(.disconnected("peer offline"))
                 return
@@ -335,6 +344,98 @@ import NucleicProtocol
         await #expect(throws: SessionTransferError.alreadyTransferring(src.session.id)) {
             try await coordinator.run(now: now)
         }
+    }
+
+    @Test func committedButUnconfirmedKeepsSourceMovedAndLockHeld() async throws {
+        let src = try await makeSource()
+        defer { src.repo.cleanup() }
+        let rootCommit = try await src.repo.revParse("HEAD")
+        let dest = try await makeDest(cloning: src.repo.root)
+        defer { try? FileManager.default.removeItem(atPath: dest.container) }
+        let env = FakeImportEnvironment(
+            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
+        let importer = SessionTransferImporter(
+            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
+        let package = try SessionTransferPackage.prepare(
+            transferID: "x", session: src.session, project: src.project,
+            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
+            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
+            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
+            stagingRoot: src.stagingRoot, worktrees: src.wm)
+        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
+        channel.dropOnCommit = true  // the source tombstones + sends commit, then the link drops
+        let coordinator = SessionTransferCoordinator(
+            session: src.session, project: src.project, worktree: src.worktree,
+            destinationDeviceID: "host-B", package: package, channel: channel,
+            store: src.store, worktrees: src.wm)
+
+        await #expect(throws: SessionTransferError.committedButUnconfirmed) {
+            try await coordinator.run(now: now)
+        }
+        // Source is durably moved (never revived) and the lock stays at .tombstoned for recovery —
+        // NOT cleared. The worktree is NOT discarded (recovery may need it).
+        let sourceSession = try await src.store.loadSession(id: src.session.id)
+        #expect(sourceSession?.archived == true)
+        #expect(sourceSession?.movedToDeviceID == "host-B")
+        #expect(try await src.store.transfer(transferID: "x")?.state == .tombstoned)
+        #expect(FileManager.default.fileExists(atPath: src.worktree.path))
+        // The destination did activate on the commit it received.
+        #expect(try await dest.store.loadSession(id: src.session.id) != nil)
+    }
+
+    @Test func importerRejectsPathTraversalIdentifiers() async throws {
+        let src = try await makeSource()
+        defer { src.repo.cleanup() }
+        let rootCommit = try await src.repo.revParse("HEAD")
+        let dest = try await makeDest(cloning: src.repo.root)
+        defer { try? FileManager.default.removeItem(atPath: dest.container) }
+        let env = FakeImportEnvironment(
+            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
+        let importer = SessionTransferImporter(
+            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
+
+        func offer(sessionID: String, branch: String, transferID: String = "x") -> TransferOffer {
+            TransferOffer(
+                transferID: transferID,
+                record: SessionTransferRecord(
+                    sessionID: SessionID(rawValue: sessionID), backend: .claudeCode, backendSessionID: nil,
+                    title: "t", branch: branch, baseSHA: rootCommit, model: nil, effort: nil,
+                    lastSeq: 0, createdAt: now),
+                project: descriptor(for: src.project, rootCommit: rootCommit),
+                transcriptHeaderVersion: SessionHeader.currentVersion,
+                availableBaseSHAs: [rootCommit], knownItems: [])
+        }
+        // A traversal sessionID, a non-nucleic branch, and a traversal transferID are all rejected
+        // BEFORE any filesystem work or lock claim.
+        for bad in [
+            offer(sessionID: "../../etc/evil", branch: "nucleic/ok"),
+            offer(sessionID: "s1", branch: "../../evil"),
+            offer(sessionID: "s1", branch: "refs/heads/main"),
+            offer(sessionID: "s1", branch: "nucleic/ok", transferID: "../../x"),
+        ] {
+            let replies = await importer.receiveOffer(bad, from: "host-A")
+            guard case .transferReject(let reject) = replies.first else {
+                Issue.record("expected reject for \(bad.record.sessionID)/\(bad.record.branch)"); continue
+            }
+            #expect(reject.reason == .verificationFailed)
+        }
+        // No lock was claimed and no staging dir created for the rejected offers.
+        #expect(try await dest.store.allActiveTransfers().isEmpty)
+        let stagedEntries = (try? FileManager.default.contentsOfDirectory(atPath: dest.stagingRoot.path)) ?? []
+        #expect(stagedEntries.isEmpty)
+    }
+
+    @Test func safePathComponentRules() {
+        #expect(SessionTransferImporter.isSafePathComponent("s-abc123_DEF"))
+        #expect(!SessionTransferImporter.isSafePathComponent(""))
+        #expect(!SessionTransferImporter.isSafePathComponent(".."))
+        #expect(!SessionTransferImporter.isSafePathComponent("../x"))
+        #expect(!SessionTransferImporter.isSafePathComponent("a/b"))
+        #expect(!SessionTransferImporter.isSafePathComponent(".hidden"))
+        #expect(!SessionTransferImporter.isSafePathComponent("-flag"))
+        #expect(SessionTransferImporter.isSafeBranch("nucleic/feature-1"))
+        #expect(!SessionTransferImporter.isSafeBranch("feature"))
+        #expect(!SessionTransferImporter.isSafeBranch("nucleic/../evil"))
     }
 
     @Test func memoryCarryPlacesNativeTranscriptWhenSupported() async throws {
