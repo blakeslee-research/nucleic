@@ -38,28 +38,31 @@ $(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
         ios-release ios-release-beta ios-release-canary \
         sync-versions edge-deps edge-build edge-test edge-deploy
 
+## tailscalekit: build the vendored TailscaleKit.xcframework (Tailnet sync transport)
+tailscalekit: $(TAILSCALE_XCFRAMEWORK)
+
 ## dev: build the dev channel (process: nucleic-local)
-dev:
+dev: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=dev swift build $(BUILDSYS) --product nucleic-local
 
 ## run: build + launch the dev channel
-run:
+run: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=dev swift run $(BUILDSYS) nucleic-local
 
 ## canary: build the canary channel, release-optimized (process: nucleic-canary)
-canary:
+canary: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=canary swift build -c release $(BUILDSYS) --product nucleic-canary
 
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
-beta:
+beta: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=beta swift build -c release $(BUILDSYS) --product nucleic-beta
 
 ## rc: build the release-candidate channel, release-optimized (process: nucleic-rc)
-rc:
+rc: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=rc swift build -c release $(BUILDSYS) --product nucleic-rc
 
 ## stable: build the stable/prod channel, release-optimized (process: nucleic)
-stable:
+stable: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=stable swift build -c release $(BUILDSYS) --product nucleic
 
 ## app-dev: package the dev channel as dist/Nucleic Dev.app
