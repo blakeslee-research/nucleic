@@ -41,7 +41,8 @@
 			]
 		}
 	],
-	// NUCLEIC_RELAY_TOKENS = revocation denylist; NUCLEIC_PUSH_TOKENS = deviceId → APNS token.
+	// NUCLEIC_RELAY_TOKENS = revocation denylist; NUCLEIC_PUSH_TOKENS = deviceId → APNS token;
+	// NUCLEIC_TESTER_APPS = trusted-tester applications + email dedupe index + rate-limit counters.
 	// Create each with `wrangler kv namespace create <BINDING>` and paste the returned id.
 	"kv_namespaces": [
 		{
@@ -51,6 +52,20 @@
 		{
 			"binding": "NUCLEIC_PUSH_TOKENS",
 			"id": "5cc442cba64c4cc8a3dbe660928edb47"
+		},
+		{
+			"binding": "NUCLEIC_TESTER_APPS",
+			// TODO: `wrangler kv namespace create NUCLEIC_TESTER_APPS` and paste the id here.
+			"id": "REPLACE_WITH_TESTER_APPS_KV_ID"
+		}
+	],
+	// Trusted-tester owner notification. The send_email binding is pinned to a single verified
+	// destination, so the Worker can only ever mail the owner. Enable Email Routing on the
+	// blakeslee.xyz zone and verify accounts@abkslm.com as a destination first (docs/CLOUD_INFRA.md).
+	"send_email": [
+		{
+			"name": "OWNER_EMAIL",
+			"destination_address": "accounts@abkslm.com"
 		}
 	],
 	// Both custom domains hit this one Worker (path-based: /v1/* on api, /relay on relay).
@@ -70,4 +85,7 @@
 	//   RELAY_ADMIN_SECRET   bearer the host presents to mint/revoke/push
 	//   APNS_KEY_P8          PKCS#8 PEM of the APNS .p8 auth key
 	//   APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC (xyz.blakeslee.nucleic-remote), APNS_ENV (sandbox|production)
+	//   TESTER_APP_SECRET    HMAC key for the trusted-tester Approve/Reject links (32+ random bytes)
+	//   TURNSTILE_SECRET     (optional) Cloudflare Turnstile secret to gate the apply form
+	//   TESTER_FROM_ADDRESS  (optional) From address for the owner email; defaults to nucleic-testers@nucleic.blakeslee.xyz
 }
