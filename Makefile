@@ -66,23 +66,23 @@ stable: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=stable swift build -c release $(BUILDSYS) --product nucleic
 
 ## app-dev: package the dev channel as dist/Nucleic Dev.app
-app-dev:
+app-dev: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh dev
 
 ## app-canary: package the canary channel as dist/Nucleic Canary.app
-app-canary:
+app-canary: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh canary
 
 ## app-beta: package the beta channel as dist/Nucleic Beta.app
-app-beta:
+app-beta: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh beta
 
 ## app-rc: package the release-candidate channel as dist/Nucleic RC.app
-app-rc:
+app-rc: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh rc
 
 ## app-stable: package the stable channel as dist/Nucleic.app
-app-stable:
+app-stable: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh stable
 
 ## apps: package all channels
