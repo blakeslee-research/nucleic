@@ -100,9 +100,10 @@ public enum GitHubCredentialSettings {
     }
 }
 
-/// Stores the GitHub secrets (HTTPS token, SSH private key) in the login Keychain, following
-/// the same generic-password pattern as `HostIdentityStore`. Secrets are kept out of
-/// `UserDefaults` and never logged or passed on a command line.
+/// Stores the GitHub secrets (HTTPS token, SSH private key) in the data-protection Keychain,
+/// following the same generic-password pattern as `HostIdentityStore` (read back silently via
+/// Nucleic's access group — see ``KeychainOwnedAccess``). Secrets are kept out of `UserDefaults`
+/// and never logged or passed on a command line.
 public enum GitHubCredentialStore {
     private static let tokenAccount = "com.nucleic.github.token"
     private static let sshKeyAccount = "com.nucleic.github.sshPrivateKey"
