@@ -816,8 +816,8 @@ final class RemoteStore: ObservableObject {
         case .setSessionShipBranch(let id, let branch):
             demoUpdateSession(id) { $0.demoCopy(shipBranch: .some(branch)) }
         case .hello, .listSessions, .listDashboard, .subscribe, .unsubscribe,
-             .ping, .cancelQueuedMessage, .fetchDiff:
-            break  // passive / already handled by the seeded fixtures
+             .ping, .cancelQueuedMessage, .fetchDiff, .listPeers:
+            break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }
 
