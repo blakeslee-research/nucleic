@@ -24,16 +24,19 @@ struct RemoteAccessSection: View {
         Section("iPhone remote access") {
             // Trusted-tester application. TestFlight builds are gated behind an approved
             // application; this opens the web form (website/trusted-tester.html → the edge Worker).
-            Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
-                Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
+            // Hidden once a phone pairs — a paired iPhone already proves trusted-tester access.
+            if store.pairedDevices.isEmpty {
+                Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
+                    Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
+                }
+                Text("Want earlier builds and a say in where the iPhone app goes? Apply for trusted-tester "
+                     + "access — we review your background and, if approved, add you to internal TestFlight.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Want earlier builds and a say in where the iPhone app goes? Apply for trusted-tester "
-                 + "access — we review your background and, if approved, add you to internal TestFlight.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
             // Canary Macs only pair with the Canary iOS build, which is trusted-tester–gated.
-            // Drop the warning once a phone has paired — that pairing already proves access.
+            // Same rationale as above: drop the warning once a phone has paired.
             if isCanaryBuild && store.pairedDevices.isEmpty {
                 Text("The Canary iOS build is required to connect, and only Trusted Testers can access it.")
                     .font(.caption).foregroundStyle(.orange)
