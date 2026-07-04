@@ -823,5 +823,24 @@
 })();
 </script>
 
+<script>
+  // Reveal the top-bar Mac link and App Store button only once the hero's own
+  // App Store button has scrolled out of view above the viewport — until then
+  // the hero carries the CTA and the bar stays uncluttered (mirrors index.html).
+  (function () {
+    var navBtn = document.getElementById("nav-dl");
+    var navMac = document.getElementById("nav-mac");
+    var heroBtn = document.getElementById("hero-dl");
+    var items = [navBtn, navMac].filter(Boolean);
+    if (!items.length || !heroBtn) return;
+    function set(show) { items.forEach(function (el) { el.classList.toggle("show", show); }); }
+    if (!("IntersectionObserver" in window)) { set(true); return; }
+    var io = new IntersectionObserver(function (entries) {
+      set(!entries[0].isIntersecting);
+    }, { threshold: 0 });
+    io.observe(heroBtn);
+  })();
+</script>
+
 </body>
 </html>
