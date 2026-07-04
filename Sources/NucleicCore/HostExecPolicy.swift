@@ -107,8 +107,9 @@ public enum HostExecPolicy {
     public static func missingReasonMessage() -> String {
         "host_exec requires a `reason` argument stating specifically why this command cannot run "
             + "inside the sandbox container (e.g. \"builds a SwiftUI app that only compiles with "
-            + "Xcode on macOS\"). The reason given was empty or too vague. host_exec is a last resort "
-            + "for the macOS-only toolchain; if the work can run in the container, run it there."
+            + "Xcode on macOS\"). The reason given was empty or too vague. host_exec is the right "
+            + "tool for the macOS-only toolchain; retry with a specific reason. If the work can run "
+            + "in the container, run it there instead."
     }
 }
 
