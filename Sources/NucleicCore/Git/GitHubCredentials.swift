@@ -132,41 +132,25 @@ public enum GitHubCredentialStore {
 
     // MARK: Keychain primitives
 
+    private static func identity(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
+    }
+
     private static func readString(_ account: String) -> String? {
-        guard let data = read(account) else { return nil }
+        guard let data = KeychainOwnedAccess.copyData(identity(account)) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
-    private static func read(_ account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
-        return item as? Data
-    }
-
     private static func write(_ account: String, _ value: String) {
-        delete(account)
-        // Store the item with an access list that names *this* app as the only trusted application,
-        // so Nucleic reads it back silently while any other process is gated behind the "wants to
-        // use your confidential information" panel — Nucleic reads the managed Git key host-side when
-        // it provisions a (control) container. See `KeychainOwnedAccess` for why this matters.
-        KeychainOwnedAccess.add([
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: Data(value.utf8),
-        ], label: "Nucleic Git credential")
+        // Silent read-back for Nucleic (which reads the managed Git key host-side when it provisions
+        // a (control) container), gated against every other process. See `KeychainOwnedAccess`.
+        var add = identity(account)
+        add[kSecValueData as String] = Data(value.utf8)
+        KeychainOwnedAccess.set(add, label: "Nucleic Git credential")
     }
 
     private static func delete(_ account: String) {
-        SecItemDelete([
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-        ] as CFDictionary)
+        KeychainOwnedAccess.remove(identity(account))
     }
 }
 
