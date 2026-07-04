@@ -16,6 +16,15 @@ struct ClaudeLoginKeychainTests {
         """
     }
 
+    // MARK: - Test-process guard
+
+    /// The test bootstrap must disarm all real Keychain I/O: run headless, the login item's ACL
+    /// prompt can't be shown and `SecItemCopyMatching` blocks forever, hanging the whole suite.
+    /// `.isolatedContainerSettings` installs the process-wide guards; this pins that wiring.
+    @Test(.isolatedContainerSettings) func testProcessDisablesRealKeychainIO() {
+        #expect(ClaudeLoginKeychain.disabled)
+    }
+
     // MARK: - Parsing
 
     @Test func parsesExpiresAtAndValidatesLogin() {

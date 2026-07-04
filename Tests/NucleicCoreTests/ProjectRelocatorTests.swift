@@ -218,7 +218,7 @@ struct ProjectRelocatorTests {
 }
 
 @MainActor
-@Suite("AppStore.moveProject — end to end", .serialized)
+@Suite("AppStore.moveProject — end to end", .serialized, .isolatedContainerSettings)
 struct AppStoreMoveTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
@@ -354,15 +354,10 @@ struct AppStoreMoveTests {
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
 
-        // Nucleic Control requires the container service; enable it for the duration and
-        // restore the prior value afterward (the suite is `.serialized`).
-        let key = ContainerServiceSettings.serviceEnabledKey
-        let prior = UserDefaults.standard.object(forKey: key)
-        UserDefaults.standard.set(true, forKey: key)
-        defer {
-            if let prior { UserDefaults.standard.set(prior, forKey: key) }
-            else { UserDefaults.standard.removeObject(forKey: key) }
-        }
+        // Nucleic Control requires the container service; enable it in this test's isolated,
+        // task-local defaults suite (never the global domain).
+        ContainerServiceSettings.defaults.set(
+            true, forKey: ContainerServiceSettings.serviceEnabledKey)
 
         let project = try #require(await store.addProject(
             name: "demo", rootPath: repo.root, defaultBranch: "main"))

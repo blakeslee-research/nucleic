@@ -8,7 +8,7 @@ import NucleicProtocol
 /// projected to a `SyncClient` over an in-memory pipe. Complements `SyncHostTests` (which
 /// uses a fake bridge) by exercising the actual session→wire mapping and snapshot path.
 @MainActor
-@Suite("AppStore sync bridge", .serialized)
+@Suite("AppStore sync bridge", .serialized, .isolatedContainerSettings)
 struct AppStoreSyncBridgeTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
