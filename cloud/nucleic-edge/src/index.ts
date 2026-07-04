@@ -10,6 +10,7 @@ import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
 import { apnsConfig, approvalPayload, sendApns } from "./apns";
 import { authedHostId, enrollHost, registerPushToken, wakeableRecord, type PushRegisterBody } from "./push";
+import { handleApply, handleReview } from "./testers";
 import {
   CONNECTION_TTL,
   MEMBERSHIP_TTL,
