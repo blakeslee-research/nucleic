@@ -768,7 +768,9 @@
   (function () {
     var frame = document.getElementById("dl-frame");
     Array.prototype.forEach.call(
-      document.querySelectorAll('a[href^="https://updates.nucleic.blakeslee.xyz/"]'),
+      // Mac download links load into the hidden frame; the TestFlight link is
+      // a redirect meant to open in a new tab, so leave it to navigate normally.
+      document.querySelectorAll('a[href^="https://updates.nucleic.blakeslee.xyz/"]:not([href*="/testflight/"])'),
       function (a) {
         a.addEventListener("click", function (e) {
           e.preventDefault();
