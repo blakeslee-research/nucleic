@@ -1,8 +1,9 @@
 # Nucleic — Multi-Device Mesh + Session Transfer
 
 > **Status (2026-07-04): in progress.** Phases 1 & 4 done; Phase 2 core done (deploy-gated
-> remainder pending); Phases 3 & 5 not started. Test counts below are green as of this writing
-> (Swift: 740 core + 98 protocol; edge: 50). Design derived from a 6-lane code explore
+> remainder pending); Phase 5 engine + destination integration done (source-side driver + UI
+> pending); Phase 3 not started. Test counts below are green as of this writing
+> (Swift: 766 core + 105 protocol; edge: 50). Design derived from a 6-lane code explore
 > + 3 design passes + adversarial critique; full working notes in the session plan
 > `lively-puzzling-cloud.md`.
 
@@ -166,16 +167,52 @@ Then: `IdentityStore` single slot → `nucleic.pairedHosts` registry (+ migratio
 `[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)`; notifications /
 Live Activity host-qualified; host switcher UI; demo mode with N mock hosts.
 
-### ☐ Phase 5 — Session transfer Mac→Mac — NOT STARTED (P4 dependency now met)
+### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
-Prerequisite spike (~1 day): hand-copy a native Claude transcript between two Macs with recomputed
-cwd-dirname (incl. the sandboxed in-container-path case), try `claude --resume` — decides whether
-memory-carry ships or falls back to fresh context. Then: `session_transfer` table +
-`moved_to_device_id` columns; quiesce + `WorktreeManager.finalize`; `TransferMessages` verbs gated on
-`canReceiveSessionTransfer` (+ `.control` + mac peer); git bundle over E2EE with typed rejects
-(shallow/partial, LFS, submodules, nvrsion, nested); 2-phase commit tombstone-before-commit
-(`reconcile()`-visible transfer lock); `SessionTransferCoordinator`/`Importer`/`Package`; per-session
-"Move to <Mac>…" + bulk "Hand off active sessions…" UI. See the session plan for the full inventory.
+**Engine (done + tested):** the full 2-phase-commit transfer engine, proven end-to-end by a
+loopback test (real temp git repos + real GRDB + in-memory channel):
+- **Wire** ([TransferMessages.swift](../Sources/NucleicProtocol/Sync/TransferMessages.swift)):
+  `TransferOffer`/`Accept`/`Reject`/`Chunk`/`ChunkAck` payloads, `SessionTransferRecord`,
+  `ProjectDescriptor` (matches by UUID / root commit / normalized remote), `TransferRejectReason`
+  (raw-string, forward-compatible). `ClientMsg` source→dest verbs + `HostMsg` dest→source replies;
+  the replies **also** map to `SyncClient.Event` + `messageLoop` (the source receives them as a
+  client). `WireCapabilities.canReceiveSessionTransfer` gates every source send.
+- **Persistence (v23):** `moved_to_device_id`/`moved_at` tombstone columns (rides the existing
+  `archived` read/sweep path — **not** a new `SessionStatus` case) + a `session_transfer` table with
+  a UNIQUE-while-active index; store methods `beginTransfer`/`updateTransferState`/`activeTransfer`/
+  `allActiveTransfers`/`tombstoneSession`/`activateTransferredSession` (atomic + idempotent).
+- **Git** ([TransferGit.swift](../Sources/NucleicCore/Transfer/TransferGit.swift) +
+  [WorktreeManager.swift](../Sources/NucleicCore/Git/WorktreeManager.swift)): `createTransferBundle`
+  (prereq-based, prereq-free fallback), `createFromTransfer` (verify + fetch + worktree add),
+  `discardAfterTransfer`, `presentSHAs`/`branchExists`; `TransferGitProbe` for repo shape
+  (shallow/partial/LFS/submodule) + identity. git-bundle round-trip verified against real repos.
+- **Transcript:** `SessionHeader.maxSupported` + `TranscriptHeaderRewriter` (repoint paths / drop
+  `backendSessionID` for the fresh-context fallback) — the first consumer of transcript versioning.
+- **Coordinator/Importer/Package** ([Transfer/](../Sources/NucleicCore/Transfer/)):
+  `SessionTransferCoordinator` (source, tombstone-before-commit, windowed chunk acks, typed
+  errors), `SessionTransferImporter` (dest, stage-non-runnable → activate-on-commit, best-effort
+  native memory carry with fresh-context fallback), `SessionTransferPackage` (items + per-item
+  sha256, bundle built post-accept vs `haveSHAs`).
+
+**Destination integration (done + tested):** `ConnectionHandler` dispatches the transfer verbs
+gated on `.control` + mac peer (`peerKind` now persisted); `AppStore` owns the importer via a
+`StandardTransferImportEnvironment` (project resolution by UUID/identity, native-path computation,
+`activateTransferredSession` → reconstruct controller + broadcast), advertises the capability, and
+teaches the archived-worktree sweep to skip a mid-transfer session. Tested through the real
+`AppStore` bridge (capability advertised, unknown-project reject, known-project accept w/ haveSHAs).
+
+**Remaining (source-driver + UI):** the outbound driver — a `TransferChannel` adapter over the
+`SyncClient` `PeerClient` holds for the destination Mac, plus `AppStore.moveSession(_:to:)` that
+classifies transferability (status / nvrsion / nested-or-parent / repo shape via the probes),
+quiesces (`interrupt` + `finalize(.auto("nucleic: transfer snapshot"))`), builds the package
+(native-transcript location via `SessionController.locateNativeTranscript`, branch tip), and runs
+the coordinator. Then the SwiftUI: per-session "Move to <Mac>…" (picker = connected mac peers
+advertising the capability), bulk "Hand off active sessions…", and moved-row / "Arrived from <Mac>"
+rendering. Relaunch recovery (scan `session_transfer` states; re-send commit for a `tombstoned`
+source; "Activate anyway" for a `ready` dest whose source vanished) is scaffolded in the store +
+importer (`discardStaleInboundTransfers`) but not yet driven from launch. The prerequisite spike
+(hand-copy a native transcript between two Macs, try `claude --resume`) still gates whether memory
+carry stays on by default or the importer forces the fresh-context fallback.
 
 ---
 
@@ -188,7 +225,7 @@ memory-carry ships or falls back to fresh context. Then: `session_transfer` tabl
 | PairedDevice JSON | + `addresses` (`PeerAddresses`), decode-defaulted | 4 ✅ |
 | PairingPayload | + optional relay `roomID`/`token`/`URL` CBOR keys | 2 ✅ |
 | iOS hosts | `nucleic.pairedHost` single → `nucleic.pairedHosts` registry | 3 ☐ |
-| GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table | 5 ☐ |
+| GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table | 5 ✅ |
 
 ## Known test-isolation note
 

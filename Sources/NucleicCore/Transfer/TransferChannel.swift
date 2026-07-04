@@ -58,3 +58,50 @@ public protocol TransferImportEnvironment: Sendable {
     /// Activate a freshly-imported session: build its controller and broadcast its arrival.
     func didActivateTransferredSession(_ session: Session) async
 }
+
+/// A concrete `TransferImportEnvironment` the app builds by passing its transcripts dir plus two
+/// closures (project resolution + activation). The native-transcript destination is computed
+/// purely from the session/project/worktree, so the app doesn't have to reimplement Claude's
+/// cwd-dirname convention — keeping the `@MainActor` `AppStore` out of a sync protocol method.
+public struct StandardTransferImportEnvironment: TransferImportEnvironment {
+    public let transcriptsDir: URL
+    private let resolve: @Sendable (ProjectDescriptor) async -> Project?
+    private let activate: @Sendable (Session) async -> Void
+
+    public init(
+        transcriptsDir: URL,
+        resolveProject: @escaping @Sendable (ProjectDescriptor) async -> Project?,
+        didActivate: @escaping @Sendable (Session) async -> Void
+    ) {
+        self.transcriptsDir = transcriptsDir
+        self.resolve = resolveProject
+        self.activate = didActivate
+    }
+
+    public func resolveProject(_ descriptor: ProjectDescriptor) async -> Project? {
+        await resolve(descriptor)
+    }
+
+    public func didActivateTransferredSession(_ session: Session) async {
+        await activate(session)
+    }
+
+    public func nativeTranscriptDestination(
+        session: Session, project: Project, worktreePath: String, backendSessionID: String
+    ) -> URL? {
+        // A sandboxed session writes its native transcript into the per-session claude-home
+        // (sibling of its transcript); a host run uses ~/.claude. This mirrors
+        // `SessionController.locateNativeTranscript`'s home choice, and the dir name is the
+        // canonicalized cwd (identical host vs in-container, so it round-trips).
+        let claudeHome: String
+        if ContainerServiceSettings.serviceEnabled, project.effectiveSandbox?.enabled == true {
+            claudeHome = GitWorktreeManager.canonical(
+                transcriptsDir.appendingPathComponent(session.id.rawValue, isDirectory: true)
+                    .appendingPathComponent("claude-home", isDirectory: true).path)
+        } else {
+            claudeHome = (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
+        }
+        let dir = SessionController.claudeProjectDirName(GitWorktreeManager.canonical(worktreePath))
+        return URL(fileURLWithPath: "\(claudeHome)/projects/\(dir)/\(backendSessionID).jsonl")
+    }
+}

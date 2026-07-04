@@ -749,6 +749,9 @@ public final class AppStore: ConflictArbiter {
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
     public private(set) var inboundConnectedDeviceIDs: Set<String> = []
+    /// The destination-side session-transfer importer (mesh P5), built lazily on first inbound
+    /// transfer verb. Stages incoming sessions non-runnable and activates them on commit.
+    private var _transferImporter: SessionTransferImporter?
     /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
     /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
     /// pairing sheet; `resolveMacPairing` answers it.
@@ -4416,9 +4419,13 @@ public final class AppStore: ConflictArbiter {
     func sweepArchivedWorktrees() async {
         guard let interval = archivedWorktreeCleanupInterval else { return }
         let cutoff = now().addingTimeInterval(-interval)
+        // A session mid-transfer must never have its worktree reclaimed/committed-WIP under it
+        // (mesh P5) — the transfer owns the worktree until it discards it post-commit.
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
-            guard session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
+            guard !transferring.contains(session.id),
+                  session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   let path = session.worktreePath, let branch = session.branch,
                   let baseSHA = session.baseSHA,
                   FileManager.default.fileExists(atPath: path),
@@ -5552,7 +5559,8 @@ extension AppStore: SyncHostBridge {
             allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],
             canFetchDiff: true,
             canListPeers: true,
-            canUpdateAddresses: true)
+            canUpdateAddresses: true,
+            canReceiveSessionTransfer: true)
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
@@ -5604,6 +5612,74 @@ extension AppStore: SyncHostBridge {
         guard syncHost != nil else { return }
         await refreshPairedDevices()
         await peerClient?.reconcile()
+    }
+
+    // MARK: Session transfer — destination side (mesh P5)
+
+    /// The lazily-built importer. One per host, sharing this Mac's store + worktree manager, with
+    /// this `AppStore` as its `TransferImportEnvironment`.
+    private func transferImporter() -> SessionTransferImporter {
+        if let existing = _transferImporter { return existing }
+        let environment = StandardTransferImportEnvironment(
+            transcriptsDir: transcriptsDir,
+            resolveProject: { [weak self] descriptor in
+                await self?.resolveTransferProject(descriptor) ?? nil
+            },
+            didActivate: { [weak self] session in
+                await self?.activateTransferredSession(session)
+            })
+        let importer = SessionTransferImporter(
+            store: database, worktrees: worktrees, environment: environment,
+            stagingRoot: transcriptsDir.deletingLastPathComponent()
+                .appendingPathComponent("transfers", isDirectory: true),
+            now: { [now] in now() })
+        _transferImporter = importer
+        return importer
+    }
+
+    /// Match an incoming project descriptor to a local project (mesh P5): by UUID first, then by
+    /// repo identity (root commit / normalized remote), so a project the user added separately on
+    /// each Mac still matches. Nil ⇒ the user must add the project here first.
+    func resolveTransferProject(_ descriptor: ProjectDescriptor) async -> Project? {
+        if let byID = projectsByID[descriptor.projectID] { return byID }
+        let probe = TransferGitProbe()
+        for project in projects where project.archivedAt == nil {
+            guard let identity = try? await probe.repoIdentity(rootPath: project.rootPath) else { continue }
+            let local = ProjectDescriptor(
+                projectID: project.id, name: project.name,
+                rootCommitSHA: identity.rootCommitSHA, normalizedRemote: identity.normalizedRemote,
+                defaultBranch: project.defaultBranch.value)
+            if descriptor.matches(local) { return project }
+        }
+        return nil
+    }
+
+    /// A transferred session was committed here (mesh P5): build its controller, register it, and
+    /// broadcast its arrival so the sidebar and any connected phones show it. The row is already
+    /// persisted by the importer's atomic activate.
+    func activateTransferredSession(_ session: Session) async {
+        guard controllers[session.id] == nil, let project = projectsByID[session.projectID] else { return }
+        let events = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath)).read().events) ?? []
+        guard let controller = reconstructController(for: session, in: project, events: events) else { return }
+        controllers[session.id] = controller
+        namedSessions.insert(session.id)
+        observe(controller, session.id)
+        let summary = SessionSummary(session, pendingApprovalCount: 0)
+        upsertSummary(summary)
+        broadcast(.sessionUpdated(wireSummary(for: session)))
+    }
+
+    public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
+        await transferImporter().receiveOffer(offer, from: deviceID)
+    }
+    public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
+        await transferImporter().receiveChunk(chunk)
+    }
+    public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+        await transferImporter().receiveCommit(transferID)
+    }
+    public func receiveTransferCancel(_ transferID: String) async {
+        await transferImporter().receiveCancel(transferID)
     }
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }
