@@ -350,8 +350,9 @@ liability on day one.
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
 | Analytics Engine | dataset `nucleic_dai` (binding `NUCLEIC_DAI`) | DAI — daily active installs |
 | Analytics Engine | dataset `nucleic_relay_dau` (binding `NUCLEIC_RELAY_DAU`) | relay DAU — daily active users (§2.2) |
-| KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS` | relay admission, device tokens |
-| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV` | APNS sender |
+| KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS` | relay admission, device tokens, trusted-tester applications (§5) |
+| Send Email | `OWNER_EMAIL` → `accounts@abkslm.com` (Email Routing) | trusted-tester owner notification (§5) |
+| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV`, `TESTER_APP_SECRET`, `TURNSTILE_SECRET?` | APNS sender; trusted-tester link signing + anti-spam |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
 | DNS | `updates.` (R2), `api.` + `relay.` (Worker custom domains) | all |
 
