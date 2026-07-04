@@ -4,35 +4,6 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Which iOS NucleicRemote build pairs with this Mac, and where to get it. The companion ships
-/// as one TestFlight app per channel (`signing/README.md` §5) — only `canary` and `beta` exist
-/// today, so the Mac's five channels collapse onto those two. We link the re-pointable
-/// `nucleic-updates` Worker alias (`cloud/nucleic-updates/src/index.ts`) rather than a raw
-/// `testflight.apple.com/join/…` URL, so the invite target can be rotated server-side without
-/// shipping a new Mac build.
-private struct IOSRemoteLink {
-    /// Display name of the matching iOS channel ("Canary" / "Beta").
-    let name: String
-    /// The updates-host alias that 302-redirects to that channel's TestFlight join page.
-    let url: URL
-
-    static func forCurrentBuild() -> IOSRemoteLink {
-        // slug ∈ {canary, beta} — the only two iOS remotes that exist.
-        let (slug, name): (String, String)
-        switch BuildInfo.current.channel {
-        case .local, .canary:
-            (slug, name) = ("canary", "Canary")   // local is dev-interchangeable with canary
-        case .beta, .releaseCandidate, .release:
-            // rc/stable iOS aren't live yet; beta is the nearest public track.
-            // TODO: point .release at the App Store product URL once the stable iOS app ships.
-            (slug, name) = ("beta", "Beta")
-        }
-        return IOSRemoteLink(
-            name: name,
-            url: URL(string: "https://updates.nucleic.blakeslee.xyz/ios/\(slug)/testflight")!)
-    }
-}
-
 /// Settings section to run the iPhone sync server and pair devices (UX_IOS §7, host side).
 /// Toggling on starts the LAN listener; "Add iPhone" shows the pairing QR the phone scans.
 struct RemoteAccessSection: View {
@@ -40,22 +11,17 @@ struct RemoteAccessSection: View {
     @State private var showPairing = false
     @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
 
-    private var iosRemote: IOSRemoteLink { IOSRemoteLink.forCurrentBuild() }
+    /// The Canary iOS companion is gated to trusted testers, so surface that requirement — but only
+    /// until an iPhone actually pairs, which itself proves the user already has trusted-tester access.
+    private var isCanaryBuild: Bool {
+        switch BuildInfo.current.channel {
+        case .local, .canary: true          // local is dev-interchangeable with canary
+        case .beta, .releaseCandidate, .release: false
+        }
+    }
 
     var body: some View {
         Section("iPhone remote access") {
-            // Step 0 — get the companion app. Shown regardless of channel and regardless of
-            // whether remote access is running, so someone who hasn't installed NucleicRemote
-            // yet can grab the build that matches this Mac before there's anything to pair.
-            Link(destination: iosRemote.url) {
-                Label("Get NucleicRemote (\(iosRemote.name)) for iPhone",
-                      systemImage: "iphone.and.arrow.forward")
-            }
-            Text("The iPhone companion ships through TestFlight, one app per channel. This opens "
-                 + "the TestFlight invite for the \(iosRemote.name) build that pairs with this Mac.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             // Trusted-tester application. TestFlight builds are gated behind an approved
             // application; this opens the web form (website/trusted-tester.html → the edge Worker).
             Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
@@ -65,6 +31,14 @@ struct RemoteAccessSection: View {
                  + "access — we review your background and, if approved, add you to internal TestFlight.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            // Canary Macs only pair with the Canary iOS build, which is trusted-tester–gated.
+            // Drop the warning once a phone has paired — that pairing already proves access.
+            if isCanaryBuild && store.pairedDevices.isEmpty {
+                Text("The Canary iOS build is required to connect, and only Trusted Testers can access it.")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
