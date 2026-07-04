@@ -106,18 +106,14 @@
   .btn:link,.btn:visited,.btn:hover,.btn:focus,.btn:active{color:#fff}
   .btn:hover{opacity:.9;transform:translateY(-1px)}
   .btn.ghost,.btn.ghost:link,.btn.ghost:visited{background:transparent;color:var(--ink);border:1px solid var(--line)}
-  /* App Store button — placeholder until the listing is live: grayed out, inert */
+  /* TestFlight CTA — Apple mark + label, inline */
   .btn.appstore{display:inline-flex;align-items:center;gap:8px}
   .btn.appstore svg{width:16px;height:16px;flex:none;margin-top:-2px}
-  .btn.appstore.soon{opacity:.38;pointer-events:none;cursor:default}
-  /* Mac link + App Store CTA are hidden until the hero's App Store button has
+  /* Mac link + TestFlight CTA are hidden until the hero's TestFlight button has
      scrolled out of view above the viewport — until then the hero carries the
-     CTA and the bar stays uncluttered (mirrors index.html's top bar). The .soon
-     placeholder keeps its grayed, inert look even once revealed. */
+     CTA and the bar stays uncluttered (mirrors index.html's top bar). */
   #nav-mac,#nav-dl{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
-  #nav-mac.show,#nav-dl.show{visibility:visible;transform:none}
-  #nav-mac.show,#nav-dl.show:not(.soon){opacity:1;pointer-events:auto}
-  #nav-dl.show.soon{opacity:.38}
+  #nav-mac.show,#nav-dl.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
   @media (max-width:720px){ .nav .lk{display:none} .brand .tag{display:none} .bar{gap:12px} }
 
   /* ---------- hero ---------- */
