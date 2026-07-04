@@ -21,7 +21,7 @@
 	// Requires the blakeslee.xyz zone on this account.
 	//
 	// Four "latest" aliases resolve the newest macOS DMG per channel from the appcast; two
-	// "/ios/<channel>/testflight" aliases are static redirects to the iOS TestFlight invite links.
+	// "/testflight/<channel>" aliases are static redirects to the iOS TestFlight invite links.
 	"routes": [
 		{
 			"pattern": "updates.nucleic.blakeslee.xyz/canary/latest",
