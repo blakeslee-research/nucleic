@@ -316,21 +316,34 @@ struct PairingQRSheet: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("Scan with your iPhone").font(.headline)
-            if let qr = store.pairingQR, let image = Self.qrImage(qr) {
-                Image(nsImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 240, height: 240)
-                    .background(.white)
-                    .padding(8)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 12))
+            Text("Scan with your iPhone or iPad").font(.headline)
+            if let qr = store.pairingQR {
+                if let image = Self.qrImage(qr) {
+                    Image(nsImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 240, height: 240)
+                        .background(.white)
+                        .padding(8)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    ProgressView().frame(width: 240, height: 240)
+                }
+                Text("Open Nucleic Remote ▸ Pair, and point it here.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                // Camera-free fallback: copy the pairing link and paste it into the device's
+                // "Enter code manually". The iPad scanner can't run while the app is mirrored to an
+                // external display or in some Stage Manager states — this always works.
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard").font(.caption).foregroundStyle(.secondary)
+                    Text("Can't scan? Copy the code").font(.caption).foregroundStyle(.secondary)
+                    CopyButton(text: qr, help: "Copy pairing code")
+                }
+                .padding(.top, 2)
             } else {
                 ProgressView().frame(width: 240, height: 240)
             }
-            Text("Open Nucleic Remote on your iPhone ▸ Pair, and point it here.")
-                .font(.caption).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
             Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
         }
         .padding(24)
