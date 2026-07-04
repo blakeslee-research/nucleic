@@ -43,6 +43,10 @@ export default {
     if (pathname === "/v1/push/register") return method(request, "POST", () => pushRegister(request, env));
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
 
+    // --- trusted-tester program (apply is open + CORS'd for the site form; review is HMAC-gated) ---
+    if (pathname === "/v1/tester/apply") return handleApply(request, env);
+    if (pathname === "/v1/tester/review") return handleReview(request, env, url);
+
     return new Response("not found", { status: 404 });
   },
 } satisfies ExportedHandler<Env>;
