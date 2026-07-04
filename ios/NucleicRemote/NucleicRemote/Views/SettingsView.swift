@@ -110,6 +110,16 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
+                        Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
+                    }
+                } header: {
+                    Text("Trusted tester")
+                } footer: {
+                    Text("This app ships through TestFlight. Apply for trusted-tester access to get earlier builds and shape where the app goes — we review your background and, if approved, add you to internal TestFlight.")
+                }
+
+                Section {
                     Toggle("Share anonymous usage", isOn: $shareAnonymousUsage)
                 } header: {
                     Text("Privacy")
