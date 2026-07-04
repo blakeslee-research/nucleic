@@ -394,24 +394,25 @@ import NucleicProtocol
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
 
-        func offer(sessionID: String, branch: String, transferID: String = "x") -> TransferOffer {
+        func offer(sessionID: String, branch: String, transferID: String = "x", backendSessionID: String? = nil) -> TransferOffer {
             TransferOffer(
                 transferID: transferID,
                 record: SessionTransferRecord(
-                    sessionID: SessionID(rawValue: sessionID), backend: .claudeCode, backendSessionID: nil,
+                    sessionID: SessionID(rawValue: sessionID), backend: .claudeCode, backendSessionID: backendSessionID,
                     title: "t", branch: branch, baseSHA: rootCommit, model: nil, effort: nil,
                     lastSeq: 0, createdAt: now),
                 project: descriptor(for: src.project, rootCommit: rootCommit),
                 transcriptHeaderVersion: SessionHeader.currentVersion,
                 availableBaseSHAs: [rootCommit], knownItems: [])
         }
-        // A traversal sessionID, a non-nucleic branch, and a traversal transferID are all rejected
-        // BEFORE any filesystem work or lock claim.
+        // A traversal sessionID, a non-nucleic branch, a traversal transferID, and a traversal
+        // backendSessionID are all rejected BEFORE any filesystem work or lock claim.
         for bad in [
             offer(sessionID: "../../etc/evil", branch: "nucleic/ok"),
             offer(sessionID: "s1", branch: "../../evil"),
             offer(sessionID: "s1", branch: "refs/heads/main"),
             offer(sessionID: "s1", branch: "nucleic/ok", transferID: "../../x"),
+            offer(sessionID: "s1", branch: "nucleic/ok", backendSessionID: "../../../../evil"),
         ] {
             let replies = await importer.receiveOffer(bad, from: "host-A")
             guard case .transferReject(let reject) = replies.first else {

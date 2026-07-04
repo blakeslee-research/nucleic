@@ -73,7 +73,10 @@ public actor SessionTransferImporter {
         // that isn't a safe path component before touching the filesystem.
         guard Self.isSafePathComponent(offer.transferID),
               Self.isSafePathComponent(offer.record.sessionID.rawValue),
-              Self.isSafeBranch(offer.record.branch)
+              Self.isSafeBranch(offer.record.branch),
+              // `backendSessionID` names the native-transcript file for memory carry — it too
+              // becomes a filesystem path component, so it must be a safe component when present.
+              offer.record.backendSessionID.map(Self.isSafePathComponent) ?? true
         else { return reject(.verificationFailed, "Rejected an unsafe identifier in the transfer.") }
 
         // A re-offer for an already-staging transfer → resume from where we are.
