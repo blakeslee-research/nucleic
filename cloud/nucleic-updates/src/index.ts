@@ -53,7 +53,7 @@ export default {
     const { pathname } = new URL(request.url);
 
     const latest = /^\/(canary|beta|rc|stable)\/latest$/.exec(pathname);
-    const testflight = /^\/ios\/(canary|beta)\/testflight$/.exec(pathname);
+    const testflight = /^\/testflight\/(canary|beta)$/.exec(pathname);
     if (!latest && !testflight) return new Response("not found\n", { status: 404 });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
