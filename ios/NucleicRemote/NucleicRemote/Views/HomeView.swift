@@ -86,6 +86,9 @@ struct HomeView: View {
                     StartChatComposer()
                 }
                 .padding()
+                // Cap + center the dashboard on a wide iPad so it reads like the Mac home rather
+                // than a stretched phone; a no-op at phone width.
+                .readableColumn()
             }
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)

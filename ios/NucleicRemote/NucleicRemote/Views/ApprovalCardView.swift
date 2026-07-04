@@ -33,13 +33,17 @@ struct ApprovalCardView: View {
                     .background(approval.risk.color.opacity(0.2), in: Capsule())
                     .foregroundStyle(approval.risk.color)
             }
-            // A host_exec gate escapes the sandbox onto the macOS host, so lay out what it's
-            // about to run — the inferred purpose and the program/actions/flags, parsed from the
-            // command itself (never from the agent) — then the exact command beneath it. Every
+            // A git commit reads as a structured commit card (subject + Markdown body) so you can
+            // see exactly what you're granting; the literal command stays under "Show command".
+            // Otherwise a host_exec gate lays out its parsed breakdown + exact command, and every
             // other tool shows its untruncated detail in a single scrollable box.
-            if approval.toolName == HostCommandSummary.hostExecToolName,
-               let command = approval.input["command"]?.stringValue,
-               let parsed = HostCommandSummary.summary(for: command) {
+            if let command = approval.input["command"]?.stringValue,
+               let commit = GitCommitSummary.parse(command) {
+                GitCommitCard(commit: commit, rawCommand: command)
+            } else if let command = approval.input["command"]?.stringValue,
+                      let parsed = HostCommandSummary.summary(for: command),
+                      approval.toolName == HostCommandSummary.hostExecToolName
+                        || parsed.invocations.count > 1 || parsed.isDestructive {
                 HostCommandBreakdown(summary: parsed)
                 Text("Exact command").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                 ApprovalDetailBox(text: command)
@@ -66,6 +70,9 @@ struct ApprovalCardView: View {
                     Text("Deny").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+                // Hardware-keyboard shortcuts for the defining interaction: Esc denies, Return
+                // allows (the approval bar replaces the composer, so Return is unclaimed here).
+                .keyboardShortcut(.cancelAction)
 
                 Button {
                     store.respond(approval, .allow())
@@ -74,6 +81,7 @@ struct ApprovalCardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!allowEnabled)
+                .keyboardShortcut(.defaultAction)
             }
 
             // A destructive action (rm, force-push, reset --hard, …) offers no remembered
