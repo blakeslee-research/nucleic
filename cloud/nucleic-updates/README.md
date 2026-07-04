@@ -29,7 +29,7 @@ GET https://updates.nucleic.blakeslee.xyz/testflight/beta   → 302 → https://
 
 ## How it works
 
-- **Routing.** Path-scoped Worker routes (`/<channel>/latest` and `/ios/<channel>/testflight`) sit
+- **Routing.** Path-scoped Worker routes (`/<channel>/latest` and `/testflight/<channel>`) sit
   on the updates hostname. Worker routes take precedence over an R2 custom domain on the same host,
   so *only* those paths reach the Worker; the root `appcast-*.xml` and the `<channel>/*.dmg` objects
   keep being served straight from R2.
