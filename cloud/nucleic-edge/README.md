@@ -127,3 +127,46 @@ websocat "wss://relay.nucleic.blakeslee.xyz/relay?t=$C"     # then a second clie
 
 > APNS delivery must be exercised from the **deployed** Worker — local `wrangler dev` can't do
 > HTTP/2 to Apple ([workerd #4841](https://github.com/cloudflare/workerd/issues/4841)).
+
+## Trusted Tester program
+
+The iOS companion ships through TestFlight; rather than hand out the public join link, outside
+people **apply** to become trusted testers (form at `website/trusted-tester.html`, plus in-app links
+in the macOS Remote settings and iOS Settings). Each application is gated behind the owner's
+one-click email approval; on approval the owner hand-invites the applicant into the **internal**
+TestFlight group (Apple can't add an outside email to an internal group via API). Source: `src/testers.ts`.
+
+### Endpoints
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `POST /v1/tester/apply` | open (CORS'd to the site; rate-limited; optional Turnstile) | Site form submits an application → stored `pending`, owner emailed |
+| `GET /v1/tester/review?id&action&token` | HMAC in the link | Owner clicks Approve/Reject in the email → flips status, renders a page |
+
+- **Storage (KV `NUCLEIC_TESTER_APPS`):** `app:<uuid>` → JSON record; `email:<addr>` dedupe index
+  (a rejected applicant may re-apply); `rl:<ip>` coarse rate-limit counter.
+- **Review links** are stateless HMAC-SHA256 over `"<id>:<action>"` (`TESTER_APP_SECRET`), so only
+  the owner — who receives the email — can act. Approve/Reject is idempotent (safe to re-click).
+- **Owner email** uses the `OWNER_EMAIL` `send_email` binding, pinned to `accounts@abkslm.com`, so
+  the Worker can only ever mail the owner. We never email applicants (Apple's TestFlight invite is
+  the applicant-facing mail once the owner adds them).
+
+### Provision (one-time)
+
+1. **KV:** `wrangler kv namespace create NUCLEIC_TESTER_APPS`; paste the id into `wrangler.jsonc`.
+2. **Secret:** `wrangler secret put TESTER_APP_SECRET` (random 32+ bytes).
+3. **Email:** enable **Email Routing** on the `blakeslee.xyz` zone and **verify `accounts@abkslm.com`**
+   as a destination address (one confirmation-link click) so the `send_email` binding can reach it.
+   Optionally `wrangler secret put TESTER_FROM_ADDRESS` (defaults to `nucleic-testers@nucleic.blakeslee.xyz`).
+4. **(Optional) Turnstile:** create a widget, add the site key to `website/trusted-tester.html`, and
+   `wrangler secret put TURNSTILE_SECRET`. Without it the form still works (rate-limit + honeypot only).
+5. `npm run deploy`.
+
+### Smoke test
+
+```sh
+curl -i -XPOST https://api.nucleic.blakeslee.xyz/v1/tester/apply \
+  -H 'content-type: application/json' \
+  -d '{"firstName":"Ada","lastName":"Lovelace","email":"ada@example.com","jobTitle":"Engineer","employer":"AE Ltd","experienceYears":"12","techBackground":"Swift, TS","agentExperience":"Claude Code daily","applePlatform":"iOS 8y","testDevices":"iPhone 15 / iOS 18.1","motivation":"sharp repro bug reports"}'
+# → 200 {"ok":true}; the owner receives an email with Approve/Reject links.
+```

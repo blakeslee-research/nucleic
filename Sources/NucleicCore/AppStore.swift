@@ -1,4 +1,5 @@
 import Foundation
+import NucleicTailnet
 import Observation
 
 /// Rollup numbers for the home dashboard.
@@ -704,11 +705,30 @@ public final class AppStore: ConflictArbiter {
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
-    /// The running LAN sync server (nil when remote access is off).
+    /// The running sync server (nil when remote access is off).
     private var syncHost: SyncHost?
-    private var syncListener: LANListener?
+    private var syncListener: (any SyncListener)?
+    /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
+    /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
+    private var syncLANListener: LANListener?
+    private var syncTailnetListener: TailnetListener?
+    /// Which transport the running listener is bound to (drives the pairing QR's hints).
+    /// Snapshotted from Settings at `startSyncServer`; changing the picker restarts the server.
+    private var syncTransport: SyncTransportHint = .lan
     /// Whether the iPhone remote server is currently listening.
     public private(set) var syncRunning = false
+    /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
+    public private(set) var tailnetStatus: String?
+    /// The Tailscale interactive-login URL while the node waits for a browser login (a
+    /// first tailnet start with no auth key). Settings auto-opens it and shows a button.
+    public private(set) var tailnetLoginURL: URL?
+    /// Single-flight guard for `startSyncServer`: the tailnet path can await for many
+    /// seconds (node login — minutes for a browser login), and the `syncHost == nil` check
+    /// alone doesn't cover that window. A stop requested mid-start is honored at the
+    /// commit points. Public read-only so the Settings toggle can show the in-flight start
+    /// as ON instead of snapping back for the whole login window.
+    public private(set) var syncStartInFlight = false
+    private var syncStopRequested = false
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
     public private(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
@@ -5125,45 +5145,171 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync server lifecycle (iPhone remote access)
 
-    /// Start advertising + listening for iPhone clients (SYNC §3.1). Idempotent.
+    /// Start advertising + listening for iPhone clients (SYNC §3.1) on the transport the
+    /// Settings picker selects — LAN (Bonjour + TCP) or the user's tailnet. Idempotent;
+    /// single-flight (the tailnet path awaits a node login for seconds, and a toggle-off or
+    /// picker change during that window is honored at the commit point).
     public func startSyncServer() async {
-        guard syncHost == nil else { return }
+        guard syncHost == nil, !syncStartInFlight else { return }
+        syncStartInFlight = true
+        defer {
+            syncStartInFlight = false
+            syncStopRequested = false
+        }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
         let identity = HostIdentityStore.loadOrCreate()
-        let store = InMemoryPairedDeviceStore()
+        // Persist paired-device pins to disk so they survive a sync-server restart (notably a
+        // canary auto-update relaunch); an in-memory store forgot every phone on each launch,
+        // which broke reconnects with an unrecoverable "handshake closed" (see FilePairedDeviceStore).
+        let store = FilePairedDeviceStore(
+            url: transcriptsDir.deletingLastPathComponent()
+                .appendingPathComponent("paired-devices.json"))
         // Out-of-band approval push (docs/PUSH_SETUP.md §4), active only when the relay
         // is configured — a runtime setting (env vars first, then the same-named defaults
         // keys the Settings UI writes). Relay-only by design: the APNS key stays in
         // Worker secrets, never on a user's machine.
         let pushRelay = PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
         let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: pushRelay)
-        let listener = LANListener(identityFingerprint: identity.fingerprint)
-        do {
-            try await host.start(listener: listener)
-            syncHost = host
-            syncListener = listener
-            syncRunning = true
-            await refreshPairedDevices()
-        } catch {
-            lastError = "Couldn't start remote access: \(error)"
+
+        while true {
+            let transport = SyncTransportSetting.resolve()
+            let listener: any SyncListener
+            switch transport {
+            case .lan:
+                let lanListener = LANListener(identityFingerprint: identity.fingerprint)
+                syncLANListener = lanListener
+                listener = lanListener
+            case .tailnet:
+                do {
+                    let tailnetListener = try await startTailnetListener()
+                    // LAN stays on alongside the tailnet: the QR carries both hints, and
+                    // the phone prefers LAN when it's reachable, falling back to tailnet.
+                    let lanListener = LANListener(identityFingerprint: identity.fingerprint)
+                    syncTailnetListener = tailnetListener
+                    syncLANListener = lanListener
+                    listener = CompositeSyncListener([tailnetListener, lanListener])
+                } catch {
+                    tailnetStatus = await TailnetNode.shared.status.label
+                    // A half-started node must not outlive its failed start — nothing
+                    // else would own (or ever stop) it.
+                    await TailnetNode.shared.stop()
+                    lastError = "Couldn't start remote access over Tailscale: \(error.localizedDescription)"
+                    return
+                }
+            case .relay:
+                // SYNC_PROTOCOL §3.2 — the relay data transport doesn't exist yet; the picker
+                // disables this choice, so only a stale defaults value lands here.
+                lastError = "Relay connections aren't available yet — choose LAN or Tailnet."
+                return
+            }
+
+            // Release whatever this pass brought up without committing it.
+            func abandon() async {
+                listener.stop()
+                syncLANListener = nil
+                syncTailnetListener = nil
+                if transport == .tailnet {
+                    await TailnetNode.shared.stop()
+                    tailnetStatus = nil
+                }
+            }
+            if syncStopRequested {  // toggled off while the start was in flight
+                await abandon()
+                return
+            }
+            if SyncTransportSetting.resolve() != transport {  // picker changed mid-start
+                await abandon()
+                continue
+            }
+            do {
+                try await host.start(listener: listener)
+                // A stop may also have landed during the host.start suspension — honoring
+                // it only before that await would commit a server the user turned off
+                // (with its child-listener refs already cleared by stopSyncServer).
+                if syncStopRequested {
+                    await host.stop()
+                    await abandon()
+                    return
+                }
+                syncHost = host
+                syncListener = listener
+                syncTransport = transport
+                syncRunning = true
+                await refreshPairedDevices()
+            } catch {
+                await abandon()
+                lastError = "Couldn't start remote access: \(error)"
+            }
+            return
         }
     }
 
+    /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
+    /// tailnet port. With a Keychain auth key (or existing node state) this is silent; a
+    /// first start with neither goes through the interactive browser login — the node's
+    /// status stream carries the login URL, mirrored here so Settings can open it.
+    private func startTailnetListener() async throws -> TailnetListener {
+        guard TailnetSupport.isBuiltIn else { throw TailnetError.notBuiltIn }
+        let config = SyncTransportSetting.nodeConfig(hostName: syncHostName)
+        tailnetStatus = "Starting…"
+        let watcher = Task { [weak self] in
+            for await status in await TailnetNode.shared.statusStream() {
+                guard let self, !Task.isCancelled else { break }
+                self.tailnetStatus = status.label
+                if case .needsLogin(let url) = status {
+                    self.tailnetLoginURL = URL(string: url)
+                } else {
+                    self.tailnetLoginURL = nil
+                }
+            }
+        }
+        defer {
+            watcher.cancel()
+            tailnetLoginURL = nil
+        }
+        try await TailnetNode.shared.ensureRunning(config: config)
+        tailnetStatus = await TailnetNode.shared.status.label
+        return try await TailnetNode.shared.makeListener(port: SyncTransportSetting.tailnetPort)
+    }
+
     public func stopSyncServer() async {
+        // A start may be mid-flight (node login); it checks this at its commit point and
+        // abandons what it brought up.
+        if syncStartInFlight { syncStopRequested = true }
         await syncHost?.stop()
         syncHost = nil
         syncListener = nil
+        syncLANListener = nil
+        syncTailnetListener = nil
         syncRunning = false
         pairingQR = nil
+        if syncTransport == .tailnet {
+            await TailnetNode.shared.stop()
+            tailnetStatus = nil
+        }
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
-    /// The QR carries this Mac's LAN IP + port so the phone dials directly (Bonjour is only a
-    /// fallback).
+    /// The QR carries every active transport's connection hint: always the Mac's LAN
+    /// IP + port (Bonjour is only a fallback), plus the tailnet IP + fixed port when the
+    /// tailnet is on — the phone tries LAN first and falls back to the tailnet.
     public func beginPairing() async {
         guard let syncHost else { return }
-        let payload = await syncHost.beginPairing(
-            lanHost: LANAddress.primaryIPv4(), lanPort: syncListener?.assignedPort)
+        let payload: PairingPayload
+        switch syncTransport {
+        case .tailnet:
+            let addrs = await TailnetNode.shared.addresses
+            payload = await syncHost.beginPairing(
+                lanHost: LANAddress.primaryIPv4(),
+                lanPort: syncLANListener?.assignedPort,
+                transport: .tailnet,
+                tailnetHost: addrs?.ip4 ?? addrs?.ip6,
+                tailnetPort: syncTailnetListener?.port)
+        case .lan, .relay:
+            payload = await syncHost.beginPairing(
+                lanHost: LANAddress.primaryIPv4(),
+                lanPort: syncLANListener?.assignedPort)
+        }
         pairingQR = try? payload.qrString()
     }
 

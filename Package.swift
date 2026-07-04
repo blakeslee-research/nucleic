@@ -1,4 +1,5 @@
 // swift-tools-version: 6.2
+import Foundation
 import PackageDescription
 
 // Build channel, selected at manifest-evaluation time via the NUCLEIC_CHANNEL
@@ -13,6 +14,15 @@ import PackageDescription
 //     none stable), and by NucleicCore's `ContainerManager` to suffix non-release container names.
 // Branch mapping (see BUILD.md): dev builds from `dev`, canary from `canary`, beta from `staging`,
 // rc from `rc`, stable from `main`.
+// TailscaleKit (the embedded tsnet node behind the Tailnet sync transport) has no SwiftPM
+// distribution — it's an Xcode framework built from a pinned libtailscale commit by
+// scripts/build-tailscalekit.sh into third_party/TailscaleKit/ (untracked, ~100 MB). The
+// binary target is declared only when the artifact exists so a fresh clone builds without
+// Go/Xcode legwork; NucleicTailnet compiles either way (`#if canImport(TailscaleKit)`) and
+// reports "not built in" at runtime when the framework is absent.
+let tailscaleKitAvailable = FileManager.default.fileExists(
+    atPath: Context.packageDirectory + "/third_party/TailscaleKit/TailscaleKit.xcframework")
+
 let nucleicChannel = (Context.environment["NUCLEIC_CHANNEL"] ?? "dev").lowercased()
 let (appProductName, channelDefine): (String, String) = {
     switch nucleicChannel {
@@ -34,9 +44,17 @@ let package = Package(
     // `containerization` framework, whose in-process vmnet networking requires macOS 26 + Apple
     // silicon. `containerization` is a dependency of NucleicCore ONLY (never of the iOS-linked
     // NucleicProtocol), so the iOS build resolves the package graph but never compiles it.
-    platforms: [.macOS(.v26), .iOS(.v17)],
+    //
+    // iOS floor is 18.1: TailscaleKit ships with an 18.1 minimum (its `state()` methods use
+    // the Failure-typed `any AsyncSequence` existential, an iOS 18 Swift-runtime feature), and
+    // SwiftPM has no per-target floors, so the iOS-linked targets rise with it. Every device
+    // that runs iOS 17 also runs 18.1, so this drops no hardware — only stale installs.
+    platforms: [.macOS(.v26), .iOS("18.1")],
     products: [
         .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
+        // The Tailnet transport (embedded tsnet node + fd-backed FrameChannel). A separate
+        // product because the iPhone client links it directly (NucleicCore is host-only).
+        .library(name: "NucleicTailnet", targets: ["NucleicTailnet"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
         // Product (binary / process) name varies by channel — see `appProductName`.
         .executable(name: appProductName, targets: ["NucleicApp"]),
@@ -67,10 +85,18 @@ let package = Package(
         // protocol (ClientMsg/HostMsg), CBOR framing, and the Noise SecureChannel.
         // No GRDB / Process / Network — compiles for macOS and iOS alike.
         .target(name: "NucleicProtocol"),
+        // The Tailnet sync transport (SYNC_PROTOCOL §3): an embedded tsnet node
+        // (TailscaleKit) plus the fd-backed FrameChannel both sides speak over it. Compiles
+        // for macOS (host listener) and iOS (phone dialer) alike; when the TailscaleKit
+        // artifact is absent the module still builds and `TailnetSupport.isBuiltIn` is false.
+        .target(
+            name: "NucleicTailnet",
+            dependencies: ["NucleicProtocol"] + (tailscaleKitAvailable ? ["TailscaleKit"] : [])),
         .target(
             name: "NucleicCore",
             dependencies: [
                 "NucleicProtocol",
+                "NucleicTailnet",
                 .product(name: "GRDB", package: "GRDB.swift"),
                 // In-process container runtime (host-only). EXT4 unpacking + vmnet networking are
                 // reached transitively through `Containerization`; `ContainerizationOCI` provides
@@ -120,8 +146,16 @@ let package = Package(
         ),
         .testTarget(
             name: "NucleicCoreTests",
-            dependencies: ["NucleicCore"],
-            resources: [.copy("Fixtures")]
+            dependencies: ["NucleicCore", "NucleicTailnet"],
+            resources: [.copy("Fixtures")],
+            // The TailscaleKit binary framework is staged at the build-products root, which
+            // executables reach via their default rpath but .xctest bundles do not (their
+            // rpaths point at PackageFrameworks + the bundle's own Frameworks dir). Walk the
+            // three levels from Contents/MacOS/<binary> back up to the products dir.
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@loader_path/../../.."])]
         ),
-    ]
+    ] + (tailscaleKitAvailable
+        ? [.binaryTarget(name: "TailscaleKit", path: "third_party/TailscaleKit/TailscaleKit.xcframework")]
+        : [])
 )
+

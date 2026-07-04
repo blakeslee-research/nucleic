@@ -10,6 +10,7 @@ import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
 import { apnsConfig, approvalPayload, sendApns } from "./apns";
 import { authedHostId, enrollHost, registerPushToken, wakeableRecord, type PushRegisterBody } from "./push";
+import { handleApply, handleReview } from "./testers";
 import {
   CONNECTION_TTL,
   MEMBERSHIP_TTL,
@@ -41,6 +42,10 @@ export default {
       return method(request, "POST", async () => enrollHost(env.NUCLEIC_PUSH_TOKENS));
     if (pathname === "/v1/push/register") return method(request, "POST", () => pushRegister(request, env));
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
+
+    // --- trusted-tester program (apply is open + CORS'd for the site form; review is HMAC-gated) ---
+    if (pathname === "/v1/tester/apply") return handleApply(request, env);
+    if (pathname === "/v1/tester/review") return handleReview(request, env, url);
 
     return new Response("not found", { status: 404 });
   },

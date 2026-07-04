@@ -21,6 +21,18 @@ export interface Env {
   /** `<deviceId>` → JSON `{ token, env }` — the phone's APNS token, for relay-triggered wakes. */
   NUCLEIC_PUSH_TOKENS: KVNamespace;
 
+  // --- Trusted Tester program ---
+  /** Applications + dedupe index + rate-limit counters (`app:<id>`, `email:<addr>`, `rl:<ip>`). */
+  NUCLEIC_TESTER_APPS: KVNamespace;
+  /** send_email binding pinned to the owner address — notifies on each new application. */
+  OWNER_EMAIL: SendEmail;
+  /** HMAC key for the one-click Approve/Reject links in the owner notification. */
+  TESTER_APP_SECRET?: string;
+  /** Cloudflare Turnstile secret; when set, the apply form must pass a challenge. */
+  TURNSTILE_SECRET?: string;
+  /** From address for the owner notification (must be on a Cloudflare Email-enabled domain). */
+  TESTER_FROM_ADDRESS?: string;
+
   // Secrets (wrangler secret put)
   /** HMAC key the Worker signs/verifies relay tokens with. */
   RELAY_TOKEN_SECRET?: string;

@@ -340,6 +340,26 @@ liability on day one.
 
 ---
 
+## 5. Trusted Tester program  *(built — `cloud/nucleic-edge/src/testers.ts`)*
+
+The iOS companion ships through TestFlight. Instead of the open public join link, outside people
+**apply** to become trusted testers; each application is gated behind the owner's one-click email
+approval, and approved applicants are hand-invited into the **internal** TestFlight group (Apple's
+API can't add an outside email to an *internal* group, so this stays manual by design).
+
+- **Intake:** `POST /v1/tester/apply` — the site form (`website/trusted-tester.html`, linked from the
+  homepage footer, the macOS Remote settings, and iOS Settings) submits an application. Open but
+  CORS-scoped to the site, coarse per-IP rate-limited, honeypot + optional Turnstile. Stored in KV
+  `NUCLEIC_TESTER_APPS` as `app:<uuid>` (`pending`), with an `email:<addr>` dedupe index.
+- **Approval:** the owner is emailed (`OWNER_EMAIL` send_email binding, pinned to
+  `accounts@abkslm.com`) with signed **Approve/Reject** links. `GET /v1/tester/review?id&action&token`
+  verifies an HMAC over `"<id>:<action>"` (`TESTER_APP_SECRET`), flips the status idempotently, and
+  renders a page that (on approve) shows the name + email to paste into App Store Connect.
+- **No applicant email** leaves the Worker — Apple sends the TestFlight invite once the owner adds
+  them, so the send binding only ever reaches the owner.
+
+---
+
 ## Cloudflare resources & wrangler bindings (target state)
 
 | Resource | Name | Used by |
@@ -350,8 +370,9 @@ liability on day one.
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
 | Analytics Engine | dataset `nucleic_dai` (binding `NUCLEIC_DAI`) | DAI — daily active installs |
 | Analytics Engine | dataset `nucleic_relay_dau` (binding `NUCLEIC_RELAY_DAU`) | relay DAU — daily active users (§2.2) |
-| KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS` | relay admission, device tokens |
-| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV` | APNS sender |
+| KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS` | relay admission, device tokens, trusted-tester applications (§5) |
+| Send Email | `OWNER_EMAIL` → `accounts@abkslm.com` (Email Routing) | trusted-tester owner notification (§5) |
+| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV`, `TESTER_APP_SECRET`, `TURNSTILE_SECRET?` | APNS sender; trusted-tester link signing + anti-spam |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
 | DNS | `updates.` (R2), `api.` + `relay.` (Worker custom domains) | all |
 

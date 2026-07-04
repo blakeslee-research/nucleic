@@ -50,8 +50,14 @@ struct UpdateSidebarBanner: View {
             .modifier(BannerChrome(tint: palette.accent))
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 8)
+        // Line the card's edges up with the mode switcher and session rows below. Those live
+        // inside the sidebar `List`, which insets its content by `.safeAreaPadding(.horizontal, 5)`
+        // on top of each row's own `.padding(.horizontal, 8)` — but this banner is pinned *above*
+        // that List, so it has to carry both itself (5 + 8 = 13) to match.
+        .padding(.horizontal, 13)
         .padding(.top, 8)
+        // A bit of breathing room below so the card isn't crowded against the mode switcher.
+        .padding(.bottom, 8)
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 
@@ -73,8 +79,10 @@ struct UpdateSidebarBanner: View {
             Spacer(minLength: 0)
         }
         .modifier(BannerChrome(tint: palette.accent))
-        .padding(.horizontal, 8)
+        // Match `available(version:)` — see the note there on the 13pt inset (list's 5 + row's 8).
+        .padding(.horizontal, 13)
         .padding(.top, 8)
+        .padding(.bottom, 8)
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
