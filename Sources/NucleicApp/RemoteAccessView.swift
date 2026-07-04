@@ -44,18 +44,6 @@ struct RemoteAccessSection: View {
 
     var body: some View {
         Section("iPhone remote access") {
-            // Step 0 — get the companion app. Shown regardless of channel and regardless of
-            // whether remote access is running, so someone who hasn't installed NucleicRemote
-            // yet can grab the build that matches this Mac before there's anything to pair.
-            Link(destination: iosRemote.url) {
-                Label("Get NucleicRemote (\(iosRemote.name)) for iPhone",
-                      systemImage: "iphone.and.arrow.forward")
-            }
-            Text("The iPhone companion ships through TestFlight, one app per channel. This opens "
-                 + "the TestFlight invite for the \(iosRemote.name) build that pairs with this Mac.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             // Trusted-tester application. TestFlight builds are gated behind an approved
             // application; this opens the web form (website/trusted-tester.html → the edge Worker).
             Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
