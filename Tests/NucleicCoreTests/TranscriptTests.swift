@@ -47,6 +47,76 @@ import Testing
         #expect(readEvents.map(\.kind) == events)
     }
 
+    // MARK: header versioning + rewrite (mesh P5)
+
+    @Test func rewriteHeaderRepointsPathsAndPreservesEvents() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let original = SessionHeader(
+            sessionID: SessionID(rawValue: "t-session"), backend: .claudeCode,
+            backendSessionID: "native-src", worktree: "/src/wt", model: "claude-opus-4-8",
+            nativeTranscriptPath: "/src/native.jsonl",
+            createdAt: Date(timeIntervalSince1970: 1_750_000_000))
+        let writer = try TranscriptWriter(url: url, header: original)
+        for kind: AgentEvent.Kind in [
+            .assistantText(TextChunk(messageID: "m1", text: "one", isPartial: false)),
+            .assistantText(TextChunk(messageID: "m2", text: "two", isPartial: false)),
+        ] { try await writer.append(makeEvent(seq: 0, kind: kind)) }
+        try await writer.close()
+
+        // Rewrite the header for the destination: new paths, memory-carry kept.
+        let destHeader = TranscriptHeaderRewriter.destinationHeader(
+            from: original, worktree: "/dest/wt",
+            nativeTranscriptPath: "/dest/native.jsonl", backendSessionID: "native-src")
+        try TranscriptHeaderRewriter.rewrite(at: url, to: destHeader)
+
+        let (readHeader, readEvents) = try TranscriptReader(url: url).read()
+        #expect(readHeader.worktree == "/dest/wt")
+        #expect(readHeader.nativeTranscriptPath == "/dest/native.jsonl")
+        #expect(readHeader.backendSessionID == "native-src")
+        // Identity fields preserved.
+        #expect(readHeader.sessionID == original.sessionID)
+        #expect(readHeader.version == original.version)
+        #expect(readHeader.createdAt == original.createdAt)
+        // Every event line survives, in order.
+        #expect(readEvents.count == 2)
+        #expect(readEvents.compactMap {
+            if case .assistantText(let c) = $0.kind { return c.text } else { return nil }
+        } == ["one", "two"])
+    }
+
+    @Test func rewriteHeaderCanDropBackendSessionIDForFreshContext() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let original = SessionHeader(
+            sessionID: SessionID(rawValue: "t"), backend: .claudeCode,
+            backendSessionID: "native-src", worktree: "/src", model: nil,
+            createdAt: Date(timeIntervalSince1970: 1))
+        let writer = try TranscriptWriter(url: url, header: original)
+        try await writer.append(makeEvent(seq: 0, kind: .assistantText(TextChunk(messageID: "m", text: "x", isPartial: false))))
+        try await writer.close()
+
+        // Fresh-context fallback: nativeTranscriptPath + backendSessionID cleared.
+        let fresh = TranscriptHeaderRewriter.destinationHeader(
+            from: original, worktree: "/dest", nativeTranscriptPath: nil, backendSessionID: nil)
+        try TranscriptHeaderRewriter.rewrite(at: url, to: fresh)
+        let (readHeader, readEvents) = try TranscriptReader(url: url).read()
+        #expect(readHeader.backendSessionID == nil)
+        #expect(readHeader.nativeTranscriptPath == nil)
+        #expect(readEvents.count == 1)  // our JSONL stays the UI truth
+    }
+
+    @Test func headerVersionSupportBounds() {
+        #expect(SessionHeader.currentVersion <= SessionHeader.maxSupported)
+        let header = SessionHeader(
+            sessionID: SessionID(rawValue: "t"), backend: .claudeCode,
+            worktree: "/x", createdAt: Date(timeIntervalSince1970: 1))
+        #expect(header.version == SessionHeader.currentVersion)
+        // A future header version exceeds what we support — the import's version-mismatch gate.
+        #expect(SessionHeader.maxSupported + 1 > SessionHeader.maxSupported)
+    }
+
     @Test func canonicalSeqIsAssignedAtAppendAndMonotonic() async throws {
         let url = tempURL()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

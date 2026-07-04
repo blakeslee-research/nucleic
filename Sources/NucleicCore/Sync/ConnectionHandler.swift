@@ -16,6 +16,9 @@ actor ConnectionHandler {
     private var session: SecureSession?
     private var deviceID = ""
     private var grantedScope: DeviceScope = .approve
+    /// What kind of device the authenticated peer is (mesh P4/P5). Recorded at hello so the
+    /// session-transfer verbs can be gated to mac peers only — a phone must never drive a transfer.
+    private var peerKind: PeerKind = .iphone
     private var subscriptions: [SessionID: Verbosity] = [:]
     private var closed = false
 
@@ -157,6 +160,7 @@ actor ConnectionHandler {
         let now = Date()
         // What the peer says it is (mesh P4). A pre-mesh iPhone omits it → `.iphone`.
         let peerKind = hello.kind
+        self.peerKind = peerKind
         let peerCaps = PeerCapabilities(
             canHost: hello.clientCaps?.canHost ?? false,
             canRunAgents: hello.clientCaps?.canRunAgents ?? false)
@@ -281,6 +285,21 @@ actor ConnectionHandler {
                 await store.upsert(device)
                 await bridge.meshPeersChanged()
             }
+        // Session transfer (mesh P5). The source drives the transfer as our client. Gated on
+        // `.control` scope + a mac peer (a phone must never move a session); the source only
+        // sends these when we advertised `canReceiveSessionTransfer`.
+        case .transferOffer(let offer):
+            guard requireTransferPeer() else { return }
+            for reply in await bridge.receiveTransferOffer(offer, from: deviceID) { send(reply) }
+        case .transferChunk(let chunk):
+            guard requireTransferPeer() else { return }
+            for reply in await bridge.receiveTransferChunk(chunk) { send(reply) }
+        case .transferCommit(let id):
+            guard requireTransferPeer() else { return }
+            for reply in await bridge.receiveTransferCommit(id) { send(reply) }
+        case .transferCancel(let id):
+            guard requireTransferPeer() else { return }
+            await bridge.receiveTransferCancel(id)
         case .fetchDiff(let id):
             // Read-only (every scope may read diffs — DeviceScope.view's charter).
             if let diff = await bridge.sessionDiff(id) {
@@ -346,6 +365,16 @@ actor ConnectionHandler {
     private func requireControl(_ sessionID: SessionID? = nil) -> Bool {
         guard grantedScope >= .control else {
             send(.error(WireError(code: .unauthorized, message: "control scope required", sessionID: sessionID)))
+            return false
+        }
+        return true
+    }
+
+    /// Gate a session-transfer verb: `.control` scope AND a mac peer (a session can only be
+    /// owned/received by a Mac). Emits an `unauthorized` error and returns false if denied.
+    private func requireTransferPeer() -> Bool {
+        guard grantedScope >= .control, peerKind.canOwnSessions else {
+            send(.error(WireError(code: .unauthorized, message: "session transfer requires a control-scope mac peer")))
             return false
         }
         return true

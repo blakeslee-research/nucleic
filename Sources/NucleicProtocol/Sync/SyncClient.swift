@@ -24,6 +24,13 @@ public actor SyncClient {
         case sessionDiff(WireSessionDiff)
         /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
         case peerList([PeerSummary])
+        // Session transfer replies (mesh P5) — the source drives a transfer as a client of the
+        // destination and observes the destination's answers through these events.
+        case transferAccept(TransferAccept)
+        case transferReject(TransferReject)
+        case transferReady(String)
+        case transferCommitted(String)
+        case transferChunkAck(TransferChunkAck)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -177,6 +184,11 @@ public actor SyncClient {
             case .dashboard(let d): emit?.yield(.dashboard(d))
             case .sessionDiff(let d): emit?.yield(.sessionDiff(d))
             case .peerList(let peers): emit?.yield(.peerList(peers))
+            case .transferAccept(let a): emit?.yield(.transferAccept(a))
+            case .transferReject(let r): emit?.yield(.transferReject(r))
+            case .transferReady(let id): emit?.yield(.transferReady(id))
+            case .transferCommitted(let id): emit?.yield(.transferCommitted(id))
+            case .transferChunkAck(let ack): emit?.yield(.transferChunkAck(ack))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

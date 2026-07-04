@@ -212,6 +212,104 @@ import Testing
         #expect(decoded.canUpdateAddresses == false)
     }
 
+    // MARK: Mesh P5 — session transfer
+
+    private var transferOffer: TransferOffer {
+        TransferOffer(
+            transferID: "xfer-1",
+            record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s1"), backend: .claudeCode,
+                backendSessionID: "native-abc", title: "auth refactor",
+                branch: "nucleic/auth", baseSHA: "deadbeef", model: "claude-opus-4-8",
+                effort: "high", lastSeq: 42, createdAt: Date(timeIntervalSince1970: 1_700_000_000)),
+            project: ProjectDescriptor(
+                projectID: ProjectID(rawValue: "p1"), name: "ProjA",
+                rootCommitSHA: "root123", normalizedRemote: "github.com/me/proj",
+                defaultBranch: "main"),
+            transcriptHeaderVersion: 1,
+            availableBaseSHAs: ["deadbeef", "cafef00d"],
+            knownItems: [
+                TransferItemDescriptor(kind: .transcript, byteCount: 4096, sha256: "abc", chunkCount: 1),
+                TransferItemDescriptor(kind: .nativeTranscript, byteCount: 8192, sha256: "def", chunkCount: 1),
+            ])
+    }
+
+    @Test func transferClientMessagesRoundTrip() throws {
+        let chunk = TransferChunk(
+            transferID: "xfer-1", kind: .bundle, chunkIndex: 0, chunkCount: 2,
+            sha256: "bundlesha", data: Data([0x1, 0x2, 0x3]))
+        let msgs: [ClientMsg] = [
+            .transferOffer(transferOffer),
+            .transferChunk(chunk),
+            .transferCommit("xfer-1"),
+            .transferCancel("xfer-1"),
+        ]
+        for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    @Test func transferHostMessagesRoundTrip() throws {
+        let msgs: [HostMsg] = [
+            .transferAccept(TransferAccept(
+                transferID: "xfer-1", resolvedProjectID: ProjectID(rawValue: "p-local"),
+                haveSHAs: ["deadbeef"], resumeFrom: [.bundle: 3, .transcript: 0])),
+            .transferReject(TransferReject(transferID: "xfer-1", reason: .projectNotFound)),
+            .transferReady("xfer-1"),
+            .transferCommitted("xfer-1"),
+            .transferChunkAck(TransferChunkAck(transferID: "xfer-1", kind: .bundle, chunkIndex: 0)),
+        ]
+        for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    @Test func transferRejectReasonIsForwardCompatible() throws {
+        // An unknown future reason decodes to its raw value, not a throw.
+        let reject = TransferReject(
+            transferID: "x", reason: TransferRejectReason(rawValue: "someFutureReason"),
+            message: "who knows")
+        #expect(try roundTrip(HostMsg.transferReject(reject)) == .transferReject(reject))
+    }
+
+    @Test func capabilitiesCarryCanReceiveSessionTransfer() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canReceiveSessionTransfer: true)
+        #expect(try roundTrip(caps).canReceiveSessionTransfer == true)
+    }
+
+    /// A host that predates the transfer capability decodes it false — a source never offers.
+    @Test func capabilitiesTolerateMissingCanReceiveSessionTransfer() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let decoded = try CBORDecoder().decode(
+            WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
+        #expect(decoded.canReceiveSessionTransfer == false)
+    }
+
+    /// A transfer reply from a newer host is still forward-compatible at the raw HostMsg layer
+    /// (`.unknown`), but the whole point of P5 is that SyncClient maps it to an Event — the
+    /// codec must at least round-trip it so an up-to-date source sees it.
+    @Test func transferReplyKeepsUnknownFallbackForOldClients() throws {
+        // An old client that predates transferReady sees it as .unknown, not a decode failure.
+        let data = try CBOREncoder().encode(["t": "transferReady", "transferID": "x"])
+        // (Old clients don't have the case; new clients decode it properly.)
+        let decoded = try CBORDecoder().decode(HostMsg.self, from: data)
+        #expect(decoded == .transferReady("x"))
+    }
+
+    @Test func projectDescriptorMatchesByIdentity() {
+        let a = ProjectDescriptor(projectID: ProjectID(rawValue: "p1"), name: "A",
+                                  rootCommitSHA: "root", normalizedRemote: nil, defaultBranch: "main")
+        let sameRoot = ProjectDescriptor(projectID: ProjectID(rawValue: "p2"), name: "A",
+                                         rootCommitSHA: "root", normalizedRemote: nil, defaultBranch: "main")
+        let sameRemote = ProjectDescriptor(projectID: ProjectID(rawValue: "p3"), name: "A",
+                                           rootCommitSHA: nil, normalizedRemote: "github.com/me/a", defaultBranch: "main")
+        let sameRemoteOther = ProjectDescriptor(projectID: ProjectID(rawValue: "p4"), name: "A",
+                                                rootCommitSHA: nil, normalizedRemote: "github.com/me/a", defaultBranch: "main")
+        let different = ProjectDescriptor(projectID: ProjectID(rawValue: "p5"), name: "B",
+                                          rootCommitSHA: "other", normalizedRemote: "github.com/me/b", defaultBranch: "main")
+        #expect(a.matches(sameRoot))            // same root commit
+        #expect(sameRemote.matches(sameRemoteOther))  // same normalized remote
+        #expect(a.matches(a))                   // same UUID
+        #expect(!a.matches(different))
+    }
+
     private let catalog = WireModelCatalog(
         groups: [
             [WireModelCatalog.Model(

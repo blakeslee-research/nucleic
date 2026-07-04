@@ -132,32 +132,40 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// addresses the host has on file for it mid-connection. Same gating contract as
     /// `canListPeers`. Omitted ⇒ `false`.
     public let canUpdateAddresses: Bool
+    /// Whether the host accepts an inbound session transfer (mesh P5) — the `transferOffer`/
+    /// `transferChunk`/`transferCommit` verbs. A source Mac must not send them unless this is
+    /// set; an older host would reject the unknown tag. Omitted ⇒ `false`.
+    public let canReceiveSessionTransfer: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
         canFetchDiff: Bool = false, canListPeers: Bool = false,
-        canUpdateAddresses: Bool = false
+        canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
         self.canFetchDiff = canFetchDiff
         self.canListPeers = canListPeers
         self.canUpdateAddresses = canUpdateAddresses
+        self.canReceiveSessionTransfer = canReceiveSessionTransfer
     }
 
     private enum CodingKeys: String, CodingKey {
         case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
-        case canUpdateAddresses
+        case canUpdateAddresses, canReceiveSessionTransfer
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.canModifyToolInput = try c.decode(Bool.self, forKey: .canModifyToolInput)
         self.allowAlwaysScopes = try c.decode([AlwaysScope].self, forKey: .allowAlwaysScopes)
-        // Tolerate a host that predates on-demand diff fetch / peer listing / address updates.
+        // Tolerate a host that predates on-demand diff fetch / peer listing / address updates /
+        // session transfer.
         self.canFetchDiff = try c.decodeIfPresent(Bool.self, forKey: .canFetchDiff) ?? false
         self.canListPeers = try c.decodeIfPresent(Bool.self, forKey: .canListPeers) ?? false
         self.canUpdateAddresses = try c.decodeIfPresent(Bool.self, forKey: .canUpdateAddresses) ?? false
+        self.canReceiveSessionTransfer =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveSessionTransfer) ?? false
     }
 }
 
