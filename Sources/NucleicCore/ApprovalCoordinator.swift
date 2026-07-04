@@ -44,7 +44,14 @@ public actor ApprovalCoordinator {
 
     /// Consulted *before* surfacing a request: a matching always-rule
     /// auto-resolves without ever emitting `approvalRequested` to humans.
+    ///
+    /// A destructive call (rm, force-push, reset --hard, …) is never satisfied by a
+    /// remembered allow, even if a broader `.toolName` rule for the same tool exists:
+    /// every destructive action must be a deliberate, one-off approval. This mirrors the
+    /// UI, which offers no "Allow Always" on destructive requests.
     public func cachedDecision(toolName: String, input: JSONValue) -> ApprovalResolved? {
+        guard RiskClassifier.classify(toolName: toolName, input: input) != .destructive
+        else { return nil }
         guard alwaysRules.contains(where: { $0.matches(toolName: toolName, input: input) })
         else { return nil }
         return ApprovalResolved(
