@@ -199,26 +199,26 @@ test("apply preflight (OPTIONS) returns CORS headers", async () => {
   assert.equal(res.headers.get("access-control-allow-origin"), "https://nucleic.blakeslee.xyz");
 });
 
+/** Build the GET review request + parsed URL the way index.ts routes it. */
+function reviewCall(env: TesterEnv, id: string, action: string, token: string) {
+  const q = new URLSearchParams({ id, action, token });
+  const url = new URL(`https://api.nucleic.blakeslee.xyz/v1/tester/review?${q}`);
+  return handleReview(new Request(url, { method: "GET" }), env, url);
+}
+
 test("review flips status with a valid link and rejects a forged one", async () => {
   const { env, store } = testEnv();
   await handleApply(applyRequest(validBody()), env);
   const id = [...store.keys()].find((k) => k.startsWith("app:"))!.slice(4);
   const token = await signAction("test-secret", id, "approve");
 
-  const ok = await handleReview(
-    env,
-    id,
-    "approve",
-    token,
-  );
+  const ok = await reviewCall(env, id, "approve", token);
   assert.equal(ok.status, 200);
   assert.equal((await getApplication(env.NUCLEIC_TESTER_APPS, id))?.status, "approved");
   assert.match(await ok.text(), /Approved/);
 
-  const forged = await handleReview(env, id, "reject", "deadbeef");
-  assert.equal(forged.status, 401);
-  const badAction = await handleReview(env, id, "sideways", token);
-  assert.equal(badAction.status, 400);
-  const missing = await handleReview(env, "no-such-id", "approve", await signAction("test-secret", "no-such-id", "approve"));
-  assert.equal(missing.status, 404);
+  assert.equal((await reviewCall(env, id, "reject", "deadbeef")).status, 401);
+  assert.equal((await reviewCall(env, id, "sideways", token)).status, 400);
+  const missTok = await signAction("test-secret", "no-such-id", "approve");
+  assert.equal((await reviewCall(env, "no-such-id", "approve", missTok)).status, 404);
 });
