@@ -117,18 +117,18 @@ public actor SessionTransferCoordinator {
         try await store.updateTransferState(transferID: package.transferID, to: .tombstoned, at: now)
 
         // 5. Commit (idempotent) and await the destination's activation ack. Past the tombstone
-        //    the source is durably moved: whatever the destination replies (or doesn't), we must
-        //    NOT revive the session here. Any failure of the commit round-trip surfaces as
-        //    `committedButUnconfirmed`, which the caller treats as "moved, awaiting confirmation"
-        //    and leaves the lock at `.tombstoned` for reconnect recovery — never clearing it or
-        //    re-listing the session on the source.
-        await channel.send(.transferCommit(package.transferID))
+        //    the source is durably moved: whatever happens next — a bad reply, a dropped channel,
+        //    even a local DB write failing — we must NOT revive the session here. So the ENTIRE
+        //    post-tombstone tail is wrapped: any throw surfaces as `committedButUnconfirmed`, which
+        //    the caller treats as "moved, awaiting confirmation" and which leaves the lock at
+        //    `.tombstoned` for reconnect recovery — never clearing it or re-listing the source.
         do {
+            await channel.send(.transferCommit(package.transferID))
             try await expectCommitted()
+            try await store.updateTransferState(transferID: package.transferID, to: .committed, at: now)
         } catch {
             throw SessionTransferError.committedButUnconfirmed
         }
-        try await store.updateTransferState(transferID: package.transferID, to: .committed, at: now)
 
         // 6. Cleanup — the branch's work lives on the destination now.
         try? await worktrees.discardAfterTransfer(worktree, in: project)

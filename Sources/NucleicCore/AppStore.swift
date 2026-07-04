@@ -757,6 +757,9 @@ public final class AppStore: ConflictArbiter {
     /// can't run it during the transfer window (before the controller is torn down). This upholds
     /// the "never runs in two places" invariant across the post-tombstone commit round-trip.
     private var transferringSessions: Set<SessionID> = []
+    /// Sessions with a delete in progress (mesh P5) — a synchronous claim so a concurrent
+    /// `moveSession` can't grab a session that's about to be deleted (and vice versa).
+    private var deletingSessions: Set<SessionID> = []
     /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
     /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
     /// pairing sheet; `resolveMacPairing` answers it.
@@ -4167,8 +4170,15 @@ public final class AppStore: ConflictArbiter {
         // Never delete a session that's mid-transfer or a still-pending moved tombstone (mesh P5):
         // deleting the worktree/branch/row out from under the coordinator would race it, and
         // destroying the `.tombstoned` recovery state would strand a moved-but-unconfirmed session.
-        let hasActiveTransfer = (try? await database.activeTransfer(sessionID: id)) != nil
-        if transferringSessions.contains(id) || hasActiveTransfer {
+        guard !transferringSessions.contains(id) else {
+            lastError = "This session is being moved to another Mac — try again once that finishes."
+            return
+        }
+        // Claim the delete SYNCHRONOUSLY (before any await) so a `moveSession` for the same id can't
+        // slip in during the async checks below and start a transfer we then delete out from under.
+        deletingSessions.insert(id)
+        defer { deletingSessions.remove(id) }
+        if (try? await database.activeTransfer(sessionID: id)) != nil {
             lastError = "This session is being moved to another Mac — try again once that finishes."
             return
         }
@@ -5714,7 +5724,8 @@ extension AppStore: SyncHostBridge {
     /// session is tombstoned here and leaves the live list. Throws `SessionTransferError`
     /// (including a typed classification reject) on failure, leaving the session untouched.
     public func moveSession(_ id: SessionID, to peerDeviceID: String) async throws {
-        guard !transferringSessions.contains(id), let controller = controllers[id] else {
+        guard !transferringSessions.contains(id), !deletingSessions.contains(id),
+              let controller = controllers[id] else {
             throw SessionTransferError.rejected(.internalError, message: "Session not found or already moving.")
         }
         // Detach the controller SYNCHRONOUSLY, up front, before any `await`. This is the single
@@ -5724,15 +5735,17 @@ extension AppStore: SyncHostBridge {
         // it can't run in two places. If we bail before the tombstone, `restore()` reattaches it.
         transferringSessions.insert(id)
         let removedSummary = summaries.first { $0.id == id }
+        let wasOpen = openSessionID == id
         observers[id]?.cancel(); observers[id] = nil
         controllers[id] = nil
         summaries.removeAll { $0.id == id }
-        if openSessionID == id { openSessionID = nil }
+        if wasOpen { openSessionID = nil }
         func restore() {
             transferringSessions.remove(id)
             controllers[id] = controller
             observe(controller, id)
             if let removedSummary { upsertSummary(removedSummary) }
+            if wasOpen { openSessionID = id }  // a failed move returns the user to the open chat
         }
 
         let session = await controller.snapshot.session
