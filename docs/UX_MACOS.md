@@ -115,8 +115,8 @@ if the app/session isn't foreground):
 
 ```
 ┌─ ⚠ Permission requested ──────────────────────────────────────────────┐
-│ Bash · execute · destructive                                          │
-│   $ rm -rf build/ && npm publish                                      │
+│ Bash · execute · network                                             │
+│   $ npm publish                                                       │
 │                                                                       │
 │ [ Deny ]   [ Allow once ]   [ Allow always ▾ ]      (answered by you) │
 │                                  ├ this command, this session          │
