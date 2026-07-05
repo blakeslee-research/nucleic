@@ -211,6 +211,8 @@ final class LoopbackPeerDialer: PeerDialer, @unchecked Sendable {
     func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
         let host = switch endpoint {
         case .lan(let h, _), .tailnet(let h, _): h
+        case .bonjour(let name, _): name
+        case .relay(_, let membershipToken): membershipToken
         }
         let listener = lock.withLock { () -> ManualListener? in
             dialedEndpoints.append(endpoint)
