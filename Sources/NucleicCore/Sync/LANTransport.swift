@@ -10,30 +10,27 @@ import Network
 public final class LANListener: SyncListener, @unchecked Sendable {
     public static let serviceType = "_nucleic._tcp"
 
-    private let port: NWEndpoint.Port
+    private let preferredPort: NWEndpoint.Port
     private let fingerprint: String
     private let queue = DispatchQueue(label: "nucleic.sync.listener")
     private var listener: NWListener?
     private var continuation: AsyncStream<any FrameChannel>.Continuation?
 
     /// - Parameters:
-    ///   - port: `.any` lets the OS pick; pass a fixed port to advertise it in the QR.
+    ///   - preferredPort: the port to try first — the one this Mac bound last launch, persisted so
+    ///     the LAN hint a sibling stored stays valid across a quit/relaunch/update (an OS-assigned
+    ///     port changes every launch, which is what stranded reconnecting Macs). `nil` ⇒ let the OS
+    ///     pick. A taken preferred port silently falls back to an OS-assigned one, so this is a
+    ///     best-effort reuse, never a hard requirement.
     ///   - identityFingerprint: the host static-key fingerprint, advertised in the TXT record
     ///     so a browsing client can sanity-check before connecting (structural metadata only).
-    public init(port: NWEndpoint.Port = .any, identityFingerprint: String) {
-        self.port = port
+    public init(preferredPort: UInt16? = nil, identityFingerprint: String) {
+        self.preferredPort = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
         self.fingerprint = identityFingerprint
     }
 
     public func start() throws -> AsyncStream<any FrameChannel> {
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        let listener: NWListener
-        do {
-            listener = try NWListener(using: params, on: port)
-        } catch {
-            throw SyncTransportError.listenerFailed("\(error)")
-        }
+        let listener = try Self.bind(preferredPort)
         self.listener = listener
 
         let txt = NWTXTRecord(["fp": fingerprint, "v": String(SyncProtocol.version)])
