@@ -584,6 +584,11 @@ public actor PeerClient {
                 await client.send(.listDashboard)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
+            case .meshRoster(let push):
+                // The peer Mac gossiped its group view (mesh "join") — route it into the app's
+                // single merge path, which pins new mac members, applies revocations, reconciles
+                // (so we start dialing newcomers), and re-gossips onward.
+                await mergeRoster?(push, deviceID)
             case .sessionList(let list):
                 setPresence(deviceID) { $0.sessions = list }
             case .sessionUpdated(let summary):
