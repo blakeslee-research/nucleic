@@ -5746,22 +5746,24 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func revokeDevice(_ deviceID: String) async {
-        await syncHost?.revoke(deviceID: deviceID)
-        // A revoked Mac also stops being dialed (the pin is gone from the shared store).
+        // Mesh "join" group-wide revoke: tombstone (not just remove) so the death rides gossip and
+        // other members drop the device too — and can't re-introduce it. The pin is gone, so its
+        // next handshake to us fails `.unauthorized`; it also stops being dialed.
+        await syncHost?.tombstone(deviceID: deviceID)
         await peerClient?.reconcile()
-        await refreshPairedDevices()
+        await meshPeersChanged()  // refresh + gossip the tombstone to connected members
     }
 
-    /// Leave the mesh: forget every paired Mac in one action. Pairing is symmetric (one shared store
-    /// row per peer), so revoking each pin both stops us dialing it *and* makes our host reject its
-    /// dial-back — every mesh connection drops, this Mac's sessions vanish from the other Macs (their
-    /// connection to us fails its pin check), and theirs vanish from us. Paired phones are untouched.
+    /// Leave the mesh: forget every paired Mac in one action. Each is tombstoned (mesh "join"), so
+    /// the group-wide revocation propagates to still-connected members before their links drop —
+    /// this Mac's sessions vanish from the others (their connection to us fails its pin check) and
+    /// theirs vanish from us. Paired phones are untouched.
     public func leaveMesh() async {
         for mac in pairedDevices where mac.kind.canOwnSessions {
-            await syncHost?.revoke(deviceID: mac.deviceID)
+            await syncHost?.tombstone(deviceID: mac.deviceID)
         }
         await peerClient?.reconcile()
-        await refreshPairedDevices()
+        await meshPeersChanged()
     }
 
     private func refreshPairedDevices() async {
