@@ -21,7 +21,7 @@ struct HomeView: View {
     /// Sessions actively working a turn — drives both the "In progress" stat card and the
     /// live list pinned above the to-dos.
     private var running: [WireSessionSummary] {
-        store.liveSessions.filter { $0.status == .running }.sorted { $0.updatedAt > $1.updatedAt }
+        store.liveSessions.filter { $0.status == .running }.sorted { $0.lastTurnAt > $1.lastTurnAt }
     }
     /// Outstanding to-dos — everything not yet done (open + dispatched), matching the count the
     /// To-dos tab lists. The Mac surfaces this elsewhere on its home; the phone gets a stat card.
