@@ -267,6 +267,9 @@ private struct MeshMacsView: View {
 /// Bulk hand-off (mesh P5): pick which live chats to move to one connected peer Mac at once —
 /// the "take the laptop home, hand its sessions to the Mac that stays" flow. Each selected chat
 /// rides the same single-session transfer path, run in sequence.
+///
+/// Currently unwired from Settings — the per-peer "Hand off…" button was removed from the Mesh
+/// section; this sheet is retained for the relocated hand-off entry point.
 private struct HandoffSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
