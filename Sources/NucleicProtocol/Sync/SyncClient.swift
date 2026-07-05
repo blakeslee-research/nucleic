@@ -208,6 +208,7 @@ public actor SyncClient {
             case .transcriptChunk(let chunk): emit?.yield(.transcriptChunk(chunk))
             case .transcriptFetchComplete(let done): emit?.yield(.transcriptFetchComplete(done))
             case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
+            case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
