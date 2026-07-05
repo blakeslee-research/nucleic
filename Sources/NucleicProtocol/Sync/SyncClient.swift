@@ -168,7 +168,7 @@ public actor SyncClient {
     /// frame) refreshes the deadline, and the ping doubles as a NAT-binding keepalive. Returns
     /// whether the link was torn down.
     private func probeLiveness() -> Bool {
-        if let last = lastInboundAt, last.duration(to: .now) > Self.livenessDeadline {
+        if let last = lastInboundAt, last.duration(to: ContinuousClock.now) > Self.livenessDeadline {
             channel.close()
             return true
         }
