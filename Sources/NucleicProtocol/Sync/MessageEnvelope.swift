@@ -129,6 +129,12 @@ public enum HostMsg: Sendable, Equatable {
     /// Terminal failure: this holder can't serve the fetch (e.g. `notHeld` while probing peers).
     case transcriptUnavailable(TranscriptUnavailable)
 
+    /// The current collapsed Bash summary lines for a subscribed session (mesh session sync),
+    /// pushed to peers viewing it as the owner (re)computes them. Safe as a new tag (`.unknown`
+    /// fallback), but a client that acts on it ALSO needs a `SyncClient.Event.toolSummaries`
+    /// case + `messageLoop` branch, or it silently drops them.
+    case toolSummaries(ToolSummaryBatch)
+
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
     /// the Nucleic Private Relay method enabled. Devices persist it and use the relay as a
     /// dial fallback; devices paired before the relay adopt it from this push alone.
