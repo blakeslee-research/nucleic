@@ -369,7 +369,7 @@ private struct PairMacSheet: View {
                 .autocorrectionDisabled()
                 .disabled(pairing)
             if pairing {
-                Text("Connecting — waiting for the other Mac to approve…")
+                Text("Connecting — waiting for the other Mac to let you in…")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let error {
