@@ -230,6 +230,8 @@ public actor PeerClient {
         peerCapabilities.removeAll()
         for sink in transferSinks.values { sink.yield(.disconnected("mesh stopped")); sink.finish() }
         transferSinks.removeAll()
+        for sink in fetchSinks.values { sink.continuation.yield(.disconnected); sink.continuation.finish() }
+        fetchSinks.removeAll()
         openSessionSub?.continuation.yield(.disconnected)
         openSessionSub?.continuation.finish()
         openSessionSub = nil
