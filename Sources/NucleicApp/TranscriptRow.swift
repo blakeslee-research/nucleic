@@ -390,7 +390,7 @@ struct TranscriptRow: View {
         case .approvalRequested(let request):
             label("pause.circle", "Approval requested: \(request.title)", palette.attention)
         case .approvalResolved(let resolved):
-            label("arrow.right.circle", "Resolved by \(resolved.decidedBy)", .secondary)
+            resolvedByLabel(resolved.decidedBy)
         case .usage(let usage):
             label("chart.bar", usageText(usage), .secondary)
         case .rateLimit(let rl):
