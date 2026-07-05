@@ -3,10 +3,11 @@
 > **Status (2026-07-04): in progress.** Phases 1 & 4 done; Phase 2 core done (deploy-gated
 > remainder pending); **Phase 5 feature-complete** except the two-Mac memory-carry spike (engine +
 > destination + source-driver/UI + moved-session visibility + relaunch recovery + bulk hand-off +
-> arrived-from provenance + stranded-arrival "activate anyway"); **Phase 3 foundation started** —
+> arrived-from provenance + stranded-arrival "activate anyway"); **Phase 3 in progress** —
 > iOS build unbroken (was failing since the P4/P5 merge) + `IdentityStore` multi-host registry +
-> migration; multiplexer/UI/spike remain. Test counts below are green as of this writing (Swift:
-> 775 core + 107 protocol; edge: 50). The iOS app builds for the simulator (`xcodebuild`). Design
+> migration + a host switcher (switch active Mac; 2-host demo, simulator-verified); the *simultaneous*
+> multiplexer + spike remain (need two Macs). Test counts below are green as of this writing (Swift:
+> 775 core + 107 protocol; edge: 50). The iOS app builds + runs in the simulator (`xcodebuild`). Design
 > derived from a 6-lane code explore + 3 design passes + adversarial critique; full working notes in
 > the session plan `lively-puzzling-cloud.md`.
 
@@ -182,11 +183,26 @@ single-host bridge keeps every caller + behavior unchanged (`loadPairedHost` = a
 "Paired Macs" list (each host + fingerprint + "Active" + per-host remove) — the visible artifact +
 the removal path now that a new pairing keeps (not overwrites) the prior Mac.
 
-**Remaining:** the prerequisite spike (~1 h — confirm one `TailnetNode.shared` dials two Macs on the
-same tailnet; needs two Macs); `RemoteStore` `[HostID: HostConnection]` multiplexer keyed by
-`(hostID, sessionID)` (the big one — simultaneous connections, per-host sessions/dashboard/capabilities,
-one event task per client); notifications / Live Activity host-qualified (`userInfo` carries `hostID`,
-`respondFromNotification` routes to the right host); host switcher UI; demo mode with N mock hosts.
+**Host switcher + 2-host demo (done + simulator-verified):** the safe, verifiable slice — switch
+*which* paired Mac the phone views, reusing the existing (proven) single-connection reconnect rather
+than rewriting the connection state machine. `RemoteStore`
+([RemoteStore.swift](../ios/NucleicRemote/NucleicRemote/Models/RemoteStore.swift)) gains
+`activeHostID` (the Mac the flat `sessions`/`hostName`/`dashboard` projection reflects), `hostChoices`
+(paired registry live / mock hosts in demo), `switchHost(to:)` (live re-points via `reconnect()`;
+demo swaps the mock host, preserving in-demo edits); `reconnect()`/`pair()` set the active host and
+`unpair()` forgets the *active* Mac and falls back to a remaining one. Demo seeds two mock Macs; a
+toolbar host-switcher menu in `SessionsView` shows when >1 Mac. Verified in the iOS Simulator (demo):
+the menu lists both Macs and switching swaps the whole session projection + the tab badge. Single-host
+behavior is unchanged (one Mac ⇒ switcher hidden ⇒ flat state exactly as before).
+
+**Remaining (deferred — needs two real Macs):** the prerequisite spike (~1 h — confirm one
+`TailnetNode.shared` dials two Macs on the same tailnet); the *simultaneous* `RemoteStore`
+`[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)` (connect all paired Macs at
+once, per-host sessions/dashboard/capabilities, one event task per client) — the host switcher is the
+shipped intermediate (one live connection, switch between Macs; push wakes the phone for the others
+once P2 deploys); notifications / Live Activity host-qualified (`userInfo` carries `hostID`,
+`respondFromNotification` routes to the right host). These touch the connection machine, so they
+belong in an environment where the live path can be tested.
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
