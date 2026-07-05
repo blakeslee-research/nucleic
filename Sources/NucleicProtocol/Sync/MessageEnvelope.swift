@@ -464,6 +464,9 @@ extension HostMsg: Codable {
         case .transcriptUnavailable(let un):
             try c.encode("transcriptUnavailable", forKey: .t)
             try c.encode(un, forKey: .transcriptUnavailable)
+        case .toolSummaries(let batch):
+            try c.encode("toolSummaries", forKey: .t)
+            try c.encode(batch, forKey: .toolSummaries)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .error(let e):
