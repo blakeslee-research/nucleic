@@ -217,6 +217,31 @@ public struct Welcome: Sendable, Codable, Equatable {
     }
 }
 
+/// The relay credential the host issues a device (mesh P2): the roomID it belongs to and a
+/// long-lived membership token it later trades for connection tokens (`RelayAPI`). Delivered
+/// two ways — inside the pairing QR (so pairing itself can ride the relay) and pushed as
+/// `HostMsg.relayMembership` after every hello, which is what lets a device paired *before*
+/// the relay existed adopt it, and refreshes the ~90-day token long before it lapses.
+/// Content stays out of reach either way: the token only authorizes room admission; every
+/// frame is Noise-E2EE.
+public struct WireRelayMembership: Sendable, Codable, Equatable {
+    /// The host's relay room — the full SHA-256 hex of its static key (= `HostID`).
+    public let roomID: String
+    /// The long-lived membership token this device presents to `POST /v1/relay/connect`.
+    public let token: String
+    /// Override of the built-in relay base URL (dev/self-host); nil = production relay.
+    public let url: String?
+    /// Unix seconds when `token` expires. Informational — the host re-issues on every connect.
+    public let exp: Double?
+
+    public init(roomID: String, token: String, url: String? = nil, exp: Double? = nil) {
+        self.roomID = roomID
+        self.token = token
+        self.url = url
+        self.exp = exp
+    }
+}
+
 public struct Subscribe: Sendable, Codable, Equatable {
     public let sessionID: SessionID
     /// nil → host sends a snapshot + tail, not full history (SYNC §5.3).

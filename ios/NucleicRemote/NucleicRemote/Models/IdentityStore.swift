@@ -21,6 +21,13 @@ struct PairedHost: Codable, Equatable {
     var transport: String?
     var tailnetHost: String?
     var tailnetPort: UInt16?
+    /// Nucleic Private Relay bootstrap (mesh P2): the host's room, this device's membership
+    /// token, and an optional base-URL override. Set from the pairing QR and refreshed by
+    /// the host's `relayMembership` push on every connect; nil while the host has the relay
+    /// method off (records predating the relay decode them as nil).
+    var relayRoomID: String?
+    var relayMembershipToken: String?
+    var relayURL: String?
 
     var transportHint: SyncTransportHint { transport.flatMap(SyncTransportHint.init(rawValue:)) ?? .lan }
 }
@@ -103,6 +110,16 @@ enum IdentityStore {
     /// Forget one paired Mac by fingerprint (per-host unpair).
     static func removePairedHost(id hostID: String) {
         savePairedHosts(pairedHosts().filter { $0.fingerprint != hostID })
+    }
+
+    /// Mutate one host's record **in place**, preserving registry order — unlike
+    /// `upsertPairedHost`, this must not make the host active (it backs background
+    /// refreshes like the relay-membership push, which can arrive from a non-active Mac).
+    static func updatePairedHost(id hostID: String, mutate: (inout PairedHost) -> Void) {
+        var hosts = pairedHosts()
+        guard let index = hosts.firstIndex(where: { $0.fingerprint == hostID }) else { return }
+        mutate(&hosts[index])
+        savePairedHosts(hosts)
     }
 
     private static func savePairedHosts(_ hosts: [PairedHost]) {

@@ -1,7 +1,7 @@
 # Nucleic — Multi-Device Mesh + Session Transfer
 
-> **Status (2026-07-04): in progress.** Phases 1 & 4 done; Phase 2 core done (deploy-gated
-> remainder pending); **Phase 5 feature-complete** except the two-Mac memory-carry spike (engine +
+> **Status (2026-07-04): in progress.** Phases 1, 2 & 4 done — the relay data path is live
+> end-to-end against the deployed `nucleic-edge` Worker; **Phase 5 feature-complete** except the two-Mac memory-carry spike (engine +
 > destination + source-driver/UI + moved-session visibility + relaunch recovery + bulk hand-off +
 > arrived-from provenance + stranded-arrival "activate anyway"); **Phase 3 in progress** —
 > iOS build unbroken (was failing since the P4/P5 merge) + `IdentityStore` multi-host registry +
@@ -67,7 +67,7 @@ key `nucleic.pairedHosts`.
   non-removable last method, and a persistent **LAN-only recommendation banner**.
 - Tests: `SyncTransportSettingTests`, `CompositeSyncListenerTests`.
 
-### ◐ Phase 2 — Relay data path — CORE DONE + tested; socket/iOS DEPLOY-GATED
+### ✅ Phase 2 — Relay data path — DONE; live relay smoke-tested end-to-end
 
 **Done + verified (security-critical):**
 - Worker hardening in `cloud/nucleic-edge`:
@@ -85,12 +85,41 @@ key `nucleic.pairedHosts`.
   (routing tag + wrap/unwrap match `room.ts`), `PairingPayload` relay fields (roomID / token / URL,
   additive). Tests: `RelayEnrollmentTests`, `RelayEnvelopeTests`, `PairingPayloadTransportTests`.
 
-**Deploy-gated remainder (cannot validate without a live relay):**
-- `RelayFrameChannel` (URLSessionWebSocketTask `FrameChannel`, membership→connection token trade,
-  keep `WireFraming` prefix), host `RelayListener` demuxing the room socket into per-tag virtual
-  channels via `RelayEnvelope`, `PushRelayClient.enrollForRelay` (PoP flow) + `mintMembershipToken`,
-  iOS `RemoteStore` relay candidate un-gated, then deploy `nucleic-edge` (KV, secrets, APNS .p8,
-  custom domains per [PUSH_SETUP.md](PUSH_SETUP.md)) and smoke test.
+**Formerly deploy-gated remainder — landed once `nucleic-edge` went live (relay.nucleic.blakeslee.xyz):**
+- Shared client leg: [RelayTransport.swift](../Sources/NucleicProtocol/Sync/RelayTransport.swift) —
+  `RelayAPI` (one base URL for REST + WS; `NUCLEIC_RELAY_URL` dev override), `RelayWebSocket`
+  (ordered sends, ping keepalive, ping-confirmed connect), `RelayFrameChannel` (membership →
+  connection token trade, `WireFraming` prefix inside WS binary messages, fail-fast when presence
+  says the room has no host), `RelayPresence`.
+- Host side: [RelayAccess.swift](../Sources/NucleicCore/Sync/RelayAccess.swift) (PoP enrollment via
+  `RelayEnrollment`, room credential in the login Keychain — separate from the push credential —
+  membership minting with re-enroll-on-401) and
+  [RelayListener.swift](../Sources/NucleicCore/Sync/RelayListener.swift) (`SyncListener` demuxing
+  the room socket into per-tag virtual `FrameChannel`s via `RelayEnvelope`, presence-driven channel
+  reaping, capped-backoff redial). Wired into `AppStore.startSyncServer` behind the `.relay`
+  transport checkbox (now enabled in `RemoteAccessView`); `currentLocalAddresses` advertises
+  `relayRoomID`.
+- Credential distribution, both routes: the pairing QR carries a bootstrap membership
+  (`beginPairing` mints for a fresh `pair-…` id, so first contact can ride the relay), and a new
+  additive `HostMsg.relayMembership` (`WireRelayMembership`) is pushed after every hello
+  (`SyncHost.register` → mint bound to the device's real id) — which is how devices paired
+  *before* the relay adopt it and how the ~90-day token refreshes. Old phones ignore the unknown
+  tag (`.unknown` fallback).
+- iOS: relay is a real dial candidate (always last — direct paths win) in `HostConnection`
+  pair + reconnect; `PairedHost` persists `relayRoomID`/`relayMembershipToken`/`relayURL`
+  (decode-defaulted); the `relayMembership` push updates the registry in place (no reordering);
+  10 s handshake watchdog on the relay leg mirrors the LAN one.
+- Verified: `RelayTransportTests` (URL building, presence, membership codec),
+  `RelayListenerTests` (demux/reap/redial over a fake room socket), and a **live smoke test**
+  against the deployed Worker — PoP enroll (server room derivation matches), host+client token
+  mints/trades, and a two-socket frame round-trip through the Room DO with correct envelope
+  tagging both directions.
+
+**Known limits:** host-side revoke-on-unpair isn't wired (`/v1/relay/revoke` is admin-only today;
+membership tokens age out in ≤90 days and Noise still gates content). A device that reconnects
+mid-session keeps its tag, so the host converges through the fresh handshake failing the stale
+handler (one retry) rather than instantly. Mac↔Mac (`PeerClient`) doesn't dial the relay yet —
+`PeerAddresses.relayRoomID` is advertised, but sibling Macs hold no membership tokens.
 
 ### ✅ Phase 4 — Peer model, Mac↔Mac pairing, presence — DONE, tested
 
@@ -111,7 +140,8 @@ key `nucleic.pairedHosts`.
   ([PeerTypes.swift](../Sources/NucleicProtocol/Sync/PeerTypes.swift)); optional
   `Hello.addresses` / `Welcome.addresses`; `ClientMsg.addressUpdate(PeerAddresses)` gated on new
   `WireCapabilities.canUpdateAddresses` (the sender refreshes its *own* store row);
-  `PairedDevice.addresses` (decode-defaulted). The relay hint stays nil until P2 deploys.
+  `PairedDevice.addresses` (decode-defaulted). The relay hint is populated whenever the
+  relay method is up (P2).
 - **`PeerClient`** ([PeerClient.swift](../Sources/NucleicCore/Sync/PeerClient.swift)): the Mac
   dials paired sibling Macs with the same `SyncClient` the iPhone uses — `.control` claim,
   `deviceKind: mac`, `clientCaps {mesh: 1, canHost, canRunAgents}` — serial LAN→tailnet dial
