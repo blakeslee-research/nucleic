@@ -6326,6 +6326,7 @@ public final class AppStore: ConflictArbiter {
             autoShip: session.autoShip,
             shipBranch: session.shipBranch,
             updatedAt: session.updatedAt,
+            lastUserMessageAt: session.lastUserMessageAt,
             movedTo: movedDestination(for: session),
             arrivedFrom: arrivedSource(for: session))
     }
