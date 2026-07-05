@@ -6,7 +6,12 @@ import NucleicProtocol
 struct SessionsView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var showArchived = false
+    @State private var showNewChat = false
     @State private var path = NavigationPath()
+
+    /// The floating New-chat button only makes sense when this device can control a Mac and there's
+    /// at least one project to start a chat in; otherwise the composer it opens would be inert.
+    private var canStartChat: Bool { store.canControl && !store.dashboard.projects.isEmpty }
 
     private var grouped: [(title: String, rows: [WireSessionSummary])] {
         let pool = (showArchived ? store.sessions : store.liveSessions)
@@ -84,8 +89,48 @@ struct SessionsView: View {
                     }
                 }
             }
+            // A floating "new chat" affordance in the lower-right, mirroring the Mac's per-project
+            // "New chat" button. Picks a project + prompt in a sheet, then kicks off the chat.
+            .overlay(alignment: .bottomTrailing) {
+                if canStartChat { newChatButton }
+            }
+            .sheet(isPresented: $showNewChat) {
+                NavigationStack {
+                    ScrollView {
+                        StartChatComposer(onStart: { showNewChat = false })
+                            .padding()
+                    }
+                    .navigationTitle("New chat")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Cancel") { showNewChat = false }
+                        }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+            }
             .safeAreaInset(edge: .bottom) { ConnectionChip().padding(.bottom, 8) }
         }
+    }
+
+    /// The circular plus button, styled to match the transcript's jump-to-bottom FAB: an accent
+    /// disc with a soft shadow, floated clear of the connection chip.
+    private var newChatButton: some View {
+        Button {
+            showNewChat = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 56, height: 56)
+                .background(Palette.accent, in: .circle)
+                .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 20)
+        .padding(.bottom, 20)
+        .accessibilityLabel("New chat")
     }
 
     /// Push the session a notification tap asked for, then clear the request.

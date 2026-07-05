@@ -171,6 +171,10 @@ public actor PeerClient {
     private let identity: DeviceIdentity
     private let store: any PairedDeviceStore
     private let dialer: any PeerDialer
+    /// Bonjour rediscovery (mesh LAN reconnect): resolves a peer's *current* LAN endpoint by its
+    /// static-key fingerprint, so `manage` can prefer it over a stored hint gone stale on relaunch.
+    /// Nil in tests / when LAN is off → the loop falls back to stored addresses only.
+    private let discovery: (any PeerLANBrowsing)?
     private let config: Config
 
     private var running = false
@@ -201,11 +205,13 @@ public actor PeerClient {
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
-        dialer: any PeerDialer, config: Config
+        dialer: any PeerDialer, config: Config,
+        discovery: (any PeerLANBrowsing)? = nil
     ) {
         self.identity = identity
         self.store = store
         self.dialer = dialer
+        self.discovery = discovery
         self.config = config
     }
 
@@ -562,7 +568,22 @@ public actor PeerClient {
                   record.kind.canOwnSessions
             else { return }
 
-            let endpoints = Self.endpoints(for: record.addresses)
+            var endpoints = Self.endpoints(for: record.addresses)
+            // Bonjour rediscovery first: if the peer is advertising on this LAN right now, its live
+            // endpoint beats any stored `lanHint`, which goes stale the moment the peer relaunches
+            // onto a new OS-assigned port. Matched on the peer's static-key fingerprint.
+            if let discovery {
+                let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: record.staticPublicKey)
+                if let bonjour = await discovery.endpoint(forFingerprint: fingerprint) {
+                    endpoints.insert(bonjour, at: 0)
+                }
+            }
+            // The relay room is a stable, port-independent last resort: try it after LAN + tailnet
+            // so a sibling whose LAN port churned on relaunch still reconnects (and, once up, its
+            // `addressUpdate` refreshes the LAN hint for future direct dials).
+            if let token = record.relayMembershipToken {
+                endpoints.append(.relay(baseURLString: record.relayURL, membershipToken: token))
+            }
             guard !endpoints.isEmpty else {
                 setPresence(deviceID) {
                     $0.connected = false
@@ -662,6 +683,10 @@ public actor PeerClient {
                 // connected client, incl. peers).
                 await client.send(.listSessions)
                 await client.send(.listDashboard)
+            case .relayMembership(let membership):
+                // The peer issued us admission to its relay room — persist it so a later reconnect
+                // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
+                await persistRelayMembership(membership, for: deviceID)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
             case .meshRoster(let push):
@@ -762,6 +787,17 @@ public actor PeerClient {
             openSessionSub = nil
         }
         return becameReady
+    }
+
+    /// Persist a relay membership a peer pushed (`HostMsg.relayMembership`) so a later reconnect can
+    /// dial its stable relay room. Idempotent — skips the store write when the token is unchanged.
+    private func persistRelayMembership(_ membership: WireRelayMembership, for deviceID: String) async {
+        guard var record = await store.device(deviceID) else { return }
+        guard record.relayMembershipToken != membership.token || record.relayURL != membership.url
+        else { return }
+        record.relayMembershipToken = membership.token
+        record.relayURL = membership.url
+        await store.upsert(record)
     }
 
     /// Refresh the stored record from a live welcome: newest name + addresses win.

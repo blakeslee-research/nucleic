@@ -21,13 +21,23 @@ public struct PairedDevice: Sendable, Codable, Equatable {
     /// connect and by `ClientMsg.addressUpdate`. A Mac uses these (plus the pinned static key)
     /// to dial a sibling Mac back without a new pairing QR. Nil for phones and pre-mesh pins.
     public var addresses: PeerAddresses?
+    /// The relay membership token this *peer* issued us — pushed as `HostMsg.relayMembership` on
+    /// every connect. It admits us to the peer's stable relay room (its permanent identity), so a
+    /// sibling Mac stays dialable over the relay after its LAN port churns on relaunch/update — the
+    /// port-independent fallback that heals a mesh no live LAN connection could bootstrap. Paired
+    /// with `PeerAddresses.relayRoomID`; nil until the peer pushes one (or the relay is off).
+    public var relayMembershipToken: String?
+    /// A dev/self-host relay base-URL override the peer's membership was minted against; nil ⇒ the
+    /// production relay. Mirrors `WireRelayMembership.url`.
+    public var relayURL: String?
 
     public init(
         deviceID: String, label: String, staticPublicKey: Data,
         scope: DeviceScope = .approve, pushToken: String? = nil,
         pairedAt: Date, lastSeenAt: Date? = nil,
         kind: PeerKind = .iphone, capabilities: PeerCapabilities = .none,
-        addresses: PeerAddresses? = nil
+        addresses: PeerAddresses? = nil,
+        relayMembershipToken: String? = nil, relayURL: String? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -39,11 +49,13 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.kind = kind
         self.capabilities = capabilities
         self.addresses = addresses
+        self.relayMembershipToken = relayMembershipToken
+        self.relayURL = relayURL
     }
 
     private enum CodingKeys: String, CodingKey {
         case deviceID, label, staticPublicKey, scope, pushToken, pairedAt, lastSeenAt
-        case kind, capabilities, addresses
+        case kind, capabilities, addresses, relayMembershipToken, relayURL
     }
 
     public init(from decoder: Decoder) throws {
@@ -59,6 +71,8 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.kind = try c.decodeIfPresent(PeerKind.self, forKey: .kind) ?? .iphone
         self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
+        self.relayMembershipToken = try c.decodeIfPresent(String.self, forKey: .relayMembershipToken)
+        self.relayURL = try c.decodeIfPresent(String.self, forKey: .relayURL)
     }
 }
 

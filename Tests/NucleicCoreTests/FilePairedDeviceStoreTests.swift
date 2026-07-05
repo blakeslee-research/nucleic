@@ -96,6 +96,25 @@ import NucleicProtocol
         #expect(devices[0].kind == .mac)
         #expect(devices[0].capabilities == .hostAndAgents)
         #expect(devices[0].addresses == nil)
+        // A pin from before the relay-membership fields reads them as nil (no relay dial candidate).
+        #expect(devices[0].relayMembershipToken == nil)
+        #expect(devices[0].relayURL == nil)
+    }
+
+    /// The relay-membership fields survive a Codable round-trip so a sibling Mac's relay reconnect
+    /// hint persists across a restart (mesh relay-dial healing).
+    @Test func relayMembershipSurvivesRoundTrip() throws {
+        let original = PairedDevice(
+            deviceID: "mac-c", label: "Studio", staticPublicKey: Data(repeating: 0xEF, count: 32),
+            scope: .control, pairedAt: Date(timeIntervalSince1970: 760_000_000),
+            kind: .mac, capabilities: .hostAndAgents,
+            addresses: PeerAddresses(relayRoomID: "mac-c"),
+            relayMembershipToken: "memb-tok", relayURL: "https://relay.example")
+        let decoded = try JSONDecoder().decode(
+            PairedDevice.self, from: JSONEncoder().encode(original))
+        #expect(decoded == original)
+        #expect(decoded.relayMembershipToken == "memb-tok")
+        #expect(decoded.relayURL == "https://relay.example")
     }
 
     // MARK: Mesh "join" — tombstones + envelope persistence
