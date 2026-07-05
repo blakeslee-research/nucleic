@@ -5644,6 +5644,10 @@ public final class AppStore: ConflictArbiter {
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: syncHostName,
                 releaseChannel: releaseChannel))
+        // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
+        await client.setMeshRosterHandler { [weak self] push, deviceID in
+            await self?.mergeMeshRoster(push, from: deviceID)
+        }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
         await client.setLocalAddresses(await currentLocalAddresses())
