@@ -218,8 +218,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         try handle.writeLine(Self.userMessageLine(for: input))
     }
 
-    public func respond(to approvalID: ApprovalID, _ decision: Decision) async throws {
-        let outcome = await approvals.resolve(approvalID, decision, by: "mac-ui")
+    public func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {
+        let outcome = await approvals.resolve(approvalID, decision, by: responder)
         if outcome == .unknownID {
             throw BackendError.protocolViolation("No outstanding approval \(approvalID)")
         }
