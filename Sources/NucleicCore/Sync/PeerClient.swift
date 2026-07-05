@@ -572,6 +572,11 @@ public actor PeerClient {
                 if welcome.capabilities.canListPeers {
                     await client.send(.listPeers)
                 }
+                // Mesh "join": push our roster so the peer (and, transitively, everyone) learns the
+                // members we know. The peer merges it and pushes its own back (handled below).
+                if welcome.capabilities.canSyncRoster {
+                    await client.send(.meshRoster(await localMeshRoster()))
+                }
                 // Mesh session sync: pull the peer's session list + dashboard. Their `.sessionUpdated`
                 // / `.dashboard` broadcasts then keep both live (the host fans them out to every
                 // connected client, incl. peers).
