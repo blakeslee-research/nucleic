@@ -22,6 +22,11 @@
 	<string></string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<!-- Let the Macs' APNs pushes refresh the glance promptly while the phone is locked — without
+	     this, iOS budget-throttles frequent Live Activity updates and the lock screen lags
+	     (UX_IOS §5.3). -->
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<!-- The `nucleic://` deep-link scheme the Live Activity taps through on: `nucleic://session/<id>`
 	     opens a waiting session; `nucleic://sessions` surfaces the sessions list. Handled by
 	     `.onOpenURL` → `RemoteStore.handleDeepLink`. -->
