@@ -5,7 +5,7 @@ import NucleicProtocol
 
 /// App settings, organized into focused tabs so the panel stays legible as the
 /// number of preferences grows: General (appearance included), Chats, Agents,
-/// Sandbox, Control, Git, Intelligence, Remote.
+/// Sandbox, Control, Git, Intelligence, Orbital.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
