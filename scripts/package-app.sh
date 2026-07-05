@@ -375,7 +375,7 @@ shopt -u nullglob
 # Finally the app bundle itself — signs the main executable with the virtualization
 # entitlement and seals the bundle.
 codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" \
-  --entitlements "$ROOT/signing/nucleic.entitlements" \
+  --entitlements "$ENTITLEMENTS" \
   --sign "$SIGN_ID" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
