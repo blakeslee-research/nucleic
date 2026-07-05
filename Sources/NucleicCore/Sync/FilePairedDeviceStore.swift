@@ -23,16 +23,24 @@ import NucleicProtocol
 public actor FilePairedDeviceStore: PairedDeviceStore {
     private let url: URL
     private var devices: [String: PairedDevice]
+    private var deadTombstones: [String: MeshTombstone]
 
     public init(url: URL) {
         self.url = url
-        self.devices = Self.load(from: url)
+        let loaded = Self.load(from: url)
+        self.devices = loaded.devices
+        self.deadTombstones = loaded.tombstones
     }
 
     public func device(_ id: String) async -> PairedDevice? { devices[id] }
     public func all() async -> [PairedDevice] { Array(devices.values) }
 
     public func upsert(_ device: PairedDevice) async {
+        // A fresh pin (larger `pairedAt`) supersedes an older revocation — the deliberate-re-join
+        // path drops the stale tombstone so this device stops being suppressed and re-gossiped dead.
+        if let ts = deadTombstones[device.deviceID], ts.revokedAt < device.pairedAt {
+            deadTombstones[device.deviceID] = nil
+        }
         devices[device.deviceID] = device
         persist()
     }
@@ -42,20 +50,63 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
         persist()
     }
 
+    // MARK: - Tombstones (mesh "join" group-wide revocation)
+
+    public func tombstones() async -> [MeshTombstone] { Array(deadTombstones.values) }
+
+    public func tombstone(_ t: MeshTombstone) async {
+        // A re-pair after the revocation wins — ignore the now-stale death.
+        if let dev = devices[t.deviceID], dev.pairedAt > t.revokedAt { return }
+        if let existing = deadTombstones[t.deviceID], existing.revokedAt >= t.revokedAt {
+            if devices[t.deviceID] != nil { devices[t.deviceID] = nil; persist() }
+            return
+        }
+        deadTombstones[t.deviceID] = t
+        devices[t.deviceID] = nil
+        persist()
+    }
+
+    public func removeTombstone(_ id: String) async {
+        guard deadTombstones[id] != nil else { return }
+        deadTombstones[id] = nil
+        persist()
+    }
+
+    public func isTombstoned(_ id: String) async -> Bool { deadTombstones[id] != nil }
+
     // MARK: - Disk
 
-    private static func load(from url: URL) -> [String: PairedDevice] {
-        guard let data = try? Data(contentsOf: url),
-              let list = try? JSONDecoder().decode([PairedDevice].self, from: data)
-        else { return [:] }
-        return Dictionary(list.map { ($0.deviceID, $0) }, uniquingKeysWith: { _, b in b })
+    /// On-disk shape: an envelope `{devices, tombstones}`. A store written before tombstones
+    /// existed is a bare `[PairedDevice]` JSON array — decoded via the fallback as
+    /// `{devices, tombstones: []}`, so old pins load unchanged.
+    private struct Envelope: Codable {
+        var devices: [PairedDevice]
+        var tombstones: [MeshTombstone]
+    }
+
+    private static func load(
+        from url: URL
+    ) -> (devices: [String: PairedDevice], tombstones: [String: MeshTombstone]) {
+        guard let data = try? Data(contentsOf: url) else { return ([:], [:]) }
+        if let env = try? JSONDecoder().decode(Envelope.self, from: data) {
+            return (
+                Dictionary(env.devices.map { ($0.deviceID, $0) }, uniquingKeysWith: { _, b in b }),
+                Dictionary(env.tombstones.map { ($0.deviceID, $0) }, uniquingKeysWith: { _, b in b }))
+        }
+        // Legacy bare array (pre-tombstone store).
+        if let list = try? JSONDecoder().decode([PairedDevice].self, from: data) {
+            return (Dictionary(list.map { ($0.deviceID, $0) }, uniquingKeysWith: { _, b in b }), [:])
+        }
+        return ([:], [:])
     }
 
     private func persist() {
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(Array(devices.values))
+            let env = Envelope(
+                devices: Array(devices.values), tombstones: Array(deadTombstones.values))
+            let data = try JSONEncoder().encode(env)
             try data.write(to: url, options: .atomic)
         } catch {
             // Best-effort: a write failure (disk full, permissions) leaves the in-memory set
