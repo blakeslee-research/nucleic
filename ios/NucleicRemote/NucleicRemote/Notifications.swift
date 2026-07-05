@@ -36,7 +36,7 @@ final class NotificationRouter: NSObject {
 
         // Low/medium-risk approvals resolve straight from the banner (UX_IOS §5.1);
         // Allow requires device auth so a pocket-tap can't grant. High-risk approvals use
-        // the action-less category — they must open the app (Face ID gate on the card).
+        // the action-less category — they must open the app and be answered on the card.
         let allow = UNNotificationAction(
             identifier: Self.allowAction, title: "Allow",
             options: [.authenticationRequired])
