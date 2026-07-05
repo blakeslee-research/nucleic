@@ -181,6 +181,27 @@ public actor SyncHost {
     public func pairedDevices() async -> [PairedDevice] { await store.all() }
     public func revoke(deviceID: String) async { await store.remove(deviceID) }
 
+    /// Push a fresh mesh roster to every connected client that speaks roster gossip (mesh "join").
+    /// Called when membership changed (a device joined, revoked, or refreshed addresses) so
+    /// still-connected members converge without waiting for their next reconnect.
+    public func broadcastMeshRoster(_ push: MeshRosterPush) async {
+        for handler in handlers { await handler.deliverMeshRoster(push) }
+    }
+
+    /// Record a revocation tombstone and drop the pin (mesh "join" group-wide revoke) — the pinned
+    /// key is gone so the device's next handshake fails `.unauthorized`, and the tombstone rides
+    /// gossip so other members drop it too and can't re-introduce it.
+    public func tombstone(deviceID: String, at revokedAt: Date = Date()) async {
+        await store.tombstone(MeshTombstone(deviceID: deviceID, revokedAt: revokedAt))
+    }
+
+    /// This host's current group view (live members + tombstones), for gossip.
+    public func meshRoster() async -> MeshRosterPush {
+        MeshRosterPush(
+            members: await store.all().map(MeshMember.init(pinned:)),
+            tombstones: await store.tombstones())
+    }
+
     func activePairingSecret() -> Data? { pairingSecret }
     func didPair() { pairingSecret = nil }
 }
