@@ -911,7 +911,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // FIFO wait: queue behind the running twin(s), poll until it's our turn, then run.
                     // A nil reply means the run was interrupted (Stop) before the slot freed.
                     if let reply = await waitForHostCommandSlot(
-                        sessionID: sid, command: call.command, workdir: workdir, coordinator: coordinator)
+                        sessionID: sid, command: call.command, workdir: workdir,
+                        conflicts: conflicts, coordinator: coordinator)
                     {
                         return reply
                     }
