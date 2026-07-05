@@ -713,6 +713,13 @@ public actor PeerClient {
         // A transfer in flight over this connection can't survive its drop (mesh P5) — tell the
         // coordinator so it fails cleanly instead of hanging on the next reply.
         transferSinks[deviceID]?.yield(.disconnected("connection to the other Mac dropped"))
+        // Any in-flight transcript fetches over this connection (mesh sync) die with it — fail
+        // them so the coordinator moves on to the next holder instead of hanging.
+        for (requestID, sink) in fetchSinks where sink.deviceID == deviceID {
+            sink.continuation.yield(.disconnected)
+            sink.continuation.finish()
+            fetchSinks[requestID] = nil
+        }
         // An open remote session on this peer likewise dies with the connection.
         if let sub = openSessionSub, sub.deviceID == deviceID {
             sub.continuation.yield(.disconnected)
