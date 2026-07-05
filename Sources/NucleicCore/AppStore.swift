@@ -5671,12 +5671,49 @@ public final class AppStore: ConflictArbiter {
         }
         // Commit synchronously — no await between the guard and here.
         peerClient = client
+        // Full-transcript mesh sync: proactively mirror peers' active-session transcripts so they
+        // open with full history (not a 200-event tail) and can be re-served to a third Mac. The
+        // fetch closure dials the peer through the same client. Mac-only by construction (this is
+        // the Mac authority; phones fetch on demand).
+        let coordinator = TranscriptSyncCoordinator(mirrorStore: mirrorStore) { [weak client] sessionID, afterSeq, deviceID in
+            guard let client else { return AsyncStream { $0.finish() } }
+            return await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
+        }
+        transcriptSyncCoordinator = coordinator
         peerPresenceTask = Task { [weak self] in
             for await peers in presenceStream {
                 guard let self, !Task.isCancelled else { break }
                 self.meshPeers = peers
+                await self.reconcileTranscriptSync()
             }
         }
+        // Periodic re-scan catches gaps missed between broadcasts / after a transient failure.
+        transcriptSyncTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(90))
+                guard let self, !Task.isCancelled else { break }
+                await self.reconcileTranscriptSync()
+            }
+        }
+    }
+
+    /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
+    /// is restricted to LAN/Tailnet holders — the relay stays on-demand only (bandwidth/cost).
+    private func reconcileTranscriptSync() async {
+        guard let coordinator = transcriptSyncCoordinator else { return }
+        let candidates = meshPeers
+            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
+            .map(\.deviceID)
+        var refs: [TranscriptSyncCoordinator.SessionRef] = []
+        for peer in meshPeers where peer.connected {
+            for summary in peer.sessions {
+                refs.append(TranscriptSyncCoordinator.SessionRef(
+                    sessionID: summary.sessionID, lastSeq: summary.lastSeq,
+                    archived: summary.archived, ownerDeviceID: peer.deviceID))
+            }
+        }
+        guard !refs.isEmpty else { return }
+        await coordinator.sync(sessions: refs, candidates: candidates)
     }
 
     /// Where this Mac can be dialed right now — the LAN listener's live endpoint plus the
