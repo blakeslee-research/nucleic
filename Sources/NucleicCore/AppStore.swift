@@ -7207,16 +7207,6 @@ extension AppStore: SyncHostBridge {
         throw WireError(code: .alreadyResolved, message: "approval already resolved")
     }
 
-    /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
-    /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
-    /// fingerprint is stable across launches and matches the one peers see for this host, so
-    /// two Macs sharing a name stay distinguishable in the transcript.
-    public var localResponderID: String {
-        ResponderLabel.compose(name: syncHostName, fingerprint: localDeviceFingerprint)
-    }
-
-    private lazy var localDeviceFingerprint: String = HostIdentityStore.loadOrCreate().fingerprint
-
     public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
         // A session mid-transfer (or already moved) is inert here — it must not accept a turn
         // while the destination owns it (mesh P5 "never runs in two places").
