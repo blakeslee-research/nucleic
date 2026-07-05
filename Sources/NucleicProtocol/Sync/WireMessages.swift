@@ -442,6 +442,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = try c.decodeIfPresent(String.self, forKey: .shipBranch)
         self.contextInputTokens = try c.decodeIfPresent(Int.self, forKey: .contextInputTokens)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.lastUserMessageAt = try c.decodeIfPresent(Date.self, forKey: .lastUserMessageAt)
         self.movedTo = try c.decodeIfPresent(MovedDestination.self, forKey: .movedTo)
         self.arrivedFrom = try c.decodeIfPresent(ArrivedFrom.self, forKey: .arrivedFrom)
     }
