@@ -42,7 +42,7 @@ struct SettingsView: View {
                 .tabItem { Label("Intelligence", systemImage: "sparkles") }
                 .tag(4 as Int?)
             RemoteSettingsTab()
-                .tabItem { Label("Remote", systemImage: "iphone") }
+                .tabItem { Label("Orbital", systemImage: "network") }
                 .tag(5 as Int?)
         }
         .frame(minWidth: 520, maxWidth: 520, minHeight: 560, maxHeight: .infinity)
