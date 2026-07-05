@@ -666,17 +666,17 @@ struct PairingQRSheet: View {
         .padding(24)
         .frame(width: 320)
         .confirmationDialog(
-            "Pair “\(store.pendingMacPairRequest?.label ?? "another Mac")”?",
+            "Let “\(store.pendingMacPairRequest?.label ?? "another Mac")” join?",
             isPresented: Binding(
                 get: { store.pendingMacPairRequest != nil },
                 set: { if !$0 { store.resolveMacPairing(false) } }),
             titleVisibility: .visible
         ) {
-            Button("Pair") { store.resolveMacPairing(true) }
+            Button("Join") { store.resolveMacPairing(true) }
             Button("Cancel", role: .cancel) { store.resolveMacPairing(false) }
         } message: {
-            Text("It gets the same control of this Mac's sessions an iPhone does, and the "
-                 + "two Macs stay connected to each other for hand-offs.")
+            Text("It joins the whole group — it gets the same control of this Mac's sessions an "
+                 + "iPhone does, and every Mac here stays connected for hand-offs.")
         }
     }
 
