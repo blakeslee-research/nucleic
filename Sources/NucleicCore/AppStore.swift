@@ -5410,6 +5410,8 @@ public final class AppStore: ConflictArbiter {
             }
             self.bashBlockLines[blockID] = line
             self.bashBlockInputs[blockID] = self.hashStrings(gists)
+            // The line just changed — push it to any peer viewing this session (mesh session sync).
+            self.broadcastOpenToolSummaries()
             // Clear in-flight BEFORE re-checking so a command that landed while we were
             // working gets picked up now (a fresh task), rather than waiting for the next
             // transcript event. Converges: the input-signature guard makes this a no-op once
