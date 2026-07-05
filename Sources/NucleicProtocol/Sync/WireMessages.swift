@@ -181,6 +181,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canReceiveSessionTransfer =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveSessionTransfer) ?? false
         self.canSyncRoster = try c.decodeIfPresent(Bool.self, forKey: .canSyncRoster) ?? false
+        self.canSyncTranscripts =
+            try c.decodeIfPresent(Bool.self, forKey: .canSyncTranscripts) ?? false
     }
 }
 
