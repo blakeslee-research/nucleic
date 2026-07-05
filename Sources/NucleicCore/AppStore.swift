@@ -4250,7 +4250,7 @@ public final class AppStore: ConflictArbiter {
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        do { try await controller.respondToApproval(id, decision) }
+        do { try await controller.respondToApproval(id, decision, by: localResponderID) }
         catch { lastError = "Approval failed: \(error)" }
     }
 
