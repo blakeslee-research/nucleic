@@ -872,6 +872,11 @@ public final class AppStore: ConflictArbiter {
     /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
     private var peerClient: PeerClient?
     private var peerPresenceTask: Task<Void, Never>?
+    /// Watches the embedded tailnet node and re-publishes this Mac's dialable addresses to peers
+    /// each time the node reaches `.running` — the node usually finishes starting *after* the first
+    /// address snapshot goes out (which therefore carries no tailnet IP), and its IP can also change
+    /// across a reconnection, so without this a peer never learns where to reach us over the tailnet.
+    private var tailnetAddressTask: Task<Void, Never>?
     /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
     /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
     private var syncPairedStore: (any PairedDeviceStore)?
