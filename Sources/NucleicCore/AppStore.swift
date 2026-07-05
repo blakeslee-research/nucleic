@@ -4765,12 +4765,26 @@ public final class AppStore: ConflictArbiter {
 
     private func streamRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
         guard let pc = peerClient else { return }
-        let stream = await pc.openRemoteSession(sessionID, on: deviceID)
+        // Full-transcript mesh sync: seed the view from the local mirror (full history, instant)
+        // before the live stream lands, and resume the subscription from what we already hold so
+        // the host replays only the gap — no 200-event cap, no hole. With no mirror, `sinceSeq: 0`
+        // pulls the whole transcript on demand (what the user opening a peer session expects).
+        var seededSeq: UInt64 = 0
+        if let url = await mirrorStore.url(sessionID),
+           let mirrored = try? TranscriptReader(url: url).read().events, !mirrored.isEmpty {
+            applyOpenTranscript(mirrored, for: sessionID)
+            seededSeq = mirrored.last?.seq ?? 0
+        }
+        let stream = await pc.openRemoteSession(sessionID, on: deviceID, sinceSeq: seededSeq)
         for await update in stream {
             guard openSessionID == sessionID, openHostID == deviceID else { break }
             switch update {
             case .snapshot(let snap):
-                applyOpenTranscript(snap.recentEvents, for: sessionID)
+                // Merge (not replace) so the mirror-seeded history survives — the host's replay
+                // covers only events after our cursor.
+                let known = Set(openTranscript.map(\.seq))
+                let merged = openTranscript + snap.recentEvents.filter { !known.contains($0.seq) }
+                applyOpenTranscript(merged, for: sessionID)
                 openApprovals = snap.pendingApprovals
                 if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
                     .sessions.first(where: { $0.sessionID == sessionID }) {
