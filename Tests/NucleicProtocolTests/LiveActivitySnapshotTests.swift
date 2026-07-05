@@ -47,13 +47,12 @@ import Testing
             summary("appr", status: .awaitingApproval, approvals: 2,
                     diff: DiffStat(filesChanged: 1, added: 5, removed: 0), updated: 1_000),
             summary("done", status: .awaitingInput, disposition: .completed, updated: 3_000),
-            summary("arch", status: .running, updated: 4_000),  // archived below
-        ].map { $0 })
-        let s = try! #require(snap)
-        #expect(s.runningCount == 2)          // "run" + "arch" are running (neither archived here)
+        ])
+        let s = try #require(snap)
+        #expect(s.runningCount == 1)          // "run"
         #expect(s.needsYouCount == 1)         // "appr"
         #expect(s.approvalCount == 2)
-        #expect(s.filesChanged == 3)          // 2 + 1 (done/idle excluded — not active)
+        #expect(s.filesChanged == 3)          // run(2) + appr(1); "done" excluded — not active
         #expect(s.lines.first?.id == "appr")  // attention-first
         #expect(s.lines.first?.kind == "approval")
         #expect(s.lines.first?.detail == "2 to approve")
