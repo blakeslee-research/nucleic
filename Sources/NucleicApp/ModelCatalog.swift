@@ -149,6 +149,7 @@ enum ModelCatalog {
         case "claude-fable-5": return "Fable 5"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
+        case "claude-sonnet-5": return "Sonnet 5"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
         case "gpt-5.5": return "GPT-5.5"
