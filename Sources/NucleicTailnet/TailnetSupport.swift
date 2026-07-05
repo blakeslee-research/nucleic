@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 // The Tailnet transport (SYNC_PROTOCOL §3): both devices run an embedded tsnet node
 // (TailscaleKit) on the user's own tailnet, and sync frames flow over an ordinary TCP
