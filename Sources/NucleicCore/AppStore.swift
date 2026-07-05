@@ -203,7 +203,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
 
     /// The number of questions an `AskUserQuestion` approval is asking, or `nil` if the
     /// active block isn't one (a plain approval, or none).
-    private static func questionCount(of approval: ApprovalRequest?) -> Int? {
+    static func questionCount(of approval: ApprovalRequest?) -> Int? {
         guard let approval, approval.toolName == AskUserQuestion.toolName,
             let questions = AskUserQuestion.questions(from: approval.input)
         else { return nil }
