@@ -6307,8 +6307,10 @@ public final class AppStore: ConflictArbiter {
         return ArrivedFrom(deviceID: deviceID, deviceName: name)
     }
 
-    /// Map a host `Session` to the wire `SessionSummary` the phone renders.
-    fileprivate func wireSummary(for session: Session, pendingApprovals: Int = 0) -> WireSessionSummary {
+    /// Map a host `Session` to the wire `SessionSummary` the phone renders. Takes the session's
+    /// pending approvals (not just their count) so it can carry `pendingQuestionCount` for an
+    /// `AskUserQuestion` block, letting remotes name it "Question(s) Asked" like the host does.
+    fileprivate func wireSummary(for session: Session, pendingApprovals: [ApprovalRequest] = []) -> WireSessionSummary {
         WireSessionSummary(
             sessionID: session.id,
             projectID: session.projectID.rawValue,
@@ -6320,7 +6322,8 @@ public final class AppStore: ConflictArbiter {
             branch: session.branch ?? "",
             lastSeq: session.lastSeq,
             diffStat: session.diffStat,
-            pendingApprovalCount: pendingApprovals,
+            pendingApprovalCount: pendingApprovals.count,
+            pendingQuestionCount: SessionSummary.questionCount(of: pendingApprovals.first),
             favorite: session.favorite,
             archived: session.archived,
             queuedMessage: session.queuedMessage,
