@@ -31,7 +31,7 @@ struct RemoteAccessSection: View {
     }
 
     var body: some View {
-        Section("Remote access") {
+        Section("Mesh") {
             // Trusted-tester application. TestFlight builds are gated behind an approved
             // application; this opens the web form (website/trusted-tester.html → the edge Worker).
             // Hidden once a phone pairs — a paired iPhone already proves trusted-tester access.
