@@ -206,7 +206,7 @@ public actor SyncHost {
         // refresh the Live Activity for phones registered for push. Off the fanout path (a
         // network round-trip must not stall broadcast delivery); `pushLiveActivity` dedupes.
         switch broadcast {
-        case .sessionUpdated, .approvalRequested, .approvalResolved:
+        case .sessionUpdated, .sessionList, .approvalRequested, .approvalResolved:
             if !liveActivityTokens.isEmpty {
                 Task { [weak self] in await self?.pushLiveActivity() }
             }

@@ -158,6 +158,11 @@ enum HostMsg: Codable {
     case pong
 }
 
+// `sessionList` is not only the `listSessions` answer: the host also PUSHES it unsolicited
+// after a session is deleted (a deletion has no per-session "updated" shape). Clients treat
+// any `sessionList` as a wholesale replacement of their mirrored list — the same handling
+// they already do on connect — so a removed row disappears without waiting for a reconnect.
+
 // The dashboard snapshot also rides account-level projections for the phone's home
 // surfaces: `usage` (subscription quota windows — the Mac's gauges) and `statusFeeds`
 // (provider incident feeds — the Mac's status pill), plus per-todo `triage`. All are

@@ -165,5 +165,9 @@ public enum HostBroadcast: Sendable {
     case approvalRequested(ApprovalRequest)
     case approvalResolved(ApprovalResolved)
     case sessionUpdated(WireSessionSummary)
+    /// The session *list* changed in a way `sessionUpdated` can't express — a deletion.
+    /// Clients replace their mirrored list wholesale (the same `HostMsg.sessionList` they
+    /// seed from on connect), so a removed row disappears without waiting for a reconnect.
+    case sessionList([WireSessionSummary])
     case dashboard(DashboardSnapshot)
 }

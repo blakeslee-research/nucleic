@@ -645,6 +645,54 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     }
 }
 
+/// A compact, `Sendable` view of a project *anywhere in the mesh* for the sidebar — the project
+/// analogue of `SessionSummary`. Local projects and projects mirrored from peer Macs both map
+/// into this one shape, so the sidebar renders a single list through a single code path and
+/// differentiates origin only by a globe badge. Semantics a local `Project` *derives* from its
+/// paths/defaults (`isNucleicControlled`, `nvrsionActive`) are carried as plain values here,
+/// because a remote project's truth rides the wire, not this Mac's filesystem.
+public struct ProjectSummary: Identifiable, Sendable, Equatable, Hashable {
+    public let id: ProjectID
+    public var name: String
+    public var isNucleicControlled: Bool
+    public var nvrsionActive: Bool
+    /// Whether sessions run in a sandbox container (drives the shield badge). Always false for
+    /// remote projects — the wire doesn't carry it, and the shield describes *this* Mac's runtime.
+    public var sandboxed: Bool
+    /// The `HostID` of the peer Mac this project lives on, or `nil` for a project on this Mac.
+    public var hostID: String?
+    /// The owning Mac's friendly name (resolved when the summary is built), for the globe
+    /// badge's tooltip. `nil` for local projects.
+    public var hostLabel: String?
+
+    public var isRemote: Bool { hostID != nil }
+
+    /// List-row identity, origin-qualified for the same reason as `SessionSummary.sidebarRowID`.
+    public var rowID: String { "\(hostID ?? "local")-\(id.rawValue)" }
+
+    public init(
+        id: ProjectID, name: String, isNucleicControlled: Bool = false,
+        nvrsionActive: Bool = false, sandboxed: Bool = false,
+        hostID: String? = nil, hostLabel: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.isNucleicControlled = isNucleicControlled
+        self.nvrsionActive = nvrsionActive
+        self.sandboxed = sandboxed
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+    }
+
+    public init(_ project: Project) {
+        self.init(
+            id: project.id, name: project.name,
+            isNucleicControlled: project.isNucleicControlled,
+            nvrsionActive: project.nvrsionActive,
+            sandboxed: project.sandbox?.enabled == true)
+    }
+}
+
 // MARK: - Slug derivation (WORKTREE_MANAGER §2)
 
 public enum Slug {
