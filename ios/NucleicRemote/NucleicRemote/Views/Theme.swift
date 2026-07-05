@@ -142,7 +142,10 @@ struct ResolvedPalette {
 
     static func make(_ mode: ColorVisionMode) -> ResolvedPalette {
         var p = base(mode)
-        p.accent = Palette.nightSoft(p.accent)
+        // The accent is the interactive tint (buttons, menus, toggles, links), not a calm
+        // status hue — night-softening the already-deep teal made it vanish on dark
+        // backgrounds, so dark mode brightens it instead.
+        p.accent = Palette.nightBright(p.accent)
         p.active = Palette.nightSoft(p.active)
         p.attention = Palette.nightSoft(p.attention)
         p.success = Palette.nightSoft(p.success)
@@ -192,6 +195,17 @@ enum Palette {
     /// `.preferredColorScheme`) — the UIKit twin of the Mac's `NSColor(name:)` provider.
     private static func dynamic(light: UIColor, dark: UIColor) -> Color {
         Color(UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light })
+    }
+
+    /// The inverse of `nightSoft`, for the interactive accent: light mode keeps `base`; dark
+    /// mode gets a brighter, lightly desaturated variant so the tint stays legible against
+    /// deep backgrounds and glass instead of sinking into them.
+    static func nightBright(_ base: Color) -> Color {
+        let ui = UIColor(base)
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a) else { return base }
+        let dark = UIColor(hue: h, saturation: s * 0.72, brightness: max(b, 0.85), alpha: a)
+        return dynamic(light: ui, dark: dark)
     }
 
     /// Light mode keeps `base`; dark mode gets a desaturated, dimmed variant — the same

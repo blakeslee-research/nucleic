@@ -115,6 +115,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// resolves the display name live from the paired-device list. Populated straight from the
     /// session, so no call site has to thread it.
     public var arrivedFromDeviceID: String?
+    /// The `HostID` of the peer Mac this session *lives on* (mesh session sync), or `nil` for a
+    /// session on this Mac. This is the origin marker that lets one summary type — and one row
+    /// view, one selection path, one set of store verbs — represent local and remote sessions
+    /// identically; the UI differentiates only by a globe. Remote summaries are built from the
+    /// peer's mirrored `WireSessionSummary` (see `init(wire:hostID:)`).
+    public var hostID: String?
 
     public init(
         _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
@@ -141,7 +147,46 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.lastUserMessageAt = session.lastUserMessageAt
         self.movedTo = movedTo
         self.arrivedFromDeviceID = session.arrivedFromDeviceID
+        self.hostID = nil
     }
+
+    /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
+    /// wire summary the peer mirrors to us. Fields the wire doesn't carry are view-state the
+    /// owner tracks per-Mac (unseen dot, autoship attention markers, question counts) — they
+    /// default to their quiet values rather than guessing. `createdAt`/`lastUserMessageAt`
+    /// fall back to `updatedAt`, so the shared sidebar comparators (favorites first, then
+    /// recency) order remote rows the way local ones sort.
+    public init(wire: WireSessionSummary, hostID: String) {
+        self.id = wire.sessionID
+        self.projectID = ProjectID(rawValue: wire.projectID)
+        self.title = wire.title
+        self.status = wire.status
+        self.disposition = wire.disposition
+        self.diffStat = wire.diffStat
+        self.pendingApprovalCount = wire.pendingApprovalCount
+        self.pendingQuestionCount = nil
+        self.auto = wire.auto
+        self.effort = wire.effort
+        self.favorite = wire.favorite
+        self.archived = wire.archived
+        self.unseenCompletion = false
+        self.lastEventWasAutoship = false
+        self.autoShipFailed = false
+        self.autoShipConflict = false
+        self.createdAt = wire.updatedAt
+        self.updatedAt = wire.updatedAt
+        self.lastUserMessageAt = nil
+        self.movedTo = wire.movedTo
+        self.arrivedFromDeviceID = wire.arrivedFrom?.deviceID
+        self.hostID = hostID
+    }
+
+    /// List-row identity for the sidebar's per-project session rows. Origin-qualified because
+    /// the same `SessionID` can legitimately appear twice in the one sidebar `List` — a
+    /// moved-away tombstone under its old local project while the live session is mirrored
+    /// back under its new owner's project — and duplicate `ForEach` IDs make SwiftUI reuse one
+    /// row's content for the other (the same bug `recentsRowID` guards against).
+    public var sidebarRowID: String { "\(hostID ?? "local")-\(id.rawValue)" }
 
     /// Builds a summary from the session's pending approvals, deriving both the
     /// approval count and — when the active block is an `AskUserQuestion` — its
@@ -352,6 +397,18 @@ public final class AppStore: ConflictArbiter {
             historicalToolGroupSignatures = []  // recomputed for the newly-opened chat in reloadOpen
             summaryToken += 1  // invalidate any in-flight summary for the previous session
             intelligenceWorkSeq += 1
+            // Mesh session sync: a session that lives on a peer Mac routes remotely from
+            // right here — the one selection path — so every writer of `openSessionID`
+            // (sidebar taps, Recents, deep links) opens local and remote sessions
+            // identically. Local records win inside `remoteSessionLocation`, so a moved-away
+            // tombstone still opens as the local tombstone, not its remote twin.
+            if let id = openSessionID, let remote = remoteSessionLocation(id) {
+                openHostID = remote.deviceID
+                openSession = Self.remoteSession(from: remote.summary)
+                remoteSessionTask = Task { [weak self] in
+                    await self?.streamRemoteSession(id, on: remote.deviceID)
+                }
+            }
             reloadTask = Task { await reloadOpen() }
         }
     }
@@ -803,13 +860,6 @@ public final class AppStore: ConflictArbiter {
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public private(set) var meshPeers: [PeerClient.PeerPresence] = []
 
-    /// Connected peer Macs that are mirroring sessions to us (mesh session sync) — what the sidebar
-    /// renders as extra "Mac" sections showing the union of the mesh. A peer that disconnects (or
-    /// leaves) drops out here immediately, taking its sessions with it.
-    public var meshHosts: [PeerClient.PeerPresence] {
-        meshPeers.filter { $0.connected && !$0.sessions.isEmpty }
-    }
-
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
     /// every Mac in the mesh shows identical totals. Equal to the local counts when no peer is
@@ -829,6 +879,84 @@ public final class AppStore: ConflictArbiter {
         }
         return merged
     }
+    /// Every project the sidebar shows — this Mac's plus every connected peer Mac's, mapped
+    /// into the one `ProjectSummary` shape and sorted by name exactly like the local list, so
+    /// remote projects interleave as if they were local (differentiated only by the globe
+    /// badge their `hostID` drives). A peer's projects come from its dashboard projection,
+    /// with headers synthesized from its session summaries until that dashboard arrives; a
+    /// peer that disconnects drops out (and takes its projects with it) the moment
+    /// `meshPeers` updates.
+    public var sidebarProjects: [ProjectSummary] {
+        var items = projects.map(ProjectSummary.init)
+        for peer in meshPeers where peer.connected {
+            let label = peer.label.isEmpty ? "another Mac" : peer.label
+            var seen: Set<ProjectID> = []
+            for wire in peer.dashboard?.projects ?? [] {
+                seen.insert(wire.id)
+                items.append(ProjectSummary(
+                    id: wire.id, name: wire.name,
+                    isNucleicControlled: wire.isNucleicControlled,
+                    hostID: peer.deviceID, hostLabel: label))
+            }
+            for s in peer.sessions where !s.archived {
+                let pid = ProjectID(rawValue: s.projectID)
+                guard !seen.contains(pid) else { continue }
+                seen.insert(pid)
+                items.append(ProjectSummary(
+                    id: pid, name: s.projectName, hostID: peer.deviceID, hostLabel: label))
+            }
+        }
+        return items.sorted { $0.name < $1.name }
+    }
+
+    /// Resolve a project *anywhere in the mesh* — local first, then each connected peer's
+    /// dashboard, then a header synthesized from the peer's session summaries. The unified
+    /// counterpart of `project(_:)` for call sites (window title, palettes, Recents subtext)
+    /// that must resolve remote projects identically to local ones.
+    public func projectSummary(_ id: ProjectID) -> ProjectSummary? {
+        if let local = projectsByID[id] { return ProjectSummary(local) }
+        for peer in meshPeers where peer.connected {
+            let label = peer.label.isEmpty ? "another Mac" : peer.label
+            if let wire = peer.dashboard?.projects.first(where: { $0.id == id }) {
+                return ProjectSummary(
+                    id: wire.id, name: wire.name,
+                    isNucleicControlled: wire.isNucleicControlled,
+                    hostID: peer.deviceID, hostLabel: label)
+            }
+            if let s = peer.sessions.first(where: { $0.projectID == id.rawValue }) {
+                return ProjectSummary(
+                    id: id, name: s.projectName, hostID: peer.deviceID, hostLabel: label)
+            }
+        }
+        return nil
+    }
+
+    /// Where a session lives when it isn't this Mac's: the owning connected peer and its
+    /// mirrored wire summary. Local records win — a session with a controller *or* a local
+    /// summary row (including a moved-away tombstone, whose live twin is mirrored back from
+    /// its new owner under the same `SessionID`) is never reported as remote, so ID-only
+    /// writers of `openSessionID` and the id-addressed local verbs can't be hijacked. Among
+    /// peers, a *live* copy wins over another peer's moved-away tombstone (both mirror the
+    /// same `SessionID` after a transfer between two other Macs) — routing to the tombstone's
+    /// host would subscribe to a session it no longer runs.
+    func remoteSessionLocation(_ id: SessionID) -> (deviceID: String, summary: WireSessionSummary)? {
+        guard controllers[id] == nil, !summaries.contains(where: { $0.id == id }) else { return nil }
+        var tombstone: (deviceID: String, summary: WireSessionSummary)?
+        for peer in meshPeers where peer.connected {
+            if let s = peer.sessions.first(where: { $0.sessionID == id }) {
+                if s.movedTo == nil { return (peer.deviceID, s) }
+                if tombstone == nil { tombstone = (peer.deviceID, s) }
+            }
+        }
+        return tombstone
+    }
+
+    /// Test hook: inject mesh presence directly. The live path assigns `meshPeers` from the
+    /// peer dialer's presence stream (`startSyncServer`), which tests don't stand up.
+    func setMeshPeersForTesting(_ peers: [PeerClient.PeerPresence]) {
+        meshPeers = peers
+    }
+
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
     public private(set) var inboundConnectedDeviceIDs: Set<String> = []
@@ -1496,6 +1624,10 @@ public final class AppStore: ConflictArbiter {
         do {
             try await database.saveProject(project)
             await loadProjects()
+            // The active-project set changed, and the session list only covers active
+            // projects — push the refreshed list so viewers drop (or regain) this
+            // project's sessions without waiting for a reconnect.
+            broadcastSessionListChanged()
         } catch {
             lastError = "\(archived ? "Archive" : "Unarchive") project failed: \(error)"
         }
@@ -1560,6 +1692,9 @@ public final class AppStore: ConflictArbiter {
         } catch {
             lastError = "Delete project failed: \(error)"
         }
+        // The per-session teardown above bypasses deleteSession, so push the refreshed list
+        // once for the whole batch — viewers drop the project's rows without a reconnect.
+        if !sessions.isEmpty { broadcastSessionListChanged() }
         // Deleting a control project may have removed the last user of the shared container.
         await reapSharedControlContainerIfUnused()
     }
@@ -1952,7 +2087,7 @@ public final class AppStore: ConflictArbiter {
     /// stray "orchestra" effort on an uncontrolled project (left over after it leaves control, or
     /// arriving from a remote) doesn't imply an orchestration the host has withheld.
     public func orchestraActive(_ summary: SessionSummary) -> Bool {
-        summary.isOrchestra && project(summary.projectID)?.isNucleicControlled == true
+        summary.isOrchestra && projectSummary(summary.projectID)?.isNucleicControlled == true
     }
 
     /// The project to act on by default: the open chat's project, else the first.
@@ -3867,18 +4002,45 @@ public final class AppStore: ConflictArbiter {
         self.tokensByDay = tokensByDay
     }
 
-    /// Non-archived chats for a project, favorites first, then by most recent user
+    /// Non-archived chats for a local project, favorites first, then by most recent user
     /// message (newest first) so the chats you're actively talking to rise to the top.
     /// Chats that have never received a user message fall back to their creation time.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
-        summaries
-            .filter { $0.projectID == projectID && !$0.archived }
-            .sorted {
-                let lhs = ($0.favorite ? 0 : 1, $0.lastUserMessageAt ?? $0.createdAt)
-                let rhs = ($1.favorite ? 0 : 1, $1.lastUserMessageAt ?? $1.createdAt)
-                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }   // favorites pinned on top
-                return lhs.1 > rhs.1                          // then newest message first
-            }
+        Self.sidebarOrder(summaries.filter { $0.projectID == projectID && !$0.archived })
+    }
+
+    /// The origin-aware variant the unified sidebar renders through (mesh session sync): a
+    /// local project answers from this Mac's records, a peer Mac's project from that peer's
+    /// mirrored list — keyed by the summary's own origin, never the bare `ProjectID`, so two
+    /// Macs holding the same id (a migrated app database) can't cross their session lists.
+    /// Same shape, same comparator, either origin.
+    public func summaries(for project: ProjectSummary) -> [SessionSummary] {
+        Self.sidebarOrder(sessionPool(of: project).filter { !$0.archived })
+    }
+
+    /// Favorites pinned on top, then newest user message (falling back to creation) first.
+    private static func sidebarOrder(_ list: [SessionSummary]) -> [SessionSummary] {
+        list.sorted {
+            let lhs = ($0.favorite ? 0 : 1, $0.lastUserMessageAt ?? $0.createdAt)
+            let rhs = ($1.favorite ? 0 : 1, $1.lastUserMessageAt ?? $1.createdAt)
+            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }   // favorites pinned on top
+            return lhs.1 > rhs.1                          // then newest message first
+        }
+    }
+
+    /// Every summary belonging to `project`, drawn from its own origin: this Mac's records
+    /// for a local project, the owning peer's mirrored session list for a remote one (empty
+    /// when that peer is gone — its rows leave with it).
+    private func sessionPool(of project: ProjectSummary) -> [SessionSummary] {
+        guard let hostID = project.hostID else {
+            return summaries.filter { $0.projectID == project.id }
+        }
+        guard let peer = meshPeers.first(where: { $0.connected && $0.deviceID == hostID }) else {
+            return []
+        }
+        return peer.sessions
+            .filter { $0.projectID == project.id.rawValue }
+            .map { SessionSummary(wire: $0, hostID: hostID) }
     }
 
     /// Whether any non-archived chat in this project is mid-turn (provisioning, running, or
@@ -3897,23 +4059,51 @@ public final class AppStore: ConflictArbiter {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// The most-recently-active non-archived chats across every project, newest
-    /// first, capped at `limit`. Powers the sidebar's "Recents" section, which
-    /// shows the session title with its project name as subtext.
+    /// Origin-aware variant for the unified sidebar — see `summaries(for project:)`.
+    public func archivedSummaries(for project: ProjectSummary) -> [SessionSummary] {
+        sessionPool(of: project)
+            .filter { $0.archived }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// The most-recently-active non-archived chats across every project — this Mac's and
+    /// every connected peer's (mesh session sync), so Recents reads as one coherent surface
+    /// over the whole mesh — newest first, capped at `limit`. Powers the sidebar's "Recents"
+    /// section, which shows the session title with its project name as subtext.
     public func recentSummaries(limit: Int = 8) -> [SessionSummary] {
-        summaries
+        (summaries + remoteSummaries())
             .filter { !$0.archived }
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(limit)
             .map { $0 }
     }
 
+    /// Every connected peer Mac's *live* mirrored sessions, mapped into the local summary
+    /// shape — the cross-mesh feed behind Recents (both call sites drop archived rows, so
+    /// they're filtered at the source). Deduped two ways so the one session never renders
+    /// twice in a cross-mesh list: a live LOCAL row shadows a peer's copy of the same id, and
+    /// the first peer's live copy shadows another peer's (a moved session's old owner mirrors
+    /// only an archived tombstone, which the archived filter already drops — so an archived
+    /// local tombstone must NOT shadow the live twin its new owner mirrors back).
+    private func remoteSummaries() -> [SessionSummary] {
+        var seen = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
+        var result: [SessionSummary] = []
+        for peer in meshPeers where peer.connected {
+            for wire in peer.sessions where !wire.archived && !seen.contains(wire.sessionID) {
+                seen.insert(wire.sessionID)
+                result.append(SessionSummary(wire: wire, hostID: peer.deviceID))
+            }
+        }
+        return result
+    }
+
     /// How many non-archived chats were active within the last `window` (default 24h),
-    /// measured by `updatedAt`. Drives the Recents header's "N recent" rollup — unlike
-    /// `recentSummaries` it isn't capped at eight, so it reflects the true count of the
-    /// day's chats rather than just the rows on screen.
+    /// measured by `updatedAt`, across this Mac and every connected peer. Drives the Recents
+    /// header's "N recent" rollup — unlike `recentSummaries` it isn't capped at eight, so it
+    /// reflects the true count of the day's chats rather than just the rows on screen.
     public func recentCount(within window: TimeInterval = 24 * 3600, now: Date = Date()) -> Int {
-        summaries.filter { !$0.archived && now.timeIntervalSince($0.updatedAt) < window }.count
+        (summaries + remoteSummaries())
+            .filter { !$0.archived && now.timeIntervalSince($0.updatedAt) < window }.count
     }
 
     // MARK: - Session lifecycle
@@ -4030,6 +4220,11 @@ public final class AppStore: ConflictArbiter {
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
+        // Push the new row to connected viewers (phones, peer Macs mirroring this sidebar).
+        // An *idle* creation (empty prompt — Cmd-N, or a peer's remote "New chat") emits no
+        // transcript event, so without this it stays invisible to them until the next
+        // reconnect or unrelated broadcast.
+        broadcast(.sessionUpdated(wireSummary(for: session)))
 
         observe(controller, sessionID)
         if !trimmedPrompt.isEmpty {
@@ -4040,6 +4235,15 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
+        // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner
+        // over the mesh, optimistically dropping it from the open strip (the owner confirms
+        // via its approvalResolved broadcast). Mirrors `respondToApproval`'s remote branch —
+        // without this the approval bar silently no-ops for a remote session.
+        if let hostID = openHostID {
+            await peerClient?.respondRemoteApproval(id, decision, on: hostID)
+            openApprovals.removeAll { $0.id == id }
+            return
+        }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         do { try await controller.respondToApproval(id, decision) }
         catch { lastError = "Approval failed: \(error)" }
@@ -4169,43 +4373,157 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func interruptOpenSession() async {
+        // A remote (peer Mac) session runs on its owner — interrupt it there (mesh session sync).
+        if let hostID = openHostID, let sessionID = openSessionID {
+            await peerClient?.sendCommand(.interrupt(sessionID), to: hostID)
+            return
+        }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         await controller.interrupt()
     }
 
     public func renameOpenSession(to title: String) async {
+        if await sendToOpenSessionOwner({ .renameSession($0, title) },
+            onSent: { if var s = openSession { s.title = title; openSession = s } }) { return }
         await mutateOpenSession { await $0.rename(title) }
     }
 
     /// Set the model (nil = default) for the open session's next turn.
     public func setOpenSessionModel(_ model: String?) async {
+        if await sendToOpenSessionOwner({ .setSessionModel($0, model) },
+            onSent: { if var s = openSession { s.model = model; openSession = s } }) { return }
         await mutateOpenSession { await $0.setModel(model) }
     }
 
     /// Set the reasoning effort (nil = default) for the open session's next turn.
     public func setOpenSessionEffort(_ effort: String?) async {
+        if await sendToOpenSessionOwner({ .setSessionEffort($0, effort) },
+            onSent: { if var s = openSession { s.effort = effort; openSession = s } }) { return }
         await mutateOpenSession { await $0.setEffort(effort) }
     }
 
     /// Toggle Claude's auto-approval mode for the open session's next turn.
     public func setOpenSessionAuto(_ auto: Bool) async {
+        if await sendToOpenSessionOwner({ .setSessionAuto($0, auto) },
+            onSent: { if var s = openSession { s.auto = auto; openSession = s } }) { return }
         await mutateOpenSession { await $0.setAuto(auto) }
     }
 
     /// Toggle autoship for the open session. Enabling it also enables auto-approval
     /// (shipping requires an autonomous run); the controller couples the two.
     public func setOpenSessionAutoShip(_ autoShip: Bool) async {
+        if await sendToOpenSessionOwner({ .setSessionAutoShip($0, autoShip) },
+            onSent: { if var s = openSession { s.autoShip = autoShip; openSession = s } }) { return }
         await mutateOpenSession { await $0.setAutoShip(autoShip) }
     }
 
     /// Set the autoship destination branch for the open session. `nil` clears the override so
     /// the session inherits the project's autoship branch (the project root repo by default).
     public func setOpenSessionShipBranch(_ branch: String?) async {
+        if await sendToOpenSessionOwner({ .setSessionShipBranch($0, branch) },
+            onSent: { if var s = openSession { s.shipBranch = branch; openSession = s } }) { return }
         await mutateOpenSession { await $0.setShipBranch(branch) }
+    }
+
+    /// Archive/unarchive the *open* session wherever it lives — the detail view's Unarchive
+    /// button routes here so it works for a peer Mac's chat exactly like a local one.
+    public func setOpenSessionArchived(_ archived: Bool) async {
+        if await sendToOpenSessionOwner({ .setArchived($0, archived) },
+            onSent: { if var s = openSession { s.archived = archived; openSession = s } }) { return }
+        guard let sessionID = openSessionID else { return }
+        await setSessionArchived(sessionID, archived)
+    }
+
+    /// When the open session lives on a peer Mac (mesh session sync), route the verb `make`
+    /// builds to its owner and return true; false means the open session is local (or none
+    /// is open) and the caller should mutate its controller as ever. On delivery, `onSent`
+    /// applies the caller's optimistic `openSession` touch-up (immediate header feedback; the
+    /// owner's `sessionUpdated` broadcast confirms) and a `listSessions` pull converges the
+    /// sidebar mirror even against an owner that predates the mutation broadcasts. When the
+    /// peer is unreachable the failure is surfaced instead — no optimistic lie.
+    private func sendToOpenSessionOwner(
+        _ make: (SessionID) -> ClientMsg, onSent: () -> Void
+    ) async -> Bool {
+        guard let hostID = openHostID, let sessionID = openSessionID else { return false }
+        if await peerClient?.sendCommand(make(sessionID), to: hostID) == true {
+            onSent()
+            await peerClient?.sendCommand(.listSessions, to: hostID)
+        } else {
+            lastError = "\(openSession?.title ?? "That chat")’s Mac isn’t reachable right now — nothing was changed."
+        }
+        return true
     }
 
     public func setSessionFavorite(_ id: SessionID, _ favorite: Bool) async {
         await mutateSession(id) { await $0.setFavorite(favorite) }
+    }
+
+    // MARK: - Origin-aware sidebar verbs (mesh session sync)
+    // The sidebar's rows act through these summary-shaped overloads so the same context menu
+    // and swipe actions work identically on local and remote sessions: a summary carrying a
+    // `hostID` routes its verb to the owning Mac over the mesh (the same wire verbs a phone
+    // uses; mesh Macs grant each other control scope), and the owner's `sessionUpdated` /
+    // `sessionList` broadcasts refresh our mirrored copy. A local summary falls through to
+    // the id-addressed local verb.
+
+    public func setSessionFavorite(_ summary: SessionSummary, _ favorite: Bool) async {
+        if let hostID = summary.hostID {
+            await sendToPeer(.setFavorite(summary.id, favorite), host: hostID, about: summary.title)
+            return
+        }
+        await setSessionFavorite(summary.id, favorite)
+    }
+
+    public func setSessionArchived(_ summary: SessionSummary, _ archived: Bool) async {
+        if let hostID = summary.hostID {
+            await sendToPeer(.setArchived(summary.id, archived), host: hostID, about: summary.title)
+            // Archiving puts the chat away on its owner; match the local behavior of closing
+            // it here if it's the one open. Origin-qualified: the raw id alone would also
+            // close this Mac's open tombstone of a moved session (same `SessionID`).
+            if archived, openSessionID == summary.id, openHostID == hostID { openSessionID = nil }
+            return
+        }
+        await setSessionArchived(summary.id, archived)
+    }
+
+    public func deleteSession(_ summary: SessionSummary) async {
+        if let hostID = summary.hostID {
+            if openSessionID == summary.id, openHostID == hostID { openSessionID = nil }
+            await sendToPeer(.deleteSession(summary.id), host: hostID, about: summary.title)
+            return
+        }
+        await deleteSession(summary.id)
+    }
+
+    /// Send a session verb to its owning Mac, then pull a fresh session list from it so this
+    /// Mac's mirror converges even against an owner that predates the mutation broadcasts
+    /// (`listSessions` is a v1 verb whose reply replaces the mirrored list). Surfaces the
+    /// failure when the peer isn't reachable instead of pretending the verb landed.
+    private func sendToPeer(_ msg: ClientMsg, host hostID: String, about title: String) async {
+        guard await peerClient?.sendCommand(msg, to: hostID) == true else {
+            lastError = "“\(title)”’s Mac isn’t reachable right now — nothing was changed."
+            return
+        }
+        await peerClient?.sendCommand(.listSessions, to: hostID)
+    }
+
+    /// Start a new chat in a project that lives on a peer Mac (mesh session sync) — the same
+    /// wire verb a phone's composer uses, so the chat runs on the project's owner and appears
+    /// in everyone's sidebar through the owner's broadcasts (with a list/dashboard pull as
+    /// the convergence backstop for owners that don't broadcast creations).
+    public func startRemoteChat(
+        in project: ProjectSummary, message: String,
+        model: String? = nil, effort: String? = nil, auto: Bool = false
+    ) async {
+        guard let hostID = project.hostID else { return }
+        guard await peerClient?.sendCommand(.startChat(StartChatRequest(
+            projectID: project.id, message: message, model: model, effort: effort,
+            auto: auto)), to: hostID) == true else {
+            lastError = "\(project.hostLabel ?? "That Mac") isn’t reachable right now — the chat wasn’t started."
+            return
+        }
+        await peerClient?.sendCommand(.listSessions, to: hostID)
+        await peerClient?.sendCommand(.listDashboard, to: hostID)
     }
 
     /// Manually mark a chat "Done" from the sidebar — the recovery action for a chat stuck
@@ -4307,7 +4625,18 @@ public final class AppStore: ConflictArbiter {
         summaries.removeAll { $0.id == id }
         updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
+        broadcastSessionListChanged()
         await reapSharedControlContainerIfUnused()
+    }
+
+    /// Push the whole refreshed session list to connected viewers (phones, peer Macs
+    /// mirroring this sidebar). Removals have no per-session "updated" shape — a deletion, a
+    /// project archive/delete, a transfer hiding or restoring a session — so the list itself
+    /// is the broadcast; clients replace their mirror wholesale (the same handling they do on
+    /// connect). Skipped (cheaply) when no sync server is up.
+    private func broadcastSessionListChanged() {
+        guard syncBroadcastContinuation != nil else { return }
+        Task { broadcast(.sessionList(await sessionSummaries())) }
     }
 
     private func mutateOpenSession(_ body: (SessionController) async -> Void) async {
@@ -4321,6 +4650,11 @@ public final class AppStore: ConflictArbiter {
         let snapshot = await controller.snapshot
         if id == openSessionID { openSession = snapshot.session }
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        // These mutations (favorite/archive/rename/disposition) emit no transcript event, so
+        // push the refreshed summary explicitly — connected viewers (phones, peer Macs
+        // mirroring this sidebar) would otherwise not see the change until the next event.
+        broadcast(.sessionUpdated(
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
     }
 
     /// Append a system log line to the open session's chat (e.g. header git actions).
@@ -4354,6 +4688,15 @@ public final class AppStore: ConflictArbiter {
 
     public func discardOpenSession() async {
         guard let sessionID = openSessionID else { return }
+        // A remote (peer Mac) session is deleted on its owner (mesh session sync) — the local
+        // path would close the view while deleting nothing. The owner's sessionList broadcast
+        // (or the listSessions pull, for older owners) drops the mirrored row.
+        if let hostID = openHostID {
+            let title = openSession?.title ?? "That chat"
+            openSessionID = nil
+            await sendToPeer(.deleteSession(sessionID), host: hostID, about: title)
+            return
+        }
         await deleteSession(sessionID)
     }
 
@@ -4753,11 +5096,36 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Open a remote (peer Mac) session (mesh session sync)
 
-    /// Open a session that lives on a peer Mac: stream its transcript + approvals here so the detail
-    /// view renders it, and route interaction to the owner. Assigning `openSessionID` runs the local
-    /// `reloadOpen` (which no-ops for a remote session); we then drive the remote stream.
+    /// Open any session the sidebar shows — local or on a peer Mac — from its summary row.
+    /// The summary's `hostID` is the row's own origin, so this stays correct even when the
+    /// same `SessionID` exists both as a local moved-away tombstone and as the live session
+    /// mirrored back from its new owner (the ID-only `openSessionID` path prefers the local
+    /// record in that collision).
+    public func openSession(_ summary: SessionSummary) {
+        guard let hostID = summary.hostID else {
+            openSessionID = summary.id
+            return
+        }
+        if let wire = meshPeers.first(where: { $0.deviceID == hostID })?
+            .sessions.first(where: { $0.sessionID == summary.id }) {
+            openRemoteSession(wire, on: hostID)
+        }
+    }
+
+    /// Open a session that lives on a peer Mac: stream its transcript + approvals here so the
+    /// detail view renders it, and route interaction to the owner. Assigning `openSessionID`
+    /// routes remotely on its own now (see its `didSet`); the explicit wiring below covers
+    /// what the roster lookup can't: a summary that hasn't landed in `meshPeers` yet, a live
+    /// twin shadowed by its local tombstone, the lookup binding a moved session to the wrong
+    /// peer (the caller's `deviceID` is authoritative — it's the row the user clicked), and a
+    /// same-session re-click after the owning Mac dropped and came back (the didSet no-ops on
+    /// a same-value assignment, so the re-click is the user's re-subscribe action).
     public func openRemoteSession(_ summary: WireSessionSummary, on deviceID: String) {
-        openSessionID = summary.sessionID       // didSet resets state + clears openHostID
+        let sameSelection = openSessionID == summary.sessionID
+        openSessionID = summary.sessionID       // didSet resets state + routes if resolvable
+        // A changed selection the didSet already routed to this same host must not
+        // double-subscribe; everything else re-wires to the caller's host.
+        if !sameSelection, openHostID == deviceID { return }
         openHostID = deviceID
         openSession = Self.remoteSession(from: summary)
         let sessionID = summary.sessionID
@@ -4767,6 +5135,9 @@ public final class AppStore: ConflictArbiter {
 
     private func streamRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
         guard let pc = peerClient else { return }
+        // Cancelled before ever running (openRemoteSession re-wired to a different host in
+        // the same main-actor turn the didSet spawned this) — don't subscribe at all.
+        guard !Task.isCancelled else { return }
         // Full-transcript mesh sync: seed the view from the local mirror (full history, instant)
         // before the live stream lands, and resume the subscription from what we already hold so
         // the host replays only the gap — no 200-event cap, no hole. With no mirror, `sinceSeq: 0`
@@ -4815,7 +5186,13 @@ public final class AppStore: ConflictArbiter {
             id: s.sessionID, projectID: ProjectID(rawValue: s.projectID), backend: s.backend,
             title: s.title, status: s.status, worktreePath: nil, branch: s.branch,
             model: s.model, effort: s.effort, lastSeq: s.lastSeq, transcriptPath: "",
-            diffStat: s.diffStat, favorite: s.favorite, archived: s.archived,
+            diffStat: s.diffStat,
+            // Carry the owner's automation truth — the header renders these, and a default
+            // `auto: false` here made the detail view's control-project reconcile fire a
+            // spurious setSessionAuto(true) at the owner on every open.
+            auto: s.auto, autoShip: s.autoShip, shipBranch: s.shipBranch,
+            favorite: s.favorite, archived: s.archived,
+            queuedMessage: s.queuedMessage, queuedMessages: s.queuedMessages,
             createdAt: s.updatedAt, updatedAt: s.updatedAt)
     }
 
@@ -6284,6 +6661,9 @@ extension AppStore: SyncHostBridge {
             observe(controller, id)
             if let removedSummary { upsertSummary(removedSummary) }
             if wasOpen { openSessionID = id }  // a failed move returns the user to the open chat
+            // Mid-transfer the session is hidden from the wire list; a viewer that refreshed
+            // in that window dropped the row — push the restored list so it comes back.
+            broadcastSessionListChanged()
         }
 
         let session = await controller.snapshot.session
@@ -6656,9 +7036,13 @@ extension AppStore: SyncHostBridge {
         guard let project = projectsByID[request.projectID] else {
             throw WireError(code: .unknownSession, message: "no such project")
         }
+        // reveal: false — a chat started from another device (phone composer, a peer Mac's
+        // unified sidebar) must not yank THIS Mac's open view over to it; the initiator sees
+        // the new row through the creation broadcast instead.
         _ = await startChat(
             in: project, message: request.message, model: request.model, effort: request.effort,
-            base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree, auto: request.auto)
+            base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
+            auto: request.auto, reveal: false)
         await pushDashboard()
     }
 
@@ -6686,13 +7070,13 @@ extension AppStore: SyncHostBridge {
     }
 
     public func renameSession(_ id: SessionID, to title: String) async throws {
-        await controllers[id]?.rename(title)
+        try await mutateSessionForRemote(id) { await $0.rename(title) }
     }
     public func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {
-        await controllers[id]?.setFavorite(favorite)
+        try await mutateSessionForRemote(id) { await $0.setFavorite(favorite) }
     }
     public func setArchived(_ id: SessionID, _ archived: Bool) async throws {
-        await controllers[id]?.setArchived(archived)
+        try await mutateSessionForRemote(id) { await $0.setArchived(archived) }
     }
     public func deleteSessionRemote(_ id: SessionID) async throws {
         await deleteSession(id)
@@ -6812,6 +7196,9 @@ extension AppStore: SyncHostBridge {
         await body(controller)
         let snapshot = await controller.snapshot
         if id == openSessionID { openSession = snapshot.session }
+        // Refresh this Mac's own sidebar too — a favorite/archive/rename arriving over the
+        // wire is the same mutation the local UI makes, and must render the same way.
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         broadcast(.sessionUpdated(
             wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
     }

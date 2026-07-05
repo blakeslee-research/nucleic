@@ -164,13 +164,14 @@ struct SessionDetailView: View {
     }
 
     /// Shown when the open session lives on a peer Mac (mesh session sync): the transcript is
-    /// mirrored live, and messages/approvals route to the owning Mac. Local-only header actions
-    /// (model/effort, integrate, worktree ops) don't apply and are inert here.
+    /// mirrored live, and messages, approvals, and the header's session controls (rename,
+    /// model/effort, Auto/Ship, interrupt) route to the owning Mac. Worktree-rooted chrome
+    /// (files/terminal/editor panels, Build/Run, git ops) stays local-only.
     @ViewBuilder
     private var meshViewingBanner: some View {
         HStack(spacing: 6) {
-            Image(systemName: "desktopcomputer")
-            Text("On another Mac — it runs there; your messages and approvals go to it.")
+            Image(systemName: "globe")
+            Text("On another Mac — it runs there; your messages, approvals, and controls go to it.")
                 .font(.caption)
             Spacer()
         }
@@ -397,8 +398,10 @@ struct SessionDetailView: View {
     }
 
     /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
+    /// Resolved through `projectSummary` so a Control chat on a peer Mac themes and gates
+    /// identically to a local one (mesh session sync; the owner applies the real control gate).
     private var isControlProject: Bool {
-        session.flatMap { store.project($0.projectID) }?.isNucleicControlled == true
+        session.flatMap { store.projectSummary($0.projectID) }?.isNucleicControlled == true
     }
 
     private var effortMenu: some View {
@@ -1389,9 +1392,11 @@ struct SessionDetailView: View {
             .task(id: session?.projectID) { await loadShipBranches() }
             // Auto is locked on under Nucleic Control; reconcile any legacy chat that predates
             // that rule so the agent actually runs autonomously, matching the locked-on toggle.
-            // (New chats are already created auto-on.)
+            // (New chats are already created auto-on.) Owner-only: a chat mirrored from a peer
+            // Mac is reconciled where it lives — firing setSessionAuto at the owner on every
+            // open would bump its updatedAt and reorder Recents mesh-wide just for looking.
             .task(id: session?.id) {
-                if isControlProject, session?.auto == false {
+                if store.openHostID == nil, isControlProject, session?.auto == false {
                     await store.setOpenSessionAuto(true)
                 }
             }
@@ -1494,9 +1499,10 @@ struct SessionDetailView: View {
 
     /// Flip the open chat out of the archive, restoring an interactive composer and
     /// transcript. Wired to the Unarchive button that replaces send while archived.
+    /// Routed through the open-session verb so it reaches a peer Mac's chat too — the
+    /// id-addressed setter silently no-ops without a local controller.
     private func unarchive() {
-        guard let id = session?.id else { return }
-        Task { await store.setSessionArchived(id, false) }
+        Task { await store.setOpenSessionArchived(false) }
     }
 
     /// Menu label for an integration strategy, reused in the chat log line.

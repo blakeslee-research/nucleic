@@ -59,8 +59,10 @@ struct RootView: View {
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var palette: AppPalette {
         // Lavender accent only while operating inside a Nucleic Control project; teal otherwise.
+        // Resolved through `projectSummary` so a Control project on a peer Mac paints the same
+        // lavender a local one does (mesh session sync — remote reads as local).
         let controlled = store.contextProjectID
-            .flatMap { store.project($0)?.isNucleicControlled } ?? false
+            .flatMap { store.projectSummary($0)?.isNucleicControlled } ?? false
         return AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
                                controlled: controlled)
     }
@@ -70,7 +72,7 @@ struct RootView: View {
     /// so its rows can't inherit the globally-active project's `palette` (which would paint
     /// non-control projects lavender whenever a Control project is open) — each project's header
     /// and session rows resolve their own accent from their own control status.
-    private func palette(for project: Project) -> AppPalette {
+    private func palette(for project: ProjectSummary) -> AppPalette {
         AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
                         controlled: project.isNucleicControlled)
     }
@@ -156,6 +158,11 @@ struct RootView: View {
                         PaneledChatView()
                     } else if let projectID = store.openProjectID, let project = store.project(projectID) {
                         ProjectView(project: project)
+                    } else if let projectID = store.openProjectID,
+                              let summary = store.projectSummary(projectID), summary.isRemote {
+                        // A project on a peer Mac (mesh session sync): the same overview page,
+                        // driven by the mirrored summaries instead of local records.
+                        RemoteProjectView(project: summary)
                     } else {
                         HomeView()
                     }
@@ -370,7 +377,7 @@ struct RootView: View {
             // inter-row spacing above and below it, which (with the project header's top inset)
             // read far too tall. The first project header's top inset carries the separation.
             topModeSection
-            if store.projects.isEmpty {
+            if store.sidebarProjects.isEmpty {
                 Text("Add a project to begin").foregroundStyle(.secondary)
             }
             // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
@@ -378,7 +385,15 @@ struct RootView: View {
             // for a section collapse triangle), which pushes session titles right
             // until they clip. Rendering the header as a top-level row and the
             // sessions as its siblings keeps them flush to the column edge.
-            ForEach(store.projects) { project in
+            //
+            // One tree for the whole mesh (mesh session sync): `sidebarProjects` interleaves
+            // every connected peer Mac's projects with this Mac's, sorted by name, and
+            // `summaries(for:)` serves both origins — so a remote project renders through
+            // exactly these rows, differentiated only by its header's globe badge. Rows are
+            // keyed origin-qualified (`rowID` / `sidebarRowID`): a moved session's local
+            // tombstone and its live twin mirrored back from its new owner share a raw ID,
+            // and duplicate `ForEach` IDs make SwiftUI bleed one row's content into the other.
+            ForEach(store.sidebarProjects, id: \.rowID) { project in
                 // While the project's repo is relocating, lock the whole block: its
                 // sessions gray out and stop responding to taps/swipes.
                 let isMoving = store.moveProgress(of: project.id) != nil
@@ -391,7 +406,7 @@ struct RootView: View {
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
-                let sessions = store.summaries(for: project.id)
+                let sessions = store.summaries(for: project)
                 if sessions.isEmpty {
                     Text("No chats yet").font(.caption).foregroundStyle(.secondary)
                 }
@@ -399,7 +414,7 @@ struct RootView: View {
                 let isCollapsed = collapsedProjects.contains(project.id)
                 let visibleSessions = isCollapsed ? Array(sessions.prefix(collapsedSessionLimit))
                                                   : sessions
-                ForEach(visibleSessions) { summary in
+                ForEach(visibleSessions, id: \.sidebarRowID) { summary in
                     sessionRow(summary)
                         .environment(\.appPalette, pal)
                         .opacity(isMoving ? 0.45 : 1)
@@ -412,59 +427,20 @@ struct RootView: View {
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
-                let archived = store.archivedSummaries(for: project.id)
+                let archived = store.archivedSummaries(for: project)
                 if !archived.isEmpty {
                     archivedHeader(for: project, count: archived.count)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                     if expandedArchive.contains(project.id) {
-                        ForEach(archived) { summary in
+                        ForEach(archived, id: \.sidebarRowID) { summary in
                             sessionRow(summary)
                                 .environment(\.appPalette, pal)
                                 .opacity(isMoving ? 0.45 : 0.7)
                                 .disabled(isMoving)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
-                    }
-                }
-            }
-            // Mesh session sync: every connected peer Mac's projects, mirrored read-only and shown
-            // just like this Mac's own projects — each project header over its session rows — but
-            // marked with a globe badge (the peer analogue of the Control atom / nvrsion ∞) so it
-            // reads as living on another Mac. They appear when that Mac joins/connects and vanish the
-            // instant it disconnects or leaves the mesh (`store.meshHosts` drops it).
-            ForEach(store.meshHosts) { host in
-                let hostLabel = host.label.isEmpty ? "another Mac" : host.label
-                // Group the peer's live (non-archived) sessions by project so each remote project
-                // gets its own header + session list, matching the local layout above. Projects are
-                // ordered by their most-recent session activity (newest first).
-                let byProject = Dictionary(grouping: host.sessions.filter { !$0.archived },
-                                           by: { $0.projectID })
-                let orderedProjectIDs = byProject.keys.sorted { a, b in
-                    let ta = byProject[a]?.map(\.updatedAt).max() ?? .distantPast
-                    let tb = byProject[b]?.map(\.updatedAt).max() ?? .distantPast
-                    return ta > tb
-                }
-                ForEach(orderedProjectIDs, id: \.self) { projectID in
-                    let sessions = (byProject[projectID] ?? []).sorted { $0.updatedAt > $1.updatedAt }
-                    // Prefer the peer's dashboard projection for the project's name / Control status;
-                    // fall back to what the session summaries carry until that dashboard arrives.
-                    let wire = host.dashboard?.projects.first { $0.id.rawValue == projectID }
-                    let projectName = wire?.name ?? sessions.first?.projectName ?? "Project"
-                    let isControlled = wire?.isNucleicControlled ?? false
-                    remoteProjectHeader(name: projectName, isControlled: isControlled, hostLabel: hostLabel)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    ForEach(sessions, id: \.sessionID) { summary in
-                        MeshSessionRow(
-                            summary: summary,
-                            isOpen: store.openSessionID == summary.sessionID && store.openHostID == host.deviceID,
-                            onOpen: { store.openRemoteSession(summary, on: host.deviceID) })
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
                     }
                 }
             }
@@ -496,41 +472,13 @@ struct RootView: View {
         .scrollContentBackground(.hidden)
     }
 
-    /// Header for a project that lives on a peer Mac (mesh session sync) — styled exactly like a
-    /// local project header (`projectHeader`) so the peer's projects read as first-class rows in the
-    /// sidebar, but carrying a globe badge (the peer analogue of the Control atom / nvrsion ∞) to
-    /// mark it as mirrored from another Mac. `hostLabel` names that Mac for the badge's tooltip.
-    @ViewBuilder
-    private func remoteProjectHeader(name: String, isControlled: Bool, hostLabel: String) -> some View {
-        HStack(spacing: 4) {
-            Text(name)
-                .font(.title3.weight(.semibold))
-                .textCase(nil)
-            // A remote Nucleic Control project keeps the same lavender atom a local one shows…
-            if isControlled {
-                Image(systemName: "atom")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
-                    .help("\(name) is a Nucleic Control project")
-            }
-            // …and every remote project gets a globe marking that it lives on another Mac, mirrored
-            // live over the mesh — sitting where a local project's Control/nvrsion badges would.
-            Image(systemName: "globe")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .help("\(name) is on \(hostLabel) — mirrored live over the mesh")
-            Spacer(minLength: 0)
-        }
-        .padding(.top, 6).padding(.bottom, 6)
-    }
-
     /// A hidden, non-interactive recent-session row used only to measure one card's height
     /// into `sessionCardHeight` (rendered outside the List so its geometry reads cleanly).
     /// Falls back silently to the seeded default when there are no recents to sample.
     @ViewBuilder
     private var cardHeightSampler: some View {
         if let sample = store.recentSummaries().first {
-            SessionRow(summary: sample, projectName: store.project(sample.projectID)?.name,
+            SessionRow(summary: sample, projectName: store.projectSummary(sample.projectID)?.name,
                        isOrchestraActive: store.orchestraActive(sample))
                 .fixedSize(horizontal: false, vertical: true)
                 .opacity(0)
@@ -550,17 +498,18 @@ struct RootView: View {
     private var sectionMaxHeight: CGFloat { sessionCardHeight * 8 }
 
     /// Window title: the app name on the dashboard, the project name once a chat is
-    /// open within a project.
+    /// open within a project. Resolved through `projectSummary` so a chat on a peer Mac
+    /// titles the window with its project name exactly like a local one.
     private var windowTitle: String {
         guard let sessionID = store.openSessionID else {
-            if let projectID = store.openProjectID, let project = store.project(projectID) {
+            if let projectID = store.openProjectID, let project = store.projectSummary(projectID) {
                 return project.name
             }
             return "Nucleic"
         }
         let projectID = store.openSession?.projectID
             ?? store.summaries.first(where: { $0.id == sessionID })?.projectID
-        if let projectID, let project = store.project(projectID) { return project.name }
+        if let projectID, let project = store.projectSummary(projectID) { return project.name }
         return "Nucleic"
     }
 
@@ -580,11 +529,16 @@ struct RootView: View {
     private let collapsedSessionLimit = 3
 
     @ViewBuilder
-    private func projectHeader(_ project: Project) -> some View {
+    private func projectHeader(_ project: ProjectSummary) -> some View {
         // While a project's repo is relocating it's locked: its open/new-chat buttons are
         // disabled and the name dims, with a "Moving, this may take a while…" tag to the right of
         // the name and a progress bar + liveness/stall indicator + Cancel below.
         let move = store.moveProgress(of: project.id)
+        // The full local record behind this header, when the project lives on this Mac — the
+        // project-level mutations (rename/convert/archive/delete) act on it. `nil` for a peer
+        // Mac's project: those verbs manage this Mac's project *list*, so they stay local-only
+        // (the sessions inside a remote project carry the full verb set).
+        let localProject = project.isRemote ? nil : store.project(project.id)
         // This project's own accent (lavender only if it's a Control project) — not the
         // globally-active project's, so a non-control project keeps teal even while a Control
         // project is open.
@@ -606,7 +560,7 @@ struct RootView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
                                 .help("\(project.name) is a Nucleic Control project")
-                        } else if project.sandbox?.enabled == true {
+                        } else if project.sandboxed {
                             Image(systemName: "shield.lefthalf.filled")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(pal.accent)
@@ -620,6 +574,16 @@ struct RootView: View {
                                 .foregroundStyle(pal.accent)
                                 .help("nvrsion is on for \(project.name) — edits version "
                                     + "continuously in a shared workspace.")
+                        }
+                        // A project on a peer Mac carries a globe — the *only* mark that
+                        // differentiates it from a local project (mesh session sync) — sitting
+                        // where the Control/nvrsion badges do.
+                        if project.isRemote {
+                            Image(systemName: "globe")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .help("\(project.name) is on \(project.hostLabel ?? "another Mac")"
+                                    + " — mirrored live over the mesh")
                         }
                         // While moving, a "this may take a while" tag sits to the right of the
                         // name (and badge) in place of the open-chevron, since the project's
@@ -642,29 +606,36 @@ struct RootView: View {
                 .disabled(move != nil)
                 .help(move == nil ? "Open \(project.name)'s overview" : "\(project.name) is moving…")
                 .contextMenu {
-                    Button("Rename…") {
-                        renameProjectDraft = project.name
-                        renamingProject = project
-                    }
-                    // A controlled repo is already under ~/.nucleic/control/ and can't be moved
-                    // or released, so offer the conversion only for non-controlled projects.
-                    if !project.isNucleicControlled {
-                        Button("Convert to Nucleic Control…") {
-                            convertingProject = project
+                    // Project-level mutations act on this Mac's project list, so they apply
+                    // only to a local project — a remote header offers none (its sessions
+                    // still carry the full menu).
+                    if let localProject {
+                        Button("Rename…") {
+                            renameProjectDraft = localProject.name
+                            renamingProject = localProject
                         }
-                    }
-                    Divider()
-                    Button("Archive Project") {
-                        Task { await store.setProjectArchived(project.id, true) }
-                    }
-                    Button("Delete Project…", role: .destructive) {
-                        deletingProject = project
+                        // A controlled repo is already under ~/.nucleic/control/ and can't be moved
+                        // or released, so offer the conversion only for non-controlled projects.
+                        if !localProject.isNucleicControlled {
+                            Button("Convert to Nucleic Control…") {
+                                convertingProject = localProject
+                            }
+                        }
+                        Divider()
+                        Button("Archive Project") {
+                            Task { await store.setProjectArchived(localProject.id, true) }
+                        }
+                        Button("Delete Project…", role: .destructive) {
+                            deletingProject = localProject
+                        }
                     }
                 }
                 // Where the per-project "new chat" + used to live. nvrsion projects get a
                 // chat-free "Integrate" action here (promote the shared trunk → real branch);
-                // every other project leaves this slot empty.
-                if project.nvrsionActive {
+                // every other project leaves this slot empty. Local-only by construction:
+                // `nvrsionActive` is carried false for a peer Mac's project (promotion runs
+                // against this Mac's trunk checkout).
+                if project.nvrsionActive, let localProject {
                     let promoting = promotingProjects.contains(project.id)
                     // Integration squashes the shared trunk into the real branch, so it has to
                     // wait until no chat in this project is mid-turn — promoting under a running
@@ -681,11 +652,11 @@ struct RootView: View {
                     let failure = pending ? store.nvrsionIntegrationFailure(project.id) : nil
                     let integrateHelp = !pending
                         ? "\(project.name)'s nvrsion trunk is fully integrated into "
-                            + "\(project.defaultBranch.value) — nothing to promote."
+                            + "\(localProject.defaultBranch.value) — nothing to promote."
                         : failure.map { "\($0) (Couldn't integrate automatically.)" }
                             ?? (chatsRunning
                                 ? "Finish or stop \(project.name)'s running chats before integrating."
-                                : "Integrate \(project.name)'s nvrsion trunk into \(project.defaultBranch.value) — "
+                                : "Integrate \(project.name)'s nvrsion trunk into \(localProject.defaultBranch.value) — "
                                     + "squash the trunk into your real branch as one commit.")
                     Button {
                         Task {
@@ -768,7 +739,7 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func archivedHeader(for project: Project, count: Int) -> some View {
+    private func archivedHeader(for project: ProjectSummary, count: Int) -> some View {
         let isExpanded = expandedArchive.contains(project.id)
         Button {
             withAnimation(.easeInOut(duration: 0.22)) {
@@ -800,7 +771,7 @@ struct RootView: View {
     /// chevron-and-caption styling so it lines up with the session rows above it; the chevron
     /// points down while expanded, right while collapsed.
     @ViewBuilder
-    private func collapseToggle(for project: Project, total: Int, collapsed: Bool) -> some View {
+    private func collapseToggle(for project: ProjectSummary, total: Int, collapsed: Bool) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.22)) {
                 if collapsed { collapsedProjects.remove(project.id) }
@@ -909,9 +880,11 @@ struct RootView: View {
 
     /// A Recents-section row: the same `SessionRow` used per-project, but tagged with
     /// its project name as subtext and carrying its own tap/context/swipe handlers.
+    /// Resolves through `projectSummary` so a recent chat on a peer Mac carries its project
+    /// name (and control accent) exactly like a local one.
     @ViewBuilder
     private func recentsRow(_ summary: SessionSummary) -> some View {
-        let project = store.project(summary.projectID)
+        let project = store.projectSummary(summary.projectID)
         sessionRow(summary, projectName: project?.name)
             // Tag the row with its own project's accent so a recent chat from a non-control
             // project stays teal even when the open project is a Control one.
@@ -931,17 +904,28 @@ struct RootView: View {
         let arrivedFromName: String? = summary.arrivedFromDeviceID.map { deviceID in
             store.pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
         }
+        // A session on a peer Mac (mesh session sync) renders through this same row with the
+        // same actions — its owner's name feeds the Recents globe marker's tooltip. Verbs
+        // dispatch by the summary's own origin (`store.setSessionFavorite(summary, …)` &c.),
+        // so the menu below stays one code path for both.
+        let remoteHostName: String? = summary.hostID.map { hostID in
+            store.pairedDevices.first { $0.deviceID == hostID }?.label ?? "another Mac"
+        }
         // The selection background lives inside SessionRow (not in
         // `.listRowBackground`) so it travels with the content when swiped —
         // a `.listRowBackground` is anchored to the cell and would stay fixed
         // while `.swipeActions` slides only the row content.
-        return SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
+        // Selection is origin-qualified: after a move, the local tombstone and the live twin
+        // mirrored from the new owner share a raw id — matching on id alone would paint both.
+        return SessionRow(summary: summary,
+                   isSelected: store.openSessionID == summary.id && store.openHostID == summary.hostID,
                    isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
                    projectName: projectName,
                    isOrchestraActive: store.orchestraActive(summary),
-                   movedToName: movedToName, arrivedFromName: arrivedFromName)
+                   movedToName: movedToName, arrivedFromName: arrivedFromName,
+                   remoteHostName: projectName == nil ? nil : remoteHostName)
             .contentShape(Rectangle())
-            .onTapGesture { store.openSessionID = summary.id }
+            .onTapGesture { store.openSession(summary) }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
             .contextMenu {
@@ -953,7 +937,9 @@ struct RootView: View {
                     // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
                     // cleared without sending it another turn. Only offered while the row reads
                     // "Awaiting Input" — hidden once it's already Done or in any other state.
-                    if summary.status == .awaitingInput, summary.disposition != .completed {
+                    // Local-only: the wire has no disposition verb yet.
+                    if summary.hostID == nil, summary.status == .awaitingInput,
+                       summary.disposition != .completed {
                         Button("Mark Done", systemImage: "checkmark.circle") {
                             Task { await store.markSessionDone(summary.id) }
                         }
@@ -961,16 +947,17 @@ struct RootView: View {
                     }
                     Button(summary.favorite ? "Unfavorite" : "Favorite",
                            systemImage: summary.favorite ? "star.slash" : "star") {
-                        Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
+                        Task { await store.setSessionFavorite(summary, !summary.favorite) }
                     }
                     Button(summary.archived ? "Unarchive" : "Archive",
                            systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
-                        Task { await store.setSessionArchived(summary.id, !summary.archived) }
+                        Task { await store.setSessionArchived(summary, !summary.archived) }
                     }
                     // Move to a connected peer Mac (mesh P5). Only offered for a live (non-archived)
-                    // session when at least one peer Mac is connected and advertising the capability.
+                    // session this Mac owns, when at least one peer Mac is connected and advertising
+                    // the capability (the wire has no "pull from its owner" transfer yet).
                     let destinations = store.transferDestinations()
-                    if !summary.archived, !destinations.isEmpty {
+                    if summary.hostID == nil, !summary.archived, !destinations.isEmpty {
                         Menu("Move to Mac", systemImage: "macbook") {
                             ForEach(destinations, id: \.deviceID) { peer in
                                 Button(peer.label) {
@@ -982,14 +969,14 @@ struct RootView: View {
                     Divider()
                 }
                 Button("Delete", systemImage: "trash", role: .destructive) {
-                    Task { await store.deleteSession(summary.id) }
+                    Task { await store.deleteSession(summary) }
                 }
             }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 // Favoriting a moved-away tombstone (mesh P5) would no-op (no controller) — omit it.
                 if summary.movedTo == nil {
                     Button {
-                        Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
+                        Task { await store.setSessionFavorite(summary, !summary.favorite) }
                     } label: {
                         Label(summary.favorite ? "Unfavorite" : "Favorite",
                               systemImage: summary.favorite ? "star.slash" : "star")
@@ -1003,7 +990,7 @@ struct RootView: View {
                 // still reachable from the context menu.
                 if sidebarWidth >= narrowSidebarThreshold {
                     Button(role: .destructive) {
-                        Task { await store.deleteSession(summary.id) }
+                        Task { await store.deleteSession(summary) }
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
@@ -1011,7 +998,7 @@ struct RootView: View {
                 // A moved tombstone can't be (un)archived from here — it lives on another Mac.
                 if summary.movedTo == nil {
                     Button {
-                        Task { await store.setSessionArchived(summary.id, !summary.archived) }
+                        Task { await store.setSessionArchived(summary, !summary.archived) }
                     } label: {
                         Label(summary.archived ? "Unarchive" : "Archive",
                               systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
@@ -1029,40 +1016,6 @@ private extension SessionSummary {
     /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
     /// stays put and never leaks onto the in-project row.
     var recentsRowID: String { "recents-\(id.rawValue)" }
-}
-
-/// A sidebar row for a session that lives on a *peer* Mac (mesh session sync). Tapping it opens the
-/// remote transcript (streamed over the mesh); input and approvals route to the owning Mac.
-private struct MeshSessionRow: View {
-    let summary: WireSessionSummary
-    let isOpen: Bool
-    let onOpen: () -> Void
-    @Environment(\.appPalette) private var palette
-
-    var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(palette.status(summary.status, disposition: summary.disposition))
-                    .frame(width: 8, height: 8)
-                // No project subtext: the row now sits under its remote project's header (grouped by
-                // project, like local session rows), so the project name would just be a repeat.
-                Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
-                Spacer(minLength: 6)
-                if let d = summary.diffStat, d.added + d.removed > 0 {
-                    Text("+\(d.added)/−\(d.removed)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isOpen ? palette.accent.opacity(0.18) : .clear))
-        }
-        .buttonStyle(.plain)
-    }
 }
 
 struct SessionRow: View {
@@ -1089,6 +1042,11 @@ struct SessionRow: View {
     /// When this session arrived from another Mac (mesh P5), that Mac's current display name
     /// (resolved live by the call site). Non-nil ⇒ a subtle inbound marker sits by the title.
     var arrivedFromName: String? = nil
+    /// When this session lives on a peer Mac (mesh session sync) *and* the row renders outside
+    /// its project's header (the cross-project Recents section), that Mac's display name —
+    /// drives a small globe by the project subtext, the same mark the project header carries.
+    /// Nil under a remote project header (the header's globe already says it) and for local rows.
+    var remoteHostName: String? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1123,6 +1081,14 @@ struct SessionRow: View {
                     if let projectName {
                         Text(projectName)
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        // A chat on a peer Mac carries the same globe its project header
+                        // shows, so a Recents row (which has no header above it) still reads
+                        // its origin at a glance.
+                        if let remoteHostName {
+                            Image(systemName: "globe")
+                                .font(.system(size: 8)).foregroundStyle(.secondary)
+                                .help("On \(remoteHostName) — mirrored live over the mesh")
+                        }
                         Text("·").font(.caption2).foregroundStyle(.tertiary)
                     }
                     if let movedToName {

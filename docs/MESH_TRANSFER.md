@@ -247,6 +247,34 @@ Activity (`userInfo` carries `hostID` so `respondFromNotification` targets the o
 broadcasting). Optional next: an *aggregate* session list (all hosts' sessions grouped by Mac) rather
 than the switch-active model.
 
+### ✓ Mac sidebar — unified local/remote representation (mesh session sync)
+
+The **Mac app** now represents peer Macs' projects and sessions *identically* to local ones,
+through one abstraction layer rather than a separate mesh section:
+
+- **Model**: `ProjectSummary` (`Project.swift`) is the project analogue of `SessionSummary` — one
+  compact shape both origins map into, with `hostID`/`hostLabel` as the origin marker. The local
+  `SessionSummary` gained `hostID` + `init(wire:hostID:)`, so one row model (and one `SessionRow`)
+  serves both. Row identity is origin-qualified (`sidebarRowID`) because a moved session's local
+  tombstone and its live twin mirrored back from the new owner share a raw `SessionID`.
+- **Lists**: `AppStore.sidebarProjects` interleaves every connected peer's projects with local ones
+  (name-sorted, like the local list); `summaries(for:)`/`archivedSummaries(for:)` serve remote
+  projects from the peer's mirrored session list through the same comparators; Recents and the
+  recent-count union the mesh. `projectSummary(_:)` is the origin-agnostic `project(_:)`.
+- **Selection**: `openSessionID.didSet` routes remote sessions itself (via
+  `remoteSessionLocation`, which prefers local records so tombstones aren't hijacked) — every
+  writer of `openSessionID` opens local and remote identically. `openSession(_ summary:)` is the
+  row-level opener that honors the row's own origin.
+- **Verbs**: mesh Macs grant each other `.control`, so the sidebar's context menu / swipes and the
+  chat header dispatch the same wire verbs a phone uses (`PeerClient.sendCommand`): favorite,
+  archive, delete, interrupt, rename, model/effort/auto/ship, and `startChat` into a remote project
+  (new-chat composer picks across the mesh; `RemoteProjectView` is the overview page). Owner-side
+  fixes make mirrors converge: `mutateSession`(+`ForRemote`) broadcast `sessionUpdated`, and
+  `deleteSession` pushes a fresh `sessionList` (deletions had no broadcast at all).
+- **Still local-only** (hidden, not inert, for remote): Mark Done (no wire verb), Move to Mac (no
+  pull-transfer), project-level rename/archive/delete/convert, branch/worktree/attachments/ship in
+  the composer, and the worktree-rooted chrome (panels, Build/Run, git ops).
+
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
 **Engine (done + tested):** the full 2-phase-commit transfer engine, proven end-to-end by a
