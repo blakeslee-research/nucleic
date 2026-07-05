@@ -6100,6 +6100,10 @@ public final class AppStore: ConflictArbiter {
         await peerClient?.stop()
         peerClient = nil
         meshPeers = []
+        #if canImport(Network)
+        syncLANBrowser?.stop()
+        syncLANBrowser = nil
+        #endif
         await syncHost?.stop()
         syncHost = nil
         syncPairedStore = nil
