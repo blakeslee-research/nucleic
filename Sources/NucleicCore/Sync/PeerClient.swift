@@ -774,6 +774,17 @@ public actor PeerClient {
         return becameReady
     }
 
+    /// Persist a relay membership a peer pushed (`HostMsg.relayMembership`) so a later reconnect can
+    /// dial its stable relay room. Idempotent — skips the store write when the token is unchanged.
+    private func persistRelayMembership(_ membership: WireRelayMembership, for deviceID: String) async {
+        guard var record = await store.device(deviceID) else { return }
+        guard record.relayMembershipToken != membership.token || record.relayURL != membership.url
+        else { return }
+        record.relayMembershipToken = membership.token
+        record.relayURL = membership.url
+        await store.upsert(record)
+    }
+
     /// Refresh the stored record from a live welcome: newest name + addresses win.
     private func refreshRecord(deviceID: String, welcome: Welcome) async {
         guard var record = await store.device(deviceID) else { return }
