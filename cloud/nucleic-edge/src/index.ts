@@ -225,6 +225,30 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
   return json(result, result.status === 200 ? 200 : 502);
 }
 
+/** Push a Live Activity content-state update to a phone's activity (UX_IOS §5.3). The activity's
+ * push token rides inline (it's per-activity, not the device token); we still scope on device
+ * ownership — a host may only push to a device it registered — so the `deviceId` gates it. */
+async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
+  const caller = await pushCaller(request, env);
+  if (!caller) return unauthorized();
+  const cfg = apnsConfig(env);
+  if (!cfg) return new Response("apns not configured", { status: 503 });
+
+  const body = (await safeJson(request)) as
+    | { deviceId?: string; token?: string; env?: string; event?: string; contentState?: unknown }
+    | null;
+  if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
+  // Same scoping as wake: a host may only reach devices it registered (404 either way).
+  const rec = await wakeableRecord(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body.deviceId, caller.isAdmin);
+  if (!rec) return new Response("no push token for device", { status: 404 });
+
+  const apsEnv =
+    body.env === "production" ? "production" : body.env === "sandbox" ? "sandbox" : (rec.env ?? cfg.env);
+  const payload = liveActivityPayload(body.event ?? "update", body.contentState ?? null);
+  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv }, body.token, payload);
+  return json(result, result.status === 200 ? 200 : 502);
+}
+
 // MARK: - helpers
 
 function method(request: Request, want: string, run: () => Promise<Response>): Promise<Response> | Response {
