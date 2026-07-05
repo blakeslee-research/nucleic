@@ -4,8 +4,10 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Settings section to run the iPhone sync server and pair devices (UX_IOS §7, host side).
-/// Toggling on starts the LAN listener; "Add iPhone" shows the pairing QR the phone scans.
+/// Settings ▸ Orbital ▸ "Mesh" section (host side, UX_IOS §7): runs the sync server and pairs
+/// devices. "Enable meshing service" starts the listener; "Add device…" shows the pairing QR a
+/// phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are folded in via
+/// `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were merged.
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
