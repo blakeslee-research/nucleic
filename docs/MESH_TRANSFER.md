@@ -195,14 +195,23 @@ toolbar host-switcher menu in `SessionsView` shows when >1 Mac. Verified in the 
 the menu lists both Macs and switching swaps the whole session projection + the tab badge. Single-host
 behavior is unchanged (one Mac ⇒ switcher hidden ⇒ flat state exactly as before).
 
+**Multiplexer — begun (WIP, engine extracted):** `HostConnection`
+([HostConnection.swift](../ios/NucleicRemote/NucleicRemote/Models/HostConnection.swift)) is the
+per-host connection engine lifted out of `RemoteStore` — one instance owns a single Mac's
+`SyncClient` + LAN→tailnet chain + reconnect + tailnet-node lifecycle + event stream, and keeps that
+Mac's projection (connectivity, sessions, dashboard, capabilities, meshPeers), talking back through a
+`Callbacks` struct so the coordinator can merge aggregate concerns (badge, Live Activity,
+notifications, the single open transcript). Compiles; **not yet wired** — `RemoteStore` still runs its
+inline single connection.
+
 **Remaining (deferred — needs two real Macs):** the prerequisite spike (~1 h — confirm one
-`TailnetNode.shared` dials two Macs on the same tailnet); the *simultaneous* `RemoteStore`
-`[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)` (connect all paired Macs at
-once, per-host sessions/dashboard/capabilities, one event task per client) — the host switcher is the
-shipped intermediate (one live connection, switch between Macs; push wakes the phone for the others
-once P2 deploys); notifications / Live Activity host-qualified (`userInfo` carries `hostID`,
-`respondFromNotification` routes to the right host). These touch the connection machine, so they
-belong in an environment where the live path can be tested.
+`TailnetNode.shared` dials two Macs on the same tailnet); swap `RemoteStore` onto a
+`[HostID: HostConnection]` map (connect all paired Macs at once, aggregate their sessions keyed by
+`(hostID, sessionID)`, route intents by host) — the behavior-critical part; notifications / Live
+Activity host-qualified (`userInfo` carries `hostID`, `respondFromNotification` routes to the right
+host). The host switcher is the shipped intermediate (one live connection, switch between Macs; push
+wakes the phone for the others once P2 deploys). These touch the connection machine, so they belong
+in an environment where the live path can be tested.
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
