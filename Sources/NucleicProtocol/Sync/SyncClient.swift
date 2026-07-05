@@ -191,6 +191,7 @@ public actor SyncClient {
             case .dashboard(let d): emit?.yield(.dashboard(d))
             case .sessionDiff(let d): emit?.yield(.sessionDiff(d))
             case .peerList(let peers): emit?.yield(.peerList(peers))
+            case .meshRoster(let roster): emit?.yield(.meshRoster(roster))
             case .transferAccept(let a): emit?.yield(.transferAccept(a))
             case .transferReject(let r): emit?.yield(.transferReject(r))
             case .transferReady(let id): emit?.yield(.transferReady(id))
