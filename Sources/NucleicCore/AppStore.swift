@@ -818,6 +818,12 @@ public final class AppStore: ConflictArbiter {
     private var syncLANListener: LANListener?
     private var syncTailnetListener: TailnetListener?
     private var syncRelayListener: RelayListener?
+    /// Bonjour browser for sibling Macs (mesh LAN reconnect) — resolves a peer's live endpoint by
+    /// fingerprint so `PeerClient` can redial a Mac that relaunched onto a new OS-assigned port
+    /// without waiting for a stored-hint refresh. Runs only while the LAN method is active.
+    #if canImport(Network)
+    private var syncLANBrowser: LANBrowser?
+    #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
     /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
     /// the membership provider passed to `SyncHost` reads it, so it mints only while the
