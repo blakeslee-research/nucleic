@@ -151,6 +151,9 @@ public actor PeerClient {
         case approvalRequested(ApprovalRequest)
         /// An approval was resolved (anywhere).
         case approvalResolved(ApprovalResolved)
+        /// The owner's current collapsed Bash summary lines for this session (mesh session sync) —
+        /// the viewer drops each onto its matching card, resolving the loading placeholder.
+        case toolSummaries([ToolSummaryLine])
         /// The peer Mac dropped — the open remote session is no longer live.
         case disconnected
     }
