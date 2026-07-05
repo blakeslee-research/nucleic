@@ -247,6 +247,12 @@ extension ClientMsg: Codable {
             self = .transferCancel(try c.decode(String.self, forKey: .transferID))
         case "fetchTranscript":
             self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
+        case "registerLiveActivity":
+            self = .registerLiveActivity(
+                try c.decode(String.self, forKey: .pushToken),
+                try c.decode(String.self, forKey: .activityID))
+        case "endLiveActivity":
+            self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
