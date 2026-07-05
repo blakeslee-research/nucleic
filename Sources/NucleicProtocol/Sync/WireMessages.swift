@@ -399,6 +399,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.lastSeq = lastSeq
         self.diffStat = diffStat
         self.pendingApprovalCount = pendingApprovalCount
+        self.pendingQuestionCount = pendingQuestionCount
         self.favorite = favorite
         self.archived = archived
         self.queuedMessage = queuedMessage
