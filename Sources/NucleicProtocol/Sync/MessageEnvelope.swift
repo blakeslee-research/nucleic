@@ -203,6 +203,8 @@ extension ClientMsg: Codable {
         case "listPeers": self = .listPeers
         case "addressUpdate":
             self = .addressUpdate(try c.decode(PeerAddresses.self, forKey: .addresses))
+        case "meshRoster":
+            self = .meshRoster(try c.decode(MeshRosterPush.self, forKey: .roster))
         case "transferOffer":
             self = .transferOffer(try c.decode(TransferOffer.self, forKey: .offer))
         case "transferChunk":
