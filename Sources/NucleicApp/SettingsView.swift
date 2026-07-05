@@ -1201,7 +1201,8 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// iPhone pairing and the LAN sync server (host side).
+/// The "Orbital" tab: the meshing service, device pairing, and the sibling Macs meshed with
+/// this one (host side).
 private struct RemoteSettingsTab: View {
     var body: some View {
         Form {
