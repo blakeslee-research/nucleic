@@ -4,32 +4,34 @@
 <dict>
     <!--
       Required to create and run Linux VMs in-process via Apple's containerization framework
-      (Virtualization.framework). Without it, VZVirtualMachine.start() fails. Ad-hoc signing with
-      this entitlement is honored for local development on Apple silicon. It is NOT a restricted
-      entitlement, so distribution needs no special Apple approval and no provisioning profile —
-      a Developer ID certificate + notarization is sufficient.
+      (Virtualization.framework). Without it, VZVirtualMachine.start() fails. It is NOT a
+      restricted entitlement, so distribution needs no special Apple approval and no provisioning
+      profile — a Developer ID certificate + notarization is sufficient. Ad-hoc signing with this
+      entitlement is also honored for local development on Apple silicon.
     -->
     <key>com.apple.security.virtualization</key>
     <true/>
 
     <!--
-      Lets Nucleic keep its OWN secrets (host Noise identity, control API key, relay credential,
-      install id, managed Git credentials) in the data-protection Keychain, where access is governed
-      by this access group rather than by a login-Keychain ACL + partition list. The owning app then
-      reads them back silently — no "Nucleic wants to use your confidential information" panel — and
-      the secrets stay gated against every other process. See KeychainOwnedAccess for the full why.
+      NO keychain-access-groups here — deliberately. Do not re-add it without an embedded
+      provisioning profile (see below), or Developer ID launches will die at spawn.
 
-      The team prefix (L7UDTQ6F5W, the paid distribution team — see signing/README.md) is written
-      literally: this file is applied by `codesign` (via its entitlements flag) in
-      scripts/package-app.sh, which does NOT do the Xcode `$(AppIdentifierPrefix)` substitution. The group has no channel suffix, so
-      every channel (canary/beta/rc/stable) shares one set of items, matching the prior shared login
-      Keychain. keychain-access-groups is NOT a restricted entitlement — it needs no provisioning
-      profile; Developer ID signing under this team is enough. Ad-hoc local builds have no Team ID and
-      so can't claim it; KeychainOwnedAccess detects that and falls back to the login Keychain.
+      A team-prefixed keychain-access-groups (L7UDTQ6F5W.xyz.blakeslee.nucleic) is an
+      AUTHORIZATION-REQUIRED entitlement — unlike com.apple.security.virtualization above. AMFI
+      grants it only when an embedded Developer ID provisioning profile authorizes it; a matching
+      Team ID on the signing cert is NOT enough. This bundle ships no provisioning profile, so
+      declaring the group made AMFI refuse to spawn the notarized app ("Launchd job spawn failed",
+      NSPOSIXErrorDomain 163 / SIGKILL at exec) even though the codesign verify pass, notarization,
+      and stapling all passed — codesign's verify is a static check and does not catch this. This
+      shipped in canary build 848 (0.3.4) and broke launch; removing the key restored it.
+
+      Losing the group is safe: KeychainOwnedAccess already handles its absence. SecItemAdd against
+      the data-protection Keychain returns errSecMissingEntitlement and the caller falls back to the
+      login Keychain with an app-owned ACL — the same path ad-hoc/local builds take. To restore
+      silent, no-prompt data-protection Keychain access, register the App ID(s) with the Keychain
+      Sharing capability + this group in the Developer portal, create a Developer ID provisioning
+      profile, embed it at Contents/embedded.provisionprofile (in scripts/package-app.sh, before
+      signing), and only then re-add the keychain-access-groups key here.
     -->
-    <key>keychain-access-groups</key>
-    <array>
-        <string>L7UDTQ6F5W.xyz.blakeslee.nucleic</string>
-    </array>
 </dict>
 </plist>
