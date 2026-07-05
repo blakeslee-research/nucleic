@@ -84,6 +84,38 @@ test("sendApns posts to the sandbox host with APNS headers", async () => {
   assert.match(captured!.headers["authorization"], /^bearer /);
 });
 
+test("liveActivityPayload carries the content-state for an update, dismissal for an end", () => {
+  const update = liveActivityPayload("update", { runningCount: 2, needsYouCount: 1 }, T0) as {
+    aps: Record<string, unknown>;
+  };
+  assert.equal(update.aps.event, "update");
+  assert.equal(update.aps.timestamp, Math.floor(T0 / 1000));
+  assert.deepEqual(update.aps["content-state"], { runningCount: 2, needsYouCount: 1 });
+
+  const end = liveActivityPayload("end", null, T0) as { aps: Record<string, unknown> };
+  assert.equal(end.aps.event, "end");
+  assert.equal(end.aps["dismissal-date"], Math.floor(T0 / 1000));
+  assert.equal(end.aps["content-state"], undefined);
+});
+
+test("sendLiveActivityApns uses the liveactivity push type and topic suffix", async () => {
+  const { pem } = await freshKey();
+  const cfg: ApnsConfig = {
+    keyP8: pem, keyId: "ABCDE12345", teamId: "L7UDTQ6F5W", topic: "xyz.blakeslee.nucleic.remote", env: "production",
+  };
+  let captured: { url: string; headers: Record<string, string> } | null = null;
+  const fakeFetch = (async (url: string, init: { headers: Record<string, string> }) => {
+    captured = { url, headers: init.headers };
+    return new Response(null, { status: 200, headers: { "apns-id": "la1" } });
+  }) as unknown as typeof fetch;
+
+  const r = await sendLiveActivityApns(cfg, "activitytoken", liveActivityPayload("update", {}, T0), T0, fakeFetch);
+  assert.equal(r.status, 200);
+  assert.match(captured!.url, /^https:\/\/api\.push\.apple\.com\/3\/device\/activitytoken$/);
+  assert.equal(captured!.headers["apns-push-type"], "liveactivity");
+  assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote.push-type.liveactivity");
+});
+
 test("sendApns surfaces an APNS rejection reason", async () => {
   const { pem } = await freshKey();
   const cfg: ApnsConfig = { keyP8: pem, keyId: "K", teamId: "T", topic: "xyz.blakeslee.nucleic.remote", env: "production" };
