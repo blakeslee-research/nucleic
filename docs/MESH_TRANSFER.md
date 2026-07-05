@@ -5,8 +5,8 @@
 > destination + source-driver/UI + moved-session visibility + relaunch recovery + bulk hand-off +
 > arrived-from provenance + stranded-arrival "activate anyway"); **Phase 3 in progress** —
 > iOS build unbroken (was failing since the P4/P5 merge) + `IdentityStore` multi-host registry +
-> migration + a host switcher (switch active Mac; 2-host demo, simulator-verified); the *simultaneous*
-> multiplexer + spike remain (need two Macs). Test counts below are green as of this writing (Swift:
+> migration + host switcher + the *simultaneous* `[HostID: HostConnection]` multiplexer (compiles +
+> demo-verified; live two-Mac test + host-qualified notifications remain). Test counts below are green as of this writing (Swift:
 > 775 core + 107 protocol; edge: 50). The iOS app builds + runs in the simulator (`xcodebuild`). Design
 > derived from a 6-lane code explore + 3 design passes + adversarial critique; full working notes in
 > the session plan `lively-puzzling-cloud.md`.
@@ -195,23 +195,27 @@ toolbar host-switcher menu in `SessionsView` shows when >1 Mac. Verified in the 
 the menu lists both Macs and switching swaps the whole session projection + the tab badge. Single-host
 behavior is unchanged (one Mac ⇒ switcher hidden ⇒ flat state exactly as before).
 
-**Multiplexer — begun (WIP, engine extracted):** `HostConnection`
+**Multiplexer (done, live path pending a two-Mac test):** `HostConnection`
 ([HostConnection.swift](../ios/NucleicRemote/NucleicRemote/Models/HostConnection.swift)) is the
 per-host connection engine lifted out of `RemoteStore` — one instance owns a single Mac's
 `SyncClient` + LAN→tailnet chain + reconnect + tailnet-node lifecycle + event stream, and keeps that
-Mac's projection (connectivity, sessions, dashboard, capabilities, meshPeers), talking back through a
-`Callbacks` struct so the coordinator can merge aggregate concerns (badge, Live Activity,
-notifications, the single open transcript). Compiles; **not yet wired** — `RemoteStore` still runs its
-inline single connection.
+Mac's projection, talking back through a `Callbacks` struct. `RemoteStore` now owns
+`connections: [HostID: HostConnection]` and **connects every paired Mac at once**: `reconnect()`
+dials all (dropping since-unpaired ones), `pair()` adds a connection + makes it active while others
+run, `unpair()` drops the active and switches to a remaining one. The flat `@Published` state mirrors
+the *active* connection via callbacks, so **`switchHost()` is instant** (every Mac is already
+connected — no reconnect). Aggregate concerns merge across hosts: the app badge counts needs-you
+across **all** Macs, Live Activity summarizes all live sessions, and a notification-answered approval
+broadcasts to every connection (no `hostID` in the notification yet). ~450 lines of connection
+machine moved out of `RemoteStore`. Compiles + the demo host switcher is simulator-verified;
+**the live multi-connection path (simultaneous dials, reconnect/teardown, the shared embedded tailnet
+node) is compile-verified only** — needs two real Macs.
 
-**Remaining (deferred — needs two real Macs):** the prerequisite spike (~1 h — confirm one
-`TailnetNode.shared` dials two Macs on the same tailnet); swap `RemoteStore` onto a
-`[HostID: HostConnection]` map (connect all paired Macs at once, aggregate their sessions keyed by
-`(hostID, sessionID)`, route intents by host) — the behavior-critical part; notifications / Live
-Activity host-qualified (`userInfo` carries `hostID`, `respondFromNotification` routes to the right
-host). The host switcher is the shipped intermediate (one live connection, switch between Macs; push
-wakes the phone for the others once P2 deploys). These touch the connection machine, so they belong
-in an environment where the live path can be tested.
+**Remaining:** the prerequisite spike (~1 h — confirm one `TailnetNode.shared` dials two Macs on the
+same tailnet) and a live two-Mac test of the multiplexer; then host-qualified notifications / Live
+Activity (`userInfo` carries `hostID` so `respondFromNotification` targets the owning host instead of
+broadcasting). Optional next: an *aggregate* session list (all hosts' sessions grouped by Mac) rather
+than the switch-active model.
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
