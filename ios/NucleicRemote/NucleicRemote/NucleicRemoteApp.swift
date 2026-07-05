@@ -10,6 +10,9 @@ struct NucleicRemoteApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(store)
+                // A Live Activity tap arrives as a `nucleic://` deep link: open the waiting
+                // session, or surface the sessions list when work is only running.
+                .onOpenURL { store.handleDeepLink($0) }
                 .onAppear {
                     store.onAppear()
                     // Notification categories + delegate must be in place before any
