@@ -6453,6 +6453,51 @@ extension AppStore: SyncHostBridge {
             cursor: cursor)
     }
 
+    /// Serve a session's transcript events after `afterSeq` for full-transcript mesh sync
+    /// (`ClientMsg.fetchTranscript`). Unlike `snapshot` (which is capped at a 200-event tail and
+    /// requires a live controller), this returns the *whole* history and falls back through three
+    /// sources so a peer that doesn't run the session can still serve it:
+    ///   1. a live controller (owned + running here) — the freshest,
+    ///   2. an owned on-disk transcript (owned but not currently controllered),
+    ///   3. a mirror synced from another device.
+    /// `afterSeq == 0` returns everything plus the header (so the requester can build a mirror
+    /// file); a positive cursor returns only `seq > afterSeq` and no header (a top-up). Returns
+    /// nil when this device holds no transcript for `id` (⇒ `transcriptUnavailable(notHeld)`).
+    public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, events: [AgentEvent])? {
+        func slice(_ all: [AgentEvent]) -> [AgentEvent] {
+            afterSeq == 0 ? all : all.filter { $0.seq > afterSeq }
+        }
+
+        // 1. Live controller.
+        if !transferringSessions.contains(id), let controller = controllers[id] {
+            let all = await controller.transcriptSoFar()
+            var header: SessionHeader?
+            if afterSeq == 0 {
+                let path = await controller.snapshot.session.transcriptPath
+                header = try? TranscriptReader(url: URL(fileURLWithPath: path)).read().header
+            }
+            return (header, slice(all))
+        }
+
+        // 2. Owned on-disk transcript (session exists here but no live controller).
+        if let session = try? await database.loadSession(id: id) {
+            let url = URL(fileURLWithPath: session.transcriptPath)
+            if FileManager.default.fileExists(atPath: url.path),
+               let (header, all) = try? TranscriptReader(url: url).read() {
+                return (afterSeq == 0 ? header : nil, slice(all))
+            }
+        }
+
+        // 3. Mirror synced from another device.
+        if let url = await mirrorStore.url(id),
+           let (header, all) = try? TranscriptReader(url: url).read() {
+            return (afterSeq == 0 ? header : nil, slice(all))
+        }
+
+        return nil
+    }
+
     // MARK: Dashboard + control actions (control scope)
 
     public func dashboardSnapshot() async -> DashboardSnapshot {
