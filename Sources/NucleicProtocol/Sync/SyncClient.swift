@@ -35,6 +35,11 @@ public actor SyncClient {
         case transferReady(String)
         case transferCommitted(String)
         case transferChunkAck(TransferChunkAck)
+        // Full-transcript mesh sync replies — the requester drives a fetch as a client of the
+        // holder and observes the holder's answers through these events (keyed by requestID).
+        case transcriptChunk(TranscriptChunk)
+        case transcriptFetchComplete(TranscriptFetchComplete)
+        case transcriptUnavailable(TranscriptUnavailable)
         /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
         /// it so the relay is dialable as a fallback on the next reconnect.
         case relayMembership(WireRelayMembership)
