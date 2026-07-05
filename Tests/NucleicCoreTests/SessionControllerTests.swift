@@ -248,7 +248,7 @@ struct SessionControllerTests {
                 events.append(event)
                 if case .approvalRequested(let req) = event.kind {
                     statusAtApproval.set(await controller.snapshot.session.status)
-                    try? await controller.respondToApproval(req.id, .allow())
+                    try? await controller.respondToApproval(req.id, .allow(), by: "test-ui")
                 }
             }
             return events
