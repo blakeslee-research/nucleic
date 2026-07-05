@@ -131,8 +131,9 @@ private func tempRoot() -> URL {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = TranscriptMirrorStore(root: root)
-        let source = FakeSource(goodHolders: ["owner"], tip: 5)
-        let coordinator = TranscriptSyncCoordinator(mirrorStore: store, fetch: makeFetch(source))
+        let log = CallLog()
+        let coordinator = TranscriptSyncCoordinator(
+            mirrorStore: store, fetch: makeFetch(log: log, goodHolders: ["owner"], tip: 5))
         let sid = SessionID(rawValue: "s1")
 
         await coordinator.sync(
