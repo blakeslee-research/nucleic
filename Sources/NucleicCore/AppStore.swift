@@ -5316,6 +5316,8 @@ public final class AppStore: ConflictArbiter {
                 }
             }
         }
+        // Seeded history now has its final lines — push them to any peer viewing this session.
+        broadcastOpenToolSummaries()
     }
 
     /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are
