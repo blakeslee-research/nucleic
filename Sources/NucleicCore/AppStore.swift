@@ -5826,6 +5826,9 @@ public final class AppStore: ConflictArbiter {
         // next handshake to us fails `.unauthorized`; it also stops being dialed.
         await syncHost?.tombstone(deviceID: deviceID)
         await peerClient?.reconcile()
+        // Drop every transcript mirror synced from the revoked device (full-transcript mesh sync)
+        // — a single directory removal; we no longer trust or serve its history.
+        await mirrorStore.removeSource(deviceID)
         await meshPeersChanged()  // refresh + gossip the tombstone to connected members
     }
 
