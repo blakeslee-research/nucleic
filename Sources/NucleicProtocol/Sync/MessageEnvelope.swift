@@ -419,6 +419,15 @@ extension HostMsg: Codable {
             try c.encode("transferCommitted", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferChunkAck(let ack):
             try c.encode("transferChunkAck", forKey: .t); try c.encode(ack, forKey: .ack)
+        case .transcriptChunk(let chunk):
+            try c.encode("transcriptChunk", forKey: .t)
+            try c.encode(chunk, forKey: .transcriptChunk)
+        case .transcriptFetchComplete(let done):
+            try c.encode("transcriptComplete", forKey: .t)
+            try c.encode(done, forKey: .transcriptComplete)
+        case .transcriptUnavailable(let un):
+            try c.encode("transcriptUnavailable", forKey: .t)
+            try c.encode(un, forKey: .transcriptUnavailable)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .error(let e):
