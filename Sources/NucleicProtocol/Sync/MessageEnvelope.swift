@@ -108,6 +108,16 @@ public enum HostMsg: Sendable, Equatable {
     /// Flow-control ack for one persisted chunk.
     case transferChunkAck(TransferChunkAck)
 
+    // Full-transcript mesh sync replies (holder→requester). Safe as new tags (`.unknown`
+    // fallback), but each ALSO needs a `SyncClient.Event` case + `messageLoop` branch, or a
+    // requester — which receives these as a client — silently drops them.
+    /// One ordered batch of the requested transcript events.
+    case transcriptChunk(TranscriptChunk)
+    /// Terminal success: every batch was sent (carries the tip seq and, on a full fetch, header).
+    case transcriptFetchComplete(TranscriptFetchComplete)
+    /// Terminal failure: this holder can't serve the fetch (e.g. `notHeld` while probing peers).
+    case transcriptUnavailable(TranscriptUnavailable)
+
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
     /// the Nucleic Private Relay method enabled. Devices persist it and use the relay as a
     /// dial fallback; devices paired before the relay adopt it from this push alone.
