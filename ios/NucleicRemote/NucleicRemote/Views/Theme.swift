@@ -373,6 +373,9 @@ extension View {
     func glassSurface(cornerRadius: CGFloat = 24) -> some View {
         modifier(GlassSurface(cornerRadius: cornerRadius))
     }
+    /// Back a circular control (the floating New-chat FAB) with interactive Liquid Glass — the
+    /// round analogue of `glassSurface`, falling back to an ultra-thin material disc pre-iOS 26.
+    func glassCircle() -> some View { modifier(GlassCircle()) }
     /// Apply the teal accent app-wide.
     func nucleicTint() -> some View { tint(Palette.accent) }
     /// Give a text field a way to release the keyboard. Without this, iOS leaves a focused
