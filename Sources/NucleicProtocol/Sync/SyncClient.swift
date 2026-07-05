@@ -31,6 +31,9 @@ public actor SyncClient {
         case transferReady(String)
         case transferCommitted(String)
         case transferChunkAck(TransferChunkAck)
+        /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
+        /// it so the relay is dialable as a fallback on the next reconnect.
+        case relayMembership(WireRelayMembership)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -189,6 +192,7 @@ public actor SyncClient {
             case .transferReady(let id): emit?.yield(.transferReady(id))
             case .transferCommitted(let id): emit?.yield(.transferCommitted(id))
             case .transferChunkAck(let ack): emit?.yield(.transferChunkAck(ack))
+            case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

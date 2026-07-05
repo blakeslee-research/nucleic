@@ -15,6 +15,10 @@ public actor SyncHost {
     /// is readable by the machine owner), so pushes are always sent by the relay, which
     /// keeps the key in Worker secrets.
     private let pushRelay: PushRelayClient?
+    /// Mints a device's relay membership (mesh P2); nil while the Nucleic Private Relay
+    /// method is off. Called after every registration so already-paired devices adopt the
+    /// relay and the ~90-day token refreshes on each connect — over any transport.
+    private let relayMembership: (@Sendable (_ deviceID: String) async -> WireRelayMembership?)?
 
     /// How long a superseded connection lingers before it's closed when the same device
     /// connects again (mesh P4 dedup — keep the newest, close the old after a grace period
@@ -34,12 +38,14 @@ public actor SyncHost {
         bridge: any SyncHostBridge,
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(),
         pushRelay: PushRelayClient? = nil,
+        relayMembership: (@Sendable (_ deviceID: String) async -> WireRelayMembership?)? = nil,
         dedupGrace: Duration = .seconds(2)
     ) {
         self.identity = identity
         self.bridge = bridge
         self.store = store
         self.pushRelay = pushRelay
+        self.relayMembership = relayMembership
         self.dedupGrace = dedupGrace
     }
 
@@ -96,6 +102,14 @@ public actor SyncHost {
         }
         handlersByDevice[deviceID] = handler
         Task { [bridge] in await bridge.meshPeersChanged() }
+        // Issue/refresh the device's relay credential off-path (mesh P2). Best-effort: a
+        // failed mint just means the device keeps its previous token (or none).
+        if let relayMembership {
+            Task { [weak handler] in
+                guard let membership = await relayMembership(deviceID) else { return }
+                await handler?.deliverRelayMembership(membership)
+            }
+        }
     }
 
     func unregister(_ handler: ConnectionHandler, deviceID: String) {
@@ -150,7 +164,8 @@ public actor SyncHost {
     public func beginPairing(
         lanHost: String? = nil, lanPort: UInt16? = nil,
         transport: SyncTransportHint? = nil,
-        tailnetHost: String? = nil, tailnetPort: UInt16? = nil
+        tailnetHost: String? = nil, tailnetPort: UInt16? = nil,
+        relay: WireRelayMembership? = nil
     ) async -> PairingPayload {
         let secret = PairingPayload.freshSecret()
         pairingSecret = secret
@@ -158,7 +173,8 @@ public actor SyncHost {
             hostName: await bridge.hostInfo.hostName,
             hostStaticKey: identity.staticPublicKey,
             pairingSecret: secret, lanHost: lanHost, lanPort: lanPort,
-            transport: transport?.rawValue, tailnetHost: tailnetHost, tailnetPort: tailnetPort)
+            transport: transport?.rawValue, tailnetHost: tailnetHost, tailnetPort: tailnetPort,
+            relayRoomID: relay?.roomID, relayMembershipToken: relay?.token, relayURL: relay?.url)
     }
 
     public func cancelPairing() { pairingSecret = nil }

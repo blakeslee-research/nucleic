@@ -413,6 +413,13 @@ actor ConnectionHandler {
         }
     }
 
+    /// Push this device's relay credential (mesh P2). Called by `SyncHost` after
+    /// registration, off the hello path — minting is a network round-trip that must not
+    /// stall the welcome.
+    func deliverRelayMembership(_ membership: WireRelayMembership) {
+        send(.relayMembership(membership))
+    }
+
     private func isPartialDelta(_ event: AgentEvent) -> Bool {
         switch event.kind {
         case .toolCallInputDelta: return true

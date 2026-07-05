@@ -740,6 +740,12 @@ public final class AppStore: ConflictArbiter {
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
     private var syncLANListener: LANListener?
     private var syncTailnetListener: TailnetListener?
+    private var syncRelayListener: RelayListener?
+    /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
+    /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
+    /// the membership provider passed to `SyncHost` reads it, so it mints only while the
+    /// method is on.
+    private var relayAccess: RelayAccess?
     /// The connection methods whose listeners actually came up (⊆ the Settings selection).
     /// Snapshotted at `startSyncServer`; changing the checkboxes restarts the server.
     public private(set) var syncActiveTransports: Set<SyncTransportHint> = []
@@ -5367,7 +5373,11 @@ public final class AppStore: ConflictArbiter {
         // keys the Settings UI writes). Relay-only by design: the APNS key stays in
         // Worker secrets, never on a user's machine.
         let pushRelay = PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
-        let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: pushRelay)
+        let host = SyncHost(
+            identity: identity, bridge: self, store: store, pushRelay: pushRelay,
+            relayMembership: { [weak self] deviceID in
+                await self?.mintRelayMembership(for: deviceID)
+            })
 
         while true {
             let enabled = SyncTransportSetting.resolveEnabled()
@@ -5393,9 +5403,15 @@ public final class AppStore: ConflictArbiter {
                 children.append((.lan, lanListener))
             }
             if enabled.contains(.relay) {
-                // SYNC_PROTOCOL §3.2 — the relay data transport doesn't exist yet; the
-                // checkbox is disabled, so only a stale defaults value lands here.
-                health[.relay] = "Relay connections aren't available yet."
+                do {
+                    let (access, relayListener) = try await startRelayListener(identity: identity)
+                    relayAccess = access
+                    syncRelayListener = relayListener
+                    children.append((.relay, relayListener))
+                } catch {
+                    relayAccess = nil
+                    health[.relay] = "Relay: \(error.localizedDescription)"
+                }
             }
             guard !children.isEmpty else {
                 syncTransportHealth = health
@@ -5419,8 +5435,11 @@ public final class AppStore: ConflictArbiter {
             // Release whatever this pass brought up without committing it.
             func abandon() async {
                 listener.stop()
+                syncRelayListener?.stop()
                 syncLANListener = nil
                 syncTailnetListener = nil
+                syncRelayListener = nil
+                relayAccess = nil
                 if children.contains(where: { $0.transport == .tailnet }) {
                     await TailnetNode.shared.stop()
                     tailnetStatus = nil
@@ -5462,6 +5481,32 @@ public final class AppStore: ConflictArbiter {
             }
             return
         }
+    }
+
+    /// Enroll with the Nucleic Private Relay (X25519 proof-of-possession, mesh P2) and open
+    /// this Mac's room socket. Throwing here — relay unreachable, enrollment rejected —
+    /// degrades the method to a Settings status row; the returned listener redials on later
+    /// drops by itself.
+    private func startRelayListener(identity: DeviceIdentity) async throws -> (RelayAccess, RelayListener) {
+        let access = RelayAccess(identity: identity)
+        let hostDeviceID = identity.hostID
+        let listener = RelayListener(dial: {
+            let membership = try await access.mintMembership(deviceID: hostDeviceID, role: "host")
+            let base = RelayAPI.baseURL(membership.url)
+            let token = try await RelayAPI.connectionToken(base: base, membershipToken: membership.token)
+            return try await RelayWebSocket.connect(
+                url: RelayAPI.webSocketURL(base: base, connectionToken: token))
+        })
+        try await listener.connect()
+        return (access, listener)
+    }
+
+    /// Mint a device's relay membership (the `SyncHost` post-hello push and the pairing QR).
+    /// nil while the relay method is off or the relay can't be reached — best-effort by
+    /// design; the device just keeps whatever credential it already holds.
+    private func mintRelayMembership(for deviceID: String) async -> WireRelayMembership? {
+        guard let relayAccess else { return nil }
+        return try? await relayAccess.mintMembership(deviceID: deviceID)
     }
 
     /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
@@ -5548,6 +5593,8 @@ public final class AppStore: ConflictArbiter {
         syncListener = nil
         syncLANListener = nil
         syncTailnetListener = nil
+        syncRelayListener = nil
+        relayAccess = nil
         syncActiveTransports = []
         syncTransportHealth = [:]
         syncRunning = false
@@ -5603,8 +5650,11 @@ public final class AppStore: ConflictArbiter {
             let addrs = await TailnetNode.shared.addresses
             tailnetHost = addrs?.ip4 ?? addrs?.ip6
         }
+        // The relay room is this host's identity, dialable whenever the method is up.
+        let relayRoomID = syncActiveTransports.contains(.relay) && syncRelayListener != nil
+            ? syncHostID : nil
         let addresses = PeerAddresses(
-            lanHint: lanHint, tailnet: tailnetHost, relayRoomID: nil, updatedAt: Date())
+            lanHint: lanHint, tailnet: tailnetHost, relayRoomID: relayRoomID, updatedAt: Date())
         return addresses.isEmpty ? nil : addresses
     }
 
@@ -5638,12 +5688,23 @@ public final class AppStore: ConflictArbiter {
         guard let syncHost else { return }
         let tailnetActive = syncActiveTransports.contains(.tailnet) && syncTailnetListener != nil
         let addrs = tailnetActive ? await TailnetNode.shared.addresses : nil
+        // Relay bootstrap (mesh P2): a membership token minted for a fresh pairing identity,
+        // so the very first connection can ride the relay when no direct path exists. After
+        // the hello, the host re-issues a token bound to the device's real id
+        // (`SyncHost.register` → `relayMembership`). Best-effort — a relay hiccup shouldn't
+        // block LAN pairing.
+        var relay: WireRelayMembership?
+        if syncActiveTransports.contains(.relay), syncRelayListener != nil {
+            let pairingDeviceID = "pair-" + UUID().uuidString.prefix(8).lowercased()
+            relay = await mintRelayMembership(for: pairingDeviceID)
+        }
         let payload = await syncHost.beginPairing(
             lanHost: LANAddress.primaryIPv4(),
             lanPort: syncLANListener?.assignedPort,
             transport: tailnetActive ? .tailnet : .lan,
             tailnetHost: addrs?.ip4 ?? addrs?.ip6,
-            tailnetPort: tailnetActive ? syncTailnetListener?.port : nil)
+            tailnetPort: tailnetActive ? syncTailnetListener?.port : nil,
+            relay: relay)
         pairingQR = try? payload.qrString()
     }
 

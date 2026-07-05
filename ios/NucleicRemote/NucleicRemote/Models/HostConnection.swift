@@ -83,6 +83,9 @@ final class HostConnection {
     private enum TransportAttempt {
         case lan(NWEndpoint)
         case tailnet(host: String, port: UInt16)
+        /// Nucleic Private Relay (mesh P2) — always the last candidate: works from anywhere,
+        /// but a direct path beats a brokered one when both exist.
+        case relay(base: URL, membershipToken: String)
     }
 
     private struct ConnectPlan {
@@ -118,14 +121,11 @@ final class HostConnection {
             fail("This pairing code needs a newer version of Nucleic Remote.")
             return
         }
-        guard hint != .relay else {
-            fail("Relay connections aren't supported yet.")
-            return
-        }
         let candidates = buildCandidates(
             fingerprint: payload.hostStaticKey.fingerprintHex,
             lanHost: payload.lanHost, lanPort: payload.lanPort,
-            tailnet: hint == .tailnet ? (payload.tailnetHost, payload.tailnetPort) : nil)
+            tailnet: hint == .tailnet ? (payload.tailnetHost, payload.tailnetPort) : nil,
+            relay: (payload.relayMembershipToken, payload.relayURL))
         guard !candidates.isEmpty else {
             fail(hint == .tailnet && !TailnetSupport.isBuiltIn
                 ? TailnetError.notBuiltIn.errorDescription ?? "Tailscale support isn't built in"
@@ -146,14 +146,11 @@ final class HostConnection {
         connectivity = reconnectAttempts == 0 ? .connecting : .reconnecting
         hostName = host.hostName
         callbacks.didUpdate()
-        guard host.transportHint != .relay else {
-            fail("Relay connections aren't supported yet.")
-            return
-        }
         let candidates = buildCandidates(
             fingerprint: host.fingerprint,
             lanHost: host.lanHost, lanPort: host.lanPort,
-            tailnet: host.transportHint == .tailnet ? (host.tailnetHost, host.tailnetPort) : nil)
+            tailnet: host.transportHint == .tailnet ? (host.tailnetHost, host.tailnetPort) : nil,
+            relay: (host.relayMembershipToken, host.relayURL))
         guard !candidates.isEmpty else {
             connectivity = .hostOffline
             callbacks.didUpdate()
@@ -176,7 +173,8 @@ final class HostConnection {
 
     private func buildCandidates(
         fingerprint: String?, lanHost: String?, lanPort: UInt16?,
-        tailnet: (host: String?, port: UInt16?)?
+        tailnet: (host: String?, port: UInt16?)?,
+        relay: (membershipToken: String?, url: String?)? = nil
     ) -> [TransportAttempt] {
         var candidates: [TransportAttempt] = []
         if let endpoint = discovery.endpoint(forFingerprint: fingerprint, lanHost: lanHost, lanPort: lanPort) {
@@ -184,6 +182,9 @@ final class HostConnection {
         }
         if let tailnet, let host = tailnet.host, let port = tailnet.port, TailnetSupport.isBuiltIn {
             candidates.append(.tailnet(host: host, port: port))
+        }
+        if let relay, let token = relay.membershipToken, !token.isEmpty {
+            candidates.append(.relay(base: RelayAPI.baseURL(relay.url), membershipToken: token))
         }
         return candidates
     }
@@ -223,13 +224,39 @@ final class HostConnection {
                         mode: plan.mode, deviceID: plan.deviceID, pairingPayload: plan.pairingPayload)
                 } catch {
                     guard !Task.isCancelled else { return }
-                    self.tailnetAttemptFailed(error, isPairing: plan.pairingPayload != nil)
+                    self.asyncAttemptFailed(error, isPairing: plan.pairingPayload != nil)
+                }
+            }
+        case .relay(let base, let membershipToken):
+            activeTransport = .relay
+            connectTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let channel = try await RelayFrameChannel.dial(
+                        base: base, membershipToken: membershipToken)
+                    guard !Task.isCancelled else { channel.close(); return }
+                    // A room with no live host swallows frames silently until presence says
+                    // otherwise — bound the handshake like the LAN path does.
+                    self.lanConnectTimeout?.cancel()
+                    self.lanConnectTimeout = Task { [weak self, weak channel] in
+                        try? await Task.sleep(for: .seconds(10))
+                        guard !Task.isCancelled, let self, !self.connectivity.isLive else { return }
+                        channel?.close()
+                    }
+                    self.startClient(
+                        channel: channel, hostStaticKey: plan.hostStaticKey,
+                        mode: plan.mode, deviceID: plan.deviceID, pairingPayload: plan.pairingPayload)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.asyncAttemptFailed(error, isPairing: plan.pairingPayload != nil)
                 }
             }
         }
     }
 
-    private func tailnetAttemptFailed(_ error: Error, isPairing: Bool) {
+    /// A candidate that dials asynchronously (tailnet, relay) failed before producing a
+    /// channel — fall through to the next candidate or schedule a retry.
+    private func asyncAttemptFailed(_ error: Error, isPairing: Bool) {
         if tryNextCandidate() { return }
         if isPairing {
             fail(error.localizedDescription)
@@ -347,7 +374,10 @@ final class HostConnection {
                     hostStaticKey: hostKey, fingerprint: hostKey.fingerprintHex,
                     lanHost: payload.lanHost, lanPort: payload.lanPort,
                     transport: payload.transport, tailnetHost: payload.tailnetHost,
-                    tailnetPort: payload.tailnetPort))
+                    tailnetPort: payload.tailnetPort,
+                    relayRoomID: payload.relayRoomID,
+                    relayMembershipToken: payload.relayMembershipToken,
+                    relayURL: payload.relayURL))
             }
             callbacks.didUpdate()
             send(.listSessions)
@@ -394,6 +424,21 @@ final class HostConnection {
         case .transferAccept, .transferReject, .transferReady, .transferCommitted, .transferChunkAck:
             // Session-transfer replies (mesh P5) only reach a *source* Mac; a phone is never one.
             break
+        case .relayMembership(let membership):
+            // The host issued/refreshed this device's relay credential (mesh P2). Persist it
+            // in place (no reordering — this can arrive from a non-active Mac) so the relay
+            // is a dial candidate on the next reconnect; also patch the in-memory pin so an
+            // imminent retry uses the fresh token without a registry round-trip.
+            IdentityStore.updatePairedHost(id: hostID) {
+                $0.relayRoomID = membership.roomID
+                $0.relayMembershipToken = membership.token
+                $0.relayURL = membership.url
+            }
+            if pinnedHost?.fingerprint == hostID {
+                pinnedHost?.relayRoomID = membership.roomID
+                pinnedHost?.relayMembershipToken = membership.token
+                pinnedHost?.relayURL = membership.url
+            }
         case .wireError(let error):
             if error.code == .channelMismatch {
                 connectivity = .failed(error.message)
