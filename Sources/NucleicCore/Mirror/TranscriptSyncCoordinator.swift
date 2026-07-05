@@ -62,7 +62,7 @@ public actor TranscriptSyncCoordinator {
     public func sync(sessions: [SessionRef], candidates: [String]) async {
         for ref in sessions {
             if ref.archived {
-                if await mirrorStore.has(ref.sessionID) { mirrorStore.remove(ref.sessionID) }
+                if await mirrorStore.has(ref.sessionID) { await mirrorStore.remove(ref.sessionID) }
                 continue
             }
             guard activeCount < maxConcurrent, !inFlight.contains(ref.sessionID) else { continue }
