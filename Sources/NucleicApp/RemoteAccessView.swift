@@ -645,6 +645,8 @@ private struct PushRelaySection: View {
 struct PairingQRSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var copiedCode = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 16) {
