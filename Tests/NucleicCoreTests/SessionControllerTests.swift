@@ -64,7 +64,13 @@ private func simpleTurn(_ e: ScriptedBackend.Emitter) {
     e.emit(.runFinished(RunFinished(outcome: .completed)))
 }
 
-@Suite("SessionController — single-writer pipeline")
+// `.isolatedContainerSettings`: several tests use `controlledProject()`, whose `effectiveSandbox`
+// is always enabled — a `nucleic.container.serviceEnabled = true` leaked into the process-global
+// defaults by a concurrent (or killed) run would flip `SessionController.isSandboxed` on, and
+// `containerSpec()` would then seed a claude-home from the developer's real `~/.claude` and block
+// forever on the login-Keychain ACL prompt when run headless. The trait pins every test to a
+// fresh task-local defaults suite (service off), so these always exercise the host-run path.
+@Suite("SessionController — single-writer pipeline", .isolatedContainerSettings)
 struct SessionControllerTests {
 
     @Test func assignsCanonicalSeqAndReachesFinished() async throws {
@@ -1219,23 +1225,19 @@ struct ClaudeConfigSeedTests {
     }
 }
 
-@Suite("ContainerServiceSettings — control auth mode", .serialized)
+@Suite("ContainerServiceSettings — control auth mode", .isolatedContainerSettings)
 struct ControlAuthModeTests {
     @Test func defaultsToOAuthAndParsesStoredValue() {
+        // The trait binds a fresh, task-local defaults suite — no save/restore, no global writes.
         let key = ContainerServiceSettings.controlAuthModeKey
-        let prior = UserDefaults.standard.object(forKey: key)
-        defer {
-            if let prior { UserDefaults.standard.set(prior, forKey: key) }
-            else { UserDefaults.standard.removeObject(forKey: key) }
-        }
+        let defaults = ContainerServiceSettings.defaults
 
-        UserDefaults.standard.removeObject(forKey: key)
         #expect(ContainerServiceSettings.controlAuthMode == .oauth)  // unset → OAuth
 
-        UserDefaults.standard.set(ControlAuthMode.apiKey.rawValue, forKey: key)
+        defaults.set(ControlAuthMode.apiKey.rawValue, forKey: key)
         #expect(ContainerServiceSettings.controlAuthMode == .apiKey)
 
-        UserDefaults.standard.set("nonsense", forKey: key)
+        defaults.set("nonsense", forKey: key)
         #expect(ContainerServiceSettings.controlAuthMode == .oauth)  // unknown → OAuth
     }
 }

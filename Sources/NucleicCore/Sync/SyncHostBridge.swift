@@ -66,12 +66,65 @@ public protocol SyncHostBridge: Sendable {
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
+
+    /// The mesh peers this host knows (mesh P4) — for the device list and the transfer
+    /// destination picker (`ClientMsg.listPeers`). Defaulted to empty so bridges that don't
+    /// participate in the mesh keep compiling; they just shouldn't advertise `canListPeers`.
+    func peerSummaries() async -> [PeerSummary]
+
+    /// Where this host can currently be dialed (mesh P4) — sent in `Welcome.addresses` so
+    /// clients keep fresh reconnect hints. Defaulted nil for bridges that don't mesh.
+    var localAddresses: PeerAddresses? { get async }
+
+    /// Whether to accept a *Mac* peer's first pairing (mesh P4). Consulted only on the TOFU
+    /// path when the hello claims a device kind that can own sessions — pairing a Mac grants
+    /// it control of this one, so the plan requires an explicit confirm on the accepting Mac
+    /// on top of QR-secret possession. Phones keep the existing pure-TOFU flow. Defaulted to
+    /// accept, so test/minimal bridges pair without UI.
+    func approveMacPairing(deviceID: String, label: String) async -> Bool
+
+    /// The mesh peer table or presence just changed (a device paired, connected, disconnected,
+    /// or refreshed its addresses). A hook for the host app to refresh its published peer
+    /// state; defaulted no-op.
+    func meshPeersChanged() async
+
+    // MARK: Session transfer — destination importer surface (mesh P5)
+    // The source drives a transfer as our client; `ConnectionHandler` forwards each verb here
+    // after gating on `.control` + mac peer. Each returns the `HostMsg`s to send back, in order
+    // (usually one; a final chunk returns both its ack AND `transferReady`). Defaulted to reject
+    // so bridges that don't accept transfers keep compiling — they just shouldn't advertise
+    // `canReceiveSessionTransfer`.
+
+    /// Evaluate an offer and reply `transferAccept` or `transferReject`.
+    func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg]
+    /// Persist a chunk and reply `transferChunkAck`; the last chunk of the last item also replies
+    /// `transferReady` once the session is staged (or `transferReject` on a hash/git failure).
+    func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg]
+    /// Phase-2 commit: activate the staged session and reply `transferCommitted` (idempotent).
+    func receiveTransferCommit(_ transferID: String) async -> [HostMsg]
+    /// The source abandoned the transfer; discard any staged data.
+    func receiveTransferCancel(_ transferID: String) async
 }
 
 extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
+    public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
+    public var localAddresses: PeerAddresses? { get async { nil } }
+    public func approveMacPairing(deviceID: String, label: String) async -> Bool { true }
+    public func meshPeersChanged() async {}
+
+    public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
+        [.transferReject(TransferReject(
+            transferID: offer.transferID, reason: .internalError,
+            message: "This device can't receive session transfers."))]
+    }
+    public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] { [] }
+    public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+        [.transferReject(TransferReject(transferID: transferID, reason: .internalError))]
+    }
+    public func receiveTransferCancel(_ transferID: String) async {}
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's

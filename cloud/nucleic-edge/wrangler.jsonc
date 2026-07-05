@@ -55,8 +55,7 @@
 		},
 		{
 			"binding": "NUCLEIC_TESTER_APPS",
-			// TODO: `wrangler kv namespace create NUCLEIC_TESTER_APPS` and paste the id here.
-			"id": "REPLACE_WITH_TESTER_APPS_KV_ID"
+			"id": "fa361cd3e8de4b45a5870ab78563aeb4"
 		}
 	],
 	// Trusted-tester owner notification. The send_email binding is pinned to a single verified

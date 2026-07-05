@@ -853,50 +853,82 @@ struct RootView: View {
 
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary, projectName: String? = nil) -> some View {
+        // A moved-away tombstone (mesh P5) resolves its destination name live from the paired
+        // list — so it upgrades from the persisted "another Mac" fallback the moment paired Macs
+        // load after a relaunch (`loadSessions` runs before the sync server populates them).
+        let movedToName: String? = summary.movedTo.map { moved in
+            store.pairedDevices.first { $0.deviceID == moved.deviceID }?.label ?? moved.deviceName
+        }
+        // Arrived-from provenance (mesh P5): resolve the source Mac's name live from the paired list,
+        // falling back to a generic label if it's since been unpaired.
+        let arrivedFromName: String? = summary.arrivedFromDeviceID.map { deviceID in
+            store.pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
+        }
         // The selection background lives inside SessionRow (not in
         // `.listRowBackground`) so it travels with the content when swiped —
         // a `.listRowBackground` is anchored to the cell and would stay fixed
         // while `.swipeActions` slides only the row content.
-        SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
+        return SessionRow(summary: summary, isSelected: store.openSessionID == summary.id,
                    isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
                    projectName: projectName,
-                   isOrchestraActive: store.orchestraActive(summary))
+                   isOrchestraActive: store.orchestraActive(summary),
+                   movedToName: movedToName, arrivedFromName: arrivedFromName)
             .contentShape(Rectangle())
             .onTapGesture { store.openSessionID = summary.id }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
             .contextMenu {
-                // "Awaiting Input" that's actually done: let the user flip it to "Done" by hand
-                // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
-                // cleared without sending it another turn. Only offered while the row reads
-                // "Awaiting Input" — hidden once it's already Done or in any other state.
-                if summary.status == .awaitingInput, summary.disposition != .completed {
-                    Button("Mark Done", systemImage: "checkmark.circle") {
-                        Task { await store.markSessionDone(summary.id) }
+                // A moved-away tombstone (mesh P5) lives on another Mac now — none of the mutating
+                // actions apply here (they'd no-op without a controller), so only offer Delete to
+                // dismiss the local record.
+                if summary.movedTo == nil {
+                    // "Awaiting Input" that's actually done: let the user flip it to "Done" by hand
+                    // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
+                    // cleared without sending it another turn. Only offered while the row reads
+                    // "Awaiting Input" — hidden once it's already Done or in any other state.
+                    if summary.status == .awaitingInput, summary.disposition != .completed {
+                        Button("Mark Done", systemImage: "checkmark.circle") {
+                            Task { await store.markSessionDone(summary.id) }
+                        }
+                        Divider()
+                    }
+                    Button(summary.favorite ? "Unfavorite" : "Favorite",
+                           systemImage: summary.favorite ? "star.slash" : "star") {
+                        Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
+                    }
+                    Button(summary.archived ? "Unarchive" : "Archive",
+                           systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
+                        Task { await store.setSessionArchived(summary.id, !summary.archived) }
+                    }
+                    // Move to a connected peer Mac (mesh P5). Only offered for a live (non-archived)
+                    // session when at least one peer Mac is connected and advertising the capability.
+                    let destinations = store.transferDestinations()
+                    if !summary.archived, !destinations.isEmpty {
+                        Menu("Move to Mac", systemImage: "macbook") {
+                            ForEach(destinations, id: \.deviceID) { peer in
+                                Button(peer.label) {
+                                    Task { await store.moveSessionToPeer(summary.id, to: peer.deviceID, label: peer.label) }
+                                }
+                            }
+                        }
                     }
                     Divider()
                 }
-                Button(summary.favorite ? "Unfavorite" : "Favorite",
-                       systemImage: summary.favorite ? "star.slash" : "star") {
-                    Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
-                }
-                Button(summary.archived ? "Unarchive" : "Archive",
-                       systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
-                    Task { await store.setSessionArchived(summary.id, !summary.archived) }
-                }
-                Divider()
                 Button("Delete", systemImage: "trash", role: .destructive) {
                     Task { await store.deleteSession(summary.id) }
                 }
             }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                Button {
-                    Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
-                } label: {
-                    Label(summary.favorite ? "Unfavorite" : "Favorite",
-                          systemImage: summary.favorite ? "star.slash" : "star")
+                // Favoriting a moved-away tombstone (mesh P5) would no-op (no controller) — omit it.
+                if summary.movedTo == nil {
+                    Button {
+                        Task { await store.setSessionFavorite(summary.id, !summary.favorite) }
+                    } label: {
+                        Label(summary.favorite ? "Unfavorite" : "Favorite",
+                              systemImage: summary.favorite ? "star.slash" : "star")
+                    }
+                    .tint(.yellow)
                 }
-                .tint(.yellow)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 // In a narrow sidebar both buttons can't fit, so the second one
@@ -909,13 +941,16 @@ struct RootView: View {
                         Label("Delete", systemImage: "trash")
                     }
                 }
-                Button {
-                    Task { await store.setSessionArchived(summary.id, !summary.archived) }
-                } label: {
-                    Label(summary.archived ? "Unarchive" : "Archive",
-                          systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
+                // A moved tombstone can't be (un)archived from here — it lives on another Mac.
+                if summary.movedTo == nil {
+                    Button {
+                        Task { await store.setSessionArchived(summary.id, !summary.archived) }
+                    } label: {
+                        Label(summary.archived ? "Unarchive" : "Archive",
+                              systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
+                    }
+                    .tint(.gray)
                 }
-                .tint(.gray)
             }
     }
 }
@@ -946,6 +981,13 @@ struct SessionRow: View {
     /// raw `summary.isOrchestra`, so a stray "orchestra" effort on an uncontrolled project doesn't
     /// flash an orchestration the host has withheld (mirrors the composer's effort pill).
     var isOrchestraActive: Bool = false
+    /// When this row is a moved-away tombstone (mesh P5), the destination Mac's current display
+    /// name (resolved live from the paired-device list by the call site). Non-nil ⇒ the status
+    /// line reads "Moved to <name>" and the auto/orchestra/autoship markers are suppressed.
+    var movedToName: String? = nil
+    /// When this session arrived from another Mac (mesh P5), that Mac's current display name
+    /// (resolved live by the call site). Non-nil ⇒ a subtle inbound marker sits by the title.
+    var arrivedFromName: String? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -968,6 +1010,13 @@ struct SessionRow: View {
                         // A completed chat the user hasn't opened reads as "unread" —
                         // emphasize its title alongside the trailing dot below.
                         .fontWeight(summary.unseenCompletion ? .semibold : .regular)
+                    // A session that arrived from another Mac (mesh P5) carries a subtle inbound
+                    // marker; the source name rides its tooltip so it doesn't crowd the row.
+                    if let arrivedFromName {
+                        Image(systemName: "arrow.down.forward")
+                            .font(.system(size: 8)).foregroundStyle(.secondary)
+                            .help("Arrived from \(arrivedFromName)")
+                    }
                 }
                 HStack(spacing: 4) {
                     if let projectName {
@@ -975,16 +1024,23 @@ struct SessionRow: View {
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         Text("·").font(.caption2).foregroundStyle(.tertiary)
                     }
-                    Text(summary.statusLabel)
-                        .font(.caption2).foregroundStyle(.secondary)
-                    if summary.auto {
+                    if let movedToName {
+                        Image(systemName: "arrow.up.forward")
+                            .font(.system(size: 8)).foregroundStyle(.secondary)
+                        Text("Moved to \(movedToName)")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        Text(summary.statusLabel)
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if movedToName == nil, summary.auto {
                         // Against the mid-gray selection highlight the saturated teal
                         // accent nearly disappears; switch to high-contrast white when
                         // the row is selected so the bolt stays legible.
                         Image(systemName: "bolt.fill").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : palette.accent)
                     }
-                    if isOrchestraActive {
+                    if movedToName == nil, isOrchestraActive {
                         // Orchestration mode marker, sat beside the Auto bolt. Always the
                         // signature orchestra gold (not switched on selection like the bolt):
                         // the gold *is* the "orchestra is on" signal, and it stays legible
@@ -993,7 +1049,7 @@ struct SessionRow: View {
                             .foregroundStyle(AppTheme.orchestra)
                             .accessibilityLabel("Orchestra")
                     }
-                    if !summary.autoShipFailed && !summary.autoShipConflict
+                    if movedToName == nil, !summary.autoShipFailed && !summary.autoShipConflict
                         && summary.lastEventWasAutoship {
                         // The most recent autoship here *succeeded* (the branch shipped)
                         // and nothing's happened since — a glanceable marker, sat directly
@@ -1009,7 +1065,7 @@ struct SessionRow: View {
                 }
             }
             Spacer()
-            if summary.autoShipFailed || summary.autoShipConflict {
+            if movedToName == nil, summary.autoShipFailed || summary.autoShipConflict {
                 // Autoship needs attention — either it hit a hard error and turned itself off
                 // (`autoShipFailed`), or it hit a merge conflict but stayed ARMED
                 // (`autoShipConflict`). Same glanceable icon; the label distinguishes them. A
@@ -1030,7 +1086,7 @@ struct SessionRow: View {
                 Text("+\(diff.added) −\(diff.removed)")
                     .font(.caption2.monospaced()).foregroundStyle(.secondary)
             }
-            if summary.unseenCompletion {
+            if movedToName == nil, summary.unseenCompletion {
                 // Unread dot: the chat finished its work and the user hasn't opened it
                 // yet. Cleared the moment they do. White on the selection highlight so
                 // it stays legible (the row can't be both selected and unread for long,

@@ -19,6 +19,7 @@ import {
   type TokenClaims,
   verifyToken,
 } from "./relayToken";
+import { authedHostRoom, enrollChallenge, enrollComplete } from "./relayEnroll";
 
 export { Room } from "./room";
 
@@ -33,6 +34,12 @@ export default {
 
     // --- relay ---
     if (pathname === "/relay") return handleRelay(request, env, url);
+    // Proof-of-possession enrollment: the host proves it holds the X25519 static private key that
+    // derives its roomId (relayEnroll.ts) before it can mint tokens for that room.
+    if (pathname === "/v1/relay/enroll/challenge")
+      return method(request, "POST", async () => enrollChallenge(env.NUCLEIC_RELAY_TOKENS, await safeJson(request) as { staticKey?: unknown } | null));
+    if (pathname === "/v1/relay/enroll")
+      return method(request, "POST", async () => enrollComplete(env.NUCLEIC_RELAY_TOKENS, await safeJson(request) as { challengeId?: unknown; proof?: unknown } | null));
     if (pathname === "/v1/relay/token") return method(request, "POST", () => mintMembership(request, env));
     if (pathname === "/v1/relay/connect") return method(request, "POST", () => mintConnection(request, env));
     if (pathname === "/v1/relay/revoke") return method(request, "POST", () => revoke(request, env));
@@ -121,16 +128,29 @@ function writeRelayDau(env: Env, claims: TokenClaims): void {
   });
 }
 
-/** Host mints a long-lived membership token for a paired device (admin-authenticated). */
+/** Host mints a long-lived membership token for a device in *its own* room. The room is the
+ * PoP-proven binding from enrollment (relayEnroll.ts) — never a client-supplied value — so a host
+ * can only ever mint for the room whose static private key it proved possession of. The admin
+ * bearer remains an operator override that may name any room explicitly. */
 async function mintMembership(request: Request, env: Env): Promise<Response> {
   if (!env.RELAY_TOKEN_SECRET) return new Response("relay not configured", { status: 503 });
-  if (!adminOk(request, env)) return unauthorized();
 
   const body = (await safeJson(request)) as { roomId?: string; deviceId?: string; role?: string } | null;
-  if (!body?.roomId || !body?.deviceId) return new Response("roomId + deviceId required", { status: 422 });
+  if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
+
+  let roomId: string;
+  if (adminOk(request, env)) {
+    // Operator override: an explicit roomId is required and trusted.
+    if (!body.roomId) return new Response("roomId required", { status: 422 });
+    roomId = body.roomId;
+  } else {
+    const host = await authedHostRoom(env.NUCLEIC_RELAY_TOKENS, bearer(request));
+    if (!host) return unauthorized();
+    roomId = host.roomId; // ignore any client-supplied roomId
+  }
 
   const claims = mintClaims({
-    roomId: body.roomId,
+    roomId,
     deviceId: body.deviceId,
     role: body.role === "host" ? "host" : "client",
     typ: "m",

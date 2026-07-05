@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicCore
 
-@Suite("Container sandbox")
+@Suite("Container sandbox", .isolatedContainerSettings)
 struct ContainerSandboxTests {
 
     // MARK: - stdio adapter (no VM required)
@@ -257,20 +257,16 @@ struct ContainerSandboxTests {
     /// `memoryManagement`) and round-trips through UserDefaults; an unknown stored value falls back
     /// to the default.
     @Test func memoryManagementSettingDefaultsToConservativeAndRoundTrips() {
+        // The trait binds a fresh, task-local defaults suite — no save/restore, no global writes.
         let key = ContainerServiceSettings.memoryManagementKey
-        let saved = UserDefaults.standard.string(forKey: key)
-        defer {
-            if let saved { UserDefaults.standard.set(saved, forKey: key) }
-            else { UserDefaults.standard.removeObject(forKey: key) }
-        }
+        let defaults = ContainerServiceSettings.defaults
 
-        UserDefaults.standard.removeObject(forKey: key)
-        #expect(ContainerServiceSettings.memoryManagement == .conservative)
+        #expect(ContainerServiceSettings.memoryManagement == .conservative)  // unset → default
 
-        UserDefaults.standard.set(MemoryManagementLevel.aggressive.rawValue, forKey: key)
+        defaults.set(MemoryManagementLevel.aggressive.rawValue, forKey: key)
         #expect(ContainerServiceSettings.memoryManagement == .aggressive)
 
-        UserDefaults.standard.set("nonsense", forKey: key)
+        defaults.set("nonsense", forKey: key)
         #expect(ContainerServiceSettings.memoryManagement == .conservative)
     }
 

@@ -79,6 +79,27 @@ struct SessionsView: View {
             // A notification tap while this tab is already up.
             .onChange(of: store.pendingRoute) { consumeRoute() }
             .toolbar {
+                // Host switcher (mesh P3): pick which paired Mac to view. Hidden with a single Mac.
+                ToolbarItem(placement: .topBarLeading) {
+                    if store.hostChoices.count > 1 {
+                        Menu {
+                            ForEach(store.hostChoices) { choice in
+                                Button {
+                                    store.switchHost(to: choice.id)
+                                } label: {
+                                    Label(choice.name,
+                                          systemImage: choice.isActive ? "checkmark" : "desktopcomputer")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "desktopcomputer")
+                                Text(store.hostName).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showArchived.toggle()
@@ -125,18 +146,32 @@ struct SessionRow: View {
                     }
                     Text(summary.title).font(.body.weight(.medium)).lineLimit(1)
                     // The same trailing markers the Mac sidebar row carries: auto-approval
-                    // bolt, Orchestra note, autoship box.
-                    if summary.auto {
-                        Image(systemName: "bolt.fill").font(.caption2).foregroundStyle(Palette.accent)
-                    }
-                    if orchestra {
-                        Image(systemName: "music.note.list").font(.caption2).foregroundStyle(Palette.orchestra)
-                    }
-                    if summary.autoShip {
-                        Image(systemName: "shippingbox.fill").font(.caption2).foregroundStyle(Palette.accent)
+                    // bolt, Orchestra note, autoship box. Suppressed on a moved-away tombstone.
+                    if summary.movedTo == nil {
+                        if summary.auto {
+                            Image(systemName: "bolt.fill").font(.caption2).foregroundStyle(Palette.accent)
+                        }
+                        if orchestra {
+                            Image(systemName: "music.note.list").font(.caption2).foregroundStyle(Palette.orchestra)
+                        }
+                        if summary.autoShip {
+                            Image(systemName: "shippingbox.fill").font(.caption2).foregroundStyle(Palette.accent)
+                        }
                     }
                 }
-                if showProjectName {
+                if let moved = summary.movedTo {
+                    // Moved to another Mac (mesh P5): the name is baked by the host, so the phone
+                    // renders it directly without needing to know that Mac itself.
+                    Label("Moved to \(moved.deviceName)", systemImage: "arrow.up.forward")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                } else if let arrived = summary.arrivedFrom {
+                    // Arrived from another Mac (mesh P5) — subtle provenance, with the project name
+                    // folded in when it would otherwise show.
+                    Label(showProjectName ? "\(summary.projectName) · from \(arrived.deviceName)"
+                                          : "from \(arrived.deviceName)",
+                          systemImage: "arrow.down.forward")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                } else if showProjectName {
                     Text(summary.projectName).font(.caption).foregroundStyle(.secondary)
                 }
             }

@@ -591,8 +591,11 @@ public actor SessionController {
     }
 
     /// The raw `Claude Code-credentials` Keychain generic-password value (the OAuth JSON),
-    /// or nil if there's no such item (e.g. API-key auth, or not logged in).
+    /// or nil if there's no such item (e.g. API-key auth, or not logged in). Honors the same
+    /// kill switch as ``ClaudeLoginKeychain``: `security find-generic-password` triggers the
+    /// very ACL prompt that can't be shown headless, and `waitUntilExit` would block on it.
     private static func readKeychainCredentials() -> String? {
+        guard !ClaudeLoginKeychain.disabled else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
@@ -852,6 +855,12 @@ public actor SessionController {
     /// each against the raw and symlink-resolved worktree path (Claude names the project dir by
     /// replacing every non-alphanumeric character of its cwd with `-`). Returns the first that
     /// exists, else `nil`.
+    /// The native agent transcript file for this session, if one exists on disk — for
+    /// session-transfer memory carry (mesh P5). Wraps the private locator.
+    public func nativeTranscriptURL() -> URL? {
+        locateNativeTranscript().map { URL(fileURLWithPath: $0) }
+    }
+
     private func locateNativeTranscript() -> String? {
         guard let sid = session.backendSessionID, !sid.isEmpty else { return nil }
         let fm = FileManager.default

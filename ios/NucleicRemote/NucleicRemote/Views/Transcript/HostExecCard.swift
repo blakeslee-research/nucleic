@@ -29,7 +29,10 @@ struct HostExecToolCard: View {
             !$0.flags.isEmpty || !$0.arguments.isEmpty || !$0.env.isEmpty
         }
     }
-    private var canExpand: Bool { hasOutput || hasBreakdown }
+    /// A host-run `git commit` — surfaced as a structured commit card (subject + Markdown body),
+    /// like the Mac, instead of only the generic "Commit changes" purpose.
+    private var commit: GitCommitSummary.Commit? { GitCommitSummary.parse(command) }
+    private var canExpand: Bool { hasOutput || hasBreakdown || commit != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -37,7 +40,11 @@ struct HostExecToolCard: View {
                 label: { header }
                 .buttonStyle(.plain)
             if expanded {
-                if hasBreakdown, let parsed {
+                if let commit {
+                    // The `$ command` is already shown in the header, so omit the disclosure here.
+                    Divider().overlay(Color.primary.opacity(0.06))
+                    GitCommitCard(commit: commit)
+                } else if hasBreakdown, let parsed {
                     Divider().overlay(Color.primary.opacity(0.06))
                     HostCommandBreakdown(summary: parsed, showPurpose: false)
                 }

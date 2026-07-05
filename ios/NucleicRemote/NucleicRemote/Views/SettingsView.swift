@@ -1,10 +1,14 @@
 import SwiftUI
 import NucleicProtocol
 import NucleicTailnet
+import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var showScanner = false
+    @State private var showManualPair = false
+    /// Bumped after removing a paired Mac so the "Paired Macs" list re-reads the registry (mesh P3).
+    @State private var pairedHostsToken = UUID()
     @State private var tailscaleAuthKey: String = TailnetAuthStore.loadAuthKey() ?? ""
     @FocusState private var tailscaleKeyFocused: Bool
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
@@ -62,6 +66,42 @@ struct SettingsView: View {
                     }
                     Button("Reconnect") { store.reconnect() }
                         .disabled(!store.isPaired)
+                }
+
+                // Mesh P3: every Mac this phone is paired with. Today the connection uses the
+                // "Active" one (most-recently paired); the multiplexer will connect to all. Removing
+                // the active Mac unpairs the live connection; removing another just forgets it.
+                let pairedHosts = IdentityStore.pairedHosts()
+                if !pairedHosts.isEmpty {
+                    Section("Paired Macs") {
+                        ForEach(pairedHosts, id: \.fingerprint) { host in
+                            let isActive = host.fingerprint == pairedHosts.last?.fingerprint
+                            HStack(spacing: 10) {
+                                Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(host.hostName.isEmpty ? "Mac" : host.hostName)
+                                    Text(host.fingerprint.prefix(16) + "…")
+                                        .font(.footnote.monospaced()).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if isActive {
+                                    Text("Active").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Button(role: .destructive) {
+                                    if isActive {
+                                        store.unpair()
+                                    } else {
+                                        IdentityStore.removePairedHost(id: host.fingerprint)
+                                    }
+                                    pairedHostsToken = UUID()
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    .id(pairedHostsToken)
                 }
 
                 Section {
@@ -133,6 +173,11 @@ struct SettingsView: View {
                     } label: {
                         Label("Pair with a Mac", systemImage: "qrcode.viewfinder")
                     }
+                    Button {
+                        showManualPair = true
+                    } label: {
+                        Label("Enter code manually", systemImage: "keyboard")
+                    }
                     if store.isPaired {
                         Button(role: .destructive) { store.unpair() } label: {
                             Label("Unpair this device", systemImage: "minus.circle")
@@ -149,6 +194,12 @@ struct SettingsView: View {
                     store.pair(with: payload)
                 }
             }
+            .sheet(isPresented: $showManualPair) {
+                ManualPairingView { payload in
+                    showManualPair = false
+                    store.pair(with: payload)
+                }
+            }
         }
     }
 }
@@ -157,12 +208,13 @@ struct SettingsView: View {
 struct PairingIntroView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var showScanner = false
+    @State private var showManualPair = false
 
     var body: some View {
         VStack(spacing: 24) {
             Image(systemName: "qrcode.viewfinder").font(.system(size: 72)).foregroundStyle(.tint)
             Text("Pair with your Mac").font(.title2.weight(.semibold))
-            Text("On your Mac, open Nucleic ▸ Settings ▸ Add iPhone to show a QR code, then scan it here.")
+            Text("On your Mac, open Nucleic ▸ Settings ▸ Add device to show a QR code, then scan it here — or enter the pairing code beneath it manually.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 32)
@@ -172,6 +224,15 @@ struct PairingIntroView: View {
                 Label("Scan QR code", systemImage: "camera").font(.headline).padding(.horizontal)
             }
             .buttonStyle(.borderedProminent)
+
+            // A camera-free path — the iPad's scanner can't run while the app is mirrored to an
+            // external display or in some Stage Manager states; pasting the code always works.
+            Button {
+                showManualPair = true
+            } label: {
+                Label("Enter code manually", systemImage: "keyboard")
+            }
+            .buttonStyle(.bordered)
 
             // Feedback after a scan: the whole UI is still the intro until pairing completes, so
             // without this a failed or in-flight pair looks like "nothing happened."
@@ -198,6 +259,12 @@ struct PairingIntroView: View {
         .sheet(isPresented: $showScanner) {
             PairingScannerView { payload in
                 showScanner = false
+                store.pair(with: payload)
+            }
+        }
+        .sheet(isPresented: $showManualPair) {
+            ManualPairingView { payload in
+                showManualPair = false
                 store.pair(with: payload)
             }
         }
@@ -237,5 +304,74 @@ struct PairingIntroView: View {
         case .connected, .unpaired:
             EmptyView()
         }
+    }
+}
+
+/// A camera-free pairing path (UX_IOS §7): paste the Mac's `nucleic://pair?d=…` code instead of
+/// scanning its QR. The iPad's camera can be blocked while mirrored to an external display or in
+/// some Stage Manager states, where the scanner's `couldNotStart` path leaves you stuck — this
+/// always works. Parses with the same `PairingPayload(qrString:)` the scanner uses.
+struct ManualPairingView: View {
+    let onEntered: (PairingPayload) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var error: String?
+    @FocusState private var fieldFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("nucleic://pair?d=…", text: $code, axis: .vertical)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .font(.callout.monospaced())
+                        .lineLimit(2...6)
+                        .focused($fieldFocused)
+                        .onChange(of: code) { error = nil }
+                } header: {
+                    Text("Pairing code")
+                } footer: {
+                    Text("On your Mac, open Nucleic ▸ Settings ▸ Add device and copy the pairing link shown beneath the QR code, then paste it here.")
+                }
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout).foregroundStyle(.red)
+                }
+                Button {
+                    submit()
+                } label: {
+                    Label("Pair", systemImage: "link").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+            .navigationTitle("Enter pairing code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        if let pasted = UIPasteboard.general.string { code = pasted }
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                    }
+                    .disabled(!UIPasteboard.general.hasStrings)
+                }
+            }
+            .onAppear { fieldFocused = true }
+        }
+    }
+
+    private func submit() {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let payload = try? PairingPayload(qrString: trimmed) else {
+            error = "That isn't a valid Nucleic pairing code. Copy the link beneath the QR on your Mac."
+            return
+        }
+        onEntered(payload)
+        dismiss()
     }
 }

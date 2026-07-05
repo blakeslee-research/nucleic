@@ -60,4 +60,36 @@ import Testing
             hostName: "Mac", hostStaticKey: key, pairingSecret: secret, transport: "quic")
         #expect(payload.transportHint == nil)
     }
+
+    // MARK: Relay bootstrap fields (mesh P2)
+
+    @Test func relayFieldsRoundTripThroughQR() throws {
+        let payload = PairingPayload(
+            hostName: "Mac", hostStaticKey: key, pairingSecret: secret,
+            transport: SyncTransportHint.relay.rawValue,
+            relayRoomID: "abc123", relayMembershipToken: "m.token", relayURL: "https://relay.example")
+        let decoded = try PairingPayload(qrString: payload.qrString())
+        #expect(decoded == payload)
+        #expect(decoded.relayRoomID == "abc123")
+        #expect(decoded.relayMembershipToken == "m.token")
+        #expect(decoded.relayURL == "https://relay.example")
+    }
+
+    @Test func preRelayDecoderIgnoresRelayFields() throws {
+        // A payload carrying relay fields must still decode on a build that predates them.
+        let payload = PairingPayload(
+            hostName: "Mac", hostStaticKey: key, pairingSecret: secret,
+            relayRoomID: "abc123", relayMembershipToken: "m.token", relayURL: "https://relay.example")
+        let decoded = try CBORDecoder().decode(LegacyPayload.self, from: CBOREncoder().encode(payload))
+        #expect(decoded.hostName == "Mac")
+        #expect(decoded.pairingSecret == secret)
+    }
+
+    @Test func payloadWithoutRelayFieldsDecodesThemAsNil() throws {
+        let legacy = LegacyPayload(hostName: "Mac", hostStaticKey: key, pairingSecret: secret)
+        let decoded = try CBORDecoder().decode(PairingPayload.self, from: CBOREncoder().encode(legacy))
+        #expect(decoded.relayRoomID == nil)
+        #expect(decoded.relayMembershipToken == nil)
+        #expect(decoded.relayURL == nil)
+    }
 }

@@ -66,9 +66,11 @@ actor FakeSyncBridge: SyncHostBridge {
     let capabilities: WireCapabilities
     let modelCatalog: WireModelCatalog
     let releaseChannel: ReleaseChannel?
+    private let localAddressesValue: PeerAddresses?
 
     private var sessions: [WireSessionSummary]
     private var snapshots: [SessionID: SessionSnapshot]
+    private var peers: [PeerSummary]
     private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
 
     private(set) var respondedApprovals: [(ApprovalID, Decision)] = []
@@ -76,24 +78,48 @@ actor FakeSyncBridge: SyncHostBridge {
     private(set) var interrupts: [SessionID] = []
     var failApprovalWith: WireError?
 
+    // Mesh P4 remainder instrumentation.
+    private var approveMacPairingResponse = true
+    private(set) var macPairingRequests: [(deviceID: String, label: String)] = []
+    private(set) var peerSummariesCalls = 0
+    private(set) var meshPeersChangedCount = 0
+
     init(
         hostInfo: HostInfo = HostInfo(hostID: "host", hostName: "Andrew's Mac"),
         capabilities: WireCapabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName]),
         modelCatalog: WireModelCatalog = .empty,
         sessions: [WireSessionSummary] = [],
         snapshots: [SessionID: SessionSnapshot] = [:],
-        releaseChannel: ReleaseChannel? = nil
+        peers: [PeerSummary] = [],
+        releaseChannel: ReleaseChannel? = nil,
+        localAddresses: PeerAddresses? = nil
     ) {
         self.hostInfo = hostInfo
         self.capabilities = capabilities
         self.modelCatalog = modelCatalog
         self.releaseChannel = releaseChannel
+        self.localAddressesValue = localAddresses
         self.sessions = sessions
         self.snapshots = snapshots
+        self.peers = peers
     }
 
     func sessionSummaries() async -> [WireSessionSummary] { sessions }
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { snapshots[id] }
+    func peerSummaries() async -> [PeerSummary] {
+        peerSummariesCalls += 1
+        return peers
+    }
+
+    var localAddresses: PeerAddresses? { localAddressesValue }
+
+    func approveMacPairing(deviceID: String, label: String) async -> Bool {
+        macPairingRequests.append((deviceID, label))
+        return approveMacPairingResponse
+    }
+    func setApproveMacPairing(_ approve: Bool) { approveMacPairingResponse = approve }
+
+    func meshPeersChanged() async { meshPeersChangedCount += 1 }
 
     func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
         if let failApprovalWith { throw failApprovalWith }
@@ -149,6 +175,44 @@ actor FakeSyncBridge: SyncHostBridge {
     func push(_ broadcast: HostBroadcast) { broadcastContinuation?.yield(broadcast) }
     func setFailApproval(_ error: WireError?) { failApprovalWith = error }
     func setDashboard(_ snapshot: DashboardSnapshot) { dashboard = snapshot }
+}
+
+/// Routes `PeerClient` dials to in-memory hosts by hostname — the dial-side companion to
+/// `ManualListener`. Every dial mints a fresh `MemoryChannel` pair, pushes the server end
+/// into the routed listener, and hands the client end back. Records what was dialed and
+/// keeps the client-side channels so a test can sever a live connection mid-flight.
+final class LoopbackPeerDialer: PeerDialer, @unchecked Sendable {
+    private let lock = NSLock()
+    private var routes: [String: ManualListener] = [:]
+    private var dialedEndpoints: [PeerEndpoint] = []
+    private var channels: [MemoryChannel] = []
+
+    func route(host: String, to listener: ManualListener) {
+        lock.withLock { routes[host] = listener }
+    }
+
+    var dialed: [PeerEndpoint] {
+        lock.withLock { dialedEndpoints }
+    }
+
+    var lastChannel: MemoryChannel? {
+        lock.withLock { channels.last }
+    }
+
+    func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+        let host = switch endpoint {
+        case .lan(let h, _), .tailnet(let h, _): h
+        }
+        let listener = lock.withLock { () -> ManualListener? in
+            dialedEndpoints.append(endpoint)
+            return routes[host]
+        }
+        guard let listener else { throw PeerDialError.unreachable("no route to \(host)") }
+        let (client, server) = MemoryChannel.pair()
+        lock.withLock { channels.append(client) }
+        listener.push(server)
+        return client
+    }
 }
 
 /// Buffers a `SyncClient` event stream (single-iterator) so a test can await successive
