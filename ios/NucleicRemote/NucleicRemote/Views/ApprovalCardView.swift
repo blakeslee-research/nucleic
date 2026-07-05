@@ -82,7 +82,7 @@ struct ApprovalCardView: View {
             }
         }
         .padding()
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .glassSurface(cornerRadius: 20)
     }
 
     private func alwaysLabel(_ scope: AlwaysScope) -> String {
