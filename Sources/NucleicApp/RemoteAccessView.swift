@@ -94,8 +94,8 @@ struct RemoteAccessSection: View {
             }
 
             Text(tailnetEnabled
-                ? "Code and transcripts are end-to-end encrypted (Noise). Pair from anywhere on your tailnet."
-                : "Code and transcripts are end-to-end encrypted (Noise). Pair over the same Wi‑Fi.")
+                ? "Code and transcripts are end-to-end encrypted (Noise). Join from anywhere on your tailnet."
+                : "Code and transcripts are end-to-end encrypted (Noise). Join over the same Wi‑Fi.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
