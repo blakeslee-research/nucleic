@@ -78,8 +78,8 @@ actor ConnectionHandler {
     /// whose 16-char prefix is exactly that key's fingerprint.
     private func responderLabel() async -> String {
         let paired = await store.device(deviceID)?.label
-        let name = (paired?.isEmpty == false ? paired : nil) ?? peerKind.displayName
-        return ResponderLabel.compose(name: name!, fingerprint: String(deviceID.prefix(16)))
+        let name = paired.flatMap { $0.isEmpty ? nil : $0 } ?? peerKind.displayName
+        return ResponderLabel.compose(name: name, fingerprint: String(deviceID.prefix(16)))
     }
 
     // MARK: - Lifecycle
