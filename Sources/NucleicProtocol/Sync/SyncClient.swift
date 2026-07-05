@@ -122,7 +122,7 @@ public actor SyncClient {
         if let frame = try? session.seal(msg) { channel.send(frame) }
     }
 
-    public func disconnect() { channel.close() }
+    public func disconnect() { keepaliveTask?.cancel(); keepaliveTask = nil; channel.close() }
 
     // MARK: - Run
 
