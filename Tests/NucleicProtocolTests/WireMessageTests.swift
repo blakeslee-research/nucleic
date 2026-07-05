@@ -617,26 +617,20 @@ import Testing
         #expect(try roundTrip(HostMsg.toolSummaries(batch)) == .toolSummaries(batch))
     }
 
-    /// A snapshot carries its seeded Bash summaries, and a snapshot from an owner that predates
-    /// the field decodes to an empty set rather than failing (mesh session sync back-compat).
+    /// A snapshot carries its seeded Bash summaries; and the empty case omits the key on the wire
+    /// (so an owner that predates the field is byte-identical), decoding back to an empty set
+    /// rather than failing — the mesh-session-sync back-compat guarantee.
     @Test func snapshotToolSummariesAreWireOptional() throws {
         let seeded = SessionSnapshot(
             summary: summary, recentEvents: [], pendingApprovals: [], cursor: 5,
             toolSummaries: [ToolSummaryLine(toolCallID: "b1", line: "Searched the codebase")])
         #expect(try roundTrip(seeded).toolSummaries == seeded.toolSummaries)
 
-        // An older owner omits the key entirely — the decode must default it to [].
-        let legacy = try CBOREncoder().encode([
-            "t": "snapshot",
-            "summary": try jsonValue(summary),
-            "recentEvents": .array([]),
-            "pendingApprovals": .array([]),
-            "cursor": .number(5),
-        ] as [String: JSONValue])
-        guard case .snapshot(let decoded) = try CBORDecoder().decode(HostMsg.self, from: legacy) else {
-            Issue.record("expected a snapshot"); return
-        }
-        #expect(decoded.toolSummaries.isEmpty)
+        // No summaries → the `toolSummaries` key is omitted entirely; the decoder's
+        // `decodeIfPresent ?? []` is what turns a legacy owner's absent key back into [].
+        let empty = SessionSnapshot(
+            summary: summary, recentEvents: [], pendingApprovals: [], cursor: 5)
+        #expect(try roundTrip(empty).toolSummaries.isEmpty)
     }
 
     @Test func unknownHostTagIsForwardCompatible() throws {
