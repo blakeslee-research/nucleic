@@ -493,6 +493,13 @@ actor ConnectionHandler {
             send(.sessionList(list))  // a deletion: clients replace their mirrored list
         case .dashboard(let snapshot):
             send(.dashboard(snapshot))  // Home/Projects/To-Dos refresh
+        case .toolSummaries(let sid, let summaries):
+            // Only viewers actually subscribed to this session care (mesh session sync); scope it
+            // like `.events`. Verbosity is irrelevant — a summary line is a tiny status detail, so
+            // even a statusOnly subscriber gets it. An empty set carries nothing, so skip it.
+            if subscriptions[sid] != nil, !summaries.isEmpty {
+                send(.toolSummaries(ToolSummaryBatch(sessionID: sid, summaries: summaries)))
+            }
         }
     }
 
