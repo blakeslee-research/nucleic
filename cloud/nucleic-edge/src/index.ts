@@ -49,6 +49,7 @@ export default {
       return method(request, "POST", async () => enrollHost(env.NUCLEIC_PUSH_TOKENS));
     if (pathname === "/v1/push/register") return method(request, "POST", () => pushRegister(request, env));
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
+    if (pathname === "/v1/push/liveActivity") return method(request, "POST", () => pushLiveActivity(request, env));
 
     // --- trusted-tester program (apply is open + CORS'd for the site form; review is HMAC-gated) ---
     if (pathname === "/v1/tester/apply") return handleApply(request, env);
