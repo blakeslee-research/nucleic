@@ -264,6 +264,7 @@ public actor SyncClient {
     // MARK: - Inbound FIFO
 
     private func feed(_ frame: Data) {
+        lastInboundAt = .now   // any inbound frame is proof of life — refresh the keepalive deadline
         if let w = waiter { waiter = nil; w.resume(returning: frame) }
         else { pending.append(frame) }
     }
