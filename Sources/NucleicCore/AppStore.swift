@@ -5164,6 +5164,9 @@ public final class AppStore: ConflictArbiter {
                 let merged = openTranscript + snap.recentEvents.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
                 openApprovals = snap.pendingApprovals
+                // Seed the owner's already-computed Bash summary lines (mesh session sync) so a
+                // card collapsed on the owner reads the same here, not a spinning placeholder.
+                applyRemoteToolSummaries(snap.toolSummaries, for: sessionID)
                 if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
                     .sessions.first(where: { $0.sessionID == sessionID }) {
                     openSession = Self.remoteSession(from: s)
@@ -5176,6 +5179,9 @@ public final class AppStore: ConflictArbiter {
                 if !openApprovals.contains(where: { $0.id == req.id }) { openApprovals.append(req) }
             case .approvalResolved(let res):
                 openApprovals.removeAll { $0.id == res.id }
+            case .toolSummaries(let lines):
+                // Live update as the owner (re)computes a line for this session.
+                applyRemoteToolSummaries(lines, for: sessionID)
             case .disconnected:
                 lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
                 return
