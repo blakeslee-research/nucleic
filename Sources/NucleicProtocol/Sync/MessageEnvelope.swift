@@ -341,6 +341,8 @@ extension ClientMsg: Codable {
             try c.encode("transferCommit", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferCancel(let id):
             try c.encode("transferCancel", forKey: .t); try c.encode(id, forKey: .transferID)
+        case .fetchTranscript(let f):
+            try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         }
     }
 }
