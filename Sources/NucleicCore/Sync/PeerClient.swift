@@ -562,7 +562,13 @@ public actor PeerClient {
                   record.kind.canOwnSessions
             else { return }
 
-            let endpoints = Self.endpoints(for: record.addresses)
+            var endpoints = Self.endpoints(for: record.addresses)
+            // The relay room is a stable, port-independent last resort: try it after LAN + tailnet
+            // so a sibling whose LAN port churned on relaunch still reconnects (and, once up, its
+            // `addressUpdate` refreshes the LAN hint for future direct dials).
+            if let token = record.relayMembershipToken {
+                endpoints.append(.relay(baseURLString: record.relayURL, membershipToken: token))
+            }
             guard !endpoints.isEmpty else {
                 setPresence(deviceID) {
                     $0.connected = false
