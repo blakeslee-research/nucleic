@@ -165,6 +165,7 @@ actor ConnectionHandler {
         // What the peer says it is (mesh P4). A pre-mesh iPhone omits it → `.iphone`.
         let peerKind = hello.kind
         self.peerKind = peerKind
+        self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         let peerCaps = PeerCapabilities(
             canHost: hello.clientCaps?.canHost ?? false,
             canRunAgents: hello.clientCaps?.canRunAgents ?? false)
