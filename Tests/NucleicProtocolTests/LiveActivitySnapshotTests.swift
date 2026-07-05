@@ -39,7 +39,7 @@ import Testing
         #expect(Set(line.keys) == ["id", "title", "project", "backend", "kind", "detail"])
     }
 
-    @Test func buildOrdersAttentionFirstAndAggregates() {
+    @Test func buildOrdersAttentionFirstAndAggregates() throws {
         // An approval outranks a running session; counts + churn sum across the active set.
         let snap = LiveActivitySnapshot.build(from: [
             summary("run", status: .running, diff: DiffStat(filesChanged: 2, added: 10, removed: 1),
