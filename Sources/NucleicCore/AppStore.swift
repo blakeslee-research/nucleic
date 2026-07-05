@@ -175,7 +175,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.autoShipConflict = false
         self.createdAt = wire.updatedAt
         self.updatedAt = wire.updatedAt
-        self.lastUserMessageAt = nil
+        self.lastUserMessageAt = wire.lastUserMessageAt
         self.movedTo = wire.movedTo
         self.arrivedFromDeviceID = wire.arrivedFrom?.deviceID
         self.hostID = hostID
