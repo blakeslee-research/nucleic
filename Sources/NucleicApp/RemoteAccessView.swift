@@ -61,12 +61,22 @@ struct RemoteAccessSection: View {
                 set: { on in Task { on ? await store.startSyncServer() : await store.stopSyncServer() } }
             ))
 
-            if store.syncRunning {
+            // Shown while remote access is on *or* mid-(re)start — a connection-method
+            // change bounces the server, and gating on `syncRunning` alone made the whole
+            // pairing UI blink out during the restart. `beginPairing` needs the live host,
+            // so the button stays put but disables until the restart commits.
+            if store.syncRunning || store.syncStartInFlight {
                 Button {
                     showPairing = true
                     Task { await store.beginPairing() }
                 } label: {
                     Label("Add device…", systemImage: "qrcode")
+                }
+                .disabled(!store.syncRunning)
+
+                if store.syncStartInFlight && !store.syncRunning {
+                    Text("Reconnecting…")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
 
                 if pairedPhones.isEmpty {
@@ -74,8 +84,14 @@ struct RemoteAccessSection: View {
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     ForEach(pairedPhones, id: \.deviceID) { device in
+                        // A live inbound connection means this phone is reachable right now
+                        // (mirrors the Paired Macs dot) — otherwise it's paired but offline.
+                        let online = store.inboundConnectedDeviceIDs.contains(device.deviceID)
                         HStack {
                             Label(device.label, systemImage: "iphone")
+                            Circle()
+                                .fill(online ? Color.green : Color.secondary.opacity(0.4))
+                                .frame(width: 7, height: 7)
                             Spacer()
                             Button("Revoke") { Task { await store.revokeDevice(device.deviceID) } }
                                 .buttonStyle(.borderless)
@@ -102,7 +118,7 @@ struct RemoteAccessSection: View {
             InterruptedArrivalsSection()
         }
 
-        if store.syncRunning {
+        if store.syncRunning || store.syncStartInFlight {
             PairedMacsSection()
         }
 
@@ -475,14 +491,24 @@ private struct ConnectionTransportSection: View {
         }
     }
 
-    /// Green = listener up, orange = enabled but failed to start; nothing when the sync
-    /// server is off or the method is unchecked.
+    /// A labeled connection state for the method, so "is the relay actually up?" is legible
+    /// rather than inferred from a bare dot: green "Connected" = listener up (for the relay,
+    /// dialed into its room and reachable), orange "Not reachable" = enabled but the start
+    /// failed, "Connecting…" while a (re)start is in flight. Nothing when the sync server is
+    /// off or the method is unchecked.
     @ViewBuilder
     private func statusDot(_ hint: SyncTransportHint) -> some View {
-        if store.syncRunning, enabled.contains(hint) {
+        if store.syncStartInFlight, enabled.contains(hint) {
+            Text("Connecting…")
+                .font(.caption).foregroundStyle(.secondary)
+        } else if store.syncRunning, enabled.contains(hint) {
+            let active = store.syncActiveTransports.contains(hint)
             Circle()
-                .fill(store.syncActiveTransports.contains(hint) ? Color.green : Color.orange)
+                .fill(active ? Color.green : Color.orange)
                 .frame(width: 7, height: 7)
+            Text(active ? "Connected" : "Not reachable")
+                .font(.caption)
+                .foregroundStyle(active ? Color.green : Color.orange)
         }
     }
 
