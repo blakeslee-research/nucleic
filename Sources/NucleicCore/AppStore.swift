@@ -6179,9 +6179,28 @@ public final class AppStore: ConflictArbiter {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
                 guard let self, self.syncHost === host else { return }
+                // Persist the live port so the next launch prefers it (stable-hint reconnect).
+                Self.persistLANPort(self.syncLANListener?.assignedPort)
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
             }
         }
+    }
+
+    /// UserDefaults key holding the last LAN listener port, so a relaunch can reuse it and keep a
+    /// sibling Mac's stored `lanHint` dialable across the restart. `0`/absent ⇒ let the OS pick.
+    private static let lanPortDefaultsKey = "nucleic.sync.lanPort"
+
+    /// The LAN port to prefer at startup — the one this Mac bound last launch, or `nil` to let the
+    /// OS assign a fresh one (first launch, or after a `.any` fallback that never got persisted).
+    static func preferredLANPort() -> UInt16? {
+        let raw = UserDefaults.standard.integer(forKey: lanPortDefaultsKey)
+        return (raw > 0 && raw <= 65_535) ? UInt16(raw) : nil
+    }
+
+    /// Remember the port the LAN listener actually bound, for next launch to reuse.
+    static func persistLANPort(_ port: UInt16?) {
+        guard let port else { return }
+        UserDefaults.standard.set(Int(port), forKey: lanPortDefaultsKey)
     }
 
     /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
