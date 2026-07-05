@@ -368,6 +368,14 @@ extension HostMsg: Codable {
         case "transferReady": self = .transferReady(try c.decode(String.self, forKey: .transferID))
         case "transferCommitted": self = .transferCommitted(try c.decode(String.self, forKey: .transferID))
         case "transferChunkAck": self = .transferChunkAck(try c.decode(TransferChunkAck.self, forKey: .ack))
+        case "transcriptChunk":
+            self = .transcriptChunk(try c.decode(TranscriptChunk.self, forKey: .transcriptChunk))
+        case "transcriptComplete":
+            self = .transcriptFetchComplete(
+                try c.decode(TranscriptFetchComplete.self, forKey: .transcriptComplete))
+        case "transcriptUnavailable":
+            self = .transcriptUnavailable(
+                try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "error": self = .error(try WireError(from: decoder))
