@@ -192,8 +192,9 @@ private func tempRoot() -> URL {
         let sid = SessionID(rawValue: "s1")
         _ = try await store.writeFull(
             sid, sourceDeviceID: "owner", header: mirrorHeader(), events: [mirrorEvent(1)])
-        let source = FakeSource(goodHolders: ["owner"], tip: 1)
-        let coordinator = TranscriptSyncCoordinator(mirrorStore: store, fetch: makeFetch(source))
+        let log = CallLog()
+        let coordinator = TranscriptSyncCoordinator(
+            mirrorStore: store, fetch: makeFetch(log: log, goodHolders: ["owner"], tip: 1))
 
         await coordinator.sync(
             sessions: [.init(sessionID: sid, lastSeq: 1, archived: true, ownerDeviceID: "owner")],
