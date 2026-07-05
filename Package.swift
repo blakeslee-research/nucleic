@@ -121,6 +121,20 @@ let package = Package(
                 .product(name: "Sparkle", package: "Sparkle"),
             ],
             swiftSettings: [.define(channelDefine)],
+            // FoundationModels ships in macOS 26, but its Swift ABI is still shifting between the
+            // 26/27 beta seeds: a symbol present in the SDK we build against (e.g.
+            // `Generable.promptRepresentation`, emitted by the `@Generable` guided-generation code
+            // in AppleIntelligence.swift) can be ABSENT from an older seed's framework. Strong-linked
+            // (the Swift autolink default), that makes dyld abort BEFORE main() on any Mac whose seed
+            // lacks the symbol — "Symbol not found … FoundationModels", EXC_CRASH / Namespace DYLD —
+            // even though every use is already gated behind `#available` + `model.isAvailable`, since
+            // those runtime guards never get to run. Weak-linking binds a missing symbol to NULL at
+            // load instead of aborting, so the app always launches and the guards do their job (the
+            // soft-AI features fall back to their heuristics). Verify the flag took with
+            // `otool -l <binary> | grep -A3 FoundationModels` → expect LC_LOAD_WEAK_DYLIB.
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"]),
+            ],
             plugins: ["EmbedGitCommit"]),
         // Prebuild plugin: stamps the built-from commit into a generated `GitCommit.swift`
         // at build time, so the hash is baked into the binary (correct even on a
