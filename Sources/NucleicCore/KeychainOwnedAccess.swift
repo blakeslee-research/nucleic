@@ -28,11 +28,16 @@ import Security
 /// to the login Keychain with the app-owned ACL — the prior behavior — so local builds keep working
 /// (they just don't get the silent guarantee, which they never could across constant re-signs anyway).
 ///
-/// **One-time migration.** An install that predates this change kept its secret in the login Keychain.
-/// `copyData` notices the data-protection Keychain is empty, reads the legacy item across (this one
-/// read may show the panel a final time if the user never clicked "Always Allow"), writes it into the
-/// data-protection Keychain, and drops the legacy copy — silent from then on. No secret is deleted
-/// until its data-protection copy is confirmed, so a failed migration can't lose it.
+/// **Migration + durable login mirror.** An install that predates this change kept its secret in the
+/// login Keychain. `copyData` notices the data-protection Keychain is empty and reads the legacy item
+/// across (this one read may show the panel a final time if the user never clicked "Always Allow"),
+/// writing it into the data-protection Keychain. The login copy is deliberately *kept*, and every
+/// ``set`` refreshes it too: reads prefer the data-protection copy, so the mirror stays unread — and
+/// therefore silent — whenever the entitlement is present, but it survives a later build that can no
+/// longer reach the data-protection Keychain (a dropped/absent `keychain-access-groups` entitlement).
+/// Deleting that mirror is exactly what stranded the host Noise identity when the entitlement was
+/// removed: the new build couldn't read the data-protection item, regenerated the identity, and every
+/// paired device stopped recognizing this Mac.
 ///
 /// Not for the `Claude Code-credentials` item: that one is deliberately *shared* with Claude Code and
 /// other clients (see ``ClaudeLoginKeychain``) and must keep whatever ACL its creator gave it —
