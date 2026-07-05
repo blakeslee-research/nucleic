@@ -96,6 +96,13 @@ struct SplitRootView: View {
             selection = .session(route)
             store.pendingRoute = nil
         }
+        // A Live Activity tap with work running but nothing waiting: reveal the sidebar, which
+        // always lists the live sessions (the regular-width analogue of the Sessions tab).
+        .onChange(of: store.pendingSessionsList) { _, show in
+            guard show else { return }
+            columnVisibility = .all
+            store.pendingSessionsList = false
+        }
         .onAppear {
             // Offline UI previews (NUCLEIC_DEMO): open straight into one session.
             if let raw = ProcessInfo.processInfo.environment["NUCLEIC_DEMO_SESSION"], !raw.isEmpty {
