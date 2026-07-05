@@ -154,6 +154,8 @@ private enum EnvelopeKey: String, CodingKey {
     case membership
     // Mesh roster gossip (mesh "join").
     case roster
+    // Live Activity push registration (UX_IOS §5.3).
+    case pushToken, activityID
 }
 
 extension ClientMsg: Codable {
