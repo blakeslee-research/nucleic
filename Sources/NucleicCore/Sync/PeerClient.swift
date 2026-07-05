@@ -104,6 +104,11 @@ public actor PeerClient {
         public var grantedScope: DeviceScope?
         /// The peer's own mesh peer list, when it advertises `canListPeers`.
         public var remotePeers: [PeerSummary]
+        /// The peer Mac's live session list (mesh session sync): its sidebar's sessions, mirrored
+        /// here so this Mac can render the union. Seeded from the peer's `.sessionList` and kept
+        /// current by its `.sessionUpdated` broadcasts; cleared the moment the connection drops, so
+        /// a Mac that leaves the mesh takes its sessions with it.
+        public var sessions: [WireSessionSummary]
         /// Whether this peer can receive a session transfer (mesh P5) — the "Move to <Mac>"
         /// picker filters on it. Learned from the peer's welcome capabilities.
         public var canReceiveSessionTransfer: Bool
@@ -113,6 +118,7 @@ public actor PeerClient {
             deviceID: String, label: String, kind: PeerKind = .mac,
             connected: Bool = false, transport: SyncTransportHint? = nil,
             grantedScope: DeviceScope? = nil, remotePeers: [PeerSummary] = [],
+            sessions: [WireSessionSummary] = [],
             canReceiveSessionTransfer: Bool = false,
             lastError: String? = nil
         ) {
@@ -123,6 +129,7 @@ public actor PeerClient {
             self.transport = transport
             self.grantedScope = grantedScope
             self.remotePeers = remotePeers
+            self.sessions = sessions
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
             self.lastError = lastError
         }
@@ -428,6 +435,7 @@ public actor PeerClient {
             setPresence(deviceID) {
                 $0.connected = false
                 $0.transport = nil
+                $0.sessions = []   // a disconnected peer's sessions leave the mesh view
             }
             consecutiveFailures = sawSession ? 0 : consecutiveFailures + 1
             let delay = min(
@@ -471,8 +479,21 @@ public actor PeerClient {
                 if welcome.capabilities.canListPeers {
                     await client.send(.listPeers)
                 }
+                // Mesh session sync: pull the peer's session list. Its `.sessionUpdated` broadcasts
+                // then keep it live (the host fans them out to every connected client, incl. peers).
+                await client.send(.listSessions)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
+            case .sessionList(let list):
+                setPresence(deviceID) { $0.sessions = list }
+            case .sessionUpdated(let summary):
+                setPresence(deviceID) { p in
+                    if let i = p.sessions.firstIndex(where: { $0.sessionID == summary.sessionID }) {
+                        p.sessions[i] = summary
+                    } else {
+                        p.sessions.append(summary)
+                    }
+                }
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).
             case .transferAccept(let a): transferSinks[deviceID]?.yield(.accept(a))

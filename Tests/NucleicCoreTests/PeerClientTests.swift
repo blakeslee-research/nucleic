@@ -146,6 +146,43 @@ import NucleicProtocol
         await c.host.stop()
     }
 
+    /// Mesh session sync: a peer's session list mirrors into presence on connect, stays live via the
+    /// host's `.sessionUpdated` broadcasts, and leaves the view when the peer is forgotten.
+    @Test func mirrorsPeerSessionsAndClearsOnLeave() async throws {
+        func summary(_ id: String, status: SessionStatus = .running) -> WireSessionSummary {
+            WireSessionSummary(
+                sessionID: SessionID(rawValue: id), projectID: "p1", projectName: "ProjA",
+                backend: .claudeCode, status: status, title: "chat-\(id)", branch: "nucleic/\(id)",
+                lastSeq: 5, diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        }
+        let bridge = FakeSyncBridge(
+            sessions: [summary("s1"), summary("s2")],
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        // The peer's session list mirrors into presence.
+        let synced = await poll { (await b.presences()).filter { $0.connected && $0.sessions.count == 2 } }
+        #expect(Set(synced.first?.sessions.map(\.sessionID.rawValue) ?? []) == ["s1", "s2"])
+
+        // A live broadcast from the host adds a session (the host fans it to every client).
+        await bridge.push(.sessionUpdated(summary("s3", status: .awaitingApproval)))
+        let grew = await poll { (await b.presences()).filter { $0.sessions.count == 3 } }
+        #expect(grew.first?.sessions.contains { $0.sessionID.rawValue == "s3" } == true)
+
+        // Leaving (forgetting the peer) removes it — and its sessions — from the mesh view.
+        await b.unpair(a.identity.hostID)
+        let gone = await poll { (await b.presences()).isEmpty ? ["gone"] : [] }
+        #expect(gone == ["gone"])
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// Unpair stops dialing, drops the pin, and the host sees the connection go away.
     @Test func unpairForgetsThePeerAndDisconnects() async throws {
         let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))

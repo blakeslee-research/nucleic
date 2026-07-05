@@ -760,6 +760,13 @@ public final class AppStore: ConflictArbiter {
     private var peerPresenceTask: Task<Void, Never>?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public private(set) var meshPeers: [PeerClient.PeerPresence] = []
+
+    /// Connected peer Macs that are mirroring sessions to us (mesh session sync) — what the sidebar
+    /// renders as extra "Mac" sections showing the union of the mesh. A peer that disconnects (or
+    /// leaves) drops out here immediately, taking its sessions with it.
+    public var meshHosts: [PeerClient.PeerPresence] {
+        meshPeers.filter { $0.connected && !$0.sessions.isEmpty }
+    }
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
     public private(set) var inboundConnectedDeviceIDs: Set<String> = []
@@ -5552,6 +5559,18 @@ public final class AppStore: ConflictArbiter {
     public func revokeDevice(_ deviceID: String) async {
         await syncHost?.revoke(deviceID: deviceID)
         // A revoked Mac also stops being dialed (the pin is gone from the shared store).
+        await peerClient?.reconcile()
+        await refreshPairedDevices()
+    }
+
+    /// Leave the mesh: forget every paired Mac in one action. Pairing is symmetric (one shared store
+    /// row per peer), so revoking each pin both stops us dialing it *and* makes our host reject its
+    /// dial-back — every mesh connection drops, this Mac's sessions vanish from the other Macs (their
+    /// connection to us fails its pin check), and theirs vanish from us. Paired phones are untouched.
+    public func leaveMesh() async {
+        for mac in pairedDevices where mac.kind.canOwnSessions {
+            await syncHost?.revoke(deviceID: mac.deviceID)
+        }
         await peerClient?.reconcile()
         await refreshPairedDevices()
     }

@@ -160,6 +160,7 @@ private struct PairedMacsSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairMac = false
     @State private var handoffTarget: HandoffTarget?
+    @State private var confirmLeave = false
 
     /// The connected peer a bulk hand-off sheet targets (mesh P5). A tiny Identifiable wrapper so the
     /// sheet is driven by `.sheet(item:)` rather than a stale `PairedDevice`.
@@ -220,11 +221,27 @@ private struct PairedMacsSection: View {
                 }
             }
 
+            if !pairedMacs.isEmpty {
+                Button(role: .destructive) {
+                    confirmLeave = true
+                } label: {
+                    Label("Leave mesh", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            }
+
             Text(pairedMacs.isEmpty
-                ? "Pair your Macs so they see each other — and, soon, hand sessions off between them."
-                : "Paired Macs keep an encrypted connection to each other whenever remote access is on.")
+                ? "Pair your Macs so they see each other's sessions — and hand chats off between them."
+                : "Paired Macs share their sessions live: each Mac's sidebar shows the others' chats while they're connected. Leaving the mesh forgets every paired Mac, and this Mac's sessions disappear from them.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+        .confirmationDialog(
+            "Leave the mesh?", isPresented: $confirmLeave, titleVisibility: .visible
+        ) {
+            Button("Leave mesh", role: .destructive) { Task { await store.leaveMesh() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This forgets all \(pairedMacs.count) paired Mac\(pairedMacs.count == 1 ? "" : "s") and drops every mesh connection. Your sessions stop appearing on those Macs, and theirs stop appearing here. You can re-pair anytime.")
         }
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
