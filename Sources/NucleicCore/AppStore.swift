@@ -5693,7 +5693,9 @@ public final class AppStore: ConflictArbiter {
         // fetch closure dials the peer through the same client. Mac-only by construction (this is
         // the Mac authority; phones fetch on demand).
         let coordinator = TranscriptSyncCoordinator(mirrorStore: mirrorStore) { [weak client] sessionID, afterSeq, deviceID in
-            guard let client else { return AsyncStream { $0.finish() } }
+            guard let client else {
+                return AsyncStream<PeerClient.TranscriptFetchUpdate> { $0.finish() }
+            }
             return await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
         }
         transcriptSyncCoordinator = coordinator
