@@ -237,8 +237,8 @@ private struct PairedMacsSection: View {
             }
 
             Text(pairedMacs.isEmpty
-                ? "Pair your Macs so they see each other's sessions — and hand chats off between them."
-                : "Paired Macs share their sessions live: each Mac's sidebar shows the others' chats while they're connected. Leaving the mesh forgets every paired Mac, and this Mac's sessions disappear from them.")
+                ? "Join your Macs into one mesh so they see each other's sessions — and hand chats off between them. Scanning any member's code joins you to the whole group."
+                : "Every Mac in the mesh shares its sessions live: each sidebar shows the others' chats while they're connected. Joining via any member joins the whole group; leaving forgets every mesh Mac, and this Mac's sessions disappear from them.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
