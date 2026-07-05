@@ -73,7 +73,7 @@ actor FakeSyncBridge: SyncHostBridge {
     private var peers: [PeerSummary]
     private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
 
-    private(set) var respondedApprovals: [(ApprovalID, Decision)] = []
+    private(set) var respondedApprovals: [(ApprovalID, Decision, String)] = []
     private(set) var sentInputs: [(SessionID, AgentInput)] = []
     private(set) var interrupts: [SessionID] = []
     var failApprovalWith: WireError?
