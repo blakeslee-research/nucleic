@@ -92,7 +92,7 @@ public actor CodexExecBackend: AgentBackend {
         throw BackendError.unsupported("codex exec is single-shot; follow-ups resume a new run")
     }
 
-    public func respond(to approvalID: ApprovalID, _ decision: Decision) async throws {
+    public func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {
         throw BackendError.unsupported("codex exec has no interactive approvals (fail-closed)")
     }
 
