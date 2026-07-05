@@ -20,8 +20,8 @@
       the secrets stay gated against every other process. See KeychainOwnedAccess for the full why.
 
       The team prefix (L7UDTQ6F5W, the paid distribution team — see signing/README.md) is written
-      literally: this file is applied by `codesign --entitlements` in scripts/package-app.sh, which
-      does NOT do the Xcode `$(AppIdentifierPrefix)` substitution. The group has no channel suffix, so
+      literally: this file is applied by `codesign` (via its entitlements flag) in
+      scripts/package-app.sh, which does NOT do the Xcode `$(AppIdentifierPrefix)` substitution. The group has no channel suffix, so
       every channel (canary/beta/rc/stable) shares one set of items, matching the prior shared login
       Keychain. keychain-access-groups is NOT a restricted entitlement — it needs no provisioning
       profile; Developer ID signing under this team is enough. Ad-hoc local builds have no Team ID and
