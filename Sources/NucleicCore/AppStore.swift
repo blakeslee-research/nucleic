@@ -329,6 +329,16 @@ public final class AppStore: ConflictArbiter {
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
+            // Tear down any open *remote* session subscription (mesh session sync): stop consuming
+            // the peer's stream and unsubscribe on it. `openHostID` resets to local; a remote open
+            // re-sets it right after assigning `openSessionID` (see `openRemoteSession`).
+            if openHostID != nil {
+                remoteSessionTask?.cancel()
+                remoteSessionTask = nil
+                let pc = peerClient
+                Task { await pc?.closeRemoteSession() }
+            }
+            openHostID = nil
             // Opening a chat is the user "returning to view it" — silence its escalating alarm.
             if let opened = openSessionID { updateAlarm(clearing: opened) }
             // Reset synchronously so the (possibly shorter) newly-selected session's
@@ -345,6 +355,10 @@ public final class AppStore: ConflictArbiter {
             reloadTask = Task { await reloadOpen() }
         }
     }
+    /// When the open session lives on a *peer* Mac (mesh session sync), its `HostID`; `nil` for a
+    /// local session. Drives remote transcript streaming + routes input/approvals to the owner.
+    public private(set) var openHostID: String?
+    private var remoteSessionTask: Task<Void, Never>?
     /// When set (and no session is open), the detail pane shows the project
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
@@ -4004,6 +4018,14 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async {
+        // A remote (peer Mac) session (mesh session sync): route the message to its owner over the
+        // mesh — it runs there. Attachments aren't carried over the mesh viewer yet.
+        if let hostID = openHostID, let sessionID = openSessionID {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            await peerClient?.sendRemoteInput(AgentInput(text: trimmed), to: sessionID, on: hostID)
+            return
+        }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
@@ -4665,6 +4687,8 @@ public final class AppStore: ConflictArbiter {
     }
 
     private func reloadOpen() async {
+        // A remote (peer Mac) session streams via `streamRemoteSession`, not a local controller.
+        guard openHostID == nil else { return }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         // Opening a chat means the user sees its autoship failure note (if any), so retire
         // the sidebar's sticky "autoship failed" icon before we snapshot for display.
@@ -4697,6 +4721,60 @@ public final class AppStore: ConflictArbiter {
                 regenerateSummary()
             }
         }
+    }
+
+    // MARK: - Open a remote (peer Mac) session (mesh session sync)
+
+    /// Open a session that lives on a peer Mac: stream its transcript + approvals here so the detail
+    /// view renders it, and route interaction to the owner. Assigning `openSessionID` runs the local
+    /// `reloadOpen` (which no-ops for a remote session); we then drive the remote stream.
+    public func openRemoteSession(_ summary: WireSessionSummary, on deviceID: String) {
+        openSessionID = summary.sessionID       // didSet resets state + clears openHostID
+        openHostID = deviceID
+        openSession = Self.remoteSession(from: summary)
+        let sessionID = summary.sessionID
+        remoteSessionTask?.cancel()
+        remoteSessionTask = Task { [weak self] in await self?.streamRemoteSession(sessionID, on: deviceID) }
+    }
+
+    private func streamRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
+        guard let pc = peerClient else { return }
+        let stream = await pc.openRemoteSession(sessionID, on: deviceID)
+        for await update in stream {
+            guard openSessionID == sessionID, openHostID == deviceID else { break }
+            switch update {
+            case .snapshot(let snap):
+                applyOpenTranscript(snap.recentEvents, for: sessionID)
+                openApprovals = snap.pendingApprovals
+                if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
+                    .sessions.first(where: { $0.sessionID == sessionID }) {
+                    openSession = Self.remoteSession(from: s)
+                }
+            case .events(let batch):
+                let known = Set(openTranscript.map(\.seq))
+                let merged = openTranscript + batch.filter { !known.contains($0.seq) }
+                applyOpenTranscript(merged, for: sessionID)
+            case .approvalRequested(let req):
+                if !openApprovals.contains(where: { $0.id == req.id }) { openApprovals.append(req) }
+            case .approvalResolved(let res):
+                openApprovals.removeAll { $0.id == res.id }
+            case .disconnected:
+                lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
+                return
+            }
+        }
+    }
+
+    /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it
+    /// drives the detail header; the transcript streams into `openTranscript`. No local worktree or
+    /// transcript file exist for it, so those are nil/empty.
+    static func remoteSession(from s: WireSessionSummary) -> Session {
+        Session(
+            id: s.sessionID, projectID: ProjectID(rawValue: s.projectID), backend: s.backend,
+            title: s.title, status: s.status, worktreePath: nil, branch: s.branch,
+            model: s.model, effort: s.effort, lastSeq: s.lastSeq, transcriptPath: "",
+            diffStat: s.diffStat, favorite: s.favorite, archived: s.archived,
+            createdAt: s.updatedAt, updatedAt: s.updatedAt)
     }
 
     // MARK: - Intelligence: summary + auto-naming
@@ -6386,6 +6464,13 @@ extension AppStore: SyncHostBridge {
     }
 
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+        // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
+        // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
+        if let hostID = openHostID {
+            await peerClient?.respondRemoteApproval(id, decision, on: hostID)
+            openApprovals.removeAll { $0.id == id }
+            return
+        }
         // Route by finding the controller whose pending set holds this approval. If none
         // do, it was already resolved (likely answered on the Mac) — first-responder-wins.
         for (_, controller) in controllers {

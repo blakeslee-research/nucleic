@@ -189,6 +189,55 @@ import NucleicProtocol
         await a.host.stop()
     }
 
+    /// Opening a peer Mac's session subscribes over the mesh and streams its transcript snapshot back
+    /// — the foundation of viewing/controlling a remote chat.
+    @Test func opensAndStreamsARemoteSession() async throws {
+        let sid = SessionID(rawValue: "s1")
+        func summary() -> WireSessionSummary {
+            WireSessionSummary(
+                sessionID: sid, projectID: "p1", projectName: "ProjA", backend: .claudeCode,
+                status: .running, title: "auth", branch: "nucleic/auth", lastSeq: 1, diffStat: nil,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        }
+        let snap = SessionSnapshot(
+            summary: summary(),
+            recentEvents: [AgentEvent(
+                sessionID: sid, seq: 1, at: Date(timeIntervalSince1970: 1_700_000_000),
+                backend: .claudeCode, nativeType: nil,
+                kind: .userText(TextChunk(messageID: "u1", text: "hi", isPartial: false)))],
+            pendingApprovals: [], cursor: 1)
+        let bridge = FakeSyncBridge(
+            sessions: [summary()], snapshots: [sid: snap],
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        _ = await poll { (await b.presences()).filter(\.connected) }
+
+        let stream = await b.openRemoteSession(sid, on: a.identity.hostID)
+        // Race the first snapshot against a timeout so a miss fails fast instead of hanging.
+        let gotSnapshot = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for await update in stream {
+                    if case .snapshot(let s) = update, s.summary.sessionID == sid { return true }
+                }
+                return false
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(3)); return false }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
+        }
+        #expect(gotSnapshot)
+
+        await b.closeRemoteSession()
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// Unpair stops dialing, drops the pin, and the host sees the connection go away.
     @Test func unpairForgetsThePeerAndDisconnects() async throws {
         let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))

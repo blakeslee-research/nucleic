@@ -163,9 +163,27 @@ struct SessionDetailView: View {
             usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
     }
 
+    /// Shown when the open session lives on a peer Mac (mesh session sync): the transcript is
+    /// mirrored live, and messages/approvals route to the owning Mac. Local-only header actions
+    /// (model/effort, integrate, worktree ops) don't apply and are inert here.
+    @ViewBuilder
+    private var meshViewingBanner: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "desktopcomputer")
+            Text("On another Mac — it runs there; your messages and approvals go to it.")
+                .font(.caption)
+            Spacer()
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(.regularMaterial)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
+            if store.openHostID != nil { meshViewingBanner }
             Divider()
             transcript
             if let approval = store.openApprovals.first {
