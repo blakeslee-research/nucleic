@@ -123,7 +123,7 @@ public enum AskUserQuestion {
     /// an optional space after the comma — which keeps a label that itself contains a comma
     /// whole. Anything that doesn't decompose cleanly (a free-text "Other", or an unexpected
     /// shape) is returned verbatim as a single answer rather than chopped at the wrong commas.
-    static func selectedLabels(from raw: String, options: [String]) -> [String] {
+    public static func selectedLabels(from raw: String, options: [String]) -> [String] {
         if options.contains(raw) { return [raw] }  // exact single pick (incl. a label with commas)
         var remaining = Substring(raw)
         var picked: [String] = []
