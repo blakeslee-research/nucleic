@@ -329,6 +329,16 @@ public final class AppStore: ConflictArbiter {
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
+            // Tear down any open *remote* session subscription (mesh session sync): stop consuming
+            // the peer's stream and unsubscribe on it. `openHostID` resets to local; a remote open
+            // re-sets it right after assigning `openSessionID` (see `openRemoteSession`).
+            if openHostID != nil {
+                remoteSessionTask?.cancel()
+                remoteSessionTask = nil
+                let pc = peerClient
+                Task { await pc?.closeRemoteSession() }
+            }
+            openHostID = nil
             // Opening a chat is the user "returning to view it" — silence its escalating alarm.
             if let opened = openSessionID { updateAlarm(clearing: opened) }
             // Reset synchronously so the (possibly shorter) newly-selected session's
@@ -345,6 +355,10 @@ public final class AppStore: ConflictArbiter {
             reloadTask = Task { await reloadOpen() }
         }
     }
+    /// When the open session lives on a *peer* Mac (mesh session sync), its `HostID`; `nil` for a
+    /// local session. Drives remote transcript streaming + routes input/approvals to the owner.
+    public private(set) var openHostID: String?
+    private var remoteSessionTask: Task<Void, Never>?
     /// When set (and no session is open), the detail pane shows the project
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
@@ -726,6 +740,12 @@ public final class AppStore: ConflictArbiter {
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
     private var syncLANListener: LANListener?
     private var syncTailnetListener: TailnetListener?
+    private var syncRelayListener: RelayListener?
+    /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
+    /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
+    /// the membership provider passed to `SyncHost` reads it, so it mints only while the
+    /// method is on.
+    private var relayAccess: RelayAccess?
     /// The connection methods whose listeners actually came up (⊆ the Settings selection).
     /// Snapshotted at `startSyncServer`; changing the checkboxes restarts the server.
     public private(set) var syncActiveTransports: Set<SyncTransportHint> = []
@@ -766,6 +786,26 @@ public final class AppStore: ConflictArbiter {
     /// leaves) drops out here immediately, taking its sessions with it.
     public var meshHosts: [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && !$0.sessions.isEmpty }
+    }
+
+    /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
+    /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
+    /// every Mac in the mesh shows identical totals. Equal to the local counts when no peer is
+    /// connected. Per-session totals sum across Macs; `activeDays` takes the max (days can't be summed
+    /// without double-counting a day two Macs were both active, and the counts alone lack per-day
+    /// granularity). The activity grid + project/to-do lists stay per-Mac for now.
+    public var meshDashboard: DashboardStats {
+        var merged = dashboard
+        for peer in meshPeers {
+            guard peer.connected, let c = peer.dashboard?.counts else { continue }
+            merged.projects += c.projects
+            merged.chats += c.chats
+            merged.activeChats += c.activeChats
+            merged.messages += c.messages
+            merged.tokens += c.tokens
+            merged.activeDays = max(merged.activeDays, c.activeDays)
+        }
+        return merged
     }
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
@@ -3984,6 +4024,14 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async {
+        // A remote (peer Mac) session (mesh session sync): route the message to its owner over the
+        // mesh — it runs there. Attachments aren't carried over the mesh viewer yet.
+        if let hostID = openHostID, let sessionID = openSessionID {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            await peerClient?.sendRemoteInput(AgentInput(text: trimmed), to: sessionID, on: hostID)
+            return
+        }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
@@ -4645,6 +4693,8 @@ public final class AppStore: ConflictArbiter {
     }
 
     private func reloadOpen() async {
+        // A remote (peer Mac) session streams via `streamRemoteSession`, not a local controller.
+        guard openHostID == nil else { return }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         // Opening a chat means the user sees its autoship failure note (if any), so retire
         // the sidebar's sticky "autoship failed" icon before we snapshot for display.
@@ -4677,6 +4727,60 @@ public final class AppStore: ConflictArbiter {
                 regenerateSummary()
             }
         }
+    }
+
+    // MARK: - Open a remote (peer Mac) session (mesh session sync)
+
+    /// Open a session that lives on a peer Mac: stream its transcript + approvals here so the detail
+    /// view renders it, and route interaction to the owner. Assigning `openSessionID` runs the local
+    /// `reloadOpen` (which no-ops for a remote session); we then drive the remote stream.
+    public func openRemoteSession(_ summary: WireSessionSummary, on deviceID: String) {
+        openSessionID = summary.sessionID       // didSet resets state + clears openHostID
+        openHostID = deviceID
+        openSession = Self.remoteSession(from: summary)
+        let sessionID = summary.sessionID
+        remoteSessionTask?.cancel()
+        remoteSessionTask = Task { [weak self] in await self?.streamRemoteSession(sessionID, on: deviceID) }
+    }
+
+    private func streamRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
+        guard let pc = peerClient else { return }
+        let stream = await pc.openRemoteSession(sessionID, on: deviceID)
+        for await update in stream {
+            guard openSessionID == sessionID, openHostID == deviceID else { break }
+            switch update {
+            case .snapshot(let snap):
+                applyOpenTranscript(snap.recentEvents, for: sessionID)
+                openApprovals = snap.pendingApprovals
+                if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
+                    .sessions.first(where: { $0.sessionID == sessionID }) {
+                    openSession = Self.remoteSession(from: s)
+                }
+            case .events(let batch):
+                let known = Set(openTranscript.map(\.seq))
+                let merged = openTranscript + batch.filter { !known.contains($0.seq) }
+                applyOpenTranscript(merged, for: sessionID)
+            case .approvalRequested(let req):
+                if !openApprovals.contains(where: { $0.id == req.id }) { openApprovals.append(req) }
+            case .approvalResolved(let res):
+                openApprovals.removeAll { $0.id == res.id }
+            case .disconnected:
+                lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
+                return
+            }
+        }
+    }
+
+    /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it
+    /// drives the detail header; the transcript streams into `openTranscript`. No local worktree or
+    /// transcript file exist for it, so those are nil/empty.
+    static func remoteSession(from s: WireSessionSummary) -> Session {
+        Session(
+            id: s.sessionID, projectID: ProjectID(rawValue: s.projectID), backend: s.backend,
+            title: s.title, status: s.status, worktreePath: nil, branch: s.branch,
+            model: s.model, effort: s.effort, lastSeq: s.lastSeq, transcriptPath: "",
+            diffStat: s.diffStat, favorite: s.favorite, archived: s.archived,
+            createdAt: s.updatedAt, updatedAt: s.updatedAt)
     }
 
     // MARK: - Intelligence: summary + auto-naming
@@ -5269,7 +5373,11 @@ public final class AppStore: ConflictArbiter {
         // keys the Settings UI writes). Relay-only by design: the APNS key stays in
         // Worker secrets, never on a user's machine.
         let pushRelay = PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
-        let host = SyncHost(identity: identity, bridge: self, store: store, pushRelay: pushRelay)
+        let host = SyncHost(
+            identity: identity, bridge: self, store: store, pushRelay: pushRelay,
+            relayMembership: { [weak self] deviceID in
+                await self?.mintRelayMembership(for: deviceID)
+            })
 
         while true {
             let enabled = SyncTransportSetting.resolveEnabled()
@@ -5295,9 +5403,15 @@ public final class AppStore: ConflictArbiter {
                 children.append((.lan, lanListener))
             }
             if enabled.contains(.relay) {
-                // SYNC_PROTOCOL §3.2 — the relay data transport doesn't exist yet; the
-                // checkbox is disabled, so only a stale defaults value lands here.
-                health[.relay] = "Relay connections aren't available yet."
+                do {
+                    let (access, relayListener) = try await startRelayListener(identity: identity)
+                    relayAccess = access
+                    syncRelayListener = relayListener
+                    children.append((.relay, relayListener))
+                } catch {
+                    relayAccess = nil
+                    health[.relay] = "Relay: \(error.localizedDescription)"
+                }
             }
             guard !children.isEmpty else {
                 syncTransportHealth = health
@@ -5321,8 +5435,11 @@ public final class AppStore: ConflictArbiter {
             // Release whatever this pass brought up without committing it.
             func abandon() async {
                 listener.stop()
+                syncRelayListener?.stop()
                 syncLANListener = nil
                 syncTailnetListener = nil
+                syncRelayListener = nil
+                relayAccess = nil
                 if children.contains(where: { $0.transport == .tailnet }) {
                     await TailnetNode.shared.stop()
                     tailnetStatus = nil
@@ -5364,6 +5481,32 @@ public final class AppStore: ConflictArbiter {
             }
             return
         }
+    }
+
+    /// Enroll with the Nucleic Private Relay (X25519 proof-of-possession, mesh P2) and open
+    /// this Mac's room socket. Throwing here — relay unreachable, enrollment rejected —
+    /// degrades the method to a Settings status row; the returned listener redials on later
+    /// drops by itself.
+    private func startRelayListener(identity: DeviceIdentity) async throws -> (RelayAccess, RelayListener) {
+        let access = RelayAccess(identity: identity)
+        let hostDeviceID = identity.hostID
+        let listener = RelayListener(dial: {
+            let membership = try await access.mintMembership(deviceID: hostDeviceID, role: "host")
+            let base = RelayAPI.baseURL(membership.url)
+            let token = try await RelayAPI.connectionToken(base: base, membershipToken: membership.token)
+            return try await RelayWebSocket.connect(
+                url: RelayAPI.webSocketURL(base: base, connectionToken: token))
+        })
+        try await listener.connect()
+        return (access, listener)
+    }
+
+    /// Mint a device's relay membership (the `SyncHost` post-hello push and the pairing QR).
+    /// nil while the relay method is off or the relay can't be reached — best-effort by
+    /// design; the device just keeps whatever credential it already holds.
+    private func mintRelayMembership(for deviceID: String) async -> WireRelayMembership? {
+        guard let relayAccess else { return nil }
+        return try? await relayAccess.mintMembership(deviceID: deviceID)
     }
 
     /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
@@ -5450,6 +5593,8 @@ public final class AppStore: ConflictArbiter {
         syncListener = nil
         syncLANListener = nil
         syncTailnetListener = nil
+        syncRelayListener = nil
+        relayAccess = nil
         syncActiveTransports = []
         syncTransportHealth = [:]
         syncRunning = false
@@ -5505,8 +5650,11 @@ public final class AppStore: ConflictArbiter {
             let addrs = await TailnetNode.shared.addresses
             tailnetHost = addrs?.ip4 ?? addrs?.ip6
         }
+        // The relay room is this host's identity, dialable whenever the method is up.
+        let relayRoomID = syncActiveTransports.contains(.relay) && syncRelayListener != nil
+            ? syncHostID : nil
         let addresses = PeerAddresses(
-            lanHint: lanHint, tailnet: tailnetHost, relayRoomID: nil, updatedAt: Date())
+            lanHint: lanHint, tailnet: tailnetHost, relayRoomID: relayRoomID, updatedAt: Date())
         return addresses.isEmpty ? nil : addresses
     }
 
@@ -5540,12 +5688,23 @@ public final class AppStore: ConflictArbiter {
         guard let syncHost else { return }
         let tailnetActive = syncActiveTransports.contains(.tailnet) && syncTailnetListener != nil
         let addrs = tailnetActive ? await TailnetNode.shared.addresses : nil
+        // Relay bootstrap (mesh P2): a membership token minted for a fresh pairing identity,
+        // so the very first connection can ride the relay when no direct path exists. After
+        // the hello, the host re-issues a token bound to the device's real id
+        // (`SyncHost.register` → `relayMembership`). Best-effort — a relay hiccup shouldn't
+        // block LAN pairing.
+        var relay: WireRelayMembership?
+        if syncActiveTransports.contains(.relay), syncRelayListener != nil {
+            let pairingDeviceID = "pair-" + UUID().uuidString.prefix(8).lowercased()
+            relay = await mintRelayMembership(for: pairingDeviceID)
+        }
         let payload = await syncHost.beginPairing(
             lanHost: LANAddress.primaryIPv4(),
             lanPort: syncLANListener?.assignedPort,
             transport: tailnetActive ? .tailnet : .lan,
             tailnetHost: addrs?.ip4 ?? addrs?.ip6,
-            tailnetPort: tailnetActive ? syncTailnetListener?.port : nil)
+            tailnetPort: tailnetActive ? syncTailnetListener?.port : nil,
+            relay: relay)
         pairingQR = try? payload.qrString()
     }
 
@@ -6366,6 +6525,13 @@ extension AppStore: SyncHostBridge {
     }
 
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+        // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
+        // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
+        if let hostID = openHostID {
+            await peerClient?.respondRemoteApproval(id, decision, on: hostID)
+            openApprovals.removeAll { $0.id == id }
+            return
+        }
         // Route by finding the controller whose pending set holds this approval. If none
         // do, it was already resolved (likely answered on the Mac) — first-responder-wins.
         for (_, controller) in controllers {

@@ -90,6 +90,11 @@ public enum HostMsg: Sendable, Equatable {
     /// Flow-control ack for one persisted chunk.
     case transferChunkAck(TransferChunkAck)
 
+    /// This device's relay credential (mesh P2), pushed after every hello when the host has
+    /// the Nucleic Private Relay method enabled. Devices persist it and use the relay as a
+    /// dial fallback; devices paired before the relay adopt it from this push alone.
+    case relayMembership(WireRelayMembership)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -104,6 +109,8 @@ private enum EnvelopeKey: String, CodingKey {
     case model, effort, branch, messageID, addresses
     // Session transfer (mesh P5).
     case transferID, offer, chunk, accept, reject, ack
+    // Relay membership push (mesh P2).
+    case membership
 }
 
 extension ClientMsg: Codable {
@@ -319,6 +326,8 @@ extension HostMsg: Codable {
         case "transferReady": self = .transferReady(try c.decode(String.self, forKey: .transferID))
         case "transferCommitted": self = .transferCommitted(try c.decode(String.self, forKey: .transferID))
         case "transferChunkAck": self = .transferChunkAck(try c.decode(TransferChunkAck.self, forKey: .ack))
+        case "relayMembership":
+            self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -358,6 +367,8 @@ extension HostMsg: Codable {
             try c.encode("transferCommitted", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferChunkAck(let ack):
             try c.encode("transferChunkAck", forKey: .t); try c.encode(ack, forKey: .ack)
+        case .relayMembership(let m):
+            try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

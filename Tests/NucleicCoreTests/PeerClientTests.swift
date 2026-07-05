@@ -158,6 +158,9 @@ import NucleicProtocol
         let bridge = FakeSyncBridge(
             sessions: [summary("s1"), summary("s2")],
             localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        await bridge.setDashboard(DashboardSnapshot(
+            counts: DashboardCounts(projects: 2, chats: 5, activeChats: 1, messages: 20, activeDays: 3, tokens: 1000),
+            activity: [], projects: [], todos: [], usage: nil, statusFeeds: []))
         let a = try await HostEnd(bridge: bridge)
         let dialer = LoopbackPeerDialer()
         dialer.route(host: "mac-a.local", to: a.listener)
@@ -168,6 +171,9 @@ import NucleicProtocol
         // The peer's session list mirrors into presence.
         let synced = await poll { (await b.presences()).filter { $0.connected && $0.sessions.count == 2 } }
         #expect(Set(synced.first?.sessions.map(\.sessionID.rawValue) ?? []) == ["s1", "s2"])
+        // …and so does its dashboard (for the union stats).
+        let dashed = await poll { (await b.presences()).filter { $0.dashboard?.counts.chats == 5 } }
+        #expect(dashed.first?.dashboard?.counts.tokens == 1000)
 
         // A live broadcast from the host adds a session (the host fans it to every client).
         await bridge.push(.sessionUpdated(summary("s3", status: .awaitingApproval)))
@@ -179,6 +185,55 @@ import NucleicProtocol
         let gone = await poll { (await b.presences()).isEmpty ? ["gone"] : [] }
         #expect(gone == ["gone"])
 
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// Opening a peer Mac's session subscribes over the mesh and streams its transcript snapshot back
+    /// — the foundation of viewing/controlling a remote chat.
+    @Test func opensAndStreamsARemoteSession() async throws {
+        let sid = SessionID(rawValue: "s1")
+        func summary() -> WireSessionSummary {
+            WireSessionSummary(
+                sessionID: sid, projectID: "p1", projectName: "ProjA", backend: .claudeCode,
+                status: .running, title: "auth", branch: "nucleic/auth", lastSeq: 1, diffStat: nil,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        }
+        let snap = SessionSnapshot(
+            summary: summary(),
+            recentEvents: [AgentEvent(
+                sessionID: sid, seq: 1, at: Date(timeIntervalSince1970: 1_700_000_000),
+                backend: .claudeCode, nativeType: nil,
+                kind: .userText(TextChunk(messageID: "u1", text: "hi", isPartial: false)))],
+            pendingApprovals: [], cursor: 1)
+        let bridge = FakeSyncBridge(
+            sessions: [summary()], snapshots: [sid: snap],
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        _ = await poll { (await b.presences()).filter(\.connected) }
+
+        let stream = await b.openRemoteSession(sid, on: a.identity.hostID)
+        // Race the first snapshot against a timeout so a miss fails fast instead of hanging.
+        let gotSnapshot = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for await update in stream {
+                    if case .snapshot(let s) = update, s.summary.sessionID == sid { return true }
+                }
+                return false
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(3)); return false }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
+        }
+        #expect(gotSnapshot)
+
+        await b.closeRemoteSession()
         await b.stop()
         await a.host.stop()
     }

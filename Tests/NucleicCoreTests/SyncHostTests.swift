@@ -46,6 +46,52 @@ import NucleicProtocol
         return (host, hostIdentity, client, recorder, phoneIdentity)
     }
 
+    @Test func relayMembershipPushedAfterHello() async throws {
+        // With a minter installed (the relay method is on), every registered device gets a
+        // relayMembership push bound to its own deviceID — how pre-relay pairings adopt the
+        // relay and how the token refreshes (mesh P2).
+        let bridge = FakeSyncBridge(sessions: [])
+        let hostIdentity = DeviceIdentity()
+        let host = SyncHost(
+            identity: hostIdentity, bridge: bridge, store: InMemoryPairedDeviceStore(),
+            relayMembership: { deviceID in
+                WireRelayMembership(roomID: "room-1", token: "m.\(deviceID)", exp: 123)
+            })
+        let (clientCh, serverCh) = MemoryChannel.pair()
+        try await host.start(listener: OneShotListener(serverCh))
+        let payload = await host.beginPairing()
+        let client = SyncClient(
+            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "iphone-9",
+            deviceLabel: "Phone")
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+
+        let event = await recorder.waitFor {
+            if case .relayMembership = $0 { return true } else { return false }
+        }
+        guard case .relayMembership(let membership) = event else {
+            Issue.record("no relayMembership push"); return
+        }
+        #expect(membership.roomID == "room-1")
+        #expect(membership.token == "m.iphone-9")
+        await host.stop()
+    }
+
+    @Test func pairingQRCarriesRelayBootstrap() async throws {
+        let bridge = FakeSyncBridge(sessions: [])
+        let host = SyncHost(identity: DeviceIdentity(), bridge: bridge)
+        let payload = await host.beginPairing(
+            relay: WireRelayMembership(roomID: "room-2", token: "boot.tok", url: "https://edge.dev"))
+        #expect(payload.relayRoomID == "room-2")
+        #expect(payload.relayMembershipToken == "boot.tok")
+        #expect(payload.relayURL == "https://edge.dev")
+        // And it survives the QR round-trip old decoders already tolerate.
+        let decoded = try PairingPayload(qrString: payload.qrString())
+        #expect(decoded.relayMembershipToken == "boot.tok")
+        await host.stop()
+    }
+
     @Test func pairsAndWelcomesWithControlScope() async throws {
         let bridge = FakeSyncBridge(sessions: [summary("s1")])
         let (host, _, _, recorder, phone) = try await makePaired(bridge: bridge)

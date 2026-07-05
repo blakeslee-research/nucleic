@@ -439,7 +439,10 @@ struct RootView: View {
                     .listRowSeparator(.hidden)
                 ForEach(host.sessions.filter { !$0.archived }
                             .sorted { $0.updatedAt > $1.updatedAt }, id: \.sessionID) { summary in
-                    MeshSessionRow(summary: summary)
+                    MeshSessionRow(
+                        summary: summary,
+                        isOpen: store.openSessionID == summary.sessionID && store.openHostID == host.deviceID,
+                        onOpen: { store.openRemoteSession(summary, on: host.deviceID) })
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -996,30 +999,38 @@ private extension SessionSummary {
     var recentsRowID: String { "recents-\(id.rawValue)" }
 }
 
-/// A read-only sidebar row for a session that lives on a *peer* Mac (mesh session sync). It mirrors
-/// the chat's title, project, status, and diffstat, but isn't interactive — opening and controlling
-/// a remote session (routing input/approvals to the owning Mac) is a later phase.
+/// A sidebar row for a session that lives on a *peer* Mac (mesh session sync). Tapping it opens the
+/// remote transcript (streamed over the mesh); input and approvals route to the owning Mac.
 private struct MeshSessionRow: View {
     let summary: WireSessionSummary
+    let isOpen: Bool
+    let onOpen: () -> Void
     @Environment(\.appPalette) private var palette
 
     var body: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(palette.status(summary.status, disposition: summary.disposition))
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
-                Text(summary.projectName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        Button(action: onOpen) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(palette.status(summary.status, disposition: summary.disposition))
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
+                    Text(summary.projectName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                if let d = summary.diffStat, d.added + d.removed > 0 {
+                    Text("+\(d.added)/−\(d.removed)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }
-            Spacer(minLength: 6)
-            if let d = summary.diffStat, d.added + d.removed > 0 {
-                Text("+\(d.added)/−\(d.removed)")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isOpen ? palette.accent.opacity(0.18) : .clear))
         }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
     }
 }
 

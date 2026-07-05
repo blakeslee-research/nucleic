@@ -109,6 +109,10 @@ public actor PeerClient {
         /// current by its `.sessionUpdated` broadcasts; cleared the moment the connection drops, so
         /// a Mac that leaves the mesh takes its sessions with it.
         public var sessions: [WireSessionSummary]
+        /// The peer Mac's dashboard projection (mesh session sync) — its Home counts / projects /
+        /// to-dos / activity, so this Mac can fold them into a union "stats" view. `nil` until the
+        /// peer's `.dashboard` arrives; cleared on disconnect.
+        public var dashboard: DashboardSnapshot?
         /// Whether this peer can receive a session transfer (mesh P5) — the "Move to <Mac>"
         /// picker filters on it. Learned from the peer's welcome capabilities.
         public var canReceiveSessionTransfer: Bool
@@ -118,7 +122,7 @@ public actor PeerClient {
             deviceID: String, label: String, kind: PeerKind = .mac,
             connected: Bool = false, transport: SyncTransportHint? = nil,
             grantedScope: DeviceScope? = nil, remotePeers: [PeerSummary] = [],
-            sessions: [WireSessionSummary] = [],
+            sessions: [WireSessionSummary] = [], dashboard: DashboardSnapshot? = nil,
             canReceiveSessionTransfer: Bool = false,
             lastError: String? = nil
         ) {
@@ -130,9 +134,25 @@ public actor PeerClient {
             self.grantedScope = grantedScope
             self.remotePeers = remotePeers
             self.sessions = sessions
+            self.dashboard = dashboard
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
             self.lastError = lastError
         }
+    }
+
+    /// One update in an open remote session's live stream (mesh session sync) — the wire events a
+    /// viewer needs to render + interact with a peer Mac's chat, as they arrive over its connection.
+    public enum RemoteSessionUpdate: Sendable {
+        /// The initial tail-window snapshot (transcript + pending approvals) on subscribe.
+        case snapshot(SessionSnapshot)
+        /// Newer transcript events.
+        case events([AgentEvent])
+        /// A new approval request in this session.
+        case approvalRequested(ApprovalRequest)
+        /// An approval was resolved (anywhere).
+        case approvalResolved(ApprovalResolved)
+        /// The peer Mac dropped — the open remote session is no longer live.
+        case disconnected
     }
 
     private let identity: DeviceIdentity
@@ -150,6 +170,10 @@ public actor PeerClient {
     /// Active session-transfer reply sinks (mesh P5), keyed by destination deviceID. A transfer
     /// coordinator drives a `PeerClientTransferChannel` whose replies flow through here.
     private var transferSinks: [String: AsyncStream<TransferReply>.Continuation] = [:]
+    /// The one open remote-session subscription (mesh session sync): the app opens at most one peer
+    /// session at a time, streaming its transcript/approvals here to render + interact with it.
+    private var openSessionSub: (deviceID: String, sessionID: SessionID,
+                                 continuation: AsyncStream<RemoteSessionUpdate>.Continuation)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -185,6 +209,9 @@ public actor PeerClient {
         peerCapabilities.removeAll()
         for sink in transferSinks.values { sink.yield(.disconnected("mesh stopped")); sink.finish() }
         transferSinks.removeAll()
+        openSessionSub?.continuation.yield(.disconnected)
+        openSessionSub?.continuation.finish()
+        openSessionSub = nil
         for id in presence.keys {
             presence[id]?.connected = false
             presence[id]?.transport = nil
@@ -239,6 +266,43 @@ public actor PeerClient {
     public func closeTransferChannel(to deviceID: String) {
         transferSinks[deviceID]?.finish()
         transferSinks[deviceID] = nil
+    }
+
+    // MARK: - Open remote session (mesh session sync)
+
+    /// Subscribe to a peer Mac's session and stream its transcript/approvals here so the app can
+    /// render + interact with it. Supersedes any previously open remote session (one at a time).
+    /// Returns an empty, immediately-finished stream if the peer isn't connected.
+    public func openRemoteSession(_ sessionID: SessionID, on deviceID: String) -> AsyncStream<RemoteSessionUpdate> {
+        openSessionSub?.continuation.finish()
+        let (stream, continuation) = AsyncStream<RemoteSessionUpdate>.makeStream()
+        guard let client = liveClients[deviceID] else {
+            continuation.finish()
+            openSessionSub = nil
+            return stream
+        }
+        openSessionSub = (deviceID, sessionID, continuation)
+        Task { await client.send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: nil, verbosity: .full))) }
+        return stream
+    }
+
+    /// Stop viewing the open remote session: unsubscribe on the peer + end the stream.
+    public func closeRemoteSession() {
+        if let sub = openSessionSub, let client = liveClients[sub.deviceID] {
+            Task { await client.send(.unsubscribe(sub.sessionID)) }
+        }
+        openSessionSub?.continuation.finish()
+        openSessionSub = nil
+    }
+
+    /// Send user input to a session on a peer Mac (its owner runs it).
+    public func sendRemoteInput(_ input: AgentInput, to sessionID: SessionID, on deviceID: String) async {
+        await liveClients[deviceID]?.send(.sendInput(sessionID, input))
+    }
+
+    /// Answer an approval in a peer Mac's session.
+    public func respondRemoteApproval(_ id: ApprovalID, _ decision: Decision, on deviceID: String) async {
+        await liveClients[deviceID]?.send(.approvalRespond(id, decision))
     }
 
     /// Re-read the store and start/stop per-peer dial loops to match it. Call after anything
@@ -435,7 +499,8 @@ public actor PeerClient {
             setPresence(deviceID) {
                 $0.connected = false
                 $0.transport = nil
-                $0.sessions = []   // a disconnected peer's sessions leave the mesh view
+                $0.sessions = []       // a disconnected peer's sessions leave the mesh view
+                $0.dashboard = nil     // …and its stats drop out of the union
             }
             consecutiveFailures = sawSession ? 0 : consecutiveFailures + 1
             let delay = min(
@@ -479,9 +544,11 @@ public actor PeerClient {
                 if welcome.capabilities.canListPeers {
                     await client.send(.listPeers)
                 }
-                // Mesh session sync: pull the peer's session list. Its `.sessionUpdated` broadcasts
-                // then keep it live (the host fans them out to every connected client, incl. peers).
+                // Mesh session sync: pull the peer's session list + dashboard. Their `.sessionUpdated`
+                // / `.dashboard` broadcasts then keep both live (the host fans them out to every
+                // connected client, incl. peers).
                 await client.send(.listSessions)
+                await client.send(.listDashboard)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
             case .sessionList(let list):
@@ -493,6 +560,26 @@ public actor PeerClient {
                     } else {
                         p.sessions.append(summary)
                     }
+                }
+            case .dashboard(let snapshot):
+                setPresence(deviceID) { $0.dashboard = snapshot }
+            // Open remote session (mesh session sync): stream the viewed peer session's transcript +
+            // approvals to the app. Only when this peer is the one being viewed and the id matches.
+            case .snapshot(let snap):
+                if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == snap.summary.sessionID {
+                    sub.continuation.yield(.snapshot(snap))
+                }
+            case .events(let batch):
+                if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == batch.sessionID {
+                    sub.continuation.yield(.events(batch.events))
+                }
+            case .approvalRequested(let req):
+                if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == req.sessionID {
+                    sub.continuation.yield(.approvalRequested(req))
+                }
+            case .approvalResolved(let res):
+                if let sub = openSessionSub, sub.deviceID == deviceID {
+                    sub.continuation.yield(.approvalResolved(res))
                 }
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).
@@ -529,6 +616,12 @@ public actor PeerClient {
         // A transfer in flight over this connection can't survive its drop (mesh P5) — tell the
         // coordinator so it fails cleanly instead of hanging on the next reply.
         transferSinks[deviceID]?.yield(.disconnected("connection to the other Mac dropped"))
+        // An open remote session on this peer likewise dies with the connection.
+        if let sub = openSessionSub, sub.deviceID == deviceID {
+            sub.continuation.yield(.disconnected)
+            sub.continuation.finish()
+            openSessionSub = nil
+        }
         return becameReady
     }
 
