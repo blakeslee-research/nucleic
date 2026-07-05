@@ -92,6 +92,19 @@ public actor TranscriptWriter {
         return canonical
     }
 
+    /// Append an event **verbatim** — keeping its existing canonical `seq` instead of
+    /// re-stamping. Used when mirroring another device's transcript (full-transcript mesh sync):
+    /// the source already assigned canonical seqs, and re-stamping would clobber them and break
+    /// the receiver's dedup/gap logic. `lastSeq` tracks the written seq so a reopened mirror
+    /// resumes correctly. This is the second deliberate verbatim-seq path alongside `truncate`;
+    /// steady-state owned writing still goes through `append` (RUNTIME §2.1).
+    public func appendVerbatim(_ event: AgentEvent) throws {
+        var line = try encoder.encode(event)
+        line.append(0x0A)
+        try fileHandle.write(contentsOf: line)
+        lastSeq = event.seq
+    }
+
     /// Rewrite the transcript so it ends at `events` (the session header on line 0 is
     /// preserved verbatim), discarding everything after — used when the user reverts the
     /// conversation to an earlier point. Events keep their existing canonical seqs; the
