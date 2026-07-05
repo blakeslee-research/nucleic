@@ -64,6 +64,13 @@ public enum ClientMsg: Sendable, Equatable {
     case transferCommit(String)
     /// The source is abandoning the transfer (user cancelled / error); discard any staged data.
     case transferCancel(String)
+
+    /// Ask a peer for a session's full transcript after a seq cursor (full-transcript mesh sync).
+    /// The requester acts as a client of the holder; the holder answers with `transcriptChunk`
+    /// batches then `transcriptFetchComplete`, or `transcriptUnavailable`. Read-only (scope ≥
+    /// view). Send only when the holder advertised `WireCapabilities.canSyncTranscripts`; an
+    /// older peer throws on the unknown tag.
+    case fetchTranscript(TranscriptFetch)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
