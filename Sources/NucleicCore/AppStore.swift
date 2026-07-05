@@ -5700,6 +5700,14 @@ public final class AppStore: ConflictArbiter {
 
     /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
     /// `PeerPairError` with user-facing text; success starts a managed connection.
+    /// Join this Mac to a mesh group by a scanned/pasted member's code (mesh "join"). Scanning any
+    /// member joins you to the whole group — the roster gossip that follows the handshake pins and
+    /// connects every other member. A thin rename of `pairPeerMac` (kept as the internal name so
+    /// the whole sync stack doesn't churn).
+    public func joinMesh(with code: String) async throws {
+        try await pairPeerMac(code: code)
+    }
+
     public func pairPeerMac(code: String) async throws {
         guard let peerClient else { throw PeerPairError.meshOffline }
         // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
