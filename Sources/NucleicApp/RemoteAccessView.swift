@@ -430,8 +430,8 @@ private struct ConnectionTransportSection: View {
             Text("End-to-end encrypted on every path.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        // First tailnet start with no auth key: the node mints a browser-login URL — take
-        // the user straight there once; the button below covers re-opening.
+        // Turning Tailnet on registers the node, which mints a browser-login URL — take the
+        // user straight there once (independent of remote access); the button below re-opens.
         .onChange(of: store.tailnetLoginURL) {
             if let url = store.tailnetLoginURL { NSWorkspace.shared.open(url) }
         }
