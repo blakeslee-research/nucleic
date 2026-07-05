@@ -55,6 +55,9 @@ public struct MacPeerDialer: PeerDialer {
             #endif
         case .tailnet(let host, let port):
             return try await TailnetNode.shared.dial(host: host, port: port)
+        case .relay(let baseURLString, let membershipToken):
+            return try await RelayFrameChannel.dial(
+                base: RelayAPI.baseURL(baseURLString), membershipToken: membershipToken)
         }
     }
 }
