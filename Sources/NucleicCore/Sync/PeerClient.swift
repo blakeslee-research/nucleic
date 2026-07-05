@@ -205,11 +205,13 @@ public actor PeerClient {
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
-        dialer: any PeerDialer, config: Config
+        dialer: any PeerDialer, config: Config,
+        discovery: (any PeerLANBrowsing)? = nil
     ) {
         self.identity = identity
         self.store = store
         self.dialer = dialer
+        self.discovery = discovery
         self.config = config
     }
 
