@@ -186,9 +186,17 @@ struct SessionSnapshot: Codable {
 ### 5.3 Catch-up & history
 
 - **Cold subscribe** (`sinceSeq == nil`): host returns a `snapshot` — current status, pending
-  approvals, and the last *N* events — not the whole transcript (which can be huge). The
-  client may page older history on demand (a future `loadBefore(sessionID, beforeSeq, limit)`;
-  out of v1 scope but the cursor model already supports it).
+  approvals, and the last *N* events — not the whole transcript (which can be huge).
+- **Full-transcript sync** (`fetchTranscript(sessionID, afterSeq)` → `transcriptChunk`* →
+  `transcriptFetchComplete` | `transcriptUnavailable`): a device pulls a session's *entire*
+  transcript after a seq cursor (`afterSeq == 0` = whole history, with the header), streamed as
+  ordered chunks. Unlike `subscribe`, **any** peer can serve it — from a live controller OR an
+  on-disk transcript it holds (owned or mirrored) — so a Mac fetches a peer's full history on open
+  (seeding from its local mirror + resuming `subscribe` at `sinceSeq = heldSeq`, so the reply is
+  just the gap), and a third Mac can re-serve it when the owner is offline. Gated on
+  `WireCapabilities.canSyncTranscripts`; read-only (scope ≥ view). Macs proactively mirror all
+  active, non-archived sessions over LAN/Tailnet; the relay stays on-demand. See
+  `TranscriptSyncMessages.swift`, `TranscriptMirrorStore`, `TranscriptSyncCoordinator`.
 - **Warm resubscribe** (`sinceSeq = k`): host replays events `> k` from the canonical
   transcript JSONL, then live-tails. Because the transcript is the source of truth
   (BACKEND_PROTOCOL §6), catch-up is just a file read from offset.
