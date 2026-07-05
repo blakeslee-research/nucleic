@@ -362,6 +362,13 @@ extension ClientMsg: Codable {
             try c.encode("transferCancel", forKey: .t); try c.encode(id, forKey: .transferID)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
+        case .registerLiveActivity(let token, let activityID):
+            try c.encode("registerLiveActivity", forKey: .t)
+            try c.encode(token, forKey: .pushToken)
+            try c.encode(activityID, forKey: .activityID)
+        case .endLiveActivity(let activityID):
+            try c.encode("endLiveActivity", forKey: .t)
+            try c.encode(activityID, forKey: .activityID)
         }
     }
 }
