@@ -106,6 +106,50 @@ import NucleicProtocol
         await a.host.stop()
     }
 
+    /// Reconnection after a relaunch onto a fresh LAN port: once a Mac's dialable address
+    /// changes (its `.any` listener binds a new ephemeral port every launch), the app refreshes
+    /// the peer client's local addresses, and every *connected* sibling must relearn them — the
+    /// only way it can dial this Mac back. Regression for the mesh bug where a Mac that quit and
+    /// reopened kept being dialed at its dead old port and never reconnected.
+    @Test func connectedHostRelearnsRefreshedLocalAddress() async throws {
+        // The host must advertise `canUpdateAddresses` for the mid-connection refresh push.
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canUpdateAddresses: true),
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, bIdentity, _) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        await b.setLocalAddresses(PeerAddresses(lanHint: "mac-b.local:42000"))
+
+        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        try await b.pair(with: payload.qrString())
+        _ = await poll { (await b.presences()).filter(\.connected) }
+
+        // The host pinned B at the port it first advertised.
+        let firstPin = await poll {
+            (await a.store.all()).filter {
+                $0.deviceID == bIdentity.hostID && $0.addresses?.lanHint == "mac-b.local:42000"
+            }
+        }
+        #expect(!firstPin.isEmpty)
+
+        // B's LAN port changes (as on a relaunch) and the app pushes the refreshed address —
+        // the connected host must converge to it so a redial lands on the live port.
+        await b.setLocalAddresses(PeerAddresses(lanHint: "mac-b.local:49999"))
+        let relearned = await poll {
+            (await a.store.all()).filter {
+                $0.deviceID == bIdentity.hostID && $0.addresses?.lanHint == "mac-b.local:49999"
+            }
+        }
+        #expect(!relearned.isEmpty)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// `listPeers` is sent only when the welcome advertised `canListPeers` — the capability
     /// gate that keeps a new verb off old hosts.
     @Test func listPeersFollowsTheAdvertisedCapability() async throws {

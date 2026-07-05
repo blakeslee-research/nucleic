@@ -390,7 +390,7 @@ struct TranscriptRow: View {
         case .approvalRequested(let request):
             label("pause.circle", "Approval requested: \(request.title)", palette.attention)
         case .approvalResolved(let resolved):
-            label("arrow.right.circle", "Resolved by \(resolved.decidedBy)", .secondary)
+            resolvedByLabel(resolved.decidedBy)
         case .usage(let usage):
             label("chart.bar", usageText(usage), .secondary)
         case .rateLimit(let rl):
@@ -429,6 +429,25 @@ struct TranscriptRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: icon).font(.caption).foregroundStyle(color).frame(width: 16)
             Text(text).font(.callout).foregroundStyle(color).lineLimit(3).textSelection(.enabled)
+        }
+    }
+
+    /// "Resolved by <device> <fingerprint>", with the identity fingerprint in a dimmer
+    /// monospaced run so the device name reads first and the key id stays legible but
+    /// secondary. A bare sentinel responder ("always-rule", "system") renders name-only.
+    private func resolvedByLabel(_ decidedBy: String) -> some View {
+        let parts = ResponderLabel.split(decidedBy)
+        var text = Text("Resolved by ").foregroundStyle(.secondary)
+            + Text(parts.name).foregroundStyle(.secondary)
+        if let fingerprint = parts.fingerprint {
+            text = text
+                + Text("  ").foregroundStyle(.secondary)
+                + Text(fingerprint).font(.callout.monospaced()).foregroundStyle(.tertiary)
+        }
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "arrow.right.circle").font(.caption)
+                .foregroundStyle(Color.secondary).frame(width: 16)
+            text.font(.callout).lineLimit(2).textSelection(.enabled)
         }
     }
 

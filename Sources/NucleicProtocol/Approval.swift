@@ -101,10 +101,32 @@ extension Decision: Codable {
     }
 }
 
+/// A human-facing "who resolved this approval" label: the resolving device's name paired
+/// with the short fingerprint of its identity key (`ResponderLabel.compose`), so two devices
+/// sharing a name stay distinguishable. Stored in `ApprovalResolved.decidedBy`; the transcript
+/// styles the two parts separately (`ResponderLabel.split`). Sentinel resolvers that carry no
+/// device identity ("always-rule", "system") are stored bare, with no fingerprint.
+public enum ResponderLabel {
+    static let separator = " · "
+
+    public static func compose(name: String, fingerprint: String) -> String {
+        fingerprint.isEmpty ? name : "\(name)\(separator)\(fingerprint)"
+    }
+
+    /// Split a composed label back into its parts. `fingerprint` is nil for a bare sentinel.
+    public static func split(_ decidedBy: String) -> (name: String, fingerprint: String?) {
+        guard let r = decidedBy.range(of: separator, options: .backwards) else {
+            return (decidedBy, nil)
+        }
+        return (String(decidedBy[..<r.lowerBound]), String(decidedBy[r.upperBound...]))
+    }
+}
+
 public struct ApprovalResolved: Sendable, Codable, Equatable {
     public let id: ApprovalID
     public let decision: Decision
-    /// "mac-ui" | "iphone:<device>" | "always-rule" — first responder wins.
+    /// Who resolved it — a `ResponderLabel` ("<device name> · <fingerprint>") for a human
+    /// responder, or a bare sentinel ("always-rule", "system"). First responder wins.
     public let decidedBy: String
     public let decidedAt: Date
 

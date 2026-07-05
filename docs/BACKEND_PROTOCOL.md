@@ -276,7 +276,8 @@ enum Decision: Sendable, Codable {
 struct ApprovalResolved: Codable {
     let id: ApprovalID
     let decision: Decision
-    let decidedBy: String              // "mac-ui" | "iphone:<device>" — first responder wins
+    let decidedBy: String              // ResponderLabel "<device name> · <fingerprint>", or a
+                                       // bare sentinel ("always-rule", "system") — first responder wins
     let decidedAt: Date
 }
 ```

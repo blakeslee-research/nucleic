@@ -151,6 +151,9 @@ public actor PeerClient {
         case approvalRequested(ApprovalRequest)
         /// An approval was resolved (anywhere).
         case approvalResolved(ApprovalResolved)
+        /// The owner's current collapsed Bash summary lines for this session (mesh session sync) —
+        /// the viewer drops each onto its matching card, resolving the loading placeholder.
+        case toolSummaries([ToolSummaryLine])
         /// The peer Mac dropped — the open remote session is no longer live.
         case disconnected
     }
@@ -638,6 +641,14 @@ public actor PeerClient {
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer
                     $0.lastError = nil
                 }
+                // Re-advertise where *we* can be dialed now the session is live: our hello may
+                // have carried a stale snapshot (the LAN port binds after startup, so a just-
+                // relaunched Mac dials out before it knows its own new port). This is the peer's
+                // authoritative source for redialing us, so a fresh address here is what lets it
+                // reconnect to us after we restart onto a new ephemeral port.
+                if welcome.capabilities.canUpdateAddresses, let addresses = localAddresses {
+                    await client.send(.addressUpdate(addresses))
+                }
                 if welcome.capabilities.canListPeers {
                     await client.send(.listPeers)
                 }
@@ -687,6 +698,10 @@ public actor PeerClient {
             case .approvalResolved(let res):
                 if let sub = openSessionSub, sub.deviceID == deviceID {
                     sub.continuation.yield(.approvalResolved(res))
+                }
+            case .toolSummaries(let batch):
+                if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == batch.sessionID {
+                    sub.continuation.yield(.toolSummaries(batch.summaries))
                 }
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).

@@ -57,7 +57,7 @@ import Testing
                 #expect(request.input == ["command": "rm -rf build/"])
                 #expect(request.toolCallID == "call_1")
                 #expect(request.risk == .destructive)
-                try await backend.respond(to: request.id, .allow())
+                try await backend.respond(to: request.id, .allow(), by: "mac-ui")
             }
         }
 
@@ -115,7 +115,7 @@ import Testing
         var outcome: RunFinished.Outcome?
         for try await event in backend.start(run) {
             if case .approvalRequested(let request) = event.kind {
-                try await backend.respond(to: request.id, .deny(reason: "not on my machine"))
+                try await backend.respond(to: request.id, .deny(reason: "not on my machine"), by: "mac-ui")
             }
             if case .approvalResolved(let resolved) = event.kind {
                 sawResolution = true
@@ -165,7 +165,7 @@ import Testing
                 #expect(request.toolName == "Edit")  // delete maps to the Edit tool name
                 #expect(request.risk == .destructive)  // …but is gated as destructive
                 #expect(request.input["file_path"]?.stringValue == "secrets.txt")  // recovered from announce
-                try await backend.respond(to: request.id, .allow())
+                try await backend.respond(to: request.id, .allow(), by: "mac-ui")
             }
         }
         #expect(sawApprovalRequest, "a native delete must surface for approval even under auto-approve")
