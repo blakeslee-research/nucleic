@@ -53,7 +53,7 @@ struct ProjectDetailView: View {
     private var sessions: [WireSessionSummary] {
         store.liveSessions
             .filter { $0.projectID == project.id.rawValue }
-            .sorted { StatusStyle.sortRank($0) < StatusStyle.sortRank($1) }
+            .sorted(by: StatusStyle.attentionThenRecency)
     }
 
     var body: some View {
