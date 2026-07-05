@@ -329,6 +329,38 @@ public actor PeerClient {
         return stream
     }
 
+    /// Fetch a session's full transcript after `afterSeq` from a peer (full-transcript mesh sync),
+    /// streaming the holder's `transcriptChunk`/`complete`/`unavailable` replies here. `afterSeq
+    /// == 0` pulls the whole transcript (with header); a positive cursor tops up an existing
+    /// mirror. Returns an immediately-`disconnected` stream if the peer is offline or predates the
+    /// `canSyncTranscripts` capability. Unlike `openRemoteSession`, several of these can run at
+    /// once (keyed by request id), and none disturb the one open remote-session view.
+    public func fetchTranscript(
+        _ sessionID: SessionID, afterSeq: UInt64, from deviceID: String
+    ) -> AsyncStream<TranscriptFetchUpdate> {
+        let (stream, continuation) = AsyncStream<TranscriptFetchUpdate>.makeStream()
+        guard let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canSyncTranscripts == true else {
+            continuation.yield(.disconnected)
+            continuation.finish()
+            return stream
+        }
+        let requestID = UUID().uuidString
+        fetchSinks[requestID] = (deviceID, continuation)
+        Task {
+            await client.send(.fetchTranscript(
+                TranscriptFetch(requestID: requestID, sessionID: sessionID, afterSeq: afterSeq)))
+        }
+        return stream
+    }
+
+    /// Finish and forget a fetch sink once its stream reaches a terminal reply (or the caller
+    /// stops draining) — called from the reply routing below.
+    private func finishFetch(_ requestID: String) {
+        fetchSinks[requestID]?.continuation.finish()
+        fetchSinks[requestID] = nil
+    }
+
     /// Stop viewing the open remote session: unsubscribe on the peer + end the stream.
     public func closeRemoteSession() {
         if let sub = openSessionSub, let client = liveClients[sub.deviceID] {
