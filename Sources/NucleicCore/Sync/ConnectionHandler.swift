@@ -412,6 +412,42 @@ actor ConnectionHandler {
         catch { send(.error(WireError(code: .backpressure, message: "\(error)", sessionID: sessionID))) }
     }
 
+    /// Answer a `fetchTranscript`: stream the requested events as ordered `transcriptChunk`
+    /// batches, then a terminal `transcriptFetchComplete` (or `transcriptUnavailable` when we
+    /// hold nothing / can't handle the format). `throughSeq` is the tip shipped — equal to the
+    /// request's `afterSeq` when we're already current, so the requester learns there's no gap.
+    private func serveTranscriptFetch(_ req: TranscriptFetch) async {
+        guard req.formatVersion <= TranscriptSyncFormat.version else {
+            send(.transcriptUnavailable(TranscriptUnavailable(
+                requestID: req.requestID, sessionID: req.sessionID, reason: .unsupportedFormat)))
+            return
+        }
+        guard let (header, events) =
+            await bridge.transcriptEvents(req.sessionID, afterSeq: req.afterSeq)
+        else {
+            send(.transcriptUnavailable(TranscriptUnavailable(
+                requestID: req.requestID, sessionID: req.sessionID, reason: .notHeld)))
+            return
+        }
+        var batchIndex = 0
+        var start = events.startIndex
+        while start < events.endIndex {
+            let end = events.index(
+                start, offsetBy: TranscriptChunk.maxEventsPerBatch, limitedBy: events.endIndex)
+                ?? events.endIndex
+            send(.transcriptChunk(TranscriptChunk(
+                requestID: req.requestID, sessionID: req.sessionID,
+                batchIndex: batchIndex, events: Array(events[start..<end]))))
+            batchIndex += 1
+            start = end
+            await Task.yield()  // don't starve other connections on a long transcript
+        }
+        send(.transcriptFetchComplete(TranscriptFetchComplete(
+            requestID: req.requestID, sessionID: req.sessionID,
+            throughSeq: events.last?.seq ?? req.afterSeq,
+            header: req.afterSeq == 0 ? header : nil)))
+    }
+
     // MARK: - Broadcast fan-out (per-subscription + verbosity filtering, SYNC §5.5)
 
     func deliver(_ broadcast: HostBroadcast) {
