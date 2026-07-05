@@ -12,7 +12,9 @@ public enum SyncTransportHint: String, Sendable, Codable, CaseIterable {
     /// The user's tailnet: both devices run an embedded tsnet node (NucleicTailnet) and the
     /// phone dials the Mac's tailnet IP. Works from anywhere the tailnet reaches.
     case tailnet
-    /// Cloudflare relay (SYNC_PROTOCOL §3.2) — not yet implemented.
+    /// The Nucleic Private Relay (SYNC_PROTOCOL §3.2): a Cloudflare Worker room the host and
+    /// its devices all dial out to (`RelayFrameChannel` / the host's room listener). The
+    /// zero-config fallback when no direct path exists; E2EE-opaque to the relay.
     case relay
 
     /// Short user-facing name ("Connected · LAN", the Settings picker, …).

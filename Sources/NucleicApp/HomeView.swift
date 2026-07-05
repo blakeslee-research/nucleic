@@ -61,15 +61,18 @@ struct HomeView: View {
 
                     dashboardRow(frozenDays: streak.frozenDays)
 
+                    // Mesh session sync: fold connected peer Macs' counts into the union, so every
+                    // Mac in the mesh shows the same totals (`meshDashboard` == local when solo).
+                    let stats = store.meshDashboard
                     HStack(spacing: 16) {
-                        StatCard(value: store.dashboard.projects, label: "Projects", icon: "folder")
-                        StatCard(value: store.dashboard.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
-                        StatCard(value: store.dashboard.activeChats, label: "Active", icon: "bolt")
-                        StatCard(value: store.dashboard.messages, label: "Messages", icon: "paperplane")
+                        StatCard(value: stats.projects, label: "Projects", icon: "folder")
+                        StatCard(value: stats.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
+                        StatCard(value: stats.activeChats, label: "Active", icon: "bolt")
+                        StatCard(value: stats.messages, label: "Messages", icon: "paperplane")
                         StatCard(
-                            values: TokenCount.adaptiveCandidates(store.dashboard.tokens),
+                            values: TokenCount.adaptiveCandidates(stats.tokens),
                             label: "Tokens", icon: "text.word.spacing",
-                            help: "\(store.dashboard.tokens.formatted()) tokens used across all chats")
+                            help: "\(stats.tokens.formatted()) tokens used across all chats")
                     }
 
                     TodoSection()
@@ -142,7 +145,7 @@ struct HomeView: View {
     }
 
     private var subtitle: String {
-        let stats = store.dashboard
+        let stats = store.meshDashboard
         if stats.chats == 0 {
             return "No chats yet — pick a project below and start one from the chat bar."
         }
