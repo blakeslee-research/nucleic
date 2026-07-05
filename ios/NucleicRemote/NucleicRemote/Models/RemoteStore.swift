@@ -1076,7 +1076,7 @@ final class RemoteStore: ObservableObject {
 
     /// Turn a raw `NWError` string into a short, fixable hint. The common onboarding failures are
     /// a denied Local Network permission (EPERM / -65555) and the Mac not listening (refused).
-    private static func friendlyTransportError(_ error: String) -> String {
+    static func friendlyTransportError(_ error: String) -> String {
         let lower = error.lowercased()
         if lower.contains("denied") || lower.contains("not permitted") || lower.contains("65555") {
             return "Can't reach the local network. In Settings ▸ Nucleic, allow Local Network access, then try again."
