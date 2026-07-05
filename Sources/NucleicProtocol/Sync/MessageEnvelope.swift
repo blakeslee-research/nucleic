@@ -339,6 +339,7 @@ extension HostMsg: Codable {
         case "dashboard": self = .dashboard(try DashboardSnapshot(from: decoder))
         case "sessionDiff": self = .sessionDiff(try WireSessionDiff(from: decoder))
         case "peerList": self = .peerList(try c.decode([PeerSummary].self, forKey: .input))
+        case "meshRoster": self = .meshRoster(try c.decode(MeshRosterPush.self, forKey: .roster))
         case "transferAccept": self = .transferAccept(try c.decode(TransferAccept.self, forKey: .accept))
         case "transferReject": self = .transferReject(try c.decode(TransferReject.self, forKey: .reject))
         case "transferReady": self = .transferReady(try c.decode(String.self, forKey: .transferID))
