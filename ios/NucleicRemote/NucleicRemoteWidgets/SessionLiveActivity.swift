@@ -43,9 +43,6 @@ struct SessionLiveActivity: Widget {
                         ForEach(state.lines.prefix(2)) { line in
                             SessionRow(line: line)
                         }
-                        if state.hasChurn {
-                            ChurnLine(state: state).padding(.top, 1)
-                        }
                     }
                 }
             } compactLeading: {
