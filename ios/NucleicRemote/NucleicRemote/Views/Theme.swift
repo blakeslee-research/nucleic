@@ -423,15 +423,17 @@ struct ModelMenu: View {
                 }
             }
         } label: {
+            // Accent icon, primary-ink text: an all-accent caption washes out on the Liquid
+            // Glass chat bar, so only the glyph carries the tint.
             HStack(spacing: 4) {
-                Image(systemName: "cpu")
+                Image(systemName: "cpu").foregroundStyle(Palette.accent)
                 Text(label)
                 if let badge = model.flatMap({ catalog.contextBadge($0) }) {
                     Text(badge).foregroundStyle(.secondary)
                 }
             }
-            .font(.caption)
-            .foregroundStyle(Palette.accent)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
         }
         .disabled(groups.isEmpty)
     }
@@ -495,12 +497,15 @@ struct EffortMenu: View {
             }
             .disabled(!controlled)
         } label: {
+            // Same treatment as `ModelMenu`: tinted glyph, primary-ink text for glass-bar
+            // legibility. Orchestra keeps its full-gold signature — that state should glow.
             HStack(spacing: 4) {
                 Image(systemName: orchestraActive ? "sparkles" : "slider.horizontal.3")
+                    .foregroundStyle(orchestraActive ? Palette.orchestra : Palette.accent)
                 Text(display(triggerEffort))
             }
-            .font(.caption)
-            .foregroundStyle(orchestraActive ? Palette.orchestra : Palette.accent)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(orchestraActive ? AnyShapeStyle(Palette.orchestra) : AnyShapeStyle(.primary))
         }
     }
 }
