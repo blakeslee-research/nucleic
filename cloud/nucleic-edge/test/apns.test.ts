@@ -1,7 +1,14 @@
 // node --experimental-strip-types --test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { apnsJwt, approvalPayload, sendApns, type ApnsConfig } from "../src/apns.ts";
+import {
+  apnsJwt,
+  approvalPayload,
+  liveActivityPayload,
+  sendApns,
+  sendLiveActivityApns,
+  type ApnsConfig,
+} from "../src/apns.ts";
 
 function toPem(der: ArrayBuffer): string {
   const b64 = Buffer.from(new Uint8Array(der)).toString("base64").replace(/(.{64})/g, "$1\n");
