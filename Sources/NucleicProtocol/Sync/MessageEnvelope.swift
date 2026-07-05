@@ -410,6 +410,8 @@ extension HostMsg: Codable {
         case "transcriptUnavailable":
             self = .transcriptUnavailable(
                 try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
+        case "toolSummaries":
+            self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "error": self = .error(try WireError(from: decoder))
