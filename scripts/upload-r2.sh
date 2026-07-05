@@ -14,8 +14,9 @@
 #
 # Env:
 #   NUCLEIC_R2_BUCKET   target R2 bucket (default: nucleic-updates)
-#   NUCLEIC_FEED_BASE   feed host, used only in the printed verify URL
-#                       (default: https://updates.nucleic.blakeslee.xyz)
+#   NUCLEIC_FEED_BASE   feed host, used for the printed verify URL AND the
+#                       already-uploaded existence check (default: https://updates.nucleic.blakeslee.xyz)
+#   NUCLEIC_R2_FORCE    re-upload every DMG even if already present (default 0)
 #   WRANGLER            wrangler invocation (default: "npx --yes wrangler")
 #
 # Auth: wrangler must be logged in (`wrangler login`) or CLOUDFLARE_API_TOKEN set with R2 write.
