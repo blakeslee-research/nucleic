@@ -58,8 +58,9 @@ extension AgentEvent {
         case runFinished(RunFinished)
         case error(AgentError)
         /// A system-generated log line injected into the transcript — e.g. a
-        /// user-triggered git action from the header. Not produced by any backend;
-        /// rendered as a muted note so it reads as app chatter, not the agent's words.
+        /// user-triggered git action from the header, or the backend narrating a
+        /// host-command wait (HOST_EXEC §concurrency). Rendered as a muted note so it
+        /// reads as app chatter, not the agent's words.
         case note(NoteEvent)
         /// Unrecognized native event, passthrough (drift signal — OBSERVABILITY A.5).
         case raw(Raw)
