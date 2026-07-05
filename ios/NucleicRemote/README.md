@@ -16,8 +16,8 @@ All wire/crypto logic is shared with the Mac via the **`NucleicProtocol`** Swift
 - **State** — `RemoteStore` (`ObservableObject`) is the single on-device UI state, a pure
   projection of the host. Identity + pinned host live in `IdentityStore` (Keychain + UserDefaults).
 - **UI** — SwiftUI: `SessionsView` (attention-first list), `SessionDetailView`
-  (transcript/diff + status-driven action area), `ApprovalCardView` (Face ID gate on
-  high-risk), `PairingScannerView` (QR), `SettingsView`.
+  (transcript/diff + status-driven action area), `ApprovalCardView` (approve/deny,
+  high-risk answered in-app), `PairingScannerView` (QR), `SettingsView`.
 
 ## Build & run
 
