@@ -156,6 +156,8 @@ private enum EnvelopeKey: String, CodingKey {
     case transferID, offer, chunk, accept, reject, ack
     // Full-transcript mesh sync.
     case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
+    // Collapsed tool-call summaries (mesh session sync).
+    case toolSummaries
     // Relay membership push (mesh P2).
     case membership
     // Mesh roster gossip (mesh "join").
