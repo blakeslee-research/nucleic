@@ -5252,6 +5252,41 @@ public final class AppStore: ConflictArbiter {
     /// or nil while pending — the view shows a loading placeholder until then.
     public func toolFamilyLines(_ signature: Int) -> [String]? { familySummaryLines[signature] }
 
+    // MARK: Bash summary mesh sync (owner → viewer)
+
+    /// The open session's collapsed Bash summary lines, as wire records keyed by block id — what
+    /// the owner ships to peers viewing the same session (mesh session sync). Bash blocks only:
+    /// their block id is a `toolCallID`, stable across Macs, unlike a family's per-process hash.
+    private func openToolSummaryLines() -> [ToolSummaryLine] {
+        bashBlockLines.map { ToolSummaryLine(toolCallID: $0.key, line: $0.value) }
+    }
+
+    /// The current Bash summary lines to seed a subscriber with (mesh session sync). Non-empty
+    /// only for the session this Mac has open — the only one it summarizes — so a peer viewing a
+    /// session the owner isn't looking at simply gets none (its cards stay on the placeholder,
+    /// exactly as before this sync existed).
+    func toolSummaryLinesForSnapshot(_ id: SessionID) -> [ToolSummaryLine] {
+        id == openSessionID ? openToolSummaryLines() : []
+    }
+
+    /// Push the open session's current Bash summary lines to any peer viewing it (mesh session
+    /// sync). Cheap and idempotent: a no-op when the sync server is off or nothing is open, and a
+    /// subscriber only re-applies lines it may already hold. Called whenever a line changes.
+    private func broadcastOpenToolSummaries() {
+        guard syncBroadcastContinuation != nil, let id = openSessionID else { return }
+        broadcast(.toolSummaries(id, openToolSummaryLines()))
+    }
+
+    /// Apply Bash summary lines a peer owner pushed for the session being viewed (mesh session
+    /// sync), dropping each onto its matching card by `toolCallID`. Guarded to the open remote
+    /// session so a late frame from a session we've navigated away from is ignored. On a viewer
+    /// the local summary engine never runs for a remote session, so these are the only writer of
+    /// `bashBlockLines` — no race with `regenerateToolGroupSummaries`.
+    private func applyRemoteToolSummaries(_ lines: [ToolSummaryLine], for sessionID: SessionID) {
+        guard sessionID == openSessionID else { return }
+        for line in lines { bashBlockLines[line.toolCallID] = line.line }
+    }
+
     /// Drops every cached tool-call summary (and in-flight bookkeeping). Used when the open
     /// session changes, the scope changes, or summarization is turned off.
     private func clearToolGroupSummaries() {
