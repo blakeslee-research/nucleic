@@ -330,6 +330,12 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public let lastSeq: UInt64
     public let diffStat: DiffStat?
     public let pendingApprovalCount: Int
+    /// When the active pending block is an `AskUserQuestion`, the number of questions it
+    /// asks; `nil` when the block is a plain approval or there's none. Lets a remote name
+    /// that block "Question(s) Asked" instead of the generic "Awaiting approval", matching
+    /// the host sidebar. (Optional so summaries from a host that predates the field decode
+    /// as "not a question".)
+    public let pendingQuestionCount: Int?
     public let favorite: Bool
     public let archived: Bool
     /// A follow-up the user submitted while the agent was mid-turn, held to send the moment
