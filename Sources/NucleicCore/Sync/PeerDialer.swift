@@ -7,11 +7,17 @@ import NucleicTailnet
 public enum PeerEndpoint: Sendable, Equatable {
     case lan(host: String, port: UInt16)
     case tailnet(host: String, port: UInt16)
+    /// The peer's relay room, reached with the membership token it issued us. Port-independent:
+    /// the room is the peer's permanent identity, so this reconnects a sibling Mac whose LAN port
+    /// churned on relaunch/update — the last-resort candidate no address staleness can invalidate.
+    /// `baseURLString` is a dev/self-host override (nil ⇒ production relay).
+    case relay(baseURLString: String?, membershipToken: String)
 
     public var transport: SyncTransportHint {
         switch self {
         case .lan: .lan
         case .tailnet: .tailnet
+        case .relay: .relay
         }
     }
 }
