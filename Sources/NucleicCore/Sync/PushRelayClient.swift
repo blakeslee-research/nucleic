@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 import Security
 
 /// The host's out-of-band push path (docs/CLOUD_INFRA.md §3): upload each paired phone's
