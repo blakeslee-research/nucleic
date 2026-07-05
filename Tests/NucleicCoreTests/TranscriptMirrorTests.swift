@@ -109,7 +109,7 @@ private func tempRoot() -> URL {
                         requestID: "x", sessionID: sessionID, batchIndex: 0, events: events)))
                     cont.yield(.complete(TranscriptFetchComplete(
                         requestID: "x", sessionID: sessionID, throughSeq: tip,
-                        headerJSON: afterSeq == 0 ? try? mirrorHeader().encodedForWire() : nil)))
+                        headerJSON: afterSeq == 0 ? (try? mirrorHeader().encodedForWire()) : nil)))
                 } else if goodHolders.contains(holder) {
                     cont.yield(.complete(TranscriptFetchComplete(
                         requestID: "x", sessionID: sessionID, throughSeq: afterSeq)))
