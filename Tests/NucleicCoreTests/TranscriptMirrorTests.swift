@@ -89,35 +89,28 @@ private func tempRoot() -> URL {
 }
 
 @Suite struct TranscriptSyncCoordinatorTests {
-    /// Records fetch calls and serves a canned gap-fill from any holder in `goodHolders`;
-    /// everyone else replies `notHeld`.
-    private actor FakeSource {
-        var calls: [(sessionID: SessionID, afterSeq: UInt64, holder: String)] = []
-        let goodHolders: Set<String>
-        let tip: UInt64
-        init(goodHolders: Set<String>, tip: UInt64) {
-            self.goodHolders = goodHolders
-            self.tip = tip
-        }
+    /// Records which (session, afterSeq, holder) fetches the coordinator issued.
+    private actor CallLog {
+        private(set) var calls: [(sessionID: SessionID, afterSeq: UInt64, holder: String)] = []
         func record(_ s: SessionID, _ a: UInt64, _ h: String) { calls.append((s, a, h)) }
-        var callCount: Int { calls.count }
+        var count: Int { calls.count }
     }
 
-    private func makeFetch(_ source: FakeSource)
+    /// A fetch closure that serves a canned gap-fill from any holder in `goodHolders` and replies
+    /// `notHeld` from everyone else, logging every call.
+    private func makeFetch(log: CallLog, goodHolders: Set<String>, tip: UInt64)
         -> @Sendable (SessionID, UInt64, String) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
         { sessionID, afterSeq, holder in
-            await source.record(sessionID, afterSeq, holder)
-            let good = await source.goodHolders.contains(holder)
-            let tip = await source.tip
+            await log.record(sessionID, afterSeq, holder)
             return AsyncStream { cont in
-                if good, afterSeq < tip {
+                if goodHolders.contains(holder), afterSeq < tip {
                     let events = ((afterSeq + 1)...tip).map { mirrorEvent($0) }
                     cont.yield(.chunk(TranscriptChunk(
                         requestID: "x", sessionID: sessionID, batchIndex: 0, events: events)))
                     cont.yield(.complete(TranscriptFetchComplete(
                         requestID: "x", sessionID: sessionID, throughSeq: tip,
                         header: afterSeq == 0 ? mirrorHeader() : nil)))
-                } else if good {
+                } else if goodHolders.contains(holder) {
                     cont.yield(.complete(TranscriptFetchComplete(
                         requestID: "x", sessionID: sessionID, throughSeq: afterSeq)))
                 } else {
@@ -130,7 +123,8 @@ private func tempRoot() -> URL {
     }
 
     private func settle(_ coordinator: TranscriptSyncCoordinator, _ sid: SessionID) async {
-        for _ in 0..<10_000 where await coordinator.isFetching(sid) { await Task.yield() }
+        var n = 0
+        while await coordinator.isFetching(sid), n < 10_000 { await Task.yield(); n += 1 }
     }
 
     @Test func backfillsGapFromOwner() async throws {
