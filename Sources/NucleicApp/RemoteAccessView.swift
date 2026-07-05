@@ -56,7 +56,7 @@ struct RemoteAccessSection: View {
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
-            Toggle("Allow paired devices to monitor and approve", isOn: Binding(
+            Toggle("Enable meshing service", isOn: Binding(
                 get: { store.syncRunning || store.syncStartInFlight },
                 set: { on in
                     // Remember the choice so a relaunch (notably a Sparkle auto-update) restores it —
