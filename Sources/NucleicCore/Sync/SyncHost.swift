@@ -25,6 +25,15 @@ public actor SyncHost {
     /// so an in-flight reply on the old socket can still flush). Tests shrink it.
     private let dedupGrace: Duration
 
+    /// Phones we push Live Activity updates to (UX_IOS §5.3): device id → its activity's APNS
+    /// update token. Kept across disconnects on purpose — the whole point is to refresh the
+    /// lock-screen glance while the phone is away, so the token outlives the socket. Cleared on
+    /// `endLiveActivity` (or replaced when the phone re-registers a fresh activity).
+    private var liveActivityTokens: [String: String] = [:]
+    /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
+    /// (nil = nothing pushed / ended).
+    private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
     /// The newest authenticated connection per device (mesh P4 dedup).
