@@ -1,8 +1,9 @@
 import SwiftUI
 import NucleicProtocol
 
-/// One session: a segmented Transcript/Diff read view over a status-driven action area
-/// (UX_IOS §4). Subscribes on appear, unsubscribes on disappear.
+/// One session: a full-height Transcript/Diff read view (mode flip in the navigation bar) with
+/// a status-driven action bar floating over it on Liquid Glass (UX_IOS §4). Subscribes on
+/// appear, unsubscribes on disappear.
 struct SessionDetailView: View {
     @EnvironmentObject var store: RemoteStore
     let sessionID: SessionID
