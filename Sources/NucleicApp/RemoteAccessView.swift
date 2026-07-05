@@ -248,7 +248,7 @@ private struct PairedMacsSection: View {
             Button("Leave mesh", role: .destructive) { Task { await store.leaveMesh() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This forgets all \(pairedMacs.count) paired Mac\(pairedMacs.count == 1 ? "" : "s") and drops every mesh connection. Your sessions stop appearing on those Macs, and theirs stop appearing here. You can re-pair anytime.")
+            Text("This leaves the group, forgetting all \(pairedMacs.count) mesh Mac\(pairedMacs.count == 1 ? "" : "s") and dropping every mesh connection. Your sessions stop appearing on those Macs, and theirs stop appearing here. The other members drop this Mac too. You can re-join anytime.")
         }
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
