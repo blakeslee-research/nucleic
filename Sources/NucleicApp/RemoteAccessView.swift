@@ -663,22 +663,44 @@ struct PairingQRSheet: View {
                 } else {
                     ProgressView().frame(width: 240, height: 240)
                 }
-                Text("Scanning this from any device joins it to the whole group — every Mac and "
-                     + "iPhone here sees each other.\n"
-                     + "iPhone or iPad: open Nucleic Remote ▸ Join and point it here.\n"
-                     + "Another Mac: copy the link and paste it into “Join another Mac…” over there.")
+                Text("Scan from an iPhone or iPad (Nucleic Remote ▸ Join) to join it to the "
+                     + "whole group — every Mac and iPhone here then sees each other.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                // Camera-free path: copy the join link and paste it into the other device's
-                // "Enter code manually" (iPhone/iPad) or "Join another Mac…" (a sibling Mac, which
-                // has no camera). Also covers an iPad whose scanner can't run while mirrored to an
-                // external display or in some Stage Manager states.
-                HStack(spacing: 6) {
-                    Image(systemName: "keyboard").font(.caption).foregroundStyle(.secondary)
-                    Text("Can't scan? Copy the code").font(.caption).foregroundStyle(.secondary)
-                    CopyButton(text: qr, help: "Copy join code")
+
+                // The copy path is a peer to the QR, not a fallback: a sibling Mac has no
+                // camera, so pasting this code is the *only* way to join one. An "or" divider
+                // and a full-width prominent button give it the same weight as the QR.
+                HStack(spacing: 8) {
+                    VStack { Divider() }
+                    Text("or").font(.caption).foregroundStyle(.secondary)
+                    VStack { Divider() }
                 }
-                .padding(.top, 2)
+
+                VStack(spacing: 8) {
+                    Text(qr)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+
+                    Button(action: copyCode) {
+                        Label(copiedCode ? "Copied" : "Copy join code",
+                              systemImage: copiedCode ? "checkmark" : "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(copiedCode ? .green : .accentColor)
+
+                    Text("Paste into “Join mesh…” on another Mac, or “Enter code manually” "
+                         + "on an iPhone or iPad.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
             } else {
                 ProgressView().frame(width: 240, height: 240)
             }
@@ -686,6 +708,7 @@ struct PairingQRSheet: View {
         }
         .padding(24)
         .frame(width: 320)
+        .onDisappear { copyResetTask?.cancel() }
         .confirmationDialog(
             "Let “\(store.pendingMacPairRequest?.label ?? "another Mac")” join?",
             isPresented: Binding(
