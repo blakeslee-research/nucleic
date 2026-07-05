@@ -101,7 +101,8 @@ public actor TranscriptSyncCoordinator {
             case .chunk(let chunk):
                 buffer.append(contentsOf: chunk.events)
             case .complete(let done):
-                return await commit(ref, held: held, holder: holder, header: done.header, events: buffer)
+                let header = done.headerJSON.flatMap { try? SessionHeader.decodeFromWire($0) }
+                return await commit(ref, held: held, holder: holder, header: header, events: buffer)
             case .unavailable, .disconnected:
                 return false
             }
