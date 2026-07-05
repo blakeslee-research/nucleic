@@ -155,6 +155,16 @@ public actor PeerClient {
         case disconnected
     }
 
+    /// One reply in a full-transcript fetch's stream (mesh sync). The coordinator drains this to
+    /// write a mirror: `chunk`s carry events, `complete` is terminal-success (with the tip seq
+    /// and, on a full fetch, the header), `unavailable`/`disconnected` are terminal-failure.
+    public enum TranscriptFetchUpdate: Sendable {
+        case chunk(TranscriptChunk)
+        case complete(TranscriptFetchComplete)
+        case unavailable(TranscriptUnavailable)
+        case disconnected
+    }
+
     private let identity: DeviceIdentity
     private let store: any PairedDeviceStore
     private let dialer: any PeerDialer
