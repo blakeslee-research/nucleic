@@ -130,7 +130,7 @@ actor FakeSyncBridge: SyncHostBridge {
         receivedRosters.append((push, deviceID))
     }
 
-    func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+    func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
         if let failApprovalWith { throw failApprovalWith }
         respondedApprovals.append((id, decision))
     }
