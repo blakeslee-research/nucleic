@@ -442,10 +442,11 @@ actor ConnectionHandler {
             start = end
             await Task.yield()  // don't starve other connections on a long transcript
         }
+        var headerJSON: Data?
+        if req.afterSeq == 0, let header { headerJSON = try? header.encodedForWire() }
         send(.transcriptFetchComplete(TranscriptFetchComplete(
             requestID: req.requestID, sessionID: req.sessionID,
-            throughSeq: events.last?.seq ?? req.afterSeq,
-            headerJSON: req.afterSeq == 0 ? (try? header?.encodedForWire()) ?? nil : nil)))
+            throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON)))
     }
 
     // MARK: - Broadcast fan-out (per-subscription + verbosity filtering, SYNC §5.5)
