@@ -381,7 +381,7 @@ private struct PairMacSheet: View {
                 if pairing { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Pair") { pairTask = Task { await pair() } }
+                Button("Join") { pairTask = Task { await pair() } }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .disabled(pairing || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
