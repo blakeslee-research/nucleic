@@ -940,10 +940,21 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `nil` if the run was interrupted (Stop) before the slot freed — the caller turns that into a
     /// cancellation result. The queue keeps our place across polls, so waiters proceed in the order
     /// they chose Wait.
+    ///
+    /// Narrates the wait into the transcript so a parked run doesn't read as a hang: one muted note
+    /// when we start waiting (naming the conflicting session), and another when the slot frees and the
+    /// command actually starts. Mirrors the lock-event notes.
     private func waitForHostCommandSlot(
-        sessionID sid: SessionID, command: String, workdir: String, coordinator: ConflictCoordinator
+        sessionID sid: SessionID, command: String, workdir: String,
+        conflicts: [HostCommandConflict], coordinator: ConflictCoordinator
     ) async -> MCPApprovalServer.HostExecReply? {
         await coordinator.enqueueHostCommandWait(sessionID: sid, command: command)
+        emit(
+            .note(NoteEvent(
+                text: "Waiting for \(Self.conflictSessionNames(conflicts)) to finish a similar "
+                    + "host command, then running: \(Self.oneLine(command))",
+                icon: "hourglass")),
+            nativeType: nil)
         while true {
             // Bail the moment the user stops the run — don't leave a phantom in the queue.
             if interruptRequested {
@@ -952,6 +963,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             switch await coordinator.claimQueuedHostCommand(sessionID: sid, command: command) {
             case .clear:
+                emit(
+                    .note(NoteEvent(
+                        text: "The host is free — now running: \(Self.oneLine(command))",
+                        icon: "play.fill")),
+                    nativeType: nil)
                 let reply = await runOnHost(command: command, workdir: workdir)
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply
