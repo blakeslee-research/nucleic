@@ -31,7 +31,7 @@ struct MeshUnifiedSidebarTests {
     private func wireSession(
         _ id: String, project: String = "remote-p1", projectName: String = "Remote Project",
         title: String = "remote chat", favorite: Bool = false, archived: Bool = false,
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil, lastUserMessageAt: Date? = nil
     ) -> WireSessionSummary {
         WireSessionSummary(
             sessionID: SessionID(rawValue: id), projectID: project, projectName: projectName,
@@ -39,7 +39,7 @@ struct MeshUnifiedSidebarTests {
             branch: "nucleic/x", lastSeq: 3, diffStat: DiffStat(filesChanged: 1, added: 2, removed: 1),
             pendingApprovalCount: 1, favorite: favorite, archived: archived,
             model: "claude-x", effort: "high", auto: true,
-            updatedAt: updatedAt ?? t0)
+            updatedAt: updatedAt ?? t0, lastUserMessageAt: lastUserMessageAt)
     }
 
     private func peer(
