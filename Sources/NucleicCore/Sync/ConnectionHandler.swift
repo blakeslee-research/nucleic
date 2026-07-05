@@ -326,6 +326,13 @@ actor ConnectionHandler {
             } else {
                 send(.error(WireError(code: .unknownSession, message: "no diff for session", sessionID: id)))
             }
+        case .fetchTranscript(let req):
+            // Read-only full-transcript sync (scope ≥ view, like `fetchDiff`; a phone fetches
+            // from its host, a mirror-holding peer serves at view — so NOT the `.control`+mac
+            // transfer gate). Gated client-side on `WireCapabilities.canSyncTranscripts`. Served
+            // from a live controller OR any on-disk transcript we hold (owned or mirrored), so a
+            // non-host peer can answer too. Streamed as ordered batches then a terminal marker.
+            await serveTranscriptFetch(req)
         case .startChat(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.startChat(request) }
