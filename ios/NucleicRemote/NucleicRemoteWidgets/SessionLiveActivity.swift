@@ -63,6 +63,9 @@ struct SessionLiveActivity: Widget {
                     .foregroundStyle(state.needsAttention
                         ? ActivityPalette.attention : ActivityPalette.active)
             }
+            // The compact/minimal presentations tap through to the same target as the lock
+            // screen: a waiting session opens itself; otherwise the sessions list.
+            .widgetURL(state.tapURL)
         }
     }
 }
