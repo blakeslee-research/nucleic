@@ -496,20 +496,32 @@ struct RootView: View {
         .scrollContentBackground(.hidden)
     }
 
-    /// Header for a connected peer Mac's mirrored sessions (mesh session sync): its name + a live
-    /// green dot, so the union in the sidebar stays clearly attributed to which Mac owns each chat.
+    /// Header for a project that lives on a peer Mac (mesh session sync) — styled exactly like a
+    /// local project header (`projectHeader`) so the peer's projects read as first-class rows in the
+    /// sidebar, but carrying a globe badge (the peer analogue of the Control atom / nvrsion ∞) to
+    /// mark it as mirrored from another Mac. `hostLabel` names that Mac for the badge's tooltip.
     @ViewBuilder
-    private func meshHostHeader(_ host: PeerClient.PeerPresence) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "desktopcomputer")
-            Text(host.label.isEmpty ? "Mac" : host.label).fontWeight(.semibold).lineLimit(1)
-            Circle().fill(.green).frame(width: 6, height: 6)
-            Spacer()
+    private func remoteProjectHeader(name: String, isControlled: Bool, hostLabel: String) -> some View {
+        HStack(spacing: 4) {
+            Text(name)
+                .font(.title3.weight(.semibold))
+                .textCase(nil)
+            // A remote Nucleic Control project keeps the same lavender atom a local one shows…
+            if isControlled {
+                Image(systemName: "atom")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                    .help("\(name) is a Nucleic Control project")
+            }
+            // …and every remote project gets a globe marking that it lives on another Mac, mirrored
+            // live over the mesh — sitting where a local project's Control/nvrsion badges would.
+            Image(systemName: "globe")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .help("\(name) is on \(hostLabel) — mirrored live over the mesh")
+            Spacer(minLength: 0)
         }
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 8).padding(.top, 12).padding(.bottom, 2)
-        .help("Sessions on \(host.label) — mirrored live over the mesh")
+        .padding(.top, 6).padding(.bottom, 6)
     }
 
     /// A hidden, non-interactive recent-session row used only to measure one card's height
