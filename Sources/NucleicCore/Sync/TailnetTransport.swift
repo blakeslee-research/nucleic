@@ -84,10 +84,10 @@ public enum SyncTransportSetting {
             .appendingPathComponent("tailnet\(channelSuffix)", isDirectory: true)
     }
 
-    /// The node name in the tailnet admin console: "nucleic-<mac-name>", DNS-label-safe,
-    /// with the channel suffix separating a beta's node from a dev build's.
+    /// The node name in the tailnet admin console: "nucleic-<channel>-<mac-name>",
+    /// DNS-label-safe, with the channel separating a beta's node from a dev build's.
     static func tailnetHostName(_ hostName: String) -> String {
-        TailnetConfig.nodeName(for: hostName, suffix: channelSuffix)
+        TailnetConfig.nodeName(for: hostName, channel: String(channelSuffix.dropFirst()))
     }
 
     /// Same channel → suffix mapping as `ContainerManager`'s container names (Package.swift
