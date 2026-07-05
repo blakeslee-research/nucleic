@@ -16,7 +16,7 @@ struct HomeView: View {
     private var needsAttention: [WireSessionSummary] {
         store.liveSessions
             .filter { $0.status.needsYou($0.disposition) }
-            .sorted { $0.updatedAt > $1.updatedAt }
+            .sorted { $0.lastTurnAt > $1.lastTurnAt }
     }
     /// Sessions actively working a turn — drives both the "In progress" stat card and the
     /// live list pinned above the to-dos.
