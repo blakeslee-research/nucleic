@@ -242,7 +242,7 @@ struct SessionDetailView: View {
                         if running {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text("Agent is working…").font(.footnote).foregroundStyle(.secondary)
+                                Text("Agent is working…").font(.footnote).foregroundStyle(.primary)
                                 Spacer()
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
