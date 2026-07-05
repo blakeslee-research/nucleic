@@ -30,12 +30,10 @@ import Testing
     }
 
     @Test func completeReplyRoundTrips() throws {
-        let header = SessionHeader(
-            sessionID: SessionID(rawValue: "s1"), backend: .claudeCode,
-            worktree: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1))
-        // With header (full fetch)…
+        // With header bytes (full fetch)…
         let full = HostMsg.transcriptFetchComplete(TranscriptFetchComplete(
-            requestID: "r1", sessionID: SessionID(rawValue: "s1"), throughSeq: 3, header: header))
+            requestID: "r1", sessionID: SessionID(rawValue: "s1"), throughSeq: 3,
+            headerJSON: Data("{\"header\":true}".utf8)))
         #expect(try roundTrip(full) == full)
         // …and without (a top-up).
         let topUp = HostMsg.transcriptFetchComplete(TranscriptFetchComplete(
