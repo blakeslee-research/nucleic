@@ -442,8 +442,7 @@ final class RemoteStore: ObservableObject {
         connections[id]?.teardown()
         let conn = makeConnection(hostID: id, hostName: payload.hostName)
         connections[id] = conn
-        activeHostID = id
-        mirrorActive()
+        rebuildAggregate()
         conn.pair(with: payload)
     }
 
