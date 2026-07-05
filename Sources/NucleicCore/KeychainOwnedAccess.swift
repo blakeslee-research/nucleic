@@ -28,11 +28,16 @@ import Security
 /// to the login Keychain with the app-owned ACL — the prior behavior — so local builds keep working
 /// (they just don't get the silent guarantee, which they never could across constant re-signs anyway).
 ///
-/// **One-time migration.** An install that predates this change kept its secret in the login Keychain.
-/// `copyData` notices the data-protection Keychain is empty, reads the legacy item across (this one
-/// read may show the panel a final time if the user never clicked "Always Allow"), writes it into the
-/// data-protection Keychain, and drops the legacy copy — silent from then on. No secret is deleted
-/// until its data-protection copy is confirmed, so a failed migration can't lose it.
+/// **Migration + durable login mirror.** An install that predates this change kept its secret in the
+/// login Keychain. `copyData` notices the data-protection Keychain is empty and reads the legacy item
+/// across (this one read may show the panel a final time if the user never clicked "Always Allow"),
+/// writing it into the data-protection Keychain. The login copy is deliberately *kept*, and every
+/// ``set`` refreshes it too: reads prefer the data-protection copy, so the mirror stays unread — and
+/// therefore silent — whenever the entitlement is present, but it survives a later build that can no
+/// longer reach the data-protection Keychain (a dropped/absent `keychain-access-groups` entitlement).
+/// Deleting that mirror is exactly what stranded the host Noise identity when the entitlement was
+/// removed: the new build couldn't read the data-protection item, regenerated the identity, and every
+/// paired device stopped recognizing this Mac.
 ///
 /// Not for the `Claude Code-credentials` item: that one is deliberately *shared* with Claude Code and
 /// other clients (see ``ClaudeLoginKeychain``) and must keep whatever ACL its creator gave it —
@@ -64,16 +69,16 @@ enum KeychainOwnedAccess {
     static func copyData(_ identity: [String: Any]) -> Data? {
         guard dataProtectionAvailable else { return rawRead(identity) }
         if let data = rawRead(dataProtection(identity)) { return data }
-        // Empty in the data-protection Keychain — an older install kept it in the login Keychain.
-        // Migrate it once (this legacy read is the last that can surface the panel), then delete the
-        // login copy so future reads hit the data-protection Keychain silently.
+        // Not in the data-protection Keychain — an older install (or one signed without the
+        // access-group entitlement) kept it in the login Keychain. Mirror it across so future reads
+        // hit the data-protection Keychain silently (this legacy read may surface the panel once),
+        // but KEEP the login copy as a durable fallback: if a later build loses the entitlement,
+        // that copy is the only thing between it and a regenerated secret.
         guard let legacy = rawRead(identity) else { return nil }
         var add = dataProtection(identity)
         add[kSecValueData as String] = legacy
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        if SecItemAdd(add as CFDictionary, nil) == errSecSuccess {
-            SecItemDelete(identity as CFDictionary)  // confirmed; drop the panel-prone login copy
-        }
+        _ = SecItemAdd(add as CFDictionary, nil)
         return legacy
     }
 
@@ -84,19 +89,24 @@ enum KeychainOwnedAccess {
     static func set(_ base: [String: Any], label: String = "Nucleic") -> OSStatus {
         var identity = base
         identity.removeValue(forKey: kSecValueData as String)
+
+        // Always write a login-Keychain copy as a durable mirror. Reads prefer the data-protection
+        // copy (see `copyData`), so this mirror stays unread — and therefore silent — whenever the
+        // entitlement is present; it exists purely so the secret survives a build that can no longer
+        // reach the data-protection Keychain. Dropping this mirror is what stranded the host identity
+        // when the keychain-access-groups entitlement was removed.
+        SecItemDelete(identity as CFDictionary)
+        let loginStatus = addLoginKeychain(base, label: label)
+
         if dataProtectionAvailable {
             SecItemDelete(dataProtection(identity) as CFDictionary)
             var add = dataProtection(base)
             add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
             let status = SecItemAdd(add as CFDictionary, nil)
-            if status == errSecSuccess {
-                SecItemDelete(identity as CFDictionary)  // clear any legacy login copy too
-                return status
-            }
-            // Fall through to the login Keychain if the data-protection add was rejected.
+            if status == errSecSuccess { return status }
+            // Data-protection add rejected — the login mirror above still holds the secret.
         }
-        SecItemDelete(identity as CFDictionary)
-        return addLoginKeychain(base, label: label)
+        return loginStatus
     }
 
     /// Remove the secret from both Keychains. Succeeds whether or not one was present.
