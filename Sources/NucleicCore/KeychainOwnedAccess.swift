@@ -69,16 +69,16 @@ enum KeychainOwnedAccess {
     static func copyData(_ identity: [String: Any]) -> Data? {
         guard dataProtectionAvailable else { return rawRead(identity) }
         if let data = rawRead(dataProtection(identity)) { return data }
-        // Empty in the data-protection Keychain — an older install kept it in the login Keychain.
-        // Migrate it once (this legacy read is the last that can surface the panel), then delete the
-        // login copy so future reads hit the data-protection Keychain silently.
+        // Not in the data-protection Keychain — an older install (or one signed without the
+        // access-group entitlement) kept it in the login Keychain. Mirror it across so future reads
+        // hit the data-protection Keychain silently (this legacy read may surface the panel once),
+        // but KEEP the login copy as a durable fallback: if a later build loses the entitlement,
+        // that copy is the only thing between it and a regenerated secret.
         guard let legacy = rawRead(identity) else { return nil }
         var add = dataProtection(identity)
         add[kSecValueData as String] = legacy
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        if SecItemAdd(add as CFDictionary, nil) == errSecSuccess {
-            SecItemDelete(identity as CFDictionary)  // confirmed; drop the panel-prone login copy
-        }
+        _ = SecItemAdd(add as CFDictionary, nil)
         return legacy
     }
 
