@@ -180,6 +180,31 @@ public actor PushRelayClient {
         return await enroll()
     }
 
+    /// `authedPost` for a pre-encoded JSON body (the Live Activity push carries a nested
+    /// content-state object, not the flat `[String: String]` the wake/register paths use).
+    private func authedPostData(_ path: String, body: Data) async -> Bool {
+        guard let credential = await ensureEnrolled() else { return false }
+        let status = await postData(path, body: body, bearer: credential.bearer)
+        if status == 401 {
+            self.credential = nil
+            guard let fresh = await enroll() else { return false }
+            return await postData(path, body: body, bearer: fresh.bearer) == 200
+        }
+        return status == 200
+    }
+
+    private func postData(_ path: String, body: Data, bearer: String) async -> Int {
+        var request = URLRequest(url: config.baseURL.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { return -1 }
+        return http.statusCode
+    }
+
     private func enroll() async -> RelayHostCredential? {
         let now = Date()
         if let last = lastEnrollAttempt, now.timeIntervalSince(last) < Self.enrollRetryInterval {
