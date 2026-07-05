@@ -9,8 +9,6 @@ struct SettingsView: View {
     @State private var showManualPair = false
     /// Bumped after removing a paired Mac so the "Paired Macs" list re-reads the registry (mesh P3).
     @State private var pairedHostsToken = UUID()
-    @State private var tailscaleAuthKey: String = TailnetAuthStore.loadAuthKey() ?? ""
-    @FocusState private var tailscaleKeyFocused: Bool
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
     @AppStorage("nucleic.showLockEvents") private var showLockEvents = true
     @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
