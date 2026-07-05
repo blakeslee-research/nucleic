@@ -72,6 +72,19 @@ public actor SyncClient {
     private var waiter: CheckedContinuation<Data?, Never>?
     private var inboundFinished = false
 
+    // Application-level keepalive. The transport layers can't all detect a silently-dead link:
+    // LAN has TCP keepalive and relay has a WebSocket ping, but the tailnet channel is a raw
+    // socketpair fd pumped by the embedded node — a half-open WireGuard tunnel never delivers an
+    // EOF, so the fd stays "open", `messageLoop` blocks forever, and the app is stranded in a
+    // phantom `.connected` state that only a full re-pair clears. Driving the wire's existing
+    // ping/pong (the host answers a `.ping` with a `.pong`) and enforcing a deadline on *any*
+    // inbound frame gives every transport a liveness probe: a missed deadline closes the channel,
+    // which surfaces as `.closed` and lets the host connection reconnect.
+    private static let pingInterval: Duration = .seconds(20)
+    private static let livenessDeadline: Duration = .seconds(55)
+    private var lastInboundAt: ContinuousClock.Instant?
+    private var keepaliveTask: Task<Void, Never>?
+
     public init(
         channel: any FrameChannel, identity: DeviceIdentity, hostStaticKey: Data,
         mode: Mode, deviceID: String, deviceLabel: String,
