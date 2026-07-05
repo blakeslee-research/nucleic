@@ -171,4 +171,9 @@ public enum HostBroadcast: Sendable {
     /// seed from on connect), so a removed row disappears without waiting for a reconnect.
     case sessionList([WireSessionSummary])
     case dashboard(DashboardSnapshot)
+    /// The current collapsed Bash summary lines for a session changed (mesh session sync) — the
+    /// owner (re)computed them for the session it has open. `SyncHost` fans this out to that
+    /// session's subscribers as `HostMsg.toolSummaries` so peer viewers can resolve the loading
+    /// placeholder on each card without recomputing the model work themselves.
+    case toolSummaries(SessionID, [ToolSummaryLine])
 }
