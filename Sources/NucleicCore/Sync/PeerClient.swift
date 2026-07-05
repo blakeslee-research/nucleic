@@ -228,6 +228,28 @@ public actor PeerClient {
     /// Current presence list (pull companion to the `start()` stream).
     public func presences() -> [PeerPresence] { sortedPresence() }
 
+    /// Route rosters gossiped by peer Macs into the app's single merge path (mesh "join").
+    public func setMeshRosterHandler(_ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void) {
+        mergeRoster = handler
+    }
+
+    /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
+    /// Called by the app when membership changed so still-connected peers converge immediately.
+    public func pushRoster(_ push: MeshRosterPush) async {
+        for (deviceID, client) in liveClients
+        where peerCapabilities[deviceID]?.canSyncRoster == true {
+            await client.send(.meshRoster(push))
+        }
+    }
+
+    /// This Mac's current group view (live members + tombstones) built from the shared store, for
+    /// gossiping to a peer on connect.
+    private func localMeshRoster() async -> MeshRosterPush {
+        MeshRosterPush(
+            members: await store.all().map(MeshMember.init(pinned:)),
+            tombstones: await store.tombstones())
+    }
+
     /// This Mac's own dialable addresses — sent in every hello, and pushed to connected peers
     /// that accept `addressUpdate` when they change (e.g. the LAN listener moved ports).
     public func setLocalAddresses(_ addresses: PeerAddresses?) {
