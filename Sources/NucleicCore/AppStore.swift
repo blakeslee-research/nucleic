@@ -153,9 +153,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
     /// wire summary the peer mirrors to us. Fields the wire doesn't carry are view-state the
     /// owner tracks per-Mac (unseen dot, autoship attention markers, question counts) — they
-    /// default to their quiet values rather than guessing. `createdAt`/`lastUserMessageAt`
-    /// fall back to `updatedAt`, so the shared sidebar comparators (favorites first, then
-    /// recency) order remote rows the way local ones sort.
+    /// default to their quiet values rather than guessing. `lastUserMessageAt` is carried on the
+    /// wire so the shared sidebar comparators (favorites first, then last-turn recency) order
+    /// remote rows on the last *user* message the way local ones do — not on every bit of agent
+    /// activity, which would reshuffle the list every few seconds. `createdAt` falls back to
+    /// `updatedAt` (the wire omits it); when a peer predates the field, `lastUserMessageAt` is
+    /// `nil` and the comparator falls back to that, matching the old activity-based order.
     public init(wire: WireSessionSummary, hostID: String) {
         self.id = wire.sessionID
         self.projectID = ProjectID(rawValue: wire.projectID)
