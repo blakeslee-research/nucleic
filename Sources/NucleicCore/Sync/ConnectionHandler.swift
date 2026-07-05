@@ -203,7 +203,14 @@ actor ConnectionHandler {
             updated.lastSeenAt = now
             updated.kind = peerKind
             updated.capabilities = peerCaps
-            updated.addresses = hello.addresses ?? existing.addresses
+            // Merge per-field rather than replace: a reconnect hello sent before the peer's tailnet
+            // node is up carries a LAN-only snapshot, and overwriting would drop the tailnet IP we
+            // need to redial it off-LAN. See `PeerAddresses.merged(with:)`.
+            if let incoming = hello.addresses {
+                updated.addresses = existing.addresses?.merged(with: incoming) ?? incoming
+            } else {
+                updated.addresses = existing.addresses
+            }
             await store.upsert(updated)
             grantedScope = existing.scope
         } else {
