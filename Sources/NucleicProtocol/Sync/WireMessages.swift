@@ -378,7 +378,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         queuedMessages: [QueuedMessage] = [],
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
         shipBranch: String? = nil, contextInputTokens: Int? = nil,
-        updatedAt: Date, movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
+        updatedAt: Date, lastUserMessageAt: Date? = nil,
+        movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
