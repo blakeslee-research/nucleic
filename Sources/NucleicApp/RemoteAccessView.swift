@@ -642,18 +642,20 @@ struct PairingQRSheet: View {
                 } else {
                     ProgressView().frame(width: 240, height: 240)
                 }
-                Text("iPhone or iPad: open Nucleic Remote ▸ Pair and point it here.\n"
-                     + "Another Mac: copy the link and paste it into “Pair another Mac…” over there.")
+                Text("Scanning this from any device joins it to the whole group — every Mac and "
+                     + "iPhone here sees each other.\n"
+                     + "iPhone or iPad: open Nucleic Remote ▸ Join and point it here.\n"
+                     + "Another Mac: copy the link and paste it into “Join another Mac…” over there.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                // Camera-free path: copy the pairing link and paste it into the other device's
-                // "Enter code manually" (iPhone/iPad) or "Pair another Mac…" (a sibling Mac, which
+                // Camera-free path: copy the join link and paste it into the other device's
+                // "Enter code manually" (iPhone/iPad) or "Join another Mac…" (a sibling Mac, which
                 // has no camera). Also covers an iPad whose scanner can't run while mirrored to an
                 // external display or in some Stage Manager states.
                 HStack(spacing: 6) {
                     Image(systemName: "keyboard").font(.caption).foregroundStyle(.secondary)
                     Text("Can't scan? Copy the code").font(.caption).foregroundStyle(.secondary)
-                    CopyButton(text: qr, help: "Copy pairing code")
+                    CopyButton(text: qr, help: "Copy join code")
                 }
                 .padding(.top, 2)
             } else {
