@@ -513,7 +513,7 @@ final class RemoteStore: ObservableObject {
         cb.didPair = { [weak self] host in
             guard let self else { return }
             IdentityStore.savePairedHost(host)
-            self.activeHostID = host.fingerprint
+            self.rebuildAggregate()
         }
         cb.meshRosterChanged = { [weak self] in
             // Mesh "join": a Mac was learned or revoked via gossip. Reconnect to every paired Mac
