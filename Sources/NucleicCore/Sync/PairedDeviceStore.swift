@@ -71,6 +71,8 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.kind = try c.decodeIfPresent(PeerKind.self, forKey: .kind) ?? .iphone
         self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
+        self.relayMembershipToken = try c.decodeIfPresent(String.self, forKey: .relayMembershipToken)
+        self.relayURL = try c.decodeIfPresent(String.self, forKey: .relayURL)
     }
 }
 
