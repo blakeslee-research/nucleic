@@ -130,10 +130,6 @@ struct RemoteAccessSection: View {
             InterruptedArrivalsSection()
         }
 
-        if store.syncRunning || store.syncStartInFlight {
-            PairedMacsSection()
-        }
-
         ConnectionTransportSection()
 
         PushRelaySection()
