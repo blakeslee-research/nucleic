@@ -369,7 +369,8 @@ public actor PeerClient {
                 scopeClaim: .control,
                 releaseChannel: config.releaseChannel,
                 deviceKind: PeerKind.mac.rawValue,
-                clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true),
+                clientCaps: WireClientCapabilities(
+                    mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
                 addresses: localAddresses)
             let events = await client.start()
             // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while the
@@ -485,7 +486,8 @@ public actor PeerClient {
                     scopeClaim: .control,
                     releaseChannel: config.releaseChannel,
                     deviceKind: PeerKind.mac.rawValue,
-                    clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true),
+                    clientCaps: WireClientCapabilities(
+                    mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
                     addresses: localAddresses)
                 if await consume(client: client, deviceID: deviceID, transport: endpoint.transport) {
                     sawSession = true
