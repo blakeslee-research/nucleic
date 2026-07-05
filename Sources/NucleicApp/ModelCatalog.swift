@@ -197,10 +197,10 @@ enum ModelCatalog {
         switch sku {
         case "claude-fable-5": return "gpt-5.5"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
-        case "claude-sonnet-4-6": return "gpt-5.4"
+        case "claude-sonnet-5", "claude-sonnet-4-6": return "gpt-5.4"
         case "claude-haiku-4-5": return "gpt-5.4-mini"
         case "gpt-5.5": return "claude-opus-4-8[1m]"
-        case "gpt-5.4": return "claude-sonnet-4-6"
+        case "gpt-5.4": return "claude-sonnet-5"
         case "gpt-5.4-mini": return "claude-haiku-4-5"
         default: return nil
         }
