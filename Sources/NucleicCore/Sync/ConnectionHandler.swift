@@ -439,6 +439,14 @@ actor ConnectionHandler {
         send(.relayMembership(membership))
     }
 
+    /// Push the current mesh roster to this client (mesh "join"), when membership changed while it
+    /// was connected. A no-op for a client that didn't advertise `canSyncRoster` (it stays on the
+    /// display-only `listPeers` path). Called by `SyncHost` fanout.
+    func deliverMeshRoster(_ push: MeshRosterPush) {
+        guard clientSyncsRoster, session != nil else { return }
+        send(.meshRoster(push))
+    }
+
     private func isPartialDelta(_ event: AgentEvent) -> Bool {
         switch event.kind {
         case .toolCallInputDelta: return true
