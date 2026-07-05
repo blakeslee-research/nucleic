@@ -5895,7 +5895,13 @@ public final class AppStore: ConflictArbiter {
                 }
             }
             if enabled.contains(.lan) {
-                let lanListener = LANListener(identityFingerprint: identity.fingerprint)
+                // Reuse last launch's LAN port so a sibling Mac's stored `lanHint` survives our
+                // relaunch/update. The OS otherwise assigns a fresh ephemeral port each launch, which
+                // stranded peers dialing our now-dead old port (they only relearn a port over a live
+                // connection — and after a coordinated update, none exists to bootstrap from).
+                let lanListener = LANListener(
+                    preferredPort: Self.preferredLANPort(),
+                    identityFingerprint: identity.fingerprint)
                 syncLANListener = lanListener
                 children.append((.lan, lanListener))
             }
