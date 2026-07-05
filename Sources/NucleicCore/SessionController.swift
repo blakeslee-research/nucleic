@@ -965,9 +965,10 @@ public actor SessionController {
     }
 
     /// Resolve an outstanding approval. First responder wins inside the backend's
-    /// coordinator; the resulting `approvalResolved` flows back through `ingest`.
-    public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
-        try await backend.respond(to: id, decision)
+    /// coordinator; the resulting `approvalResolved` flows back through `ingest`. `responder`
+    /// is the resolving device's `ResponderLabel`, recorded as `ApprovalResolved.decidedBy`.
+    public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
+        try await backend.respond(to: id, decision, by: responder)
     }
 
     public func interrupt() async {
