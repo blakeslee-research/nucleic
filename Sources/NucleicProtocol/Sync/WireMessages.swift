@@ -470,15 +470,47 @@ public struct SessionSnapshot: Sendable, Codable, Equatable {
     public let pendingApprovals: [ApprovalRequest]
     /// Client continues (`subscribe sinceSeq`) from here.
     public let cursor: UInt64
+    /// The session's current collapsed Bash summary lines (mesh session sync), so a peer
+    /// subscribing mid-session seeds every already-computed card without waiting for the next
+    /// live `HostMsg.toolSummaries`. Non-empty only when this snapshot's owner has the session
+    /// open (that's the only session it summarizes); empty otherwise. Wire-optional, defaulted
+    /// `[]`, so an older owner that omits it still decodes.
+    public let toolSummaries: [ToolSummaryLine]
 
     public init(
         summary: SessionSummary, recentEvents: [AgentEvent],
-        pendingApprovals: [ApprovalRequest], cursor: UInt64
+        pendingApprovals: [ApprovalRequest], cursor: UInt64,
+        toolSummaries: [ToolSummaryLine] = []
     ) {
         self.summary = summary
         self.recentEvents = recentEvents
         self.pendingApprovals = pendingApprovals
         self.cursor = cursor
+        self.toolSummaries = toolSummaries
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case summary, recentEvents, pendingApprovals, cursor, toolSummaries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.summary = try c.decode(SessionSummary.self, forKey: .summary)
+        self.recentEvents = try c.decode([AgentEvent].self, forKey: .recentEvents)
+        self.pendingApprovals = try c.decode([ApprovalRequest].self, forKey: .pendingApprovals)
+        self.cursor = try c.decode(UInt64.self, forKey: .cursor)
+        self.toolSummaries =
+            try c.decodeIfPresent([ToolSummaryLine].self, forKey: .toolSummaries) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(summary, forKey: .summary)
+        try c.encode(recentEvents, forKey: .recentEvents)
+        try c.encode(pendingApprovals, forKey: .pendingApprovals)
+        try c.encode(cursor, forKey: .cursor)
+        // Omit an empty set so the common no-summaries snapshot stays byte-for-byte as before.
+        if !toolSummaries.isEmpty { try c.encode(toolSummaries, forKey: .toolSummaries) }
     }
 }
 
