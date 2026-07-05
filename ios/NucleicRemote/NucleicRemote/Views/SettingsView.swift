@@ -60,7 +60,7 @@ struct SettingsView: View {
                     }
                     // What this pairing can dial — the live transport is in Status above.
                     if let host = IdentityStore.loadPairedHost() {
-                        LabeledContent("Transports", value: host.tailnetHost != nil ? "LAN + Tailnet" : "LAN")
+                        LabeledContent("Transports", value: Self.transportsLabel(host))
                     }
                     Button("Reconnect") { store.reconnect() }
                         .disabled(!store.isPaired)
@@ -175,7 +175,7 @@ struct SettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("Code and diffs are end-to-end encrypted. A relay (later) can't read them.")
+                    Text("Code and diffs are end-to-end encrypted. The Nucleic Private Relay can't read them.")
                 }
             }
             .navigationTitle("Settings")
@@ -192,6 +192,15 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    /// Every path this pairing can dial: LAN always, plus what the host advertised — a
+    /// tailnet hint from the QR and/or a relay membership (QR or the host's later push).
+    private static func transportsLabel(_ host: PairedHost) -> String {
+        var parts = ["LAN"]
+        if host.tailnetHost != nil { parts.append("Tailnet") }
+        if host.relayMembershipToken?.isEmpty == false { parts.append("Relay") }
+        return parts.joined(separator: " + ")
     }
 }
 

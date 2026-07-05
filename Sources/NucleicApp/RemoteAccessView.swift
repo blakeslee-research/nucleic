@@ -408,9 +408,10 @@ private struct PairMacSheet: View {
 /// at once and clients dial whichever they can reach. Local network is the zero-config
 /// default. Tailnet runs an embedded Tailscale node (TailscaleKit) so devices connect
 /// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Nucleic
-/// Private Relay (SYNC_PROTOCOL §3.2) isn't built yet, so its row is disabled. When only
-/// Local network is on, a banner strongly recommends adding Tailnet or Relay — devices
-/// lose each other off-network otherwise.
+/// Private Relay (SYNC_PROTOCOL §3.2) is the zero-config fallback: both sides dial out to
+/// a Cloudflare room that only ever sees ciphertext. When only Local network is on, a
+/// banner strongly recommends adding Tailnet or Relay — devices lose each other
+/// off-network otherwise.
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
@@ -436,9 +437,8 @@ private struct ConnectionTransportSection: View {
             }
 
             methodToggle(.relay, title: "Nucleic Private Relay",
-                caption: "A zero-config fallback for when your devices can't reach each other. "
-                    + "Coming soon — the relay only ever sees ciphertext.",
-                comingSoon: true)
+                caption: "A zero-config fallback for when your devices can't reach each other "
+                    + "directly. End-to-end encrypted — the relay only ever sees ciphertext.")
 
             if enabled == [.lan] {
                 lanOnlyWarning
@@ -455,8 +455,7 @@ private struct ConnectionTransportSection: View {
     }
 
     @ViewBuilder
-    private func methodToggle(_ hint: SyncTransportHint, title: String, caption: String,
-                              comingSoon: Bool = false) -> some View {
+    private func methodToggle(_ hint: SyncTransportHint, title: String, caption: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Toggle(isOn: methodBinding(hint)) {
                 HStack(spacing: 6) {
@@ -464,11 +463,11 @@ private struct ConnectionTransportSection: View {
                     statusDot(hint)
                 }
             }
-            .disabled(comingSoon || enabled == [hint])  // the last method can't be unchecked
+            .disabled(enabled == [hint])  // the last method can't be unchecked
             Text(caption)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if let failure = store.syncTransportHealth[hint], enabled.contains(hint) || hint == .relay {
+            if let failure = store.syncTransportHealth[hint], enabled.contains(hint) {
                 Text(failure)
                     .font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -524,7 +523,10 @@ private struct ConnectionTransportSection: View {
                  + "Add Tailnet or Nucleic Private Relay so they can always reconnect.")
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Use my Tailnet") { methodBinding(.tailnet).wrappedValue = true }
+            HStack {
+                Button("Use Nucleic Private Relay") { methodBinding(.relay).wrappedValue = true }
+                Button("Use my Tailnet") { methodBinding(.tailnet).wrappedValue = true }
+            }
         }
         .padding(.vertical, 4)
     }
