@@ -34,10 +34,9 @@ public enum MeshRosterMerge {
             let devBefore = await store.device(t.deviceID) != nil
             let tombBefore = await store.isTombstoned(t.deviceID)
             await store.tombstone(t)
-            if (await store.device(t.deviceID) != nil) != devBefore
-                || (await store.isTombstoned(t.deviceID)) != tombBefore {
-                changed = true
-            }
+            let devAfter = await store.device(t.deviceID) != nil
+            let tombAfter = await store.isTombstoned(t.deviceID)
+            if devAfter != devBefore || tombAfter != tombBefore { changed = true }
         }
 
         // Snapshot the death set after step 1 for the domination check below.
