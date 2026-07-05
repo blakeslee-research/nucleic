@@ -87,19 +87,29 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     public let mesh: Int
     public let canHost: Bool
     public let canRunAgents: Bool
+    /// Whether this device speaks mesh roster gossip (`meshRoster` in both directions) — it
+    /// pushes its own roster and merges what the host pushes. Gates the host's `HostMsg.meshRoster`
+    /// exactly like `WireCapabilities.canListPeers` gates `peerList`. Omitted ⇒ `false`, so an
+    /// older device that only knows the display-only `listPeers` path is left on it.
+    public let canSyncRoster: Bool
 
-    public init(mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false) {
+    public init(
+        mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
+        canSyncRoster: Bool = false
+    ) {
         self.mesh = mesh
         self.canHost = canHost
         self.canRunAgents = canRunAgents
+        self.canSyncRoster = canSyncRoster
     }
 
-    private enum CodingKeys: String, CodingKey { case mesh, canHost, canRunAgents }
+    private enum CodingKeys: String, CodingKey { case mesh, canHost, canRunAgents, canSyncRoster }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.mesh = try c.decodeIfPresent(Int.self, forKey: .mesh) ?? 0
         self.canHost = try c.decodeIfPresent(Bool.self, forKey: .canHost) ?? false
         self.canRunAgents = try c.decodeIfPresent(Bool.self, forKey: .canRunAgents) ?? false
+        self.canSyncRoster = try c.decodeIfPresent(Bool.self, forKey: .canSyncRoster) ?? false
     }
 }
 
