@@ -19,6 +19,10 @@ actor ConnectionHandler {
     /// What kind of device the authenticated peer is (mesh P4/P5). Recorded at hello so the
     /// session-transfer verbs can be gated to mac peers only — a phone must never drive a transfer.
     private var peerKind: PeerKind = .iphone
+    /// Whether the authenticated peer advertised `WireClientCapabilities.canSyncRoster` (mesh
+    /// "join"). Gates pushing `HostMsg.meshRoster` to it — an older client that never advertised
+    /// it stays on the display-only `listPeers` path and would `.unknown`-drop a roster push.
+    private var clientSyncsRoster = false
     private var subscriptions: [SessionID: Verbosity] = [:]
     private var closed = false
 
