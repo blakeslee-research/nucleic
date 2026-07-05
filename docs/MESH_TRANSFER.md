@@ -1,12 +1,14 @@
 # Nucleic — Multi-Device Mesh + Session Transfer
 
 > **Status (2026-07-04): in progress.** Phases 1 & 4 done; Phase 2 core done (deploy-gated
-> remainder pending); **Phase 5 feature-complete** except the two-Mac memory-carry spike: engine +
+> remainder pending); **Phase 5 feature-complete** except the two-Mac memory-carry spike (engine +
 > destination + source-driver/UI + moved-session visibility + relaunch recovery + bulk hand-off +
-> arrived-from provenance + stranded-arrival "activate anyway" all done; Phase 3 not started.
-> Test counts below are green as of this writing (Swift: 775 core + 107 protocol; edge: 50).
-> Design derived from a 6-lane code explore + 3 design passes + adversarial critique; full working
-> notes in the session plan `lively-puzzling-cloud.md`.
+> arrived-from provenance + stranded-arrival "activate anyway"); **Phase 3 foundation started** —
+> iOS build unbroken (was failing since the P4/P5 merge) + `IdentityStore` multi-host registry +
+> migration; multiplexer/UI/spike remain. Test counts below are green as of this writing (Swift:
+> 775 core + 107 protocol; edge: 50). The iOS app builds for the simulator (`xcodebuild`). Design
+> derived from a 6-lane code explore + 3 design passes + adversarial critique; full working notes in
+> the session plan `lively-puzzling-cloud.md`.
 
 ## Goal
 
@@ -161,12 +163,30 @@ revoke is one-sided — the revoked Mac keeps dialing and reads as offline (it c
 revocation from the host being down). Half-open detection is TCP-keepalive on the LAN path only;
 a tailnet session's liveness is the tsnet layer's concern.
 
-### ☐ Phase 3 — iOS multi-host — NOT STARTED
+### ◐ Phase 3 — iOS multi-host — FOUNDATION STARTED
 
-Prerequisite spike (~1 h): confirm one `TailnetNode.shared` dials two Macs on the same tailnet.
-Then: `IdentityStore` single slot → `nucleic.pairedHosts` registry (+ migration); `RemoteStore`
-`[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)`; notifications /
-Live Activity host-qualified; host switcher UI; demo mode with N mock hosts.
+**iOS build unbroken first (prereq):** the P4/P5 mesh work added `ClientMsg` /
+`SyncClient.Event` cases that were never handled in `RemoteStore`'s two exhaustive switches (the
+demo-simulator `ClientMsg` handler + the event handler), so `NucleicRemote` didn't compile —
+`swift build` never builds the iOS target, so it landed unnoticed. Fixed (the new cases are inert on
+a phone). The iOS app now builds for the simulator (`xcodebuild … BUILD SUCCEEDED`), so Phase 3 work
+is compile-verifiable here.
+
+**Paired-host registry (done + iOS-build-verified):** `IdentityStore`
+([IdentityStore.swift](../ios/NucleicRemote/NucleicRemote/Models/IdentityStore.swift)) single
+`nucleic.pairedHost` slot → a `nucleic.pairedHosts` registry (ordered `[PairedHost]`, keyed by
+`fingerprint` = hostID) with a one-time migration of the legacy value. New API
+(`pairedHosts`/`pairedHost(id:)`/`upsertPairedHost`/`removePairedHost`) for the coming multiplexer; a
+single-host bridge keeps every caller + behavior unchanged (`loadPairedHost` = active/most-recent,
+`savePairedHost` = upsert+activate, `clearPairedHost` = remove active). `SettingsView` gains a
+"Paired Macs" list (each host + fingerprint + "Active" + per-host remove) — the visible artifact +
+the removal path now that a new pairing keeps (not overwrites) the prior Mac.
+
+**Remaining:** the prerequisite spike (~1 h — confirm one `TailnetNode.shared` dials two Macs on the
+same tailnet; needs two Macs); `RemoteStore` `[HostID: HostConnection]` multiplexer keyed by
+`(hostID, sessionID)` (the big one — simultaneous connections, per-host sessions/dashboard/capabilities,
+one event task per client); notifications / Live Activity host-qualified (`userInfo` carries `hostID`,
+`respondFromNotification` routes to the right host); host switcher UI; demo mode with N mock hosts.
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
