@@ -607,8 +607,10 @@ public final class AppStore: ConflictArbiter {
 
     /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync), a
     /// sibling of the owned `sessions/` tree. Lets this Mac serve and instantly open a peer's
-    /// *full* history rather than a 200-event tail. Lazily created from `transcriptsDir`.
-    lazy var mirrorStore = TranscriptMirrorStore(
+    /// *full* history rather than a 200-event tail. Lazily created from `transcriptsDir`;
+    /// `@ObservationIgnored` because it's an actor handle, not observable UI state (and `@Observable`
+    /// forbids a plain `lazy var`).
+    @ObservationIgnored lazy var mirrorStore = TranscriptMirrorStore(
         root: transcriptsDir.deletingLastPathComponent()
             .appendingPathComponent("mirrors", isDirectory: true))
 
