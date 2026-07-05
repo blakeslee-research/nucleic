@@ -131,6 +131,8 @@ public protocol SyncHostBridge: Sendable {
 
 extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
+    public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, events: [AgentEvent])? { nil }
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
