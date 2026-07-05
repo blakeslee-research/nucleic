@@ -133,15 +133,47 @@ public actor SyncClient {
             let secure = try await handshake()
             session = secure
             try await helloWelcome()
+            startKeepalive()
             try await messageLoop()
         } catch let wire as WireError {
             emit?.yield(.wireError(wire))
         } catch {
             emit?.yield(.failed("\(error)"))
         }
+        keepaliveTask?.cancel(); keepaliveTask = nil
         emit?.yield(.closed)
         emit?.finish()
         channel.close()
+    }
+
+    // MARK: - Keepalive / liveness
+
+    /// Start probing the link once the session is up: ping on an interval, and close the channel if
+    /// nothing at all has arrived within the deadline (a half-open transport). Runs on the actor.
+    private func startKeepalive() {
+        lastInboundAt = ContinuousClock.now
+        keepaliveTask?.cancel()
+        keepaliveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.pingInterval)
+                guard !Task.isCancelled else { break }
+                let dead = await self?.probeLiveness() ?? true
+                if dead { break }
+            }
+        }
+    }
+
+    /// One keepalive tick: if the deadline lapsed with no inbound frame the transport is dead in all
+    /// but name — close it (→ `.closed` → reconnect). Otherwise nudge the host; its `.pong` (or any
+    /// frame) refreshes the deadline, and the ping doubles as a NAT-binding keepalive. Returns
+    /// whether the link was torn down.
+    private func probeLiveness() -> Bool {
+        if let last = lastInboundAt, last.duration(to: .now) > Self.livenessDeadline {
+            channel.close()
+            return true
+        }
+        send(.ping)
+        return false
     }
 
     private func handshake() async throws -> SecureSession {
