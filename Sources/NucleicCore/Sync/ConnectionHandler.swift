@@ -298,6 +298,12 @@ actor ConnectionHandler {
                 await store.upsert(device)
                 await bridge.meshPeersChanged()
             }
+        case .meshRoster(let push):
+            // The authenticated peer pushed its view of the group (mesh "join"). Merge it —
+            // auto-pinning mac members it introduced and applying revocations. The peer only
+            // sends this when we advertised `canSyncRoster`; a forged member can't survive the
+            // merge's hostID↔key integrity check.
+            await bridge.mergeMeshRoster(push, from: deviceID)
         // Session transfer (mesh P5). The source drives the transfer as our client. Gated on
         // `.control` scope + a mac peer (a phone must never move a session); the source only
         // sends these when we advertised `canReceiveSessionTransfer`.
