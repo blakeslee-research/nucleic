@@ -629,7 +629,7 @@ struct PairingQRSheet: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("Pair a device").font(.headline)
+            Text("Join this group").font(.headline)
             if let qr = store.pairingQR {
                 if let image = Self.qrImage(qr) {
                     Image(nsImage: image)
