@@ -45,18 +45,6 @@ struct ApprovalCardView: View {
                 ApprovalDetailBox(text: approval.input.approvalDetail)
             }
 
-            if requiresBiometric && !biometricPassed {
-                Button {
-                    authenticate()
-                } label: {
-                    Label("Face ID required to allow", systemImage: "faceid").font(.caption)
-                }
-                .buttonStyle(.bordered)
-            }
-            if let authError {
-                Text(authError).font(.caption2).foregroundStyle(.red)
-            }
-
             HStack(spacing: 10) {
                 Button(role: .destructive) {
                     store.respond(approval, .deny(reason: nil))
