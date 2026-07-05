@@ -40,6 +40,9 @@ public actor SyncClient {
         case transcriptChunk(TranscriptChunk)
         case transcriptFetchComplete(TranscriptFetchComplete)
         case transcriptUnavailable(TranscriptUnavailable)
+        /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
+        /// session sync) — a viewer drops each line onto its matching card.
+        case toolSummaries(ToolSummaryBatch)
         /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
         /// it so the relay is dialable as a fallback on the next reconnect.
         case relayMembership(WireRelayMembership)
