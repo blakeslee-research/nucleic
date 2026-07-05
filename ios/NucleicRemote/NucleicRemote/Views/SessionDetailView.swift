@@ -151,8 +151,6 @@ struct SessionDetailView: View {
             }
             .toggleStyle(.button).tint(Palette.accent).font(.caption2)
         }
-        .padding(.horizontal)
-        .padding(.bottom, 6)
     }
 
     @ViewBuilder
