@@ -203,7 +203,9 @@ private struct SplitSidebar: View {
             }
         }
         .listStyle(.sidebar)
-        .navigationTitle(store.hostName.isEmpty ? "Nucleic" : store.hostName)
+        // Every Mac's sessions are merged into this sidebar (mesh P3), so a single host name would
+        // misrepresent it — title it for the app.
+        .navigationTitle("Nucleic")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
