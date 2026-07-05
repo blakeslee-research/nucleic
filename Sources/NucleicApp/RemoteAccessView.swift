@@ -181,11 +181,11 @@ private struct PairedMacsSection: View {
     }
 
     var body: some View {
-        Section("Paired Macs") {
+        Section("Mesh") {
             Button {
                 showPairMac = true
             } label: {
-                Label("Pair another Mac…", systemImage: "link")
+                Label("Join another Mac…", systemImage: "link")
             }
 
             ForEach(pairedMacs, id: \.deviceID) { mac in
