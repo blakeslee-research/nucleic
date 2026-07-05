@@ -71,6 +71,17 @@ public enum ClientMsg: Sendable, Equatable {
     /// view). Send only when the holder advertised `WireCapabilities.canSyncTranscripts`; an
     /// older peer throws on the unknown tag.
     case fetchTranscript(TranscriptFetch)
+
+    /// Register (or refresh) this device's Live Activity push token so the host can keep the
+    /// lock-screen glance fresh over APNs while the phone is backgrounded and its socket is
+    /// suspended (UX_IOS §5.3). Carries the per-activity update token (hex) and the activity's id.
+    /// Read-only (scope ≥ view — it only enables the host to push the same aggregate the phone
+    /// already shows). Send only when the host advertised `WireCapabilities.canPushLiveActivity`;
+    /// an older host throws on the unknown tag.
+    case registerLiveActivity(String, String)
+    /// The phone's Live Activity ended (dismissed / all idle) — stop pushing to it. Carries the
+    /// activity id. Same gating as `registerLiveActivity`.
+    case endLiveActivity(String)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
