@@ -331,9 +331,9 @@ struct ManualPairingView: View {
                         .focused($fieldFocused)
                         .onChange(of: code) { error = nil }
                 } header: {
-                    Text("Pairing code")
+                    Text("Join code")
                 } footer: {
-                    Text("On your Mac, open Nucleic ▸ Settings ▸ Add device and copy the pairing link shown beneath the QR code, then paste it here.")
+                    Text("On your Mac, open Nucleic ▸ Settings ▸ Add device and copy the join link shown beneath the QR code, then paste it here.")
                 }
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
