@@ -88,6 +88,19 @@ public protocol SyncHostBridge: Sendable {
     /// state; defaulted no-op.
     func meshPeersChanged() async
 
+    // MARK: Mesh "join" — roster gossip
+
+    /// This host's current view of the group (live members + revocation tombstones), pushed to a
+    /// connecting client that advertised `canSyncRoster` so joining via any member converges the
+    /// whole mesh. Defaulted empty for bridges that don't participate (they shouldn't advertise
+    /// `canSyncRoster`).
+    func meshRoster() async -> MeshRosterPush
+
+    /// Merge a roster pushed by `deviceID`: auto-pin unknown mac members (auto-trusting the
+    /// introducer), apply revocation tombstones, reconcile dial loops, and re-gossip onward. The
+    /// receiving side of `ClientMsg.meshRoster` / `HostMsg.meshRoster`. Defaulted no-op.
+    func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async
+
     // MARK: Session transfer — destination importer surface (mesh P5)
     // The source drives a transfer as our client; `ConnectionHandler` forwards each verb here
     // after gating on `.control` + mac peer. Each returns the `HostMsg`s to send back, in order
