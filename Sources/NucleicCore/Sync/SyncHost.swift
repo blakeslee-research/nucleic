@@ -25,6 +25,15 @@ public actor SyncHost {
     /// so an in-flight reply on the old socket can still flush). Tests shrink it.
     private let dedupGrace: Duration
 
+    /// Phones we push Live Activity updates to (UX_IOS §5.3): device id → its activity's APNS
+    /// update token. Kept across disconnects on purpose — the whole point is to refresh the
+    /// lock-screen glance while the phone is away, so the token outlives the socket. Cleared on
+    /// `endLiveActivity` (or replaced when the phone re-registers a fresh activity).
+    private var liveActivityTokens: [String: String] = [:]
+    /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
+    /// (nil = nothing pushed / ended).
+    private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
     /// The newest authenticated connection per device (mesh P4 dedup).
@@ -138,6 +147,45 @@ public actor SyncHost {
         Task { await pushRelay.registerToken(deviceID: deviceID, token: token) }
     }
 
+    // MARK: - Live Activity push (UX_IOS §5.3)
+
+    /// A phone registered (or refreshed) its Live Activity's APNS update token — start pushing the
+    /// aggregate glance to it so the lock screen stays fresh while it's backgrounded.
+    func registerLiveActivity(deviceID: String, token: String) {
+        guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
+        liveActivityTokens[deviceID] = token
+        lastLiveActivity[deviceID] = nil  // force the next push to send the current state
+        Task { [weak self] in await self?.pushLiveActivity() }
+    }
+
+    /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
+    func endLiveActivity(deviceID: String) {
+        guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
+        lastLiveActivity[deviceID] = nil
+        if let pushRelay {
+            Task { await pushRelay.endLiveActivity(deviceID: deviceID, token: token) }
+        }
+    }
+
+    /// Recompute the aggregate glance from the host's live sessions and push it to every
+    /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
+    private func pushLiveActivity() async {
+        guard let pushRelay, !liveActivityTokens.isEmpty else { return }
+        let snapshot = LiveActivitySnapshot.build(from: await bridge.sessionSummaries())
+        for (deviceID, token) in liveActivityTokens {
+            if let snapshot {
+                guard lastLiveActivity[deviceID] != snapshot else { continue }
+                lastLiveActivity[deviceID] = snapshot
+                await pushRelay.updateLiveActivity(deviceID: deviceID, token: token, snapshot: snapshot)
+            } else {
+                // Nothing running or waiting → end the glance, but only once.
+                guard lastLiveActivity[deviceID] != nil else { continue }
+                lastLiveActivity[deviceID] = nil
+                await pushRelay.endLiveActivity(deviceID: deviceID, token: token)
+            }
+        }
+    }
+
     private func fanout(_ broadcast: HostBroadcast) async {
         for handler in handlers { await handler.deliver(broadcast) }
         // An approval blocks its session on a human — wake paired phones that aren't
@@ -153,6 +201,17 @@ public actor SyncHost {
                       !connected.contains(device.deviceID) else { continue }
                 Task { await pushRelay.wake(deviceID: device.deviceID) }
             }
+        }
+        // Any change to a session's status, diff, or approvals shifts the aggregate glance —
+        // refresh the Live Activity for phones registered for push. Off the fanout path (a
+        // network round-trip must not stall broadcast delivery); `pushLiveActivity` dedupes.
+        switch broadcast {
+        case .sessionUpdated, .approvalRequested, .approvalResolved:
+            if !liveActivityTokens.isEmpty {
+                Task { [weak self] in await self?.pushLiveActivity() }
+            }
+        case .events, .dashboard:
+            break
         }
     }
 

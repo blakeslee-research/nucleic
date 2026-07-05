@@ -384,6 +384,13 @@ actor ConnectionHandler {
         case .cancelQueuedMessage(let id, let messageID):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.cancelQueuedMessage(id, messageID) }
+        case .registerLiveActivity(let token, _):
+            // Read-only (scope ≥ view): it only lets the host push the same aggregate glance the
+            // phone already renders, keeping the lock screen fresh while the phone is backgrounded
+            // (UX_IOS §5.3). The activity id rides along for forward use; the host keys by device.
+            await host?.registerLiveActivity(deviceID: deviceID, token: token)
+        case .endLiveActivity:
+            await host?.endLiveActivity(deviceID: deviceID)
         }
     }
 

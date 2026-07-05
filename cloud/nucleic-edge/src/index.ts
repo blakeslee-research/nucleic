@@ -8,7 +8,7 @@
 
 import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
-import { apnsConfig, approvalPayload, sendApns } from "./apns";
+import { apnsConfig, approvalPayload, liveActivityPayload, sendApns, sendLiveActivityApns } from "./apns";
 import { authedHostId, enrollHost, registerPushToken, wakeableRecord, type PushRegisterBody } from "./push";
 import { handleApply, handleReview } from "./testers";
 import {
@@ -49,6 +49,7 @@ export default {
       return method(request, "POST", async () => enrollHost(env.NUCLEIC_PUSH_TOKENS));
     if (pathname === "/v1/push/register") return method(request, "POST", () => pushRegister(request, env));
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
+    if (pathname === "/v1/push/liveActivity") return method(request, "POST", () => pushLiveActivity(request, env));
 
     // --- trusted-tester program (apply is open + CORS'd for the site form; review is HMAC-gated) ---
     if (pathname === "/v1/tester/apply") return handleApply(request, env);
@@ -221,6 +222,30 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
   // The device record's environment wins (the host knows which build its phone runs);
   // the global APNS_ENV secret is only the fallback for records that predate it.
   const result = await sendApns({ ...cfg, env: rec.env ?? cfg.env }, rec.token, approvalPayload());
+  return json(result, result.status === 200 ? 200 : 502);
+}
+
+/** Push a Live Activity content-state update to a phone's activity (UX_IOS §5.3). The activity's
+ * push token rides inline (it's per-activity, not the device token); we still scope on device
+ * ownership — a host may only push to a device it registered — so the `deviceId` gates it. */
+async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
+  const caller = await pushCaller(request, env);
+  if (!caller) return unauthorized();
+  const cfg = apnsConfig(env);
+  if (!cfg) return new Response("apns not configured", { status: 503 });
+
+  const body = (await safeJson(request)) as
+    | { deviceId?: string; token?: string; env?: string; event?: string; contentState?: unknown }
+    | null;
+  if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
+  // Same scoping as wake: a host may only reach devices it registered (404 either way).
+  const rec = await wakeableRecord(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body.deviceId, caller.isAdmin);
+  if (!rec) return new Response("no push token for device", { status: 404 });
+
+  const apsEnv =
+    body.env === "production" ? "production" : body.env === "sandbox" ? "sandbox" : (rec.env ?? cfg.env);
+  const payload = liveActivityPayload(body.event ?? "update", body.contentState ?? null);
+  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv }, body.token, payload);
   return json(result, result.status === 200 ? 200 : 502);
 }
 

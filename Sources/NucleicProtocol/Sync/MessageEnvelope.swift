@@ -71,6 +71,17 @@ public enum ClientMsg: Sendable, Equatable {
     /// view). Send only when the holder advertised `WireCapabilities.canSyncTranscripts`; an
     /// older peer throws on the unknown tag.
     case fetchTranscript(TranscriptFetch)
+
+    /// Register (or refresh) this device's Live Activity push token so the host can keep the
+    /// lock-screen glance fresh over APNs while the phone is backgrounded and its socket is
+    /// suspended (UX_IOS §5.3). Carries the per-activity update token (hex) and the activity's id.
+    /// Read-only (scope ≥ view — it only enables the host to push the same aggregate the phone
+    /// already shows). Send only when the host advertised `WireCapabilities.canPushLiveActivity`;
+    /// an older host throws on the unknown tag.
+    case registerLiveActivity(String, String)
+    /// The phone's Live Activity ended (dismissed / all idle) — stop pushing to it. Carries the
+    /// activity id. Same gating as `registerLiveActivity`.
+    case endLiveActivity(String)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -143,6 +154,8 @@ private enum EnvelopeKey: String, CodingKey {
     case membership
     // Mesh roster gossip (mesh "join").
     case roster
+    // Live Activity push registration (UX_IOS §5.3).
+    case pushToken, activityID
 }
 
 extension ClientMsg: Codable {
@@ -234,6 +247,12 @@ extension ClientMsg: Codable {
             self = .transferCancel(try c.decode(String.self, forKey: .transferID))
         case "fetchTranscript":
             self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
+        case "registerLiveActivity":
+            self = .registerLiveActivity(
+                try c.decode(String.self, forKey: .pushToken),
+                try c.decode(String.self, forKey: .activityID))
+        case "endLiveActivity":
+            self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -343,6 +362,13 @@ extension ClientMsg: Codable {
             try c.encode("transferCancel", forKey: .t); try c.encode(id, forKey: .transferID)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
+        case .registerLiveActivity(let token, let activityID):
+            try c.encode("registerLiveActivity", forKey: .t)
+            try c.encode(token, forKey: .pushToken)
+            try c.encode(activityID, forKey: .activityID)
+        case .endLiveActivity(let activityID):
+            try c.encode("endLiveActivity", forKey: .t)
+            try c.encode(activityID, forKey: .activityID)
         }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 import Security
 
 /// The host's out-of-band push path (docs/CLOUD_INFRA.md §3): upload each paired phone's
@@ -124,6 +125,39 @@ public actor PushRelayClient {
         _ = await authedPost("/v1/push/notify", body: ["deviceId": deviceID])
     }
 
+    /// Push a Live Activity content-state update to a phone's activity (UX_IOS §5.3). Unlike
+    /// `wake`, this carries the aggregate glance so the lock screen stays fresh while the phone's
+    /// socket is suspended — the relay forwards it to APNS as a `liveactivity` push. The `token`
+    /// is the activity's per-activity APNS update token (distinct from the device token); the
+    /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
+    /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
+    public func updateLiveActivity(deviceID: String, token: String, snapshot: LiveActivitySnapshot) async {
+        await sendLiveActivity(deviceID: deviceID, token: token, event: "update", snapshot: snapshot)
+    }
+
+    /// Tell the relay to end a phone's Live Activity (all idle / dismissed).
+    public func endLiveActivity(deviceID: String, token: String) async {
+        await sendLiveActivity(deviceID: deviceID, token: token, event: "end", snapshot: nil)
+    }
+
+    private struct LiveActivityPushBody: Encodable {
+        let deviceId: String
+        let token: String
+        let env: String
+        let event: String
+        let contentState: LiveActivitySnapshot?
+    }
+
+    private func sendLiveActivity(
+        deviceID: String, token: String, event: String, snapshot: LiveActivitySnapshot?
+    ) async {
+        let body = LiveActivityPushBody(
+            deviceId: deviceID, token: token, env: config.apnsEnv,
+            event: event, contentState: snapshot)
+        guard let data = try? JSONEncoder().encode(body) else { return }
+        _ = await authedPostData("/v1/push/liveActivity", body: data)
+    }
+
     // MARK: - Enrollment + transport
 
     /// POST with the host credential, enrolling first if we have none. A 401 means the
@@ -144,6 +178,31 @@ public actor PushRelayClient {
     private func ensureEnrolled() async -> RelayHostCredential? {
         if let credential { return credential }
         return await enroll()
+    }
+
+    /// `authedPost` for a pre-encoded JSON body (the Live Activity push carries a nested
+    /// content-state object, not the flat `[String: String]` the wake/register paths use).
+    private func authedPostData(_ path: String, body: Data) async -> Bool {
+        guard let credential = await ensureEnrolled() else { return false }
+        let status = await postData(path, body: body, bearer: credential.bearer)
+        if status == 401 {
+            self.credential = nil
+            guard let fresh = await enroll() else { return false }
+            return await postData(path, body: body, bearer: fresh.bearer) == 200
+        }
+        return status == 200
+    }
+
+    private func postData(_ path: String, body: Data, bearer: String) async -> Int {
+        var request = URLRequest(url: config.baseURL.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { return -1 }
+        return http.statusCode
     }
 
     private func enroll() async -> RelayHostCredential? {
