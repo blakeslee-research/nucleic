@@ -121,6 +121,15 @@ actor FakeSyncBridge: SyncHostBridge {
 
     func meshPeersChanged() async { meshPeersChangedCount += 1 }
 
+    // Mesh "join" roster-gossip instrumentation.
+    private var rosterToServe = MeshRosterPush()
+    private(set) var receivedRosters: [(push: MeshRosterPush, from: String)] = []
+    func setRosterToServe(_ roster: MeshRosterPush) { rosterToServe = roster }
+    func meshRoster() async -> MeshRosterPush { rosterToServe }
+    func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {
+        receivedRosters.append((push, deviceID))
+    }
+
     func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
         if let failApprovalWith { throw failApprovalWith }
         respondedApprovals.append((id, decision))

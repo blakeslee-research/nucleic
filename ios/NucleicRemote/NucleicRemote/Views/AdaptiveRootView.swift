@@ -49,6 +49,10 @@ struct CompactRootView: View {
         .onChange(of: store.pendingRoute) { _, route in
             if route != nil { tab = 1 }
         }
+        // A Live Activity tap with work running but nothing waiting: show the Sessions list.
+        .onChange(of: store.pendingSessionsList) { _, show in
+            if show { tab = 1; store.pendingSessionsList = false }
+        }
     }
 }
 
@@ -91,6 +95,13 @@ struct SplitRootView: View {
             guard let route else { return }
             selection = .session(route)
             store.pendingRoute = nil
+        }
+        // A Live Activity tap with work running but nothing waiting: reveal the sidebar, which
+        // always lists the live sessions (the regular-width analogue of the Sessions tab).
+        .onChange(of: store.pendingSessionsList) { _, show in
+            guard show else { return }
+            columnVisibility = .all
+            store.pendingSessionsList = false
         }
         .onAppear {
             // Offline UI previews (NUCLEIC_DEMO): open straight into one session.

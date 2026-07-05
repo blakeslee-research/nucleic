@@ -142,6 +142,66 @@ import Testing
         #expect(try roundTrip(future).kind.rawValue == "watch")
     }
 
+    // MARK: Mesh "join" — roster gossip (MeshMember / MeshTombstone / MeshRosterPush)
+
+    private let member = MeshMember(
+        deviceID: "mac-b", label: "Work Mac", kind: .mac, capabilities: .hostAndAgents,
+        staticPublicKey: Data(repeating: 0xAB, count: 32),
+        addresses: PeerAddresses(lanHint: "192.168.1.20:52341", tailnet: "100.64.0.7"),
+        pairedAt: Date(timeIntervalSince1970: 1_700_000_000),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_500))
+
+    @Test func meshRosterRoundTripsBothDirections() throws {
+        let push = MeshRosterPush(
+            members: [
+                member,
+                MeshMember(deviceID: "phone", label: "iPhone", kind: .iphone,
+                           staticPublicKey: Data(repeating: 0x01, count: 32),
+                           pairedAt: Date(timeIntervalSince1970: 1_700_000_100)),
+            ],
+            tombstones: [MeshTombstone(deviceID: "old-mac", revokedAt: Date(timeIntervalSince1970: 1_699_000_000))])
+        // Gossip flows both ways: a Mac is host *and* client.
+        #expect(try roundTrip(ClientMsg.meshRoster(push)) == .meshRoster(push))
+        #expect(try roundTrip(HostMsg.meshRoster(push)) == .meshRoster(push))
+        #expect(try roundTrip(member) == member)
+    }
+
+    /// A `MeshMember` from a build that predates a field (e.g. `pairedAt`) decodes with a floor
+    /// default rather than throwing — the same decode-defaulted tolerance as `PeerSummary`.
+    @Test func meshMemberToleratesMissingFields() throws {
+        struct LegacyMember: Encodable {
+            let deviceID = "mac-b"
+            let label = "Work Mac"
+            let staticPublicKey = Data(repeating: 0xAB, count: 32)
+        }
+        let decoded = try CBORDecoder().decode(MeshMember.self, from: CBOREncoder().encode(LegacyMember()))
+        #expect(decoded.deviceID == "mac-b")
+        #expect(decoded.kind == .iphone)              // default when kind is absent
+        #expect(decoded.addresses == nil)
+        #expect(decoded.pairedAt == Date(timeIntervalSince1970: 0))
+    }
+
+    @Test func capabilitiesCarryCanSyncRoster() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canSyncRoster: true)
+        #expect(try roundTrip(caps).canSyncRoster == true)
+        // A client advertises it in its Hello caps too.
+        let clientCaps = WireClientCapabilities(mesh: 2, canHost: true, canSyncRoster: true)
+        #expect(try roundTrip(clientCaps).canSyncRoster == true)
+    }
+
+    /// A host/client that predates `canSyncRoster` decodes it as false → falls back to the
+    /// display-only `listPeers` path, never sending/expecting `meshRoster`.
+    @Test func capabilitiesTolerateMissingCanSyncRoster() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let decoded = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
+        #expect(decoded.canSyncRoster == false)
+        struct LegacyClientCaps: Codable { let mesh = 1 }
+        let cc = try CBORDecoder().decode(
+            WireClientCapabilities.self, from: CBOREncoder().encode(LegacyClientCaps()))
+        #expect(cc.canSyncRoster == false)
+    }
+
     // MARK: Mesh P4 remainder — PeerAddresses, Hello/Welcome addresses, addressUpdate
 
     private let addresses = PeerAddresses(

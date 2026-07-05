@@ -38,6 +38,22 @@ public struct SessionHeader: Sendable, Codable, Equatable {
         self.nativeTranscriptPath = nativeTranscriptPath
         self.createdAt = createdAt
     }
+
+    /// Encode/decode the header for the wire (full-transcript mesh sync carries it as opaque
+    /// `Data` in `TranscriptFetchComplete.headerJSON`, since the wire layer can't name this type).
+    /// The exact bytes needn't match line 0 — the receiver re-encodes via `TranscriptWriter` — so
+    /// a plain iso8601 JSON coder suffices.
+    public func encodedForWire() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+
+    public static func decodeFromWire(_ data: Data) throws -> SessionHeader {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(SessionHeader.self, from: data)
+    }
 }
 
 /// Append-only JSONL transcript — the UI's source of truth (locked decision).
@@ -90,6 +106,19 @@ public actor TranscriptWriter {
         line.append(0x0A)
         try fileHandle.write(contentsOf: line)
         return canonical
+    }
+
+    /// Append an event **verbatim** — keeping its existing canonical `seq` instead of
+    /// re-stamping. Used when mirroring another device's transcript (full-transcript mesh sync):
+    /// the source already assigned canonical seqs, and re-stamping would clobber them and break
+    /// the receiver's dedup/gap logic. `lastSeq` tracks the written seq so a reopened mirror
+    /// resumes correctly. This is the second deliberate verbatim-seq path alongside `truncate`;
+    /// steady-state owned writing still goes through `append` (RUNTIME §2.1).
+    public func appendVerbatim(_ event: AgentEvent) throws {
+        var line = try encoder.encode(event)
+        line.append(0x0A)
+        try fileHandle.write(contentsOf: line)
+        lastSeq = event.seq
     }
 
     /// Rewrite the transcript so it ends at `events` (the session header on line 0 is

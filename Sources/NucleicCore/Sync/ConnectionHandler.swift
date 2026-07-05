@@ -19,6 +19,10 @@ actor ConnectionHandler {
     /// What kind of device the authenticated peer is (mesh P4/P5). Recorded at hello so the
     /// session-transfer verbs can be gated to mac peers only — a phone must never drive a transfer.
     private var peerKind: PeerKind = .iphone
+    /// Whether the authenticated peer advertised `WireClientCapabilities.canSyncRoster` (mesh
+    /// "join"). Gates pushing `HostMsg.meshRoster` to it — an older client that never advertised
+    /// it stays on the display-only `listPeers` path and would `.unknown`-drop a roster push.
+    private var clientSyncsRoster = false
     private var subscriptions: [SessionID: Verbosity] = [:]
     private var closed = false
 
@@ -161,6 +165,7 @@ actor ConnectionHandler {
         // What the peer says it is (mesh P4). A pre-mesh iPhone omits it → `.iphone`.
         let peerKind = hello.kind
         self.peerKind = peerKind
+        self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         let peerCaps = PeerCapabilities(
             canHost: hello.clientCaps?.canHost ?? false,
             canRunAgents: hello.clientCaps?.canRunAgents ?? false)
@@ -218,14 +223,22 @@ actor ConnectionHandler {
             await host?.didReceivePushToken(deviceID: deviceID, token: token)
         }
 
+        let capabilities = await bridge.capabilities
         let welcome = Welcome(
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
-            capabilities: await bridge.capabilities,
+            capabilities: capabilities,
             modelCatalog: await bridge.modelCatalog,
             channel: hostChannel,
             addresses: await bridge.localAddresses)
         send(.welcome(welcome))
+
+        // Mesh "join": push our roster right after the welcome so a device that scanned a
+        // *different* member (or reconnected) converges to the whole group. Gated both ways —
+        // only when we serve rosters and the client advertised it can merge them.
+        if capabilities.canSyncRoster, clientSyncsRoster {
+            send(.meshRoster(await bridge.meshRoster()))
+        }
     }
 
     // MARK: - Message loop
@@ -285,6 +298,12 @@ actor ConnectionHandler {
                 await store.upsert(device)
                 await bridge.meshPeersChanged()
             }
+        case .meshRoster(let push):
+            // The authenticated peer pushed its view of the group (mesh "join"). Merge it —
+            // auto-pinning mac members it introduced and applying revocations. The peer only
+            // sends this when we advertised `canSyncRoster`; a forged member can't survive the
+            // merge's hostID↔key integrity check.
+            await bridge.mergeMeshRoster(push, from: deviceID)
         // Session transfer (mesh P5). The source drives the transfer as our client. Gated on
         // `.control` scope + a mac peer (a phone must never move a session); the source only
         // sends these when we advertised `canReceiveSessionTransfer`.
@@ -307,6 +326,13 @@ actor ConnectionHandler {
             } else {
                 send(.error(WireError(code: .unknownSession, message: "no diff for session", sessionID: id)))
             }
+        case .fetchTranscript(let req):
+            // Read-only full-transcript sync (scope ≥ view, like `fetchDiff`; a phone fetches
+            // from its host, a mirror-holding peer serves at view — so NOT the `.control`+mac
+            // transfer gate). Gated client-side on `WireCapabilities.canSyncTranscripts`. Served
+            // from a live controller OR any on-disk transcript we hold (owned or mirrored), so a
+            // non-host peer can answer too. Streamed as ordered batches then a terminal marker.
+            await serveTranscriptFetch(req)
         case .startChat(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.startChat(request) }
@@ -358,6 +384,13 @@ actor ConnectionHandler {
         case .cancelQueuedMessage(let id, let messageID):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.cancelQueuedMessage(id, messageID) }
+        case .registerLiveActivity(let token, _):
+            // Read-only (scope ≥ view): it only lets the host push the same aggregate glance the
+            // phone already renders, keeping the lock screen fresh while the phone is backgrounded
+            // (UX_IOS §5.3). The activity id rides along for forward use; the host keys by device.
+            await host?.registerLiveActivity(deviceID: deviceID, token: token)
+        case .endLiveActivity:
+            await host?.endLiveActivity(deviceID: deviceID)
         }
     }
 
@@ -384,6 +417,43 @@ actor ConnectionHandler {
         do { try await body() }
         catch let wire as WireError { send(.error(wire)) }
         catch { send(.error(WireError(code: .backpressure, message: "\(error)", sessionID: sessionID))) }
+    }
+
+    /// Answer a `fetchTranscript`: stream the requested events as ordered `transcriptChunk`
+    /// batches, then a terminal `transcriptFetchComplete` (or `transcriptUnavailable` when we
+    /// hold nothing / can't handle the format). `throughSeq` is the tip shipped — equal to the
+    /// request's `afterSeq` when we're already current, so the requester learns there's no gap.
+    private func serveTranscriptFetch(_ req: TranscriptFetch) async {
+        guard req.formatVersion <= TranscriptSyncFormat.version else {
+            send(.transcriptUnavailable(TranscriptUnavailable(
+                requestID: req.requestID, sessionID: req.sessionID, reason: .unsupportedFormat)))
+            return
+        }
+        guard let (header, events) =
+            await bridge.transcriptEvents(req.sessionID, afterSeq: req.afterSeq)
+        else {
+            send(.transcriptUnavailable(TranscriptUnavailable(
+                requestID: req.requestID, sessionID: req.sessionID, reason: .notHeld)))
+            return
+        }
+        var batchIndex = 0
+        var start = events.startIndex
+        while start < events.endIndex {
+            let end = events.index(
+                start, offsetBy: TranscriptChunk.maxEventsPerBatch, limitedBy: events.endIndex)
+                ?? events.endIndex
+            send(.transcriptChunk(TranscriptChunk(
+                requestID: req.requestID, sessionID: req.sessionID,
+                batchIndex: batchIndex, events: Array(events[start..<end]))))
+            batchIndex += 1
+            start = end
+            await Task.yield()  // don't starve other connections on a long transcript
+        }
+        var headerJSON: Data?
+        if req.afterSeq == 0, let header { headerJSON = try? header.encodedForWire() }
+        send(.transcriptFetchComplete(TranscriptFetchComplete(
+            requestID: req.requestID, sessionID: req.sessionID,
+            throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON)))
     }
 
     // MARK: - Broadcast fan-out (per-subscription + verbosity filtering, SYNC §5.5)
@@ -418,6 +488,14 @@ actor ConnectionHandler {
     /// stall the welcome.
     func deliverRelayMembership(_ membership: WireRelayMembership) {
         send(.relayMembership(membership))
+    }
+
+    /// Push the current mesh roster to this client (mesh "join"), when membership changed while it
+    /// was connected. A no-op for a client that didn't advertise `canSyncRoster` (it stays on the
+    /// display-only `listPeers` path). Called by `SyncHost` fanout.
+    func deliverMeshRoster(_ push: MeshRosterPush) {
+        guard clientSyncsRoster, session != nil else { return }
+        send(.meshRoster(push))
     }
 
     private func isPartialDelta(_ event: AgentEvent) -> Bool {

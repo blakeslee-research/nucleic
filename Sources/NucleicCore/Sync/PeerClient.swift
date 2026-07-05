@@ -155,6 +155,16 @@ public actor PeerClient {
         case disconnected
     }
 
+    /// One reply in a full-transcript fetch's stream (mesh sync). The coordinator drains this to
+    /// write a mirror: `chunk`s carry events, `complete` is terminal-success (with the tip seq
+    /// and, on a full fetch, the header), `unavailable`/`disconnected` are terminal-failure.
+    public enum TranscriptFetchUpdate: Sendable {
+        case chunk(TranscriptChunk)
+        case complete(TranscriptFetchComplete)
+        case unavailable(TranscriptUnavailable)
+        case disconnected
+    }
+
     private let identity: DeviceIdentity
     private let store: any PairedDeviceStore
     private let dialer: any PeerDialer
@@ -174,6 +184,17 @@ public actor PeerClient {
     /// session at a time, streaming its transcript/approvals here to render + interact with it.
     private var openSessionSub: (deviceID: String, sessionID: SessionID,
                                  continuation: AsyncStream<RemoteSessionUpdate>.Continuation)?
+    /// In-flight full-transcript fetches (mesh sync), keyed by `requestID` — the coordinator runs
+    /// several concurrently (one per session it's backfilling), and a holder could even serve the
+    /// same session to two callers at different cursors, so replies are correlated by request id,
+    /// not by session. Each entry remembers its `deviceID` so a peer's disconnect can fail all of
+    /// its open fetches at once.
+    private var fetchSinks: [String: (deviceID: String,
+                                      continuation: AsyncStream<TranscriptFetchUpdate>.Continuation)] = [:]
+    /// Where a roster a peer Mac gossips is merged (mesh "join"). Set by the app to route into its
+    /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
+    /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
+    private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -209,6 +230,8 @@ public actor PeerClient {
         peerCapabilities.removeAll()
         for sink in transferSinks.values { sink.yield(.disconnected("mesh stopped")); sink.finish() }
         transferSinks.removeAll()
+        for sink in fetchSinks.values { sink.continuation.yield(.disconnected); sink.continuation.finish() }
+        fetchSinks.removeAll()
         openSessionSub?.continuation.yield(.disconnected)
         openSessionSub?.continuation.finish()
         openSessionSub = nil
@@ -223,6 +246,28 @@ public actor PeerClient {
 
     /// Current presence list (pull companion to the `start()` stream).
     public func presences() -> [PeerPresence] { sortedPresence() }
+
+    /// Route rosters gossiped by peer Macs into the app's single merge path (mesh "join").
+    public func setMeshRosterHandler(_ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void) {
+        mergeRoster = handler
+    }
+
+    /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
+    /// Called by the app when membership changed so still-connected peers converge immediately.
+    public func pushRoster(_ push: MeshRosterPush) async {
+        for (deviceID, client) in liveClients
+        where peerCapabilities[deviceID]?.canSyncRoster == true {
+            await client.send(.meshRoster(push))
+        }
+    }
+
+    /// This Mac's current group view (live members + tombstones) built from the shared store, for
+    /// gossiping to a peer on connect.
+    private func localMeshRoster() async -> MeshRosterPush {
+        MeshRosterPush(
+            members: await store.all().map(MeshMember.init(pinned:)),
+            tombstones: await store.tombstones())
+    }
 
     /// This Mac's own dialable addresses — sent in every hello, and pushed to connected peers
     /// that accept `addressUpdate` when they change (e.g. the LAN listener moved ports).
@@ -273,7 +318,12 @@ public actor PeerClient {
     /// Subscribe to a peer Mac's session and stream its transcript/approvals here so the app can
     /// render + interact with it. Supersedes any previously open remote session (one at a time).
     /// Returns an empty, immediately-finished stream if the peer isn't connected.
-    public func openRemoteSession(_ sessionID: SessionID, on deviceID: String) -> AsyncStream<RemoteSessionUpdate> {
+    /// `sinceSeq` resumes the subscription from a cursor: nil ⇒ the host's cold 200-event tail;
+    /// a value (incl. 0) ⇒ the host replays every event after it (full-transcript mesh sync), so
+    /// a viewer seeded from a local mirror fills only the gap — no cap, no hole.
+    public func openRemoteSession(
+        _ sessionID: SessionID, on deviceID: String, sinceSeq: UInt64? = nil
+    ) -> AsyncStream<RemoteSessionUpdate> {
         openSessionSub?.continuation.finish()
         let (stream, continuation) = AsyncStream<RemoteSessionUpdate>.makeStream()
         guard let client = liveClients[deviceID] else {
@@ -282,8 +332,40 @@ public actor PeerClient {
             return stream
         }
         openSessionSub = (deviceID, sessionID, continuation)
-        Task { await client.send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: nil, verbosity: .full))) }
+        Task { await client.send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: sinceSeq, verbosity: .full))) }
         return stream
+    }
+
+    /// Fetch a session's full transcript after `afterSeq` from a peer (full-transcript mesh sync),
+    /// streaming the holder's `transcriptChunk`/`complete`/`unavailable` replies here. `afterSeq
+    /// == 0` pulls the whole transcript (with header); a positive cursor tops up an existing
+    /// mirror. Returns an immediately-`disconnected` stream if the peer is offline or predates the
+    /// `canSyncTranscripts` capability. Unlike `openRemoteSession`, several of these can run at
+    /// once (keyed by request id), and none disturb the one open remote-session view.
+    public func fetchTranscript(
+        _ sessionID: SessionID, afterSeq: UInt64, from deviceID: String
+    ) -> AsyncStream<TranscriptFetchUpdate> {
+        let (stream, continuation) = AsyncStream<TranscriptFetchUpdate>.makeStream()
+        guard let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canSyncTranscripts == true else {
+            continuation.yield(.disconnected)
+            continuation.finish()
+            return stream
+        }
+        let requestID = UUID().uuidString
+        fetchSinks[requestID] = (deviceID, continuation)
+        Task {
+            await client.send(.fetchTranscript(
+                TranscriptFetch(requestID: requestID, sessionID: sessionID, afterSeq: afterSeq)))
+        }
+        return stream
+    }
+
+    /// Finish and forget a fetch sink once its stream reaches a terminal reply (or the caller
+    /// stops draining) — called from the reply routing below.
+    private func finishFetch(_ requestID: String) {
+        fetchSinks[requestID]?.continuation.finish()
+        fetchSinks[requestID] = nil
     }
 
     /// Stop viewing the open remote session: unsubscribe on the peer + end the stream.
@@ -369,7 +451,8 @@ public actor PeerClient {
                 scopeClaim: .control,
                 releaseChannel: config.releaseChannel,
                 deviceKind: PeerKind.mac.rawValue,
-                clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true),
+                clientCaps: WireClientCapabilities(
+                    mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
                 addresses: localAddresses)
             let events = await client.start()
             // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while the
@@ -485,7 +568,8 @@ public actor PeerClient {
                     scopeClaim: .control,
                     releaseChannel: config.releaseChannel,
                     deviceKind: PeerKind.mac.rawValue,
-                    clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true),
+                    clientCaps: WireClientCapabilities(
+                    mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
                     addresses: localAddresses)
                 if await consume(client: client, deviceID: deviceID, transport: endpoint.transport) {
                     sawSession = true
@@ -544,6 +628,11 @@ public actor PeerClient {
                 if welcome.capabilities.canListPeers {
                     await client.send(.listPeers)
                 }
+                // Mesh "join": push our roster so the peer (and, transitively, everyone) learns the
+                // members we know. The peer merges it and pushes its own back (handled below).
+                if welcome.capabilities.canSyncRoster {
+                    await client.send(.meshRoster(await localMeshRoster()))
+                }
                 // Mesh session sync: pull the peer's session list + dashboard. Their `.sessionUpdated`
                 // / `.dashboard` broadcasts then keep both live (the host fans them out to every
                 // connected client, incl. peers).
@@ -551,6 +640,11 @@ public actor PeerClient {
                 await client.send(.listDashboard)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
+            case .meshRoster(let push):
+                // The peer Mac gossiped its group view (mesh "join") — route it into the app's
+                // single merge path, which pins new mac members, applies revocations, reconciles
+                // (so we start dialing newcomers), and re-gossips onward.
+                await mergeRoster?(push, deviceID)
             case .sessionList(let list):
                 setPresence(deviceID) { $0.sessions = list }
             case .sessionUpdated(let summary):
@@ -588,6 +682,16 @@ public actor PeerClient {
             case .transferReady(let id): transferSinks[deviceID]?.yield(.ready(id))
             case .transferCommitted(let id): transferSinks[deviceID]?.yield(.committed(id))
             case .transferChunkAck(let ack): transferSinks[deviceID]?.yield(.chunkAck(ack))
+            // Full-transcript fetch replies (mesh sync) — route by requestID to the matching
+            // sink. `complete`/`unavailable` are terminal, so finish the sink after yielding.
+            case .transcriptChunk(let chunk):
+                fetchSinks[chunk.requestID]?.continuation.yield(.chunk(chunk))
+            case .transcriptFetchComplete(let done):
+                fetchSinks[done.requestID]?.continuation.yield(.complete(done))
+                finishFetch(done.requestID)
+            case .transcriptUnavailable(let un):
+                fetchSinks[un.requestID]?.continuation.yield(.unavailable(un))
+                finishFetch(un.requestID)
             case .wireError(let wire):
                 // Pre-session failures ("handshake closed" from a one-sided revoke or a host
                 // mid-restart) arrive here too, not just as `.failed` — gate them the same way
@@ -616,6 +720,13 @@ public actor PeerClient {
         // A transfer in flight over this connection can't survive its drop (mesh P5) — tell the
         // coordinator so it fails cleanly instead of hanging on the next reply.
         transferSinks[deviceID]?.yield(.disconnected("connection to the other Mac dropped"))
+        // Any in-flight transcript fetches over this connection (mesh sync) die with it — fail
+        // them so the coordinator moves on to the next holder instead of hanging.
+        for (requestID, sink) in fetchSinks where sink.deviceID == deviceID {
+            sink.continuation.yield(.disconnected)
+            sink.continuation.finish()
+            fetchSinks[requestID] = nil
+        }
         // An open remote session on this peer likewise dies with the connection.
         if let sub = openSessionSub, sub.deviceID == deviceID {
             sub.continuation.yield(.disconnected)

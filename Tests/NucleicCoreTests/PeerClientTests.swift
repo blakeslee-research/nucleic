@@ -146,6 +146,48 @@ import NucleicProtocol
         await c.host.stop()
     }
 
+    /// Mesh "join": on connect, both ends exchange rosters over the wire when both advertise
+    /// `canSyncRoster` — the host pushes its group view to the peer (so a device that scanned a
+    /// *different* member learns everyone), and the peer pushes its own back (so the host merges it).
+    @Test func exchangesRosterOnConnectWhenBothAdvertise() async throws {
+        actor RosterSink {
+            private(set) var pushes: [MeshRosterPush] = []
+            func record(_ p: MeshRosterPush) { pushes.append(p) }
+        }
+        // A serves a roster naming a third Mac C — as if A↔C were already a group.
+        let cIdentity = DeviceIdentity()
+        let memberC = MeshMember(
+            deviceID: cIdentity.hostID, label: "Mac C", kind: .mac, capabilities: .hostAndAgents,
+            staticPublicKey: cIdentity.staticPublicKey,
+            addresses: PeerAddresses(lanHint: "c.local:7000"),
+            pairedAt: Date(timeIntervalSince1970: 100))
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canSyncRoster: true),
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        await bridge.setRosterToServe(MeshRosterPush(members: [memberC]))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        let sink = RosterSink()
+        await b.setMeshRosterHandler { push, _ in await sink.record(push) }
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        // B received A's roster naming C.
+        let sawC = await poll {
+            (await sink.pushes).flatMap(\.members).contains { $0.deviceID == cIdentity.hostID } ? [true] : []
+        }
+        #expect(!sawC.isEmpty)
+        // A received B's roster back (B's store holds A after pairing).
+        let hostGotRoster = await poll { (await bridge.receivedRosters).isEmpty ? [] : [true] }
+        #expect(!hostGotRoster.isEmpty)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// Mesh session sync: a peer's session list mirrors into presence on connect, stays live via the
     /// host's `.sessionUpdated` broadcasts, and leaves the view when the peer is forgotten.
     @Test func mirrorsPeerSessionsAndClearsOnLeave() async throws {

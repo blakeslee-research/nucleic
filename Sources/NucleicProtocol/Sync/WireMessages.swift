@@ -136,11 +136,29 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `transferChunk`/`transferCommit` verbs. A source Mac must not send them unless this is
     /// set; an older host would reject the unknown tag. Omitted ⇒ `false`.
     public let canReceiveSessionTransfer: Bool
+    /// Whether the host speaks mesh roster gossip (mesh "join") — it answers with and accepts
+    /// `meshRoster` pushes so scanning any one member joins the scanner to the whole group. A
+    /// client must not send `ClientMsg.meshRoster` unless this is set (same gating contract as
+    /// `canListPeers`); an older host falls back to the display-only `listPeers` path. Omitted ⇒
+    /// `false`.
+    public let canSyncRoster: Bool
+    /// Whether this peer answers `ClientMsg.fetchTranscript` with a session's full transcript —
+    /// from a live controller OR an on-disk transcript it holds (owned or mirrored). A requester
+    /// must not send `fetchTranscript` unless this is set; an older peer throws on the unknown
+    /// tag (same gating contract as `canReceiveSessionTransfer`). Omitted ⇒ `false`.
+    public let canSyncTranscripts: Bool
+    /// Whether the host pushes Live Activity updates over APNs to keep the phone's lock-screen
+    /// glance fresh while it's backgrounded (UX_IOS §5.3). The phone must not send
+    /// `ClientMsg.registerLiveActivity` unless this is set; an older host throws on the unknown
+    /// tag (same gating contract as `canSyncRoster`). Omitted ⇒ `false`.
+    public let canPushLiveActivity: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
         canFetchDiff: Bool = false, canListPeers: Bool = false,
-        canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false
+        canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false,
+        canSyncRoster: Bool = false, canSyncTranscripts: Bool = false,
+        canPushLiveActivity: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -148,11 +166,15 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canListPeers = canListPeers
         self.canUpdateAddresses = canUpdateAddresses
         self.canReceiveSessionTransfer = canReceiveSessionTransfer
+        self.canSyncRoster = canSyncRoster
+        self.canSyncTranscripts = canSyncTranscripts
+        self.canPushLiveActivity = canPushLiveActivity
     }
 
     private enum CodingKeys: String, CodingKey {
         case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
-        case canUpdateAddresses, canReceiveSessionTransfer
+        case canUpdateAddresses, canReceiveSessionTransfer, canSyncRoster, canSyncTranscripts
+        case canPushLiveActivity
     }
 
     public init(from decoder: Decoder) throws {
@@ -160,12 +182,17 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canModifyToolInput = try c.decode(Bool.self, forKey: .canModifyToolInput)
         self.allowAlwaysScopes = try c.decode([AlwaysScope].self, forKey: .allowAlwaysScopes)
         // Tolerate a host that predates on-demand diff fetch / peer listing / address updates /
-        // session transfer.
+        // session transfer / roster gossip / Live Activity push.
         self.canFetchDiff = try c.decodeIfPresent(Bool.self, forKey: .canFetchDiff) ?? false
         self.canListPeers = try c.decodeIfPresent(Bool.self, forKey: .canListPeers) ?? false
         self.canUpdateAddresses = try c.decodeIfPresent(Bool.self, forKey: .canUpdateAddresses) ?? false
         self.canReceiveSessionTransfer =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveSessionTransfer) ?? false
+        self.canSyncRoster = try c.decodeIfPresent(Bool.self, forKey: .canSyncRoster) ?? false
+        self.canSyncTranscripts =
+            try c.decodeIfPresent(Bool.self, forKey: .canSyncTranscripts) ?? false
+        self.canPushLiveActivity =
+            try c.decodeIfPresent(Bool.self, forKey: .canPushLiveActivity) ?? false
     }
 }
 

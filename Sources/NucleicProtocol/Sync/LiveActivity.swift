@@ -1,0 +1,158 @@
+import Foundation
+
+/// The content the iOS Live Activity renders (UX_IOS §5.3), in a form the **host** can build and
+/// push over APNs so the glance stays fresh while the phone is locked — the phone's local update
+/// path is dead then (its socket is suspended), so the Mac has to supply the new state.
+///
+/// This is the wire mirror of the phone's `NucleicSessionAttributes.ContentState`: the APNs
+/// `content-state` JSON this encodes to MUST decode into that type. So the stored-property names
+/// here are kept byte-identical to it, and `backend`/`kind` are the exact enum *raw values* the
+/// phone's `Backend`/`Kind` use ("claude"/"codex"/"grok"/"other" and "running"/"provisioning"/
+/// "approval"/"needsInput"/"done"/"error"/"idle"). They're plain `String`s, not enums, so this
+/// module needn't import the phone's ActivityKit types. `LiveActivitySnapshotTests` pins the JSON
+/// shape; keep the two in lockstep when either changes.
+public struct LiveActivitySnapshot: Sendable, Codable, Equatable {
+    /// One agent session in the glance's detail rows.
+    public struct Line: Sendable, Codable, Equatable {
+        public let id: String
+        public let title: String
+        public let project: String
+        public let backend: String
+        public let kind: String
+        public let detail: String
+
+        public init(
+            id: String, title: String, project: String,
+            backend: String, kind: String, detail: String
+        ) {
+            self.id = id
+            self.title = title
+            self.project = project
+            self.backend = backend
+            self.kind = kind
+            self.detail = detail
+        }
+    }
+
+    public let runningCount: Int
+    public let needsYouCount: Int
+    public let approvalCount: Int
+    public let filesChanged: Int
+    public let linesAdded: Int
+    public let linesRemoved: Int
+    public let lines: [Line]
+
+    public init(
+        runningCount: Int, needsYouCount: Int, approvalCount: Int,
+        filesChanged: Int, linesAdded: Int, linesRemoved: Int, lines: [Line]
+    ) {
+        self.runningCount = runningCount
+        self.needsYouCount = needsYouCount
+        self.approvalCount = approvalCount
+        self.filesChanged = filesChanged
+        self.linesAdded = linesAdded
+        self.linesRemoved = linesRemoved
+        self.lines = lines
+    }
+}
+
+extension LiveActivitySnapshot {
+    /// How many detail rows the glance carries — matches the phone's `LiveActivityManager.maxLines`.
+    public static let maxLines = 3
+
+    /// Aggregate a host's live sessions into the glance, or `nil` when nothing is running or
+    /// waiting (the host then pushes an "end"). This mirrors the phone's `LiveActivityManager.sync`
+    /// exactly — same attention-first ordering, counts, churn totals, per-row detail — so a pushed
+    /// update while locked reads identically to the local update the phone would have made.
+    public static func build(from sessions: [SessionSummary]) -> LiveActivitySnapshot? {
+        let live = sessions.filter { !$0.archived }
+        let running = live.filter { $0.status == .running || $0.status == .provisioning }
+        let needsYou = live.filter(sessionNeedsYou)
+        guard !running.isEmpty || !needsYou.isEmpty else { return nil }
+
+        let active = live
+            .filter { $0.status == .running || $0.status == .provisioning || sessionNeedsYou($0) }
+            .sorted { lhs, rhs in
+                let l = rank(lhs), r = rank(rhs)
+                return l == r ? lhs.updatedAt > rhs.updatedAt : l < r
+            }
+
+        return LiveActivitySnapshot(
+            runningCount: running.count,
+            needsYouCount: needsYou.count,
+            approvalCount: active.reduce(0) { $0 + $1.pendingApprovalCount },
+            filesChanged: active.reduce(0) { $0 + ($1.diffStat?.filesChanged ?? 0) },
+            linesAdded: active.reduce(0) { $0 + ($1.diffStat?.added ?? 0) },
+            linesRemoved: active.reduce(0) { $0 + ($1.diffStat?.removed ?? 0) },
+            lines: active.prefix(maxLines).map(line(for:)))
+    }
+
+    /// "Needs you" vs background work — mirrors the phone's `SessionStatus.needsYou(_:)`.
+    private static func sessionNeedsYou(_ s: SessionSummary) -> Bool {
+        switch s.status {
+        case .awaitingApproval: return true
+        case .awaitingInput: return s.disposition != .completed
+        default: return false
+        }
+    }
+
+    /// Attention-first ordering — mirrors the phone's `StatusStyle.sortRank`.
+    private static func rank(_ s: SessionSummary) -> Int {
+        switch s.status {
+        case .awaitingApproval: return 0
+        case .awaitingInput: return s.disposition == .completed ? 4 : 1
+        case .running, .provisioning: return 2
+        case .idle: return 3
+        case .finished, .interrupted, .error: return 5
+        }
+    }
+
+    private static func line(for s: SessionSummary) -> Line {
+        Line(
+            id: s.sessionID.rawValue,
+            title: s.title.isEmpty ? s.projectName : s.title,
+            project: s.projectName,
+            backend: backendTag(s.backend),
+            kind: kind(for: s),
+            detail: detail(for: s))
+    }
+
+    private static func kind(for s: SessionSummary) -> String {
+        switch s.status {
+        case .awaitingApproval: return "approval"
+        case .running: return "running"
+        case .provisioning: return "provisioning"
+        case .awaitingInput: return s.disposition == .completed ? "done" : "needsInput"
+        case .idle: return "idle"
+        case .finished: return "done"
+        case .interrupted, .error: return "error"
+        }
+    }
+
+    private static func backendTag(_ id: BackendID) -> String {
+        switch id {
+        case .claudeCode: return "claude"
+        case .codex, .codexExec: return "codex"
+        case .grok: return "grok"
+        }
+    }
+
+    private static func detail(for s: SessionSummary) -> String {
+        if s.status == .awaitingApproval || s.pendingApprovalCount > 0 {
+            let n = max(s.pendingApprovalCount, 1)
+            return "\(n) to approve"
+        }
+        if s.status == .awaitingInput, s.disposition != .completed {
+            return "Waiting on you"
+        }
+        if let d = s.diffStat, d.filesChanged > 0 {
+            return "\(d.filesChanged) file\(d.filesChanged == 1 ? "" : "s")  +\(d.added) −\(d.removed)"
+        }
+        switch s.status {
+        case .provisioning: return "Starting…"
+        case .running: return "Working…"
+        case .awaitingInput: return "Done"
+        default: return s.status.displayName
+        }
+    }
+}

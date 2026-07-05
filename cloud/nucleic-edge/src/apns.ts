@@ -85,18 +85,37 @@ export function approvalPayload(): Record<string, unknown> {
   };
 }
 
+/** A Live Activity update/end push (UX_IOS §5.3). Unlike the wake tickle this carries the
+ * aggregate glance (`content-state`) so the phone's lock screen stays fresh while backgrounded —
+ * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here. */
+export function liveActivityPayload(
+  event: string,
+  contentState: unknown | null,
+  now = Date.now(),
+): Record<string, unknown> {
+  const ts = Math.floor(now / 1000);
+  const aps: Record<string, unknown> = { timestamp: ts, event: event === "end" ? "end" : "update" };
+  if (event === "end") aps["dismissal-date"] = ts;
+  else if (contentState) aps["content-state"] = contentState;
+  return { aps };
+}
+
 export interface ApnsResult {
   status: number;
   id?: string;
   reason?: string;
 }
 
-export async function sendApns(
+/** POST one APNS request. `pushType`/`topic` vary by kind: an `alert` tickle rides the bare
+ * bundle topic; a `liveactivity` push rides `<bundle>.push-type.liveactivity`. */
+async function postApns(
   cfg: ApnsConfig,
   deviceToken: string,
   payload: Record<string, unknown>,
-  now = Date.now(),
-  fetchImpl: typeof fetch = fetch,
+  pushType: string,
+  topic: string,
+  now: number,
+  fetchImpl: typeof fetch,
 ): Promise<ApnsResult> {
   const host = cfg.env === "production" ? "https://api.push.apple.com" : "https://api.sandbox.push.apple.com";
   const jwt = await apnsJwt(cfg, now);
@@ -104,8 +123,8 @@ export async function sendApns(
     method: "POST",
     headers: {
       authorization: `bearer ${jwt}`,
-      "apns-topic": cfg.topic,
-      "apns-push-type": "alert",
+      "apns-topic": topic,
+      "apns-push-type": pushType,
       "apns-priority": "10",
     },
     body: JSON.stringify(payload),
@@ -119,4 +138,26 @@ export async function sendApns(
     /* non-JSON body */
   }
   return { status: res.status, id, reason };
+}
+
+export async function sendApns(
+  cfg: ApnsConfig,
+  deviceToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, deviceToken, payload, "alert", cfg.topic, now, fetchImpl);
+}
+
+/** Send to a Live Activity's per-activity push token (a different topic + push type than an
+ * alert, per Apple's ActivityKit push contract). */
+export async function sendLiveActivityApns(
+  cfg: ApnsConfig,
+  activityPushToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, activityPushToken, payload, "liveactivity", `${cfg.topic}.push-type.liveactivity`, now, fetchImpl);
 }

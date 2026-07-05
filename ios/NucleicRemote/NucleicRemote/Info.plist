@@ -22,6 +22,27 @@
 	<string></string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<!-- Let the Macs' APNs pushes refresh the glance promptly while the phone is locked — without
+	     this, iOS budget-throttles frequent Live Activity updates and the lock screen lags
+	     (UX_IOS §5.3). -->
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
+	<!-- The `nucleic://` deep-link scheme the Live Activity taps through on: `nucleic://session/<id>`
+	     opens a waiting session; `nucleic://sessions` surfaces the sessions list. Handled by
+	     `.onOpenURL` → `RemoteStore.handleDeepLink`. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.nucleic.remote</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>nucleic</string>
+			</array>
+		</dict>
+	</array>
 	<!-- Export compliance: the app ships a Noise-Protocol secure channel (X25519 /
 	     ChaCha20-Poly1305 / SHA-256 via CryptoKit). App Store Connect's export-compliance
 	     questionnaire classified this as EXEMPT (standard algorithms / mass-market, no

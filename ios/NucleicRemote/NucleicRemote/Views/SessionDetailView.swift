@@ -1,8 +1,9 @@
 import SwiftUI
 import NucleicProtocol
 
-/// One session: a segmented Transcript/Diff read view over a status-driven action area
-/// (UX_IOS §4). Subscribes on appear, unsubscribes on disappear.
+/// One session: a full-height Transcript/Diff read view (mode flip in the navigation bar) with
+/// a status-driven action bar floating over it on Liquid Glass (UX_IOS §4). Subscribes on
+/// appear, unsubscribes on disappear.
 struct SessionDetailView: View {
     @EnvironmentObject var store: RemoteStore
     let sessionID: SessionID
@@ -20,19 +21,7 @@ struct SessionDetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Picker("", selection: $tab) {
-                Text("Transcript").tag(0)
-                Text("Diff").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.bottom, 8)
-
-            if store.canControl, let summary { controlBar(summary) }
-
-            Divider()
-
+        Group {
             if tab == 0 {
                 TranscriptList(events: store.openEvents)
             } else if store.capabilities.canFetchDiff || store.openDiff != nil {
@@ -42,12 +31,25 @@ struct SessionDetailView: View {
                 // Older host with no on-demand diff — the stat summary is all it projects.
                 DiffSummaryView(diffStat: summary?.diffStat)
             }
-
-            actionArea
         }
+        // The chat bar floats over the scrolling content on Liquid Glass instead of sitting in
+        // a boxed strip below it, so the transcript runs the full height of the screen.
+        .safeAreaInset(edge: .bottom) { actionArea }
         .navigationTitle(summary?.title ?? "Session")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            // Transcript/Diff lives in the navigation bar (icon segments) rather than a
+            // dedicated row — it's a mode flip, not content, and shouldn't cost chat height.
+            ToolbarItem(placement: .topBarTrailing) {
+                Picker("View", selection: $tab) {
+                    Image(systemName: "text.bubble").tag(0)
+                        .accessibilityLabel("Transcript")
+                    Image(systemName: "plus.forwardslash.minus").tag(1)
+                        .accessibilityLabel("Diff")
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
             if let summary, store.canControl {
                 ToolbarItem(placement: .topBarTrailing) { sessionMenu(summary) }
             }
@@ -124,9 +126,10 @@ struct SessionDetailView: View {
     }
 
     /// The model / effort / auto controls for the open session — the mobile echo of the Mac's
-    /// session header. Reads current state from the summary; each change is a control intent.
+    /// session header, folded into the glass chat bar so they don't cost a strip of transcript
+    /// height. Reads current state from the summary; each change is a control intent.
     @ViewBuilder
-    private func controlBar(_ summary: WireSessionSummary) -> some View {
+    private func controlRow(_ summary: WireSessionSummary) -> some View {
         HStack(spacing: 10) {
             // A session's backend is fixed at creation, so only same-backend models are offered.
             ModelMenu(model: modelBinding, catalog: store.modelCatalog, backend: summary.backend)
@@ -149,8 +152,6 @@ struct SessionDetailView: View {
             }
             .toggleStyle(.button).tint(Palette.accent).font(.caption2)
         }
-        .padding(.horizontal)
-        .padding(.bottom, 6)
     }
 
     @ViewBuilder
@@ -192,58 +193,70 @@ struct SessionDetailView: View {
         }
     }
 
+    /// The floating action layer: one Liquid Glass bar carrying the queued pills, the working
+    /// indicator, the session controls, and the composer — or the approval card when a gate is
+    /// pending. Content scrolls beneath it; nothing renders when there's nothing to act on.
     @ViewBuilder
     private var actionArea: some View {
-        Divider()
-        if let approval = store.openApprovals.first {
-            ApprovalCardView(approval: approval)
-                .padding()
-        } else if let status = summary?.status {
-            let running = status == .running
-            let canCompose = running || status == .awaitingInput || status.isTerminal
-            VStack(spacing: 8) {
-                // Follow-ups submitted mid-turn, held by the host to send when the current turn
-                // finishes. Each is shown as its own pill (with its attachments) and — at control
-                // scope — can be cancelled individually, matching the Mac composer. (They still
-                // send as one combined turn.)
-                if let queued = summary?.queuedMessages, !queued.isEmpty {
-                    VStack(spacing: 6) {
-                        ForEach(queued) { message in
-                            queuedMessageRow(message)
+        Group {
+            if let approval = store.openApprovals.first {
+                ApprovalCardView(approval: approval)
+            } else if let status = summary?.status {
+                let running = status == .running
+                let canCompose = running || status == .awaitingInput || status.isTerminal
+                let queued = summary?.queuedMessages ?? []
+                if canCompose || store.canControl || !queued.isEmpty {
+                    VStack(spacing: 10) {
+                        // Follow-ups submitted mid-turn, held by the host to send when the current
+                        // turn finishes. Each is shown as its own pill (with its attachments) and —
+                        // at control scope — can be cancelled individually, matching the Mac
+                        // composer. (They still send as one combined turn.)
+                        if !queued.isEmpty {
+                            VStack(spacing: 6) {
+                                ForEach(queued) { message in
+                                    queuedMessageRow(message)
+                                }
+                            }
+                        }
+                        if running {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Agent is working…").font(.footnote).foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if store.canControl, let summary { controlRow(summary) }
+                        if canCompose {
+                            HStack(alignment: .bottom, spacing: 8) {
+                                TextField(running ? "Queue a follow-up…" : "Send a follow-up…",
+                                          text: $draft, axis: .vertical)
+                                    .textFieldStyle(.plain)
+                                    .lineLimit(1...4)
+                                    .keyboardDismissable()
+                                    .padding(.vertical, 3)
+                                Button {
+                                    store.sendInput(draft, to: sessionID)
+                                    draft = ""
+                                } label: {
+                                    Image(systemName: running ? "clock.arrow.circlepath" : "arrow.up.circle.fill")
+                                        .font(.title2)
+                                }
+                                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.connectivity.isLive)
+                                // Hardware-keyboard send (Magic Keyboard on iPad), mirroring the
+                                // Mac — plain Return stays newline in the multiline field.
+                                .keyboardShortcut(.return, modifiers: .command)
+                            }
                         }
                     }
-                }
-                if running {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Agent is working…").font(.footnote).foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if canCompose {
-                    HStack(spacing: 8) {
-                        TextField(running ? "Queue a follow-up…" : "Send a follow-up…",
-                                  text: $draft, axis: .vertical)
-                            .textFieldStyle(.roundedBorder)
-                            .lineLimit(1...4)
-                            .keyboardDismissable()
-                        Button {
-                            store.sendInput(draft, to: sessionID)
-                            draft = ""
-                        } label: {
-                            Image(systemName: running ? "clock.arrow.circlepath" : "arrow.up.circle.fill")
-                                .font(.title2)
-                        }
-                        .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.connectivity.isLive)
-                        // Hardware-keyboard send (Magic Keyboard on iPad), mirroring the Mac —
-                        // plain Return stays newline in the multiline field.
-                        .keyboardShortcut(.return, modifiers: .command)
-                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .glassSurface(cornerRadius: 26)
                 }
             }
-            .padding()
         }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 
     /// A queued follow-up shown above the composer: its text (or attachment names) with the
@@ -309,7 +322,7 @@ struct TranscriptList: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     ForEach(items) { item in
                         TranscriptRow(item: item).id(item.id)
                     }

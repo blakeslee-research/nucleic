@@ -1,23 +1,17 @@
 import SwiftUI
-import LocalAuthentication
 import NucleicProtocol
 
 /// The defining interaction (UX_IOS §5): answer an approval. High-risk (destructive/network)
-/// requires Face ID/Touch ID before Allow is enabled — deliberate friction mirroring the Mac.
-/// First-responder-wins: if the Mac (or another phone) answers first, the host's
-/// `approvalResolved` removes this card.
+/// still routes through the app (never the notification banner) so approval is a deliberate,
+/// in-context tap. First-responder-wins: if the Mac (or another phone) answers first, the
+/// host's `approvalResolved` removes this card.
 struct ApprovalCardView: View {
     @EnvironmentObject var store: RemoteStore
     let approval: ApprovalRequest
 
-    @State private var biometricPassed = false
-    @State private var authError: String?
     @State private var showAlwaysMenu = false
 
-    private var requiresBiometric: Bool { approval.risk.isHigh }
-    private var allowEnabled: Bool {
-        store.connectivity.isLive && (!requiresBiometric || biometricPassed)
-    }
+    private var allowEnabled: Bool { store.connectivity.isLive }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -49,18 +43,6 @@ struct ApprovalCardView: View {
                 ApprovalDetailBox(text: command)
             } else if !approval.input.approvalDetail.isEmpty {
                 ApprovalDetailBox(text: approval.input.approvalDetail)
-            }
-
-            if requiresBiometric && !biometricPassed {
-                Button {
-                    authenticate()
-                } label: {
-                    Label("Face ID required to allow", systemImage: "faceid").font(.caption)
-                }
-                .buttonStyle(.bordered)
-            }
-            if let authError {
-                Text(authError).font(.caption2).foregroundStyle(.red)
             }
 
             HStack(spacing: 10) {
@@ -100,8 +82,7 @@ struct ApprovalCardView: View {
             }
         }
         .padding()
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .onChange(of: approval.id) { _, _ in biometricPassed = false; authError = nil }
+        .glassSurface(cornerRadius: 20)
     }
 
     private func alwaysLabel(_ scope: AlwaysScope) -> String {
@@ -109,23 +90,6 @@ struct ApprovalCardView: View {
         case .session: "This command, this session"
         case .toolName: "Any \(approval.toolName), this session"
         case .toolNameWithPattern: "\(approval.toolName) matching this pattern"
-        }
-    }
-
-    private func authenticate() {
-        let context = LAContext()
-        var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
-            authError = "Biometrics unavailable"; return
-        }
-        context.evaluatePolicy(
-            .deviceOwnerAuthenticationWithBiometrics,
-            localizedReason: "Approve a \(approval.risk.label) action"
-        ) { success, evalError in
-            Task { @MainActor in
-                if success { biometricPassed = true; authError = nil }
-                else { authError = evalError?.localizedDescription ?? "Authentication failed" }
-            }
         }
     }
 }
