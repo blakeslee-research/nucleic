@@ -108,9 +108,13 @@ extension Decision: Codable {
 /// device identity ("always-rule", "system") are stored bare, with no fingerprint.
 public enum ResponderLabel {
     static let separator = " · "
+    /// How many leading hex chars of the identity fingerprint to show — enough to
+    /// disambiguate same-named devices without crowding the transcript line.
+    static let fingerprintLength = 8
 
     public static func compose(name: String, fingerprint: String) -> String {
-        fingerprint.isEmpty ? name : "\(name)\(separator)\(fingerprint)"
+        let short = String(fingerprint.prefix(fingerprintLength))
+        return short.isEmpty ? name : "\(name)\(separator)\(short)"
     }
 
     /// Split a composed label back into its parts. `fingerprint` is nil for a bare sentinel.
