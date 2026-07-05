@@ -413,6 +413,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         case lastSeq, diffStat, pendingApprovalCount, favorite, archived, queuedMessage
         case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
+        case lastUserMessageAt
         case movedTo, arrivedFrom
     }
 
