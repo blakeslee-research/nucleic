@@ -520,7 +520,14 @@ private struct ConnectionTransportSection: View {
                 if on { set.insert(hint) } else { set.remove(hint) }
                 guard !set.isEmpty else { return }  // at least one method stays enabled
                 transportsRaw = SyncTransportSetting.serializeEnabled(set)
-                restartIfRunning()
+                // Tailnet registers its node the moment it's enabled — independent of remote
+                // access — so the browser login opens right away. When remote access *is*
+                // running, the restart binds/unbinds the listener (and owns the node) instead.
+                if hint == .tailnet, !store.syncRunning {
+                    Task { on ? await store.startTailnetNode() : await store.stopTailnetNode() }
+                } else {
+                    restartIfRunning()
+                }
             })
     }
 
