@@ -58,7 +58,14 @@ struct RemoteAccessSection: View {
             // mid-start is honored at the start's commit point.
             Toggle("Allow paired devices to monitor and approve", isOn: Binding(
                 get: { store.syncRunning || store.syncStartInFlight },
-                set: { on in Task { on ? await store.startSyncServer() : await store.stopSyncServer() } }
+                set: { on in
+                    // Remember the choice so a relaunch (notably a Sparkle auto-update) restores it —
+                    // `syncRunning` is in-memory only. Recorded here, from the user's action, rather
+                    // than inside start/stopSyncServer, so the `restartIfRunning` bounces a transport
+                    // or relay change triggers never clear the intent.
+                    UserDefaults.standard.set(on, forKey: AppStore.remoteEnabledDefaultsKey)
+                    Task { on ? await store.startSyncServer() : await store.stopSyncServer() }
+                }
             ))
 
             if store.syncRunning {
