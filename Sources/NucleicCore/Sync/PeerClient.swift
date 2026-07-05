@@ -171,6 +171,10 @@ public actor PeerClient {
     private let identity: DeviceIdentity
     private let store: any PairedDeviceStore
     private let dialer: any PeerDialer
+    /// Bonjour rediscovery (mesh LAN reconnect): resolves a peer's *current* LAN endpoint by its
+    /// static-key fingerprint, so `manage` can prefer it over a stored hint gone stale on relaunch.
+    /// Nil in tests / when LAN is off → the loop falls back to stored addresses only.
+    private let discovery: (any PeerLANBrowsing)?
     private let config: Config
 
     private var running = false
