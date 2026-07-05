@@ -5562,6 +5562,12 @@ public final class AppStore: ConflictArbiter {
             self.upsertSummary(SessionSummary(
                 snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
+            // Project the disposition flip to connected remotes (SYNC §5). Unlike a status
+            // change, this classification is applied here — outside the ingest pipeline that
+            // broadcasts at AppStore §ingestUI — so without this the host shows "Done" while
+            // remote viewers stay stuck on the "Awaiting input" they last received.
+            self.broadcast(.sessionUpdated(self.wireSummary(
+                for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
