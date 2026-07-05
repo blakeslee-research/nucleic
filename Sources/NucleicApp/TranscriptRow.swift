@@ -432,6 +432,25 @@ struct TranscriptRow: View {
         }
     }
 
+    /// "Resolved by <device> <fingerprint>", with the identity fingerprint in a dimmer
+    /// monospaced run so the device name reads first and the key id stays legible but
+    /// secondary. A bare sentinel responder ("always-rule", "system") renders name-only.
+    private func resolvedByLabel(_ decidedBy: String) -> some View {
+        let parts = ResponderLabel.split(decidedBy)
+        var text = Text("Resolved by ").foregroundStyle(.secondary)
+            + Text(parts.name).foregroundStyle(.secondary)
+        if let fingerprint = parts.fingerprint {
+            text = text
+                + Text("  ").foregroundStyle(.secondary)
+                + Text(fingerprint).font(.callout.monospaced()).foregroundStyle(.tertiary)
+        }
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "arrow.right.circle").font(.caption)
+                .foregroundStyle(Color.secondary).frame(width: 16)
+            text.font(.callout).lineLimit(2).textSelection(.enabled)
+        }
+    }
+
     static func compact(_ value: JSONValue) -> String {
         let string = value.canonicalString()
         if string == "{}" || string == "null" { return "" }
