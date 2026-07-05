@@ -569,6 +569,15 @@ public actor PeerClient {
             else { return }
 
             var endpoints = Self.endpoints(for: record.addresses)
+            // Bonjour rediscovery first: if the peer is advertising on this LAN right now, its live
+            // endpoint beats any stored `lanHint`, which goes stale the moment the peer relaunches
+            // onto a new OS-assigned port. Matched on the peer's static-key fingerprint.
+            if let discovery {
+                let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: record.staticPublicKey)
+                if let bonjour = await discovery.endpoint(forFingerprint: fingerprint) {
+                    endpoints.insert(bonjour, at: 0)
+                }
+            }
             // The relay room is a stable, port-independent last resort: try it after LAN + tailnet
             // so a sibling whose LAN port churned on relaunch still reconnects (and, once up, its
             // `addressUpdate` refreshes the LAN hint for future direct dials).
