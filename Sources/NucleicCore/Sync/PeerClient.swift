@@ -668,6 +668,10 @@ public actor PeerClient {
                 // connected client, incl. peers).
                 await client.send(.listSessions)
                 await client.send(.listDashboard)
+            case .relayMembership(let membership):
+                // The peer issued us admission to its relay room — persist it so a later reconnect
+                // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
+                await persistRelayMembership(membership, for: deviceID)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
             case .meshRoster(let push):
