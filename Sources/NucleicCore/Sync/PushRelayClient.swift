@@ -125,6 +125,39 @@ public actor PushRelayClient {
         _ = await authedPost("/v1/push/notify", body: ["deviceId": deviceID])
     }
 
+    /// Push a Live Activity content-state update to a phone's activity (UX_IOS §5.3). Unlike
+    /// `wake`, this carries the aggregate glance so the lock screen stays fresh while the phone's
+    /// socket is suspended — the relay forwards it to APNS as a `liveactivity` push. The `token`
+    /// is the activity's per-activity APNS update token (distinct from the device token); the
+    /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
+    /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
+    public func updateLiveActivity(deviceID: String, token: String, snapshot: LiveActivitySnapshot) async {
+        await sendLiveActivity(deviceID: deviceID, token: token, event: "update", snapshot: snapshot)
+    }
+
+    /// Tell the relay to end a phone's Live Activity (all idle / dismissed).
+    public func endLiveActivity(deviceID: String, token: String) async {
+        await sendLiveActivity(deviceID: deviceID, token: token, event: "end", snapshot: nil)
+    }
+
+    private struct LiveActivityPushBody: Encodable {
+        let deviceId: String
+        let token: String
+        let env: String
+        let event: String
+        let contentState: LiveActivitySnapshot?
+    }
+
+    private func sendLiveActivity(
+        deviceID: String, token: String, event: String, snapshot: LiveActivitySnapshot?
+    ) async {
+        let body = LiveActivityPushBody(
+            deviceId: deviceID, token: token, env: config.apnsEnv,
+            event: event, contentState: snapshot)
+        guard let data = try? JSONEncoder().encode(body) else { return }
+        _ = await authedPostData("/v1/push/liveActivity", body: data)
+    }
+
     // MARK: - Enrollment + transport
 
     /// POST with the host credential, enrolling first if we have none. A 401 means the
