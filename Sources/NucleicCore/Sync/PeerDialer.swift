@@ -107,7 +107,24 @@ public final class LANDialChannel: FrameChannel, @unchecked Sendable {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw PeerDialError.unreachable("bad port \(port)")
         }
-        let channel = LANDialChannel(endpoint: .hostPort(host: .init(host), port: nwPort))
+        return try await dial(endpoint: .hostPort(host: .init(host), port: nwPort), timeout: timeout)
+    }
+
+    /// Dial a Bonjour service by name (mesh LAN rediscovery). Bonjour resolves the peer's *current*
+    /// address when the connection opens, so a sibling that moved to a new OS-assigned port is still
+    /// reached without any stored hint.
+    public static func dial(
+        serviceName: String, domain: String, timeout: Duration = .seconds(4)
+    ) async throws -> LANDialChannel {
+        let endpoint = NWEndpoint.service(
+            name: serviceName, type: LANListener.serviceType, domain: domain, interface: nil)
+        return try await dial(endpoint: endpoint, timeout: timeout)
+    }
+
+    private static func dial(
+        endpoint: NWEndpoint, timeout: Duration
+    ) async throws -> LANDialChannel {
+        let channel = LANDialChannel(endpoint: endpoint)
         // The timeout resolves the gate (and tears the connection down) only if TCP hasn't
         // already reached `.ready` — `ReadyGate.resolve` is first-writer-wins.
         let timeoutTask = Task {
