@@ -212,6 +212,7 @@ enum ModelCatalog {
     static func contextWindow(for sku: String) -> Int {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5: 1M (max and default)
+        if sku.hasPrefix("claude-sonnet-5") { return 1_000_000 }  // Sonnet 5: 1M
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)
