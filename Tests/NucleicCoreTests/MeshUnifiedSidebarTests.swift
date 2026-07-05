@@ -155,6 +155,26 @@ struct MeshUnifiedSidebarTests {
         #expect(archived.first?.hostID == "peer-A")
     }
 
+    /// Remote rows order on the last *user* message, not on `updatedAt`. `updatedAt` bumps on any
+    /// agent activity (output, diff refresh, autoship notes), which reshuffled the list every few
+    /// seconds; the last-turn stamp keeps a chat's position steady until the user speaks again.
+    @Test func remoteSessionsOrderByLastUserMessageNotActivity() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        // "chatty" has the newest activity but the oldest user message; "quiet" is the reverse.
+        // Ordering by activity would put chatty first; ordering by last turn puts quiet first.
+        store.setMeshPeersForTesting([peer(sessions: [
+            wireSession("s-chatty", title: "chatty",
+                        updatedAt: t0, lastUserMessageAt: t0.addingTimeInterval(-500)),
+            wireSession("s-quiet", title: "quiet",
+                        updatedAt: t0.addingTimeInterval(-400), lastUserMessageAt: t0.addingTimeInterval(-100)),
+        ])])
+
+        let project = try #require(store.projectSummary(ProjectID(rawValue: "remote-p1")))
+        #expect(store.summaries(for: project).map(\.title) == ["quiet", "chatty"])
+    }
+
     /// Two Macs holding the same ProjectID (a migrated app database) must not cross their
     /// session lists: the origin-aware overloads key by the summary's own origin.
     @Test func sameProjectIDOnTwoOriginsKeepsSessionListsApart() async throws {
