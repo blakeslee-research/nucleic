@@ -7,6 +7,11 @@ import NucleicTailnet
 public enum PeerEndpoint: Sendable, Equatable {
     case lan(host: String, port: UInt16)
     case tailnet(host: String, port: UInt16)
+    /// A peer rediscovered live on the LAN via Bonjour (`_nucleic._tcp`), matched on its static-key
+    /// fingerprint in the TXT record. Dialed as a `.service` endpoint (Bonjour resolves it to the
+    /// peer's *current* address at connect time), so it finds a sibling whose OS-assigned LAN port
+    /// changed on relaunch even before any stored hint refreshes. Same-subnet only.
+    case bonjour(serviceName: String, domain: String)
     /// The peer's relay room, reached with the membership token it issued us. Port-independent:
     /// the room is the peer's permanent identity, so this reconnects a sibling Mac whose LAN port
     /// churned on relaunch/update — the last-resort candidate no address staleness can invalidate.
@@ -16,10 +21,20 @@ public enum PeerEndpoint: Sendable, Equatable {
     public var transport: SyncTransportHint {
         switch self {
         case .lan: .lan
+        case .bonjour: .lan
         case .tailnet: .tailnet
         case .relay: .relay
         }
     }
+}
+
+/// Resolves a live LAN address for a peer, keyed by its static-key fingerprint (mesh Bonjour
+/// rediscovery). The app backs this with `LANBrowser`; `PeerClient` holds it behind this portable
+/// protocol so its dial loop can prefer a freshly-discovered endpoint over a stale stored one.
+public protocol PeerLANBrowsing: Sendable {
+    /// The current Bonjour endpoint for the peer whose static key hashes to `fingerprint`, or nil
+    /// when it isn't visible on this LAN right now.
+    func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint?
 }
 
 /// Turns one endpoint into a live `FrameChannel`, or throws. The seam that keeps `PeerClient`
