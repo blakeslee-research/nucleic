@@ -5614,6 +5614,8 @@ public final class AppStore: ConflictArbiter {
         meshPeers = []
         await syncHost?.stop()
         syncHost = nil
+        syncPairedStore = nil
+        lastGossipedRoster = nil
         syncListener = nil
         syncLANListener = nil
         syncTailnetListener = nil
