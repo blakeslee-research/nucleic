@@ -605,6 +605,13 @@ public final class AppStore: ConflictArbiter {
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
 
+    /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync), a
+    /// sibling of the owned `sessions/` tree. Lets this Mac serve and instantly open a peer's
+    /// *full* history rather than a 200-event tail. Lazily created from `transcriptsDir`.
+    lazy var mirrorStore = TranscriptMirrorStore(
+        root: transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("mirrors", isDirectory: true))
+
     /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
     private let mergeQueue = MergeQueue()
