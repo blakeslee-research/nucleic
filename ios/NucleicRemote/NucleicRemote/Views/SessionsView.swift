@@ -28,7 +28,7 @@ struct SessionsView: View {
                         "No sessions", systemImage: "square.stack.3d.up",
                         description: Text(store.connectivity.isLive
                             ? "Start a session from Home or the Mac to see it here."
-                            : "Waiting to connect to \(store.hostName)…"))
+                            : "Waiting to connect to your Mac…"))
                 } else {
                     List {
                         ForEach(grouped, id: \.title) { group in
@@ -79,27 +79,6 @@ struct SessionsView: View {
             // A notification tap while this tab is already up.
             .onChange(of: store.pendingRoute) { consumeRoute() }
             .toolbar {
-                // Host switcher (mesh P3): pick which paired Mac to view. Hidden with a single Mac.
-                ToolbarItem(placement: .topBarLeading) {
-                    if store.hostChoices.count > 1 {
-                        Menu {
-                            ForEach(store.hostChoices) { choice in
-                                Button {
-                                    store.switchHost(to: choice.id)
-                                } label: {
-                                    Label(choice.name,
-                                          systemImage: choice.isActive ? "checkmark" : "desktopcomputer")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "desktopcomputer")
-                                Text(store.hostName).lineLimit(1)
-                                Image(systemName: "chevron.down").font(.caption2)
-                            }
-                        }
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showArchived.toggle()
@@ -172,7 +151,13 @@ struct SessionRow: View {
                           systemImage: "arrow.down.forward")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 } else if showProjectName {
-                    Text(summary.projectName).font(.caption).foregroundStyle(.secondary)
+                    // With more than one Mac connected, tag the owning Mac so the merged list stays
+                    // distinguishable (mesh P3); a single-Mac view just shows the project.
+                    if store.connectedHostCount > 1, let host = store.hostName(forSession: summary.sessionID) {
+                        Text("\(summary.projectName) · \(host)").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text(summary.projectName).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             Spacer()

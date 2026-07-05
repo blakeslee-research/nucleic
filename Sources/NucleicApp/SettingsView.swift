@@ -5,7 +5,7 @@ import NucleicProtocol
 
 /// App settings, organized into focused tabs so the panel stays legible as the
 /// number of preferences grows: General (appearance included), Chats, Agents,
-/// Sandbox, Control, Git, Intelligence, Remote.
+/// Sandbox, Control, Git, Intelligence, Orbital.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
@@ -42,7 +42,7 @@ struct SettingsView: View {
                 .tabItem { Label("Intelligence", systemImage: "sparkles") }
                 .tag(4 as Int?)
             RemoteSettingsTab()
-                .tabItem { Label("Remote", systemImage: "iphone") }
+                .tabItem { Label("Orbital", systemImage: "network") }
                 .tag(5 as Int?)
         }
         .frame(minWidth: 520, maxWidth: 520, minHeight: 560, maxHeight: .infinity)
@@ -1201,7 +1201,8 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// iPhone pairing and the LAN sync server (host side).
+/// The "Orbital" tab: the meshing service, device pairing, and the sibling Macs meshed with
+/// this one (host side).
 private struct RemoteSettingsTab: View {
     var body: some View {
         Form {

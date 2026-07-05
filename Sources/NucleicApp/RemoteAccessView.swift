@@ -4,8 +4,10 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Settings section to run the iPhone sync server and pair devices (UX_IOS §7, host side).
-/// Toggling on starts the LAN listener; "Add iPhone" shows the pairing QR the phone scans.
+/// Settings ▸ Orbital ▸ "Mesh" section (host side, UX_IOS §7): runs the sync server and pairs
+/// devices. "Enable meshing service" starts the listener; "Add device…" shows the pairing QR a
+/// phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are folded in via
+/// `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were merged.
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
@@ -31,7 +33,7 @@ struct RemoteAccessSection: View {
     }
 
     var body: some View {
-        Section("Remote access") {
+        Section("Mesh") {
             // Trusted-tester application. TestFlight builds are gated behind an approved
             // application; this opens the web form (website/trusted-tester.html → the edge Worker).
             // Hidden once a phone pairs — a paired iPhone already proves trusted-tester access.
@@ -56,7 +58,7 @@ struct RemoteAccessSection: View {
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
-            Toggle("Allow paired devices to monitor and approve", isOn: Binding(
+            Toggle("Enable meshing service", isOn: Binding(
                 get: { store.syncRunning || store.syncStartInFlight },
                 set: { on in
                     // Remember the choice so a relaunch (notably a Sparkle auto-update) restores it —
@@ -107,6 +109,11 @@ struct RemoteAccessSection: View {
                         .font(.callout)
                     }
                 }
+
+                // The sibling Macs meshed with this one (mesh P4): join, live presence,
+                // and leaving — folded into this section now that "Remote access" and
+                // "Mesh" are one. Only meaningful while the meshing service runs.
+                MeshMacsView()
             }
 
             Text(tailnetEnabled
@@ -123,10 +130,6 @@ struct RemoteAccessSection: View {
         // the user can always recover their work.
         if !store.pendingArrivedTransfers.isEmpty {
             InterruptedArrivalsSection()
-        }
-
-        if store.syncRunning || store.syncStartInFlight {
-            PairedMacsSection()
         }
 
         ConnectionTransportSection()
@@ -175,33 +178,32 @@ private struct InterruptedArrivalsSection: View {
     }
 }
 
-/// Settings ▸ Remote ▸ Paired Macs (mesh P4): the sibling Macs this one is paired with,
-/// with live presence and the connection method in use. "Pair another Mac…" is the joining
-/// side of the ceremony — the *other* Mac opens its pairing window (Add device…), the link
-/// is copied from its QR sheet, and pasted here.
-private struct PairedMacsSection: View {
+/// The sibling Macs this one is meshed with (mesh P4): live presence and the connection
+/// method in use, plus joining and leaving. Rendered inside the combined "Mesh" section
+/// (it has no Section of its own). "Join mesh…" is the joining side of the ceremony — the
+/// *other* Mac opens its pairing window (Add device…), the link is copied from its QR
+/// sheet, and pasted here; it's hidden once this Mac is already a mesh member. Bulk hand-off
+/// lives elsewhere now, so there's no per-peer "Hand off…" here.
+private struct MeshMacsView: View {
     @Environment(AppStore.self) private var store
     @State private var showPairMac = false
-    @State private var handoffTarget: HandoffTarget?
     @State private var confirmLeave = false
-
-    /// The connected peer a bulk hand-off sheet targets (mesh P5). A tiny Identifiable wrapper so the
-    /// sheet is driven by `.sheet(item:)` rather than a stale `PairedDevice`.
-    private struct HandoffTarget: Identifiable {
-        let id: String        // deviceID
-        let label: String
-    }
 
     private var pairedMacs: [PairedDevice] {
         store.pairedDevices.filter { $0.kind == .mac }
     }
 
     var body: some View {
-        Section("Mesh") {
-            Button {
-                showPairMac = true
-            } label: {
-                Label("Join another Mac…", systemImage: "link")
+        Group {
+            // Only offer joining when this Mac isn't already in a mesh — a member grows the
+            // group by having *new* Macs join it (scan/paste its code), not by joining outward
+            // again, which would be joining a group it's already in.
+            if pairedMacs.isEmpty {
+                Button {
+                    showPairMac = true
+                } label: {
+                    Label("Join mesh…", systemImage: "link")
+                }
             }
 
             ForEach(pairedMacs, id: \.deviceID) { mac in
@@ -223,14 +225,6 @@ private struct PairedMacsSection: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        // Bulk hand-off (mesh P5): only for a peer that's connected and advertising it
-                        // can receive transfers — matches the single-session "Move to Mac" gate.
-                        if online, presence?.canReceiveSessionTransfer == true {
-                            Button("Hand off…") {
-                                handoffTarget = HandoffTarget(id: mac.deviceID, label: mac.label)
-                            }
-                            .buttonStyle(.borderless)
-                        }
                         Button("Revoke") { Task { await store.revokeDevice(mac.deviceID) } }
                             .buttonStyle(.borderless)
                             .foregroundStyle(.red)
@@ -269,15 +263,15 @@ private struct PairedMacsSection: View {
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
         }
-        .sheet(item: $handoffTarget) { target in
-            HandoffSheet(deviceID: target.id, label: target.label)
-        }
     }
 }
 
 /// Bulk hand-off (mesh P5): pick which live chats to move to one connected peer Mac at once —
 /// the "take the laptop home, hand its sessions to the Mac that stays" flow. Each selected chat
 /// rides the same single-session transfer path, run in sequence.
+///
+/// Currently unwired from Settings — the per-peer "Hand off…" button was removed from the Mesh
+/// section; this sheet is retained for the relocated hand-off entry point.
 private struct HandoffSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -375,10 +369,10 @@ private struct PairMacSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Join another Mac").font(.title2).bold()
-            Text("On the other Mac, turn on remote access, click “Add device…”, copy the "
-                 + "join link, and paste it here. Its user confirms over there — and this joins "
-                 + "you to its whole group, not just that one Mac.")
+            Text("Join mesh").font(.title2).bold()
+            Text("On a Mac already in the mesh, enable the meshing service, click “Add device…”, "
+                 + "copy the join code, and paste it here. Its user confirms over there — and this "
+                 + "joins you to the whole group, not just that one Mac.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             TextField("Join link", text: $code, prompt: Text("nucleic://pair?d=…"))
@@ -653,6 +647,8 @@ private struct PushRelaySection: View {
 struct PairingQRSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var copiedCode = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 16) {
@@ -669,22 +665,44 @@ struct PairingQRSheet: View {
                 } else {
                     ProgressView().frame(width: 240, height: 240)
                 }
-                Text("Scanning this from any device joins it to the whole group — every Mac and "
-                     + "iPhone here sees each other.\n"
-                     + "iPhone or iPad: open Nucleic Remote ▸ Join and point it here.\n"
-                     + "Another Mac: copy the link and paste it into “Join another Mac…” over there.")
+                Text("Scan from an iPhone or iPad (Nucleic Remote ▸ Join) to join it to the "
+                     + "whole group — every Mac and iPhone here then sees each other.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                // Camera-free path: copy the join link and paste it into the other device's
-                // "Enter code manually" (iPhone/iPad) or "Join another Mac…" (a sibling Mac, which
-                // has no camera). Also covers an iPad whose scanner can't run while mirrored to an
-                // external display or in some Stage Manager states.
-                HStack(spacing: 6) {
-                    Image(systemName: "keyboard").font(.caption).foregroundStyle(.secondary)
-                    Text("Can't scan? Copy the code").font(.caption).foregroundStyle(.secondary)
-                    CopyButton(text: qr, help: "Copy join code")
+
+                // The copy path is a peer to the QR, not a fallback: a sibling Mac has no
+                // camera, so pasting this code is the *only* way to join one. An "or" divider
+                // and a full-width prominent button give it the same weight as the QR.
+                HStack(spacing: 8) {
+                    VStack { Divider() }
+                    Text("or").font(.caption).foregroundStyle(.secondary)
+                    VStack { Divider() }
                 }
-                .padding(.top, 2)
+
+                VStack(spacing: 8) {
+                    Text(qr)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+
+                    Button(action: copyCode) {
+                        Label(copiedCode ? "Copied" : "Copy join code",
+                              systemImage: copiedCode ? "checkmark" : "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(copiedCode ? .green : .accentColor)
+
+                    Text("Paste into “Join mesh…” on another Mac, or “Enter code manually” "
+                         + "on an iPhone or iPad.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
             } else {
                 ProgressView().frame(width: 240, height: 240)
             }
@@ -692,6 +710,7 @@ struct PairingQRSheet: View {
         }
         .padding(24)
         .frame(width: 320)
+        .onDisappear { copyResetTask?.cancel() }
         .confirmationDialog(
             "Let “\(store.pendingMacPairRequest?.label ?? "another Mac")” join?",
             isPresented: Binding(
@@ -704,6 +723,20 @@ struct PairingQRSheet: View {
         } message: {
             Text("It joins the whole group — it gets the same control of this Mac's sessions an "
                  + "iPhone does, and every Mac here stays connected for hand-offs.")
+        }
+    }
+
+    /// Copy the join code and briefly flip the button to a checkmark — same confirmation
+    /// pattern as `CopyButton`, inlined here so the prominent labeled button owns its state.
+    private func copyCode() {
+        guard let qr = store.pairingQR else { return }
+        Clipboard.copy(qr)
+        withAnimation(.easeOut(duration: 0.12)) { copiedCode = true }
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(1.4))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) { copiedCode = false }
         }
     }
 
