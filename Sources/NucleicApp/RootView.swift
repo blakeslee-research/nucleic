@@ -429,6 +429,22 @@ struct RootView: View {
                     }
                 }
             }
+            // Mesh session sync: every connected peer Mac's sessions, mirrored read-only under a
+            // header per Mac. They appear when that Mac joins/connects and vanish the instant it
+            // disconnects or leaves the mesh (`store.meshHosts` drops it).
+            ForEach(store.meshHosts) { host in
+                meshHostHeader(host)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                ForEach(host.sessions.filter { !$0.archived }
+                            .sorted { $0.updatedAt > $1.updatedAt }, id: \.sessionID) { summary in
+                    MeshSessionRow(summary: summary)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+            }
             if !store.archivedProjects.isEmpty {
                 archivedProjectsHeader(count: store.archivedProjects.count)
                     .listRowInsets(EdgeInsets())
@@ -455,6 +471,22 @@ struct RootView: View {
         // full-bleed — only the scrollable content is padded.
         .safeAreaPadding(.horizontal, 5)
         .scrollContentBackground(.hidden)
+    }
+
+    /// Header for a connected peer Mac's mirrored sessions (mesh session sync): its name + a live
+    /// green dot, so the union in the sidebar stays clearly attributed to which Mac owns each chat.
+    @ViewBuilder
+    private func meshHostHeader(_ host: PeerClient.PeerPresence) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "desktopcomputer")
+            Text(host.label.isEmpty ? "Mac" : host.label).fontWeight(.semibold).lineLimit(1)
+            Circle().fill(.green).frame(width: 6, height: 6)
+            Spacer()
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8).padding(.top, 12).padding(.bottom, 2)
+        .help("Sessions on \(host.label) — mirrored live over the mesh")
     }
 
     /// A hidden, non-interactive recent-session row used only to measure one card's height
@@ -962,6 +994,33 @@ private extension SessionSummary {
     /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
     /// stays put and never leaks onto the in-project row.
     var recentsRowID: String { "recents-\(id.rawValue)" }
+}
+
+/// A read-only sidebar row for a session that lives on a *peer* Mac (mesh session sync). It mirrors
+/// the chat's title, project, status, and diffstat, but isn't interactive — opening and controlling
+/// a remote session (routing input/approvals to the owning Mac) is a later phase.
+private struct MeshSessionRow: View {
+    let summary: WireSessionSummary
+    @Environment(\.appPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(palette.status(summary.status, disposition: summary.disposition))
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
+                Text(summary.projectName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            if let d = summary.diffStat, d.added + d.removed > 0 {
+                Text("+\(d.added)/−\(d.removed)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .contentShape(Rectangle())
+    }
 }
 
 struct SessionRow: View {
