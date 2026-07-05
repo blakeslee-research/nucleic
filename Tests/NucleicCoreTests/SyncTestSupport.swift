@@ -132,7 +132,7 @@ actor FakeSyncBridge: SyncHostBridge {
 
     func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
         if let failApprovalWith { throw failApprovalWith }
-        respondedApprovals.append((id, decision))
+        respondedApprovals.append((id, decision, responder))
     }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws { sentInputs.append((id, input)) }
     func interrupt(_ id: SessionID) async throws { interrupts.append(id) }
