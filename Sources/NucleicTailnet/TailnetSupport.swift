@@ -73,15 +73,17 @@ public struct TailnetConfig: Sendable, Equatable {
         self.ephemeral = ephemeral
     }
 
-    /// DNS-label-safe tailnet node name: "nucleic-<name>" with non-alphanumerics dashed and
-    /// runs collapsed, plus an optional suffix (the Mac uses its release channel so a beta's
-    /// node doesn't collide with a dev build's).
-    public static func nodeName(for deviceName: String, suffix: String = "") -> String {
+    /// DNS-label-safe tailnet node name: "nucleic-<channel>-<name>" with non-alphanumerics
+    /// dashed and runs collapsed. The optional channel (the Mac uses its release channel) sits
+    /// ahead of the device name so a beta's node doesn't collide with a dev build's.
+    public static func nodeName(for deviceName: String, channel: String = "") -> String {
         let dashed = deviceName.lowercased().map { ch -> Character in
             ch.isASCII && (ch.isLetter || ch.isNumber) ? ch : "-"
         }
         let collapsed = String(dashed).split(separator: "-").joined(separator: "-")
-        return "nucleic-\(collapsed.isEmpty ? "device" : collapsed)\(suffix)"
+        let device = collapsed.isEmpty ? "device" : collapsed
+        let prefix = channel.isEmpty ? "" : "\(channel)-"
+        return "nucleic-\(prefix)\(device)"
     }
 
 }
