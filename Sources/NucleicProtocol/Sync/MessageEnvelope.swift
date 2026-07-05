@@ -122,6 +122,8 @@ private enum EnvelopeKey: String, CodingKey {
     case transferID, offer, chunk, accept, reject, ack
     // Relay membership push (mesh P2).
     case membership
+    // Mesh roster gossip (mesh "join").
+    case roster
 }
 
 extension ClientMsg: Codable {
