@@ -5391,6 +5391,7 @@ public final class AppStore: ConflictArbiter {
         let store = FilePairedDeviceStore(
             url: transcriptsDir.deletingLastPathComponent()
                 .appendingPathComponent("paired-devices.json"))
+        syncPairedStore = store
         // Out-of-band approval push (docs/PUSH_SETUP.md §4), active only when the relay
         // is configured — a runtime setting (env vars first, then the same-named defaults
         // keys the Settings UI writes). Relay-only by design: the APNS key stays in
