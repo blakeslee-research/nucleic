@@ -1045,10 +1045,9 @@ private struct MeshSessionRow: View {
                 Circle()
                     .fill(palette.status(summary.status, disposition: summary.disposition))
                     .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
-                    Text(summary.projectName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+                // No project subtext: the row now sits under its remote project's header (grouped by
+                // project, like local session rows), so the project name would just be a repeat.
+                Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
                 Spacer(minLength: 6)
                 if let d = summary.diffStat, d.added + d.removed > 0 {
                     Text("+\(d.added)/−\(d.removed)")
