@@ -69,22 +69,24 @@ public struct TranscriptChunk: Sendable, Codable, Equatable {
 
 /// Holder→requester: terminal success — every batch has been sent. `throughSeq` is the highest
 /// seq shipped (== the holder's tip at request time); the receiver advances its mirror cursor to
-/// it only after verifying the batches were contiguous from `afterSeq + 1`. `header` is present
-/// iff the request was a full fetch (`afterSeq == 0`), so the receiver can write line 0 of a new
-/// mirror file; nil on an incremental top-up (the mirror header already exists).
+/// it only after verifying the batches were contiguous from `afterSeq + 1`. `headerJSON` is the
+/// encoded transcript header (line 0), present iff the request was a full fetch (`afterSeq == 0`)
+/// so the receiver can write a faithful mirror file; nil on an incremental top-up (the mirror
+/// header already exists). It's carried as opaque bytes because the header type lives in the
+/// higher NucleicCore layer — only the receiver there decodes it.
 public struct TranscriptFetchComplete: Sendable, Codable, Equatable {
     public let requestID: String
     public let sessionID: SessionID
     public let throughSeq: UInt64
-    public let header: SessionHeader?
+    public let headerJSON: Data?
 
     public init(
-        requestID: String, sessionID: SessionID, throughSeq: UInt64, header: SessionHeader? = nil
+        requestID: String, sessionID: SessionID, throughSeq: UInt64, headerJSON: Data? = nil
     ) {
         self.requestID = requestID
         self.sessionID = sessionID
         self.throughSeq = throughSeq
-        self.header = header
+        self.headerJSON = headerJSON
     }
 }
 
