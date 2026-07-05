@@ -6131,11 +6131,24 @@ public final class AppStore: ConflictArbiter {
     private func startPeerClient(
         identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
     ) async {
+        // Bonjour rediscovery for sibling Macs (mesh LAN reconnect), live only while the LAN method
+        // is up. Lets the dialer find a peer that relaunched onto a new OS-assigned port before any
+        // stored hint refreshes — the direct-LAN counterpart to the relay's off-LAN healing.
+        var discovery: (any PeerLANBrowsing)?
+        #if canImport(Network)
+        if syncActiveTransports.contains(.lan) {
+            let browser = LANBrowser()
+            browser.start()
+            syncLANBrowser = browser
+            discovery = browser
+        }
+        #endif
         let client = PeerClient(
             identity: identity, store: store, dialer: MacPeerDialer(),
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: syncHostName,
-                releaseChannel: releaseChannel))
+                releaseChannel: releaseChannel),
+            discovery: discovery)
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
