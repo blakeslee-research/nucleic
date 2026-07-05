@@ -36,7 +36,7 @@ import Testing
                 #expect(request.toolCallID == "toolu_01")
                 #expect(request.risk == .destructive)
                 #expect(request.title == "Delete build/ (recursive, forced)")
-                try await backend.respond(to: request.id, .allow())
+                try await backend.respond(to: request.id, .allow(), by: "mac-ui")
             }
         }
 
