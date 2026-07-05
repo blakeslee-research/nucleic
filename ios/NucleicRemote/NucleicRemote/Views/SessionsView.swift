@@ -108,7 +108,10 @@ struct SessionsView: View {
                         }
                     }
                 }
-                .presentationDetents([.medium, .large])
+                // The composer needs only a fraction of the screen — a compact height by default,
+                // still expandable if the advanced options are opened.
+                .presentationDetents([.height(360), .large])
+                .presentationDragIndicator(.visible)
             }
             .safeAreaInset(edge: .bottom) { ConnectionChip().padding(.bottom, 8) }
         }
