@@ -50,13 +50,29 @@ put() { # <local-file> <key> <content-type> <cache-control>
     --content-type "$3" --cache-control "$4" --remote
 }
 
+# already_uploaded <key> — true if the object is already served at FEED_BASE. DMGs are immutable
+# and content-addressed by version, so once a key exists its bytes never change; a cheap HEAD
+# (no body transfer) against the public host lets us skip re-PUTting it. Requires curl; if curl is
+# absent or NUCLEIC_R2_FORCE=1, we don't skip (fall back to uploading).
+already_uploaded() { # <key>
+  [ "${NUCLEIC_R2_FORCE:-0}" = "1" ] && return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  curl -fsI -o /dev/null "$FEED_BASE/$1"
+}
+
 echo "▸ Uploading $CHANNEL → r2://$BUCKET"
 # DMGs go under the channel folder (key "<channel>/<file>.dmg") for tidy, predictable download
 # links — updates.nucleic.blakeslee.xyz/<channel>/<file>.dmg — matching the enclosure URLs
 # generate-appcast.sh wrote (--download-url-prefix "$FEED_BASE/$CHANNEL/"). They're
-# content-addressed by version → cache forever.
+# content-addressed by version → cache forever, so prior releases already in the bucket are skipped
+# (they never change): only genuinely new DMGs upload, sparing egress + ops on every re-release.
 for dmg in "${dmgs[@]}"; do
-  put "$dmg" "$CHANNEL/$(basename "$dmg")" "application/octet-stream" "public, max-age=31536000, immutable"
+  key="$CHANNEL/$(basename "$dmg")"
+  if already_uploaded "$key"; then
+    echo "  = $key (already uploaded — skipping)"
+    continue
+  fi
+  put "$dmg" "$key" "application/octet-stream" "public, max-age=31536000, immutable"
 done
 # The appcast (the Sparkle feed) stays at the bucket root, where each build's baked-in SUFeedURL
 # points it. It changes each release → short cache so updates surface quickly.
