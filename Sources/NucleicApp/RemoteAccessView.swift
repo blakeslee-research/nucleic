@@ -96,6 +96,12 @@ struct RemoteAccessSection: View {
             PairingQRSheet()
         }
 
+        // A chat stranded mid-transfer by a relaunch — surfaced regardless of remote-access state so
+        // the user can always recover their work.
+        if !store.pendingArrivedTransfers.isEmpty {
+            InterruptedArrivalsSection()
+        }
+
         if store.syncRunning {
             PairedMacsSection()
         }
@@ -106,6 +112,46 @@ struct RemoteAccessSection: View {
     }
 }
 
+/// Settings ▸ Remote ▸ Interrupted arrivals (mesh P5): chats that arrived from a peer Mac and were
+/// staged + verified here, but this Mac relaunched before the transfer committed. Each can be
+/// activated anyway (the work is on disk) or discarded.
+private struct InterruptedArrivalsSection: View {
+    @Environment(AppStore.self) private var store
+
+    private func sourceName(_ deviceID: String) -> String {
+        store.pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
+    }
+
+    var body: some View {
+        Section("Interrupted arrivals") {
+            Text("These chats arrived from another Mac but weren't finished before this Mac "
+                 + "restarted. Their work is here — activate to keep it, or discard it.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(store.pendingArrivedTransfers) { prompt in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(prompt.title.isEmpty ? "Untitled chat" : prompt.title)
+                            .font(.callout).lineLimit(1)
+                        Text("from \(sourceName(prompt.sourceDeviceID))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Activate") {
+                        Task { await store.activateArrivedSession(prompt.transferID) }
+                    }
+                    .buttonStyle(.borderless)
+                    Button("Discard", role: .destructive) {
+                        Task { await store.discardArrivedSession(prompt.transferID) }
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.red)
+                }
+            }
+        }
+    }
+}
+
 /// Settings ▸ Remote ▸ Paired Macs (mesh P4): the sibling Macs this one is paired with,
 /// with live presence and the connection method in use. "Pair another Mac…" is the joining
 /// side of the ceremony — the *other* Mac opens its pairing window (Add device…), the link
@@ -113,6 +159,14 @@ struct RemoteAccessSection: View {
 private struct PairedMacsSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairMac = false
+    @State private var handoffTarget: HandoffTarget?
+
+    /// The connected peer a bulk hand-off sheet targets (mesh P5). A tiny Identifiable wrapper so the
+    /// sheet is driven by `.sheet(item:)` rather than a stale `PairedDevice`.
+    private struct HandoffTarget: Identifiable {
+        let id: String        // deviceID
+        let label: String
+    }
 
     private var pairedMacs: [PairedDevice] {
         store.pairedDevices.filter { $0.kind == .mac }
@@ -145,6 +199,14 @@ private struct PairedMacsSection: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
+                        // Bulk hand-off (mesh P5): only for a peer that's connected and advertising it
+                        // can receive transfers — matches the single-session "Move to Mac" gate.
+                        if online, presence?.canReceiveSessionTransfer == true {
+                            Button("Hand off…") {
+                                handoffTarget = HandoffTarget(id: mac.deviceID, label: mac.label)
+                            }
+                            .buttonStyle(.borderless)
+                        }
                         Button("Revoke") { Task { await store.revokeDevice(mac.deviceID) } }
                             .buttonStyle(.borderless)
                             .foregroundStyle(.red)
@@ -167,6 +229,97 @@ private struct PairedMacsSection: View {
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
         }
+        .sheet(item: $handoffTarget) { target in
+            HandoffSheet(deviceID: target.id, label: target.label)
+        }
+    }
+}
+
+/// Bulk hand-off (mesh P5): pick which live chats to move to one connected peer Mac at once —
+/// the "take the laptop home, hand its sessions to the Mac that stays" flow. Each selected chat
+/// rides the same single-session transfer path, run in sequence.
+private struct HandoffSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let deviceID: String
+    let label: String
+
+    @State private var sessions: [NucleicCore.SessionSummary] = []
+    @State private var selected: Set<SessionID> = []
+    @State private var loaded = false
+    @State private var moving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Hand off to \(label)").font(.title2).bold()
+
+            if !loaded {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 120)
+            } else if sessions.isEmpty {
+                Text("No chats are ready to move. A chat must be idle, standalone (not part of a "
+                     + "stack), and have its own worktree.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text("Each chat is quiesced, bundled, and reopened on \(label). It leaves this Mac "
+                     + "as a “Moved to \(label)” tombstone.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button(selected.count == sessions.count ? "Deselect all" : "Select all") {
+                        selected = selected.count == sessions.count ? [] : Set(sessions.map(\.id))
+                    }
+                    .buttonStyle(.borderless).font(.caption)
+                    Spacer()
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(sessions) { summary in
+                            Toggle(isOn: Binding(
+                                get: { selected.contains(summary.id) },
+                                set: { on in
+                                    if on { selected.insert(summary.id) } else { selected.remove(summary.id) }
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(summary.title).lineLimit(1)
+                                    Text(store.project(summary.projectID)?.name ?? "")
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(minHeight: 160)
+            }
+
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                if !sessions.isEmpty {
+                    Button(moving ? "Moving…" : moveButtonTitle) {
+                        moving = true
+                        Task {
+                            await store.moveSessionsToPeer(Array(selected), to: deviceID, label: label)
+                            dismiss()
+                        }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(selected.isEmpty || moving)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 440, height: 480)
+        .task {
+            sessions = await store.transferableSessions()
+            selected = Set(sessions.map(\.id))   // default: hand off everything
+            loaded = true
+        }
+    }
+
+    private var moveButtonTitle: String {
+        selected.count == 1 ? "Move 1 chat" : "Move \(selected.count) chats"
     }
 }
 

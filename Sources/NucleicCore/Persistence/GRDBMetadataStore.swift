@@ -228,6 +228,13 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                   WHERE state NOT IN ('committed', 'activated');
                 """)
         }
+        migrator.registerMigration("v24-transfer-provenance") { db in
+            // Where a transferred session arrived from (mesh P5): the source Mac's `HostID`, set by
+            // the importer at staging. Drives a "Arrived from <Mac>" note. Nullable — nil for a
+            // session created here — so existing rows migrate untouched.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN arrived_from_device_id TEXT;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN arrived_at DATETIME;")
+        }
         return migrator
     }
 
@@ -561,6 +568,8 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var archived_at: Date?
     var moved_to_device_id: String?
     var moved_at: Date?
+    var arrived_from_device_id: String?
+    var arrived_at: Date?
     var unseen_completion: Bool
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
@@ -602,6 +611,8 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         archived_at = s.archivedAt
         moved_to_device_id = s.movedToDeviceID
         moved_at = s.movedAt
+        arrived_from_device_id = s.arrivedFromDeviceID
+        arrived_at = s.arrivedAt
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
@@ -646,6 +657,8 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             archivedAt: archived_at,
             movedToDeviceID: moved_to_device_id,
             movedAt: moved_at,
+            arrivedFromDeviceID: arrived_from_device_id,
+            arrivedAt: arrived_at,
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,
