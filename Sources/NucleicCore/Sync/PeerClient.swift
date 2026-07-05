@@ -675,6 +675,16 @@ public actor PeerClient {
             case .transferReady(let id): transferSinks[deviceID]?.yield(.ready(id))
             case .transferCommitted(let id): transferSinks[deviceID]?.yield(.committed(id))
             case .transferChunkAck(let ack): transferSinks[deviceID]?.yield(.chunkAck(ack))
+            // Full-transcript fetch replies (mesh sync) — route by requestID to the matching
+            // sink. `complete`/`unavailable` are terminal, so finish the sink after yielding.
+            case .transcriptChunk(let chunk):
+                fetchSinks[chunk.requestID]?.continuation.yield(.chunk(chunk))
+            case .transcriptFetchComplete(let done):
+                fetchSinks[done.requestID]?.continuation.yield(.complete(done))
+                finishFetch(done.requestID)
+            case .transcriptUnavailable(let un):
+                fetchSinks[un.requestID]?.continuation.yield(.unavailable(un))
+                finishFetch(un.requestID)
             case .wireError(let wire):
                 // Pre-session failures ("handshake closed" from a one-sided revoke or a host
                 // mid-restart) arrive here too, not just as `.failed` — gate them the same way
