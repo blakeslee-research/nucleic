@@ -282,6 +282,7 @@ final class RemoteStore: ObservableObject {
     // MARK: - Lifecycle
 
     func onAppear() {
+        setupLiveActivityBridge()
         if demoMode { seedDemo(); return }
         // Re-plan every connection the moment the network path changes (left Wi-Fi, joined a
         // network, cellular⇄Wi-Fi) — the proactive half of "immediate switchover".
