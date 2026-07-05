@@ -478,6 +478,8 @@ actor ConnectionHandler {
             send(.approvalResolved(resolved))  // harmless to all; clients dismiss by id
         case .sessionUpdated(let summary):
             send(.sessionUpdated(summary))
+        case .sessionList(let list):
+            send(.sessionList(list))  // a deletion: clients replace their mirrored list
         case .dashboard(let snapshot):
             send(.dashboard(snapshot))  // Home/Projects/To-Dos refresh
         }

@@ -387,6 +387,19 @@ public actor PeerClient {
         await liveClients[deviceID]?.send(.approvalRespond(id, decision))
     }
 
+    /// Send any control-scope verb to a peer Mac (mesh session parity): favorite / archive /
+    /// delete / interrupt / rename / model / effort / start-chat — the same wire verbs a phone
+    /// uses, and mesh Macs grant each other control scope. The owner's `sessionUpdated` /
+    /// `sessionList` / `dashboard` broadcasts carry the result back into this Mac's mirrored
+    /// presence. Returns false when the peer isn't connected, so the caller can surface the
+    /// failure instead of pretending the verb landed.
+    @discardableResult
+    public func sendCommand(_ msg: ClientMsg, to deviceID: String) async -> Bool {
+        guard let client = liveClients[deviceID] else { return false }
+        await client.send(msg)
+        return true
+    }
+
     /// Re-read the store and start/stop per-peer dial loops to match it. Call after anything
     /// that changes the peer table (pairing, revoking, an inbound mac pairing to our host).
     public func reconcile() async {

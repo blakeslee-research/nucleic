@@ -234,6 +234,168 @@ struct ProjectView: View {
 
 }
 
+/// The overview page for a project that lives on a *peer* Mac (mesh session sync) — the same
+/// information architecture as `ProjectView` (header, stat row, needs-attention, recent work),
+/// driven by the mirrored session summaries instead of this Mac's records, so opening a remote
+/// project reads like opening a local one. What can't ride the wire yet stays absent rather
+/// than inert: no settings sheet, no Build/Run, no summary digests, no to-do section.
+struct RemoteProjectView: View {
+    let project: ProjectSummary
+    @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
+
+    private var active: [SessionSummary] { store.summaries(for: project) }
+    private var needsAttention: [SessionSummary] {
+        active.filter {
+            $0.status == .awaitingApproval
+                || ($0.status == .awaitingInput && $0.disposition != .completed)
+        }
+    }
+    private var recent: [SessionSummary] { Array(active.prefix(8)) }
+    private var activeCount: Int { active.filter { !$0.status.isTerminal }.count }
+    private var changedFiles: Int {
+        active.compactMap { $0.diffStat?.filesChanged }.reduce(0, +)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                header
+                HStack(spacing: 16) {
+                    ProjectStat(value: active.count, label: "Chats", icon: "bubble.left.and.bubble.right")
+                    ProjectStat(value: activeCount, label: "Active", icon: "bolt")
+                    ProjectStat(value: needsAttention.count, label: "Needs you", icon: "hand.raised",
+                                tint: needsAttention.isEmpty ? nil : palette.attention)
+                    ProjectStat(value: changedFiles, label: "Changed files", icon: "doc.on.doc")
+                }
+                if !needsAttention.isEmpty { attentionSection }
+                recentSection
+            }
+            .padding(32)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollContentBackground(.hidden)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center) {
+                Text(project.name)
+                    .font(.system(size: 34, weight: .bold))
+                if project.isNucleicControlled {
+                    Image(systemName: "atom")
+                        .font(.title3)
+                        .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                        .offset(y: 2)
+                        .help("Nucleic Control project")
+                }
+                // The globe that marks this project in the sidebar — the one differentiator
+                // from a local overview.
+                Image(systemName: "globe")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .offset(y: 2)
+                    .help("On \(project.hostLabel ?? "another Mac") — mirrored live over the mesh")
+                Spacer()
+                Button {
+                    // Starts an idle chat on the owner (the same wire verb a phone uses); it
+                    // appears in the sidebar through the owner's broadcasts.
+                    Task { await store.startRemoteChat(in: project, message: "") }
+                } label: {
+                    Label("New chat", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            HStack(spacing: 6) {
+                if project.isNucleicControlled {
+                    Text("Nucleic Control active")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                    Text("·")
+                }
+                Image(systemName: "globe")
+                Text("Lives on \(project.hostLabel ?? "another Mac")")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var attentionSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Needs your attention").font(.headline)
+            VStack(spacing: 0) {
+                ForEach(Array(needsAttention.enumerated()), id: \.element.sidebarRowID) { index, summary in
+                    if index > 0 { Divider() }
+                    row(summary)
+                }
+            }
+            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.attention.opacity(0.28), lineWidth: 1))
+        }
+    }
+
+    private var recentSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recent work").font(.headline)
+            if recent.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("No chats yet")
+                        .font(.callout.weight(.medium))
+                    Text("Start one with the New chat button above — it runs on \(project.hostLabel ?? "its Mac").")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(18)
+                .background(AppTheme.surface, in: .rect(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(recent.enumerated()), id: \.element.sidebarRowID) { index, summary in
+                        if index > 0 { Divider() }
+                        row(summary)
+                    }
+                }
+                .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ summary: SessionSummary) -> some View {
+        Button { store.openSession(summary) } label: {
+            HStack(spacing: 10) {
+                Circle().fill(palette.status(summary.status, disposition: summary.disposition))
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(summary.title).lineLimit(1)
+                    HStack(spacing: 8) {
+                        Text(summary.statusLabel)
+                        Text("·")
+                        Text(relativeTime(summary.updatedAt))
+                        if let diff = summary.diffStat, diff.filesChanged > 0 {
+                            Text("·")
+                            Text("+\(diff.added) −\(diff.removed)").monospaced()
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 /// One recent chat in the "Recent work" feed: a clickable header plus the lines
 /// distilled from its cached summary, each of which also opens the chat — so a
 /// returning user can skim what every chat was up to and jump straight in.
