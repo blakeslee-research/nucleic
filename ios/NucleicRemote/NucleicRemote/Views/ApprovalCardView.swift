@@ -83,7 +83,6 @@ struct ApprovalCardView: View {
         }
         .padding()
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .onChange(of: approval.id) { _, _ in biometricPassed = false; authError = nil }
     }
 
     private func alwaysLabel(_ scope: AlwaysScope) -> String {
