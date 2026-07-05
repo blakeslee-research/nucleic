@@ -89,19 +89,24 @@ enum KeychainOwnedAccess {
     static func set(_ base: [String: Any], label: String = "Nucleic") -> OSStatus {
         var identity = base
         identity.removeValue(forKey: kSecValueData as String)
+
+        // Always write a login-Keychain copy as a durable mirror. Reads prefer the data-protection
+        // copy (see `copyData`), so this mirror stays unread — and therefore silent — whenever the
+        // entitlement is present; it exists purely so the secret survives a build that can no longer
+        // reach the data-protection Keychain. Dropping this mirror is what stranded the host identity
+        // when the keychain-access-groups entitlement was removed.
+        SecItemDelete(identity as CFDictionary)
+        let loginStatus = addLoginKeychain(base, label: label)
+
         if dataProtectionAvailable {
             SecItemDelete(dataProtection(identity) as CFDictionary)
             var add = dataProtection(base)
             add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
             let status = SecItemAdd(add as CFDictionary, nil)
-            if status == errSecSuccess {
-                SecItemDelete(identity as CFDictionary)  // clear any legacy login copy too
-                return status
-            }
-            // Fall through to the login Keychain if the data-protection add was rejected.
+            if status == errSecSuccess { return status }
+            // Data-protection add rejected — the login mirror above still holds the secret.
         }
-        SecItemDelete(identity as CFDictionary)
-        return addLoginKeychain(base, label: label)
+        return loginStatus
     }
 
     /// Remove the secret from both Keychains. Succeeds whether or not one was present.
