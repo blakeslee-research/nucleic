@@ -399,7 +399,7 @@ private struct PairMacSheet: View {
         error = nil
         defer { pairing = false }
         do {
-            try await store.pairPeerMac(code: code)
+            try await store.joinMesh(with: code)
             dismiss()
         } catch let pairError as PeerPairError {
             error = pairError.errorDescription
