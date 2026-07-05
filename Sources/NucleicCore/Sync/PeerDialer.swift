@@ -68,6 +68,13 @@ public struct MacPeerDialer: PeerDialer {
             #else
             throw PeerDialError.unreachable("LAN dialing unavailable on this platform")
             #endif
+        case .bonjour(let serviceName, let domain):
+            #if canImport(Network)
+            return try await LANDialChannel.dial(
+                serviceName: serviceName, domain: domain, timeout: lanTimeout)
+            #else
+            throw PeerDialError.unreachable("Bonjour dialing unavailable on this platform")
+            #endif
         case .tailnet(let host, let port):
             return try await TailnetNode.shared.dial(host: host, port: port)
         case .relay(let baseURLString, let membershipToken):
