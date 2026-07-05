@@ -5241,6 +5241,22 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync server lifecycle (iPhone remote access)
 
+    /// UserDefaults key recording whether the user has remote access ("Allow paired devices to
+    /// monitor and approve") switched on, so it can be restored after the process relaunches —
+    /// notably a Sparkle auto-update, which quits and respawns the app. `syncRunning` itself is
+    /// in-memory only; without this the toggle came back off after every update and paired devices
+    /// never reconnected. Written from the user's toggle action, not the internal `restartIfRunning`
+    /// bounces, so a transport/relay change never clears the intent.
+    public static let remoteEnabledDefaultsKey = "nucleic.remote.enabled"
+
+    /// Restore remote access on launch when the user last had it on. Called once from the app's
+    /// startup task; a no-op when it was off. Safe to await off the main startup path — the tailnet
+    /// branch can block on a browser login for minutes, and `startSyncServer` is single-flight.
+    public func resumeRemoteAccessIfEnabled() async {
+        guard UserDefaults.standard.bool(forKey: Self.remoteEnabledDefaultsKey) else { return }
+        await startSyncServer()
+    }
+
     /// Start advertising + listening for remote clients (SYNC §3.1) on **every** connection
     /// method the Settings checkboxes enable — LAN (Bonjour + TCP) and/or the user's
     /// tailnet — merged by `CompositeSyncListener`. A method that fails to start degrades
