@@ -127,6 +127,8 @@ extension SyncHostBridge {
     public var localAddresses: PeerAddresses? { get async { nil } }
     public func approveMacPairing(deviceID: String, label: String) async -> Bool { true }
     public func meshPeersChanged() async {}
+    public func meshRoster() async -> MeshRosterPush { MeshRosterPush() }
+    public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {}
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         [.transferReject(TransferReject(
