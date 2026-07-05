@@ -184,6 +184,13 @@ public actor PeerClient {
     /// session at a time, streaming its transcript/approvals here to render + interact with it.
     private var openSessionSub: (deviceID: String, sessionID: SessionID,
                                  continuation: AsyncStream<RemoteSessionUpdate>.Continuation)?
+    /// In-flight full-transcript fetches (mesh sync), keyed by `requestID` — the coordinator runs
+    /// several concurrently (one per session it's backfilling), and a holder could even serve the
+    /// same session to two callers at different cursors, so replies are correlated by request id,
+    /// not by session. Each entry remembers its `deviceID` so a peer's disconnect can fail all of
+    /// its open fetches at once.
+    private var fetchSinks: [String: (deviceID: String,
+                                      continuation: AsyncStream<TranscriptFetchUpdate>.Continuation)] = [:]
     /// Where a roster a peer Mac gossips is merged (mesh "join"). Set by the app to route into its
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
