@@ -108,7 +108,7 @@ import Testing
         var outcome: RunFinished.Outcome?
         for try await event in backend.start(run) {
             if case .approvalRequested(let request) = event.kind {
-                try await backend.respond(to: request.id, .deny(reason: "not on my machine"))
+                try await backend.respond(to: request.id, .deny(reason: "not on my machine"), by: "mac-ui")
             }
             if case .approvalResolved(let resolved) = event.kind {
                 sawResolution = true
