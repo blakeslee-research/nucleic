@@ -397,8 +397,6 @@ private struct PairMacSheet: View {
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
-    @State private var authKey: String = TailnetAuthStore.loadAuthKey() ?? ""
-    @FocusState private var authKeyFocused: Bool
 
     /// The enabled method set; an empty stored string defers to `resolveEnabled`, which
     /// migrates the legacy single-choice picker value.
