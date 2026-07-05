@@ -403,6 +403,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = shipBranch
         self.contextInputTokens = contextInputTokens
         self.updatedAt = updatedAt
+        self.lastUserMessageAt = lastUserMessageAt
         self.movedTo = movedTo
         self.arrivedFrom = arrivedFrom
     }
