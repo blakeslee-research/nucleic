@@ -724,6 +724,20 @@ struct PairingQRSheet: View {
         }
     }
 
+    /// Copy the join code and briefly flip the button to a checkmark — same confirmation
+    /// pattern as `CopyButton`, inlined here so the prominent labeled button owns its state.
+    private func copyCode() {
+        guard let qr = store.pairingQR else { return }
+        Clipboard.copy(qr)
+        withAnimation(.easeOut(duration: 0.12)) { copiedCode = true }
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(1.4))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) { copiedCode = false }
+        }
+    }
+
     private static func qrImage(_ string: String) -> NSImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
