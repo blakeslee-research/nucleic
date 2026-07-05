@@ -90,7 +90,6 @@ final class LiveActivityManager {
             }
             return
         }
-        _ = activity
         enqueue(state)
     }
 
