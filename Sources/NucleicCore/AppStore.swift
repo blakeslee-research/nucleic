@@ -167,7 +167,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.disposition = wire.disposition
         self.diffStat = wire.diffStat
         self.pendingApprovalCount = wire.pendingApprovalCount
-        self.pendingQuestionCount = nil
+        self.pendingQuestionCount = wire.pendingQuestionCount
         self.auto = wire.auto
         self.effort = wire.effort
         self.favorite = wire.favorite
