@@ -612,6 +612,12 @@ public final class AppStore: ConflictArbiter {
         root: transcriptsDir.deletingLastPathComponent()
             .appendingPathComponent("mirrors", isDirectory: true))
 
+    /// Keeps transcript mirrors caught up with the mesh (full-transcript mesh sync). Created when
+    /// the peer client starts; nil while the sync server is down. Driven by peer presence updates
+    /// and a periodic ticker.
+    private var transcriptSyncCoordinator: TranscriptSyncCoordinator?
+    private var transcriptSyncTicker: Task<Void, Never>?
+
     /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
     private let mergeQueue = MergeQueue()
