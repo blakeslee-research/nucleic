@@ -6212,6 +6212,22 @@ public final class AppStore: ConflictArbiter {
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
             }
         }
+        // The tailnet counterpart to the LAN re-push above: the tsnet node registers/comes up
+        // asynchronously (a first-run browser login can take a while), so the initial address
+        // snapshot carries no tailnet IP. Watch the node's status and re-publish our addresses each
+        // time it reaches `.running`, so every connected peer's `addressUpdate` finally learns our
+        // tailnet endpoint — without which an off-LAN reconnect has nothing to dial.
+        if syncActiveTransports.contains(.tailnet) {
+            tailnetAddressTask?.cancel()
+            tailnetAddressTask = Task { [weak self] in
+                for await status in await TailnetNode.shared.statusStream() {
+                    guard let self, self.syncHost === host, !Task.isCancelled else { return }
+                    if case .running = status {
+                        await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
+                    }
+                }
+            }
+        }
     }
 
     /// UserDefaults key holding the last LAN listener port, so a relaunch can reuse it and keep a
