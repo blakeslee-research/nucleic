@@ -359,12 +359,13 @@ private struct PairMacSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Pair another Mac").font(.title2).bold()
+            Text("Join another Mac").font(.title2).bold()
             Text("On the other Mac, turn on remote access, click “Add device…”, copy the "
-                 + "pairing link, and paste it here. Its user confirms the pairing over there.")
+                 + "join link, and paste it here. Its user confirms over there — and this joins "
+                 + "you to its whole group, not just that one Mac.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            TextField("Pairing link", text: $code, prompt: Text("nucleic://pair?d=…"))
+            TextField("Join link", text: $code, prompt: Text("nucleic://pair?d=…"))
                 .autocorrectionDisabled()
                 .disabled(pairing)
             if pairing {
