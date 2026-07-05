@@ -25,8 +25,9 @@ public protocol SyncHostBridge: Sendable {
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot?
 
     /// First-responder-wins approval (SYNC §5.4). Throws `WireError(.alreadyResolved)` if the
-    /// race was lost, `.unknownSession` if gone.
-    func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws
+    /// race was lost, `.unknownSession` if gone. `responder` is the `ResponderLabel` of the
+    /// remote device answering (recorded as `ApprovalResolved.decidedBy`).
+    func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws
 
     /// Queue a follow-up user turn (scope ≥ approve).
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws
