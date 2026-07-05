@@ -94,12 +94,6 @@ private struct LockScreenView: View {
             ForEach(state.lines.prefix(3)) { line in
                 SessionRow(line: line)
             }
-
-            // Aggregate churn footer — how much work is in flight right now.
-            if state.hasChurn {
-                Divider().overlay(Color.white.opacity(0.12))
-                ChurnLine(state: state)
-            }
         }
         .padding(14)
         .foregroundStyle(.white)
