@@ -5904,7 +5904,8 @@ extension AppStore: SyncHostBridge {
             canFetchDiff: true,
             canListPeers: true,
             canUpdateAddresses: true,
-            canReceiveSessionTransfer: true)
+            canReceiveSessionTransfer: true,
+            canSyncRoster: true)
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
