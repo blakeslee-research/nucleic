@@ -806,7 +806,10 @@ public actor PeerClient {
         record.label = welcome.host.hostName
         record.lastSeenAt = Date()
         if let fresh = welcome.addresses, !fresh.isEmpty {
-            record.addresses = fresh
+            // Merge per-field, don't replace: a welcome sent while the peer's tailnet node is still
+            // coming up carries a LAN-only snapshot, and a blob-replace would wipe the tailnet IP we
+            // need to reach it once we're off its LAN. See `PeerAddresses.merged(with:)`.
+            record.addresses = record.addresses?.merged(with: fresh) ?? fresh
         }
         await store.upsert(record)
     }
