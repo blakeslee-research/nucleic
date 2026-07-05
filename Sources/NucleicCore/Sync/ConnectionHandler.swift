@@ -72,6 +72,16 @@ actor ConnectionHandler {
     /// to skip pushing to phones that already hold a live socket.
     func connectedDeviceID() -> String { deviceID }
 
+    /// The authenticated peer's `ResponderLabel` — its paired name (falling back to its device
+    /// kind) plus the short fingerprint of its identity key — stamped as `decidedBy` when it
+    /// answers an approval. The `deviceID` is the full host id (SHA-256 hex of the static key),
+    /// whose 16-char prefix is exactly that key's fingerprint.
+    private func responderLabel() async -> String {
+        let paired = await store.device(deviceID)?.label
+        let name = (paired?.isEmpty == false ? paired : nil) ?? peerKind.displayName
+        return ResponderLabel.compose(name: name!, fingerprint: String(deviceID.prefix(16)))
+    }
+
     // MARK: - Lifecycle
 
     func run() async {
