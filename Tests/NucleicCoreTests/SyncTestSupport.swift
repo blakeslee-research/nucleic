@@ -226,6 +226,15 @@ final class LoopbackPeerDialer: PeerDialer, @unchecked Sendable {
     }
 }
 
+/// A canned `PeerLANBrowsing` for mesh Bonjour-rediscovery tests: returns the endpoint mapped to a
+/// peer's static-key fingerprint, or nil when it isn't "on the LAN".
+struct StubLANBrowser: PeerLANBrowsing {
+    let byFingerprint: [String: PeerEndpoint]
+    func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint? {
+        byFingerprint[fingerprint]
+    }
+}
+
 /// Buffers a `SyncClient` event stream (single-iterator) so a test can await successive
 /// matches without re-iterating. `waitFor` resolves from the buffer or suspends until a
 /// matching event arrives.
