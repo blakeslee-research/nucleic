@@ -69,13 +69,12 @@ public enum SyncTransportSetting {
 
     /// This Mac's embedded-node config. The state directory is the node's identity on the
     /// tailnet — per release channel, so a beta and a local dev build don't fight over one
-    /// registration — and the auth key comes from the Keychain (`TailnetAuthStore`), needed
-    /// only until that state exists.
+    /// registration. The node registers via interactive browser login on first start; once
+    /// the state directory holds a registered identity, later starts are silent.
     public static func nodeConfig(hostName: String) -> TailnetConfig {
         TailnetConfig(
             hostName: tailnetHostName(hostName),
-            stateDirectory: stateDirectory,
-            authKey: TailnetAuthStore.loadAuthKey())
+            stateDirectory: stateDirectory)
     }
 
     private static var stateDirectory: URL {
