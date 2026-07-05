@@ -176,33 +176,32 @@ private struct InterruptedArrivalsSection: View {
     }
 }
 
-/// Settings ▸ Remote ▸ Paired Macs (mesh P4): the sibling Macs this one is paired with,
-/// with live presence and the connection method in use. "Pair another Mac…" is the joining
-/// side of the ceremony — the *other* Mac opens its pairing window (Add device…), the link
-/// is copied from its QR sheet, and pasted here.
-private struct PairedMacsSection: View {
+/// The sibling Macs this one is meshed with (mesh P4): live presence and the connection
+/// method in use, plus joining and leaving. Rendered inside the combined "Mesh" section
+/// (it has no Section of its own). "Join mesh…" is the joining side of the ceremony — the
+/// *other* Mac opens its pairing window (Add device…), the link is copied from its QR
+/// sheet, and pasted here; it's hidden once this Mac is already a mesh member. Bulk hand-off
+/// lives elsewhere now, so there's no per-peer "Hand off…" here.
+private struct MeshMacsView: View {
     @Environment(AppStore.self) private var store
     @State private var showPairMac = false
-    @State private var handoffTarget: HandoffTarget?
     @State private var confirmLeave = false
-
-    /// The connected peer a bulk hand-off sheet targets (mesh P5). A tiny Identifiable wrapper so the
-    /// sheet is driven by `.sheet(item:)` rather than a stale `PairedDevice`.
-    private struct HandoffTarget: Identifiable {
-        let id: String        // deviceID
-        let label: String
-    }
 
     private var pairedMacs: [PairedDevice] {
         store.pairedDevices.filter { $0.kind == .mac }
     }
 
     var body: some View {
-        Section("Mesh") {
-            Button {
-                showPairMac = true
-            } label: {
-                Label("Join another Mac…", systemImage: "link")
+        Group {
+            // Only offer joining when this Mac isn't already in a mesh — a member grows the
+            // group by having *new* Macs join it (scan/paste its code), not by joining outward
+            // again, which would be joining a group it's already in.
+            if pairedMacs.isEmpty {
+                Button {
+                    showPairMac = true
+                } label: {
+                    Label("Join mesh…", systemImage: "link")
+                }
             }
 
             ForEach(pairedMacs, id: \.deviceID) { mac in
@@ -224,14 +223,6 @@ private struct PairedMacsSection: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        // Bulk hand-off (mesh P5): only for a peer that's connected and advertising it
-                        // can receive transfers — matches the single-session "Move to Mac" gate.
-                        if online, presence?.canReceiveSessionTransfer == true {
-                            Button("Hand off…") {
-                                handoffTarget = HandoffTarget(id: mac.deviceID, label: mac.label)
-                            }
-                            .buttonStyle(.borderless)
-                        }
                         Button("Revoke") { Task { await store.revokeDevice(mac.deviceID) } }
                             .buttonStyle(.borderless)
                             .foregroundStyle(.red)
@@ -269,9 +260,6 @@ private struct PairedMacsSection: View {
         }
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
-        }
-        .sheet(item: $handoffTarget) { target in
-            HandoffSheet(deviceID: target.id, label: target.label)
         }
     }
 }
