@@ -59,8 +59,11 @@ struct MeshUnifiedSidebarTests {
     // MARK: Wire → local summary mapping
 
     @Test func wireSummaryMapsIntoLocalShapeWithOrigin() {
-        let wire = wireSession("s-1", favorite: true)
+        let wire = wireSession("s-1", favorite: true, lastUserMessageAt: t0.addingTimeInterval(-30))
         let summary = SessionSummary(wire: wire, hostID: "peer-A")
+        // The last-user-message stamp is carried on the wire, so the sidebar orders remote rows
+        // on the last turn rather than reshuffling on every bit of agent activity.
+        #expect(summary.lastUserMessageAt == wire.lastUserMessageAt)
         #expect(summary.id.rawValue == "s-1")
         #expect(summary.projectID.rawValue == "remote-p1")
         #expect(summary.title == "remote chat")
