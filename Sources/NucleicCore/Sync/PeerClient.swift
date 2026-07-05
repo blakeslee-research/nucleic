@@ -109,6 +109,10 @@ public actor PeerClient {
         /// current by its `.sessionUpdated` broadcasts; cleared the moment the connection drops, so
         /// a Mac that leaves the mesh takes its sessions with it.
         public var sessions: [WireSessionSummary]
+        /// The peer Mac's dashboard projection (mesh session sync) — its Home counts / projects /
+        /// to-dos / activity, so this Mac can fold them into a union "stats" view. `nil` until the
+        /// peer's `.dashboard` arrives; cleared on disconnect.
+        public var dashboard: DashboardSnapshot?
         /// Whether this peer can receive a session transfer (mesh P5) — the "Move to <Mac>"
         /// picker filters on it. Learned from the peer's welcome capabilities.
         public var canReceiveSessionTransfer: Bool
@@ -118,7 +122,7 @@ public actor PeerClient {
             deviceID: String, label: String, kind: PeerKind = .mac,
             connected: Bool = false, transport: SyncTransportHint? = nil,
             grantedScope: DeviceScope? = nil, remotePeers: [PeerSummary] = [],
-            sessions: [WireSessionSummary] = [],
+            sessions: [WireSessionSummary] = [], dashboard: DashboardSnapshot? = nil,
             canReceiveSessionTransfer: Bool = false,
             lastError: String? = nil
         ) {
@@ -130,6 +134,7 @@ public actor PeerClient {
             self.grantedScope = grantedScope
             self.remotePeers = remotePeers
             self.sessions = sessions
+            self.dashboard = dashboard
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
             self.lastError = lastError
         }
@@ -435,7 +440,8 @@ public actor PeerClient {
             setPresence(deviceID) {
                 $0.connected = false
                 $0.transport = nil
-                $0.sessions = []   // a disconnected peer's sessions leave the mesh view
+                $0.sessions = []       // a disconnected peer's sessions leave the mesh view
+                $0.dashboard = nil     // …and its stats drop out of the union
             }
             consecutiveFailures = sawSession ? 0 : consecutiveFailures + 1
             let delay = min(
@@ -479,9 +485,11 @@ public actor PeerClient {
                 if welcome.capabilities.canListPeers {
                     await client.send(.listPeers)
                 }
-                // Mesh session sync: pull the peer's session list. Its `.sessionUpdated` broadcasts
-                // then keep it live (the host fans them out to every connected client, incl. peers).
+                // Mesh session sync: pull the peer's session list + dashboard. Their `.sessionUpdated`
+                // / `.dashboard` broadcasts then keep both live (the host fans them out to every
+                // connected client, incl. peers).
                 await client.send(.listSessions)
+                await client.send(.listDashboard)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
             case .sessionList(let list):
@@ -494,6 +502,8 @@ public actor PeerClient {
                         p.sessions.append(summary)
                     }
                 }
+            case .dashboard(let snapshot):
+                setPresence(deviceID) { $0.dashboard = snapshot }
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).
             case .transferAccept(let a): transferSinks[deviceID]?.yield(.accept(a))

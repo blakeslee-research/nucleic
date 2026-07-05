@@ -158,6 +158,9 @@ import NucleicProtocol
         let bridge = FakeSyncBridge(
             sessions: [summary("s1"), summary("s2")],
             localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        await bridge.setDashboard(DashboardSnapshot(
+            counts: DashboardCounts(projects: 2, chats: 5, activeChats: 1, messages: 20, activeDays: 3, tokens: 1000),
+            activity: [], projects: [], todos: [], usage: nil, statusFeeds: []))
         let a = try await HostEnd(bridge: bridge)
         let dialer = LoopbackPeerDialer()
         dialer.route(host: "mac-a.local", to: a.listener)
@@ -168,6 +171,9 @@ import NucleicProtocol
         // The peer's session list mirrors into presence.
         let synced = await poll { (await b.presences()).filter { $0.connected && $0.sessions.count == 2 } }
         #expect(Set(synced.first?.sessions.map(\.sessionID.rawValue) ?? []) == ["s1", "s2"])
+        // …and so does its dashboard (for the union stats).
+        let dashed = await poll { (await b.presences()).filter { $0.dashboard?.counts.chats == 5 } }
+        #expect(dashed.first?.dashboard?.counts.tokens == 1000)
 
         // A live broadcast from the host adds a session (the host fans it to every client).
         await bridge.push(.sessionUpdated(summary("s3", status: .awaitingApproval)))

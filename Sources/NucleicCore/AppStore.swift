@@ -767,6 +767,26 @@ public final class AppStore: ConflictArbiter {
     public var meshHosts: [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && !$0.sessions.isEmpty }
     }
+
+    /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
+    /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
+    /// every Mac in the mesh shows identical totals. Equal to the local counts when no peer is
+    /// connected. Per-session totals sum across Macs; `activeDays` takes the max (days can't be summed
+    /// without double-counting a day two Macs were both active, and the counts alone lack per-day
+    /// granularity). The activity grid + project/to-do lists stay per-Mac for now.
+    public var meshDashboard: DashboardStats {
+        var merged = dashboard
+        for peer in meshPeers {
+            guard peer.connected, let c = peer.dashboard?.counts else { continue }
+            merged.projects += c.projects
+            merged.chats += c.chats
+            merged.activeChats += c.activeChats
+            merged.messages += c.messages
+            merged.tokens += c.tokens
+            merged.activeDays = max(merged.activeDays, c.activeDays)
+        }
+        return merged
+    }
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
     public private(set) var inboundConnectedDeviceIDs: Set<String> = []
