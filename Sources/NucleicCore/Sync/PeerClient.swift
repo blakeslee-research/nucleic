@@ -318,7 +318,12 @@ public actor PeerClient {
     /// Subscribe to a peer Mac's session and stream its transcript/approvals here so the app can
     /// render + interact with it. Supersedes any previously open remote session (one at a time).
     /// Returns an empty, immediately-finished stream if the peer isn't connected.
-    public func openRemoteSession(_ sessionID: SessionID, on deviceID: String) -> AsyncStream<RemoteSessionUpdate> {
+    /// `sinceSeq` resumes the subscription from a cursor: nil ⇒ the host's cold 200-event tail;
+    /// a value (incl. 0) ⇒ the host replays every event after it (full-transcript mesh sync), so
+    /// a viewer seeded from a local mirror fills only the gap — no cap, no hole.
+    public func openRemoteSession(
+        _ sessionID: SessionID, on deviceID: String, sinceSeq: UInt64? = nil
+    ) -> AsyncStream<RemoteSessionUpdate> {
         openSessionSub?.continuation.finish()
         let (stream, continuation) = AsyncStream<RemoteSessionUpdate>.makeStream()
         guard let client = liveClients[deviceID] else {
@@ -327,7 +332,7 @@ public actor PeerClient {
             return stream
         }
         openSessionSub = (deviceID, sessionID, continuation)
-        Task { await client.send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: nil, verbosity: .full))) }
+        Task { await client.send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: sinceSeq, verbosity: .full))) }
         return stream
     }
 
