@@ -24,6 +24,10 @@ public actor SyncClient {
         case sessionDiff(WireSessionDiff)
         /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
         case peerList([PeerSummary])
+        /// The host's mesh roster (mesh "join") — live members + revocation tombstones. The
+        /// initiator merges it: a Mac auto-pins unknown mac members, a phone adds them to its
+        /// paired-hosts registry, and both drop tombstoned devices.
+        case meshRoster(MeshRosterPush)
         // Session transfer replies (mesh P5) — the source drives a transfer as a client of the
         // destination and observes the destination's answers through these events.
         case transferAccept(TransferAccept)
