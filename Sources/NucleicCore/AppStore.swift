@@ -5622,6 +5622,9 @@ public final class AppStore: ConflictArbiter {
         resolveMacPairing(false)  // a confirm can't outlive the server it arrived on
         peerPresenceTask?.cancel()
         peerPresenceTask = nil
+        transcriptSyncTicker?.cancel()
+        transcriptSyncTicker = nil
+        transcriptSyncCoordinator = nil
         await peerClient?.stop()
         peerClient = nil
         meshPeers = []
