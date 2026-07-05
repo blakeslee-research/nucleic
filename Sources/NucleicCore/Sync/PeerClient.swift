@@ -174,6 +174,10 @@ public actor PeerClient {
     /// session at a time, streaming its transcript/approvals here to render + interact with it.
     private var openSessionSub: (deviceID: String, sessionID: SessionID,
                                  continuation: AsyncStream<RemoteSessionUpdate>.Continuation)?
+    /// Where a roster a peer Mac gossips is merged (mesh "join"). Set by the app to route into its
+    /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
+    /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
+    private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
