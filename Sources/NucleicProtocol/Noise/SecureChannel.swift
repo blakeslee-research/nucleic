@@ -30,6 +30,18 @@ public struct DeviceIdentity: Sendable {
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// The canonical host identifier: the full SHA-256 hex of the static public key.
+    /// Rename-proof and collision-free, unlike the Mac's display name — multi-host clients
+    /// key everything by `(hostID, sessionID)`, so this must never change for a device.
+    public var hostID: String { Self.hostID(ofStaticKey: staticPublicKey) }
+
+    /// HostID of any static public key — clients derive it from the key they pinned at
+    /// pairing, so a host that predates `Welcome.host.hostID` carrying it still gets a
+    /// stable identity.
+    public static func hostID(ofStaticKey key: Data) -> String {
+        SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
+    }
+
     // Raw persistence (store these bytes in the Keychain).
     public func exportRaw() -> Data {
         staticKey.rawRepresentation + signingKey.rawRepresentation
@@ -107,12 +119,20 @@ public struct PairingPayload: Sendable, Codable, Equatable {
     /// The host's tailnet IP (v4 preferred) when `transport == .tailnet`.
     public let tailnetHost: String?
     public let tailnetPort: UInt16?
+    /// Relay bootstrap (mesh P2), all optional so old decoders ignore them and pre-relay hosts
+    /// omit them. `relayRoomID` is the host's room (hex SHA-256 of its static key — matches
+    /// `DeviceIdentity.hostID`); `relayMembershipToken` is a token the phone holds to reach this
+    /// host's room; `relayURL` overrides the built-in relay base (dev/self-host).
+    public let relayRoomID: String?
+    public let relayMembershipToken: String?
+    public let relayURL: String?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         hostName: String, hostStaticKey: Data, pairingSecret: Data,
         lanHost: String? = nil, lanPort: UInt16? = nil,
-        transport: String? = nil, tailnetHost: String? = nil, tailnetPort: UInt16? = nil
+        transport: String? = nil, tailnetHost: String? = nil, tailnetPort: UInt16? = nil,
+        relayRoomID: String? = nil, relayMembershipToken: String? = nil, relayURL: String? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.hostName = hostName
@@ -123,6 +143,9 @@ public struct PairingPayload: Sendable, Codable, Equatable {
         self.transport = transport
         self.tailnetHost = tailnetHost
         self.tailnetPort = tailnetPort
+        self.relayRoomID = relayRoomID
+        self.relayMembershipToken = relayMembershipToken
+        self.relayURL = relayURL
     }
 
     /// The transport hint: `.lan` when absent (pre-transport hosts), nil when the QR names

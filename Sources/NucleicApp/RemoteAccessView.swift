@@ -4,72 +4,59 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Which iOS NucleicRemote build pairs with this Mac, and where to get it. The companion ships
-/// as one TestFlight app per channel (`signing/README.md` §5) — only `canary` and `beta` exist
-/// today, so the Mac's five channels collapse onto those two. We link the re-pointable
-/// `nucleic-updates` Worker alias (`cloud/nucleic-updates/src/index.ts`) rather than a raw
-/// `testflight.apple.com/join/…` URL, so the invite target can be rotated server-side without
-/// shipping a new Mac build.
-private struct IOSRemoteLink {
-    /// Display name of the matching iOS channel ("Canary" / "Beta").
-    let name: String
-    /// The updates-host alias that 302-redirects to that channel's TestFlight join page.
-    let url: URL
-
-    static func forCurrentBuild() -> IOSRemoteLink {
-        // slug ∈ {canary, beta} — the only two iOS remotes that exist.
-        let (slug, name): (String, String)
-        switch BuildInfo.current.channel {
-        case .local, .canary:
-            (slug, name) = ("canary", "Canary")   // local is dev-interchangeable with canary
-        case .beta, .releaseCandidate, .release:
-            // rc/stable iOS aren't live yet; beta is the nearest public track.
-            // TODO: point .release at the App Store product URL once the stable iOS app ships.
-            (slug, name) = ("beta", "Beta")
-        }
-        return IOSRemoteLink(
-            name: name,
-            url: URL(string: "https://updates.nucleic.blakeslee.xyz/ios/\(slug)/testflight")!)
-    }
-}
-
 /// Settings section to run the iPhone sync server and pair devices (UX_IOS §7, host side).
 /// Toggling on starts the LAN listener; "Add iPhone" shows the pairing QR the phone scans.
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
-    @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
+    @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
 
-    private var iosRemote: IOSRemoteLink { IOSRemoteLink.forCurrentBuild() }
+    private var tailnetEnabled: Bool {
+        let parsed = SyncTransportSetting.parseEnabled(transportsRaw)
+        return (parsed.isEmpty ? SyncTransportSetting.resolveEnabled() : parsed).contains(.tailnet)
+    }
+
+    /// The Canary iOS companion is gated to trusted testers, so surface that requirement — but only
+    /// until an iPhone actually pairs, which itself proves the user already has trusted-tester access.
+    private var isCanaryBuild: Bool {
+        switch BuildInfo.current.channel {
+        case .local, .canary: true          // local is dev-interchangeable with canary
+        case .beta, .releaseCandidate, .release: false
+        }
+    }
+
+    /// Paired phones (Macs get their own section below).
+    private var pairedPhones: [PairedDevice] {
+        store.pairedDevices.filter { $0.kind != .mac }
+    }
 
     var body: some View {
-        Section("iPhone remote access") {
-            // Step 0 — get the companion app. Shown regardless of channel and regardless of
-            // whether remote access is running, so someone who hasn't installed NucleicRemote
-            // yet can grab the build that matches this Mac before there's anything to pair.
-            Link(destination: iosRemote.url) {
-                Label("Get NucleicRemote (\(iosRemote.name)) for iPhone",
-                      systemImage: "iphone.and.arrow.forward")
-            }
-            Text("The iPhone companion ships through TestFlight, one app per channel. This opens "
-                 + "the TestFlight invite for the \(iosRemote.name) build that pairs with this Mac.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
+        Section("Remote access") {
             // Trusted-tester application. TestFlight builds are gated behind an approved
             // application; this opens the web form (website/trusted-tester.html → the edge Worker).
-            Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
-                Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
+            // Hidden once a phone pairs — a paired iPhone already proves trusted-tester access.
+            if pairedPhones.isEmpty {
+                Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
+                    Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
+                }
+                Text("Want earlier builds and a say in where the iPhone app goes? Apply for trusted-tester "
+                     + "access — we review your background and, if approved, add you to internal TestFlight.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Want earlier builds and a say in where the iPhone app goes? Apply for trusted-tester "
-                 + "access — we review your background and, if approved, add you to internal TestFlight.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+
+            // Canary Macs only pair with the Canary iOS build, which is trusted-tester–gated.
+            // Same rationale as above: drop the warning once a phone has paired.
+            if isCanaryBuild && pairedPhones.isEmpty {
+                Text("The Canary iOS build is required to connect, and only Trusted Testers can access it.")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
-            Toggle("Allow iPhone to monitor and approve", isOn: Binding(
+            Toggle("Allow paired devices to monitor and approve", isOn: Binding(
                 get: { store.syncRunning || store.syncStartInFlight },
                 set: { on in Task { on ? await store.startSyncServer() : await store.stopSyncServer() } }
             ))
@@ -79,14 +66,14 @@ struct RemoteAccessSection: View {
                     showPairing = true
                     Task { await store.beginPairing() }
                 } label: {
-                    Label("Add iPhone…", systemImage: "qrcode")
+                    Label("Add device…", systemImage: "qrcode")
                 }
 
-                if store.pairedDevices.isEmpty {
-                    Text("No paired devices yet.")
+                if pairedPhones.isEmpty {
+                    Text("No paired iPhones yet.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    ForEach(store.pairedDevices, id: \.deviceID) { device in
+                    ForEach(pairedPhones, id: \.deviceID) { device in
                         HStack {
                             Label(device.label, systemImage: "iphone")
                             Spacer()
@@ -99,7 +86,7 @@ struct RemoteAccessSection: View {
                 }
             }
 
-            Text(transportRaw == SyncTransportHint.tailnet.rawValue
+            Text(tailnetEnabled
                 ? "Code and transcripts are end-to-end encrypted (Noise). Pair from anywhere on your tailnet."
                 : "Code and transcripts are end-to-end encrypted (Noise). Pair over the same Wi‑Fi.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -109,89 +96,442 @@ struct RemoteAccessSection: View {
             PairingQRSheet()
         }
 
+        // A chat stranded mid-transfer by a relaunch — surfaced regardless of remote-access state so
+        // the user can always recover their work.
+        if !store.pendingArrivedTransfers.isEmpty {
+            InterruptedArrivalsSection()
+        }
+
+        if store.syncRunning {
+            PairedMacsSection()
+        }
+
         ConnectionTransportSection()
 
         PushRelaySection()
     }
 }
 
-/// Settings ▸ Remote ▸ Connection: which transport paired iPhones reach this Mac over.
-/// LAN is the zero-config default. Tailnet runs an embedded Tailscale node (TailscaleKit)
-/// so the phone can connect from anywhere on the user's tailnet — no relay in the path,
-/// same Noise E2EE. Relay (SYNC_PROTOCOL §3.2) isn't built yet, so its row is disabled.
-private struct ConnectionTransportSection: View {
+/// Settings ▸ Remote ▸ Interrupted arrivals (mesh P5): chats that arrived from a peer Mac and were
+/// staged + verified here, but this Mac relaunched before the transfer committed. Each can be
+/// activated anyway (the work is on disk) or discarded.
+private struct InterruptedArrivalsSection: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(SyncTransportSetting.defaultsKey) private var transportRaw = SyncTransportHint.lan.rawValue
-    @State private var authKey: String = TailnetAuthStore.loadAuthKey() ?? ""
-    @FocusState private var authKeyFocused: Bool
 
-    private var transport: SyncTransportHint { SyncTransportHint(rawValue: transportRaw) ?? .lan }
+    private func sourceName(_ deviceID: String) -> String {
+        store.pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
+    }
 
     var body: some View {
-        Section("Connection") {
-            Picker("Connect via", selection: $transportRaw) {
-                Text("Local network (LAN)").tag(SyncTransportHint.lan.rawValue)
-                Text("Tailscale (tailnet)").tag(SyncTransportHint.tailnet.rawValue)
-                Text("Relay — coming soon").tag(SyncTransportHint.relay.rawValue)
-                    .selectionDisabled()
+        Section("Interrupted arrivals") {
+            Text("These chats arrived from another Mac but weren't finished before this Mac "
+                 + "restarted. Their work is here — activate to keep it, or discard it.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(store.pendingArrivedTransfers) { prompt in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(prompt.title.isEmpty ? "Untitled chat" : prompt.title)
+                            .font(.callout).lineLimit(1)
+                        Text("from \(sourceName(prompt.sourceDeviceID))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Activate") {
+                        Task { await store.activateArrivedSession(prompt.transferID) }
+                    }
+                    .buttonStyle(.borderless)
+                    Button("Discard", role: .destructive) {
+                        Task { await store.discardArrivedSession(prompt.transferID) }
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.red)
+                }
             }
-            .onChange(of: transportRaw) { restartIfRunning() }
+        }
+    }
+}
 
-            if transport == .tailnet {
-                if TailnetSupport.isBuiltIn {
-                    // Commit on editing end, not per keystroke — a per-change save would
-                    // clear the valid Keychain key on the first backspace of an edit.
-                    SecureField("Tailscale auth key (optional)", text: $authKey, prompt: Text("tskey-auth-…"))
-                        .autocorrectionDisabled()
-                        .focused($authKeyFocused)
-                        .onSubmit { TailnetAuthStore.saveAuthKey(authKey) }
-                        .onChange(of: authKeyFocused) {
-                            if !authKeyFocused { TailnetAuthStore.saveAuthKey(authKey) }
+/// Settings ▸ Remote ▸ Paired Macs (mesh P4): the sibling Macs this one is paired with,
+/// with live presence and the connection method in use. "Pair another Mac…" is the joining
+/// side of the ceremony — the *other* Mac opens its pairing window (Add device…), the link
+/// is copied from its QR sheet, and pasted here.
+private struct PairedMacsSection: View {
+    @Environment(AppStore.self) private var store
+    @State private var showPairMac = false
+    @State private var handoffTarget: HandoffTarget?
+
+    /// The connected peer a bulk hand-off sheet targets (mesh P5). A tiny Identifiable wrapper so the
+    /// sheet is driven by `.sheet(item:)` rather than a stale `PairedDevice`.
+    private struct HandoffTarget: Identifiable {
+        let id: String        // deviceID
+        let label: String
+    }
+
+    private var pairedMacs: [PairedDevice] {
+        store.pairedDevices.filter { $0.kind == .mac }
+    }
+
+    var body: some View {
+        Section("Paired Macs") {
+            Button {
+                showPairMac = true
+            } label: {
+                Label("Pair another Mac…", systemImage: "link")
+            }
+
+            ForEach(pairedMacs, id: \.deviceID) { mac in
+                let presence = store.meshPeers.first { $0.deviceID == mac.deviceID }
+                let inbound = store.inboundConnectedDeviceIDs.contains(mac.deviceID)
+                let online = (presence?.connected ?? false) || inbound
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Label {
+                            Text(mac.label)
+                        } icon: {
+                            Image(systemName: "macbook")
                         }
-                    if let status = store.tailnetStatus {
-                        LabeledContent("Tailscale node", value: status)
-                    }
-                    if let loginURL = store.tailnetLoginURL {
-                        Button {
-                            NSWorkspace.shared.open(loginURL)
-                        } label: {
-                            Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
+                        Circle()
+                            .fill(online ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 7, height: 7)
+                        if let transport = presence?.transport, presence?.connected == true {
+                            Text("via \(transport.label)")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
+                        Spacer()
+                        // Bulk hand-off (mesh P5): only for a peer that's connected and advertising it
+                        // can receive transfers — matches the single-session "Move to Mac" gate.
+                        if online, presence?.canReceiveSessionTransfer == true {
+                            Button("Hand off…") {
+                                handoffTarget = HandoffTarget(id: mac.deviceID, label: mac.label)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Button("Revoke") { Task { await store.revokeDevice(mac.deviceID) } }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.red)
                     }
-                } else {
-                    Text("This build doesn't include Tailscale support — run scripts/build-tailscalekit.sh and rebuild.")
-                        .font(.caption).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .font(.callout)
+                    if let error = presence?.lastError, !online {
+                        Text(error)
+                            .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
-            Text(caption)
+            Text(pairedMacs.isEmpty
+                ? "Pair your Macs so they see each other — and, soon, hand sessions off between them."
+                : "Paired Macs keep an encrypted connection to each other whenever remote access is on.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        // First tailnet start with no auth key: the node mints a browser-login URL — take
-        // the user straight there once; the button above covers re-opening.
+        .sheet(isPresented: $showPairMac) {
+            PairMacSheet()
+        }
+        .sheet(item: $handoffTarget) { target in
+            HandoffSheet(deviceID: target.id, label: target.label)
+        }
+    }
+}
+
+/// Bulk hand-off (mesh P5): pick which live chats to move to one connected peer Mac at once —
+/// the "take the laptop home, hand its sessions to the Mac that stays" flow. Each selected chat
+/// rides the same single-session transfer path, run in sequence.
+private struct HandoffSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let deviceID: String
+    let label: String
+
+    @State private var sessions: [NucleicCore.SessionSummary] = []
+    @State private var selected: Set<SessionID> = []
+    @State private var loaded = false
+    @State private var moving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Hand off to \(label)").font(.title2).bold()
+
+            if !loaded {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 120)
+            } else if sessions.isEmpty {
+                Text("No chats are ready to move. A chat must be idle, standalone (not part of a "
+                     + "stack), and have its own worktree.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text("Each chat is quiesced, bundled, and reopened on \(label). It leaves this Mac "
+                     + "as a “Moved to \(label)” tombstone.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button(selected.count == sessions.count ? "Deselect all" : "Select all") {
+                        selected = selected.count == sessions.count ? [] : Set(sessions.map(\.id))
+                    }
+                    .buttonStyle(.borderless).font(.caption)
+                    Spacer()
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(sessions) { summary in
+                            Toggle(isOn: Binding(
+                                get: { selected.contains(summary.id) },
+                                set: { on in
+                                    if on { selected.insert(summary.id) } else { selected.remove(summary.id) }
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(summary.title).lineLimit(1)
+                                    Text(store.project(summary.projectID)?.name ?? "")
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(minHeight: 160)
+            }
+
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                if !sessions.isEmpty {
+                    Button(moving ? "Moving…" : moveButtonTitle) {
+                        moving = true
+                        Task {
+                            await store.moveSessionsToPeer(Array(selected), to: deviceID, label: label)
+                            dismiss()
+                        }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(selected.isEmpty || moving)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 440, height: 480)
+        .task {
+            sessions = await store.transferableSessions()
+            selected = Set(sessions.map(\.id))   // default: hand off everything
+            loaded = true
+        }
+    }
+
+    private var moveButtonTitle: String {
+        selected.count == 1 ? "Move 1 chat" : "Move \(selected.count) chats"
+    }
+}
+
+/// The joining Mac's paste-a-link pairing flow (mesh P4). There is no URL-scheme handler —
+/// `nucleic://pair?d=…` is just text; `PairingPayload(qrString:)` decodes whatever is pasted.
+private struct PairMacSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var error: String?
+    @State private var pairing = false
+    @State private var pairTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Pair another Mac").font(.title2).bold()
+            Text("On the other Mac, turn on remote access, click “Add device…”, copy the "
+                 + "pairing link, and paste it here. Its user confirms the pairing over there.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Pairing link", text: $code, prompt: Text("nucleic://pair?d=…"))
+                .autocorrectionDisabled()
+                .disabled(pairing)
+            if pairing {
+                Text("Connecting — waiting for the other Mac to approve…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let error {
+                Text(error)
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if pairing { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Pair") { pairTask = Task { await pair() } }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pairing || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        // Dismissing (Cancel, Esc, click-away) aborts an in-flight attempt — otherwise pair()
+        // keeps running headless and could pin the peer after the user backed out.
+        .onDisappear { pairTask?.cancel() }
+    }
+
+    private func pair() async {
+        pairing = true
+        error = nil
+        defer { pairing = false }
+        do {
+            try await store.pairPeerMac(code: code)
+            dismiss()
+        } catch let pairError as PeerPairError {
+            error = pairError.errorDescription
+        } catch is CancellationError {
+            // Sheet dismissed mid-attempt; nothing to report.
+        } catch {
+            self.error = "Pairing failed: \(error.localizedDescription)"
+        }
+    }
+}
+
+/// Settings ▸ Remote ▸ Connection methods: which methods paired devices reach this Mac
+/// over — a multi-select, not a picker; the sync server listens on every enabled method
+/// at once and clients dial whichever they can reach. Local network is the zero-config
+/// default. Tailnet runs an embedded Tailscale node (TailscaleKit) so devices connect
+/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Nucleic
+/// Private Relay (SYNC_PROTOCOL §3.2) isn't built yet, so its row is disabled. When only
+/// Local network is on, a banner strongly recommends adding Tailnet or Relay — devices
+/// lose each other off-network otherwise.
+private struct ConnectionTransportSection: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
+
+    /// The enabled method set; an empty stored string defers to `resolveEnabled`, which
+    /// migrates the legacy single-choice picker value.
+    private var enabled: Set<SyncTransportHint> {
+        let parsed = SyncTransportSetting.parseEnabled(transportsRaw)
+        return parsed.isEmpty ? SyncTransportSetting.resolveEnabled() : parsed
+    }
+
+    var body: some View {
+        Section("Connection methods") {
+            methodToggle(.lan, title: "Local network",
+                caption: "Devices on the same Wi‑Fi find this Mac over Bonjour and connect directly.")
+
+            methodToggle(.tailnet, title: "Tailnet",
+                caption: "This Mac joins your Tailscale tailnet as its own device, so paired "
+                    + "devices reach it from anywhere the tailnet does — nearby ones still "
+                    + "prefer the local network.")
+            if enabled.contains(.tailnet) {
+                tailnetDetails
+            }
+
+            methodToggle(.relay, title: "Nucleic Private Relay",
+                caption: "A zero-config fallback for when your devices can't reach each other. "
+                    + "Coming soon — the relay only ever sees ciphertext.",
+                comingSoon: true)
+
+            if enabled == [.lan] {
+                lanOnlyWarning
+            }
+
+            Text("End-to-end encrypted on every path.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        // Turning Tailnet on registers the node, which mints a browser-login URL — take the
+        // user straight there once (independent of remote access); the button below re-opens.
         .onChange(of: store.tailnetLoginURL) {
             if let url = store.tailnetLoginURL { NSWorkspace.shared.open(url) }
         }
     }
 
-    private var caption: String {
-        switch transport {
-        case .lan:
-            "iPhones connect directly to this Mac over the same Wi‑Fi or LAN."
-        case .tailnet:
-            "This Mac joins your Tailscale tailnet as its own device, and paired iPhones "
-            + "connect from anywhere the tailnet reaches — the local network stays on too, "
-            + "and nearby iPhones prefer it. Leave the key empty to approve the Mac in your "
-            + "browser when remote access starts, or paste an auth key from the Tailscale "
-            + "admin console (kept in the Keychain, used once to register)."
-        case .relay:
-            "Relay connections through Nucleic's cloud aren't available yet."
+    @ViewBuilder
+    private func methodToggle(_ hint: SyncTransportHint, title: String, caption: String,
+                              comingSoon: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle(isOn: methodBinding(hint)) {
+                HStack(spacing: 6) {
+                    Text(title)
+                    statusDot(hint)
+                }
+            }
+            .disabled(comingSoon || enabled == [hint])  // the last method can't be unchecked
+            Text(caption)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let failure = store.syncTransportHealth[hint], enabled.contains(hint) || hint == .relay {
+                Text(failure)
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
-    /// Settings are read when the sync server starts; make a transport change take effect
+    /// Green = listener up, orange = enabled but failed to start; nothing when the sync
+    /// server is off or the method is unchecked.
+    @ViewBuilder
+    private func statusDot(_ hint: SyncTransportHint) -> some View {
+        if store.syncRunning, enabled.contains(hint) {
+            Circle()
+                .fill(store.syncActiveTransports.contains(hint) ? Color.green : Color.orange)
+                .frame(width: 7, height: 7)
+        }
+    }
+
+    private var tailnetDetails: some View {
+        Group {
+            if TailnetSupport.isBuiltIn {
+                if let status = store.tailnetStatus {
+                    LabeledContent("Tailscale node", value: status)
+                }
+                if let loginURL = store.tailnetLoginURL {
+                    Button {
+                        NSWorkspace.shared.open(loginURL)
+                    } label: {
+                        Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
+                    }
+                }
+                Text("Approve this Mac in your browser to join it to your tailnet — the login "
+                     + "page opens as soon as you turn Tailnet on, whether or not remote access "
+                     + "is running.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("This build doesn't include Tailscale support — run scripts/build-tailscalekit.sh and rebuild.")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// The strong recommendation (mesh P1): LAN-only means devices lose each other the
+    /// moment they leave the network. Persistent while the condition holds.
+    private var lanOnlyWarning: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Local network only", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text("Your devices will lose each other the moment they leave this network. "
+                 + "Add Tailnet or Nucleic Private Relay so they can always reconnect.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Use my Tailnet") { methodBinding(.tailnet).wrappedValue = true }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func methodBinding(_ hint: SyncTransportHint) -> Binding<Bool> {
+        Binding(
+            get: { enabled.contains(hint) },
+            set: { on in
+                var set = enabled
+                if on { set.insert(hint) } else { set.remove(hint) }
+                guard !set.isEmpty else { return }  // at least one method stays enabled
+                transportsRaw = SyncTransportSetting.serializeEnabled(set)
+                // Tailnet registers its node the moment it's enabled — independent of remote
+                // access — so the browser login opens right away. When remote access *is*
+                // running, the restart binds/unbinds the listener (and owns the node) instead.
+                if hint == .tailnet, !store.syncRunning {
+                    Task { on ? await store.startTailnetNode() : await store.stopTailnetNode() }
+                } else {
+                    restartIfRunning()
+                }
+            })
+    }
+
+    /// Settings are read when the sync server starts; make a method change take effect
     /// immediately by bouncing remote access when it's running (same as the Relay toggle).
     private func restartIfRunning() {
         guard store.syncRunning else { return }
@@ -254,32 +594,62 @@ private struct PushRelaySection: View {
     }
 }
 
-/// Renders the active pairing QR (`store.pairingQR`) for the phone to scan.
+/// Renders the active pairing QR (`store.pairingQR`) for the phone to scan — or, for a
+/// sibling Mac, the same payload as a copyable link (mesh P4). Also hosts the confirm
+/// dialog a Mac pairing raises: the code came from this window, so the user is right here.
 struct PairingQRSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("Scan with your iPhone").font(.headline)
-            if let qr = store.pairingQR, let image = Self.qrImage(qr) {
-                Image(nsImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 240, height: 240)
-                    .background(.white)
-                    .padding(8)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 12))
+            Text("Pair a device").font(.headline)
+            if let qr = store.pairingQR {
+                if let image = Self.qrImage(qr) {
+                    Image(nsImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 240, height: 240)
+                        .background(.white)
+                        .padding(8)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    ProgressView().frame(width: 240, height: 240)
+                }
+                Text("iPhone or iPad: open Nucleic Remote ▸ Pair and point it here.\n"
+                     + "Another Mac: copy the link and paste it into “Pair another Mac…” over there.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                // Camera-free path: copy the pairing link and paste it into the other device's
+                // "Enter code manually" (iPhone/iPad) or "Pair another Mac…" (a sibling Mac, which
+                // has no camera). Also covers an iPad whose scanner can't run while mirrored to an
+                // external display or in some Stage Manager states.
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard").font(.caption).foregroundStyle(.secondary)
+                    Text("Can't scan? Copy the code").font(.caption).foregroundStyle(.secondary)
+                    CopyButton(text: qr, help: "Copy pairing code")
+                }
+                .padding(.top, 2)
             } else {
                 ProgressView().frame(width: 240, height: 240)
             }
-            Text("Open Nucleic Remote on your iPhone ▸ Pair, and point it here.")
-                .font(.caption).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
             Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
         }
         .padding(24)
         .frame(width: 320)
+        .confirmationDialog(
+            "Pair “\(store.pendingMacPairRequest?.label ?? "another Mac")”?",
+            isPresented: Binding(
+                get: { store.pendingMacPairRequest != nil },
+                set: { if !$0 { store.resolveMacPairing(false) } }),
+            titleVisibility: .visible
+        ) {
+            Button("Pair") { store.resolveMacPairing(true) }
+            Button("Cancel", role: .cancel) { store.resolveMacPairing(false) }
+        } message: {
+            Text("It gets the same control of this Mac's sessions an iPhone does, and the "
+                 + "two Macs stay connected to each other for hand-offs.")
+        }
     }
 
     private static func qrImage(_ string: String) -> NSImage? {

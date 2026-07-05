@@ -37,6 +37,17 @@ public enum ClaudeLoginKeychain {
     /// process, so an in-process lock is enough to keep two turns from racing the same update.
     private static let lock = NSLock()
 
+    /// Kill switch for every real Keychain touch (read and write). A process that can't show the
+    /// login-item ACL prompt — CI, an agent-driven `swift test`, any headless run — blocks forever
+    /// inside `SecItemCopyMatching` while holding `lock`, starving the cooperative pool and hanging
+    /// whatever suite reached it. Unit tests never reach this type while
+    /// `ContainerServiceSettings.serviceEnabled` is false; this is the backstop for when one does.
+    /// On when `NUCLEIC_DISABLE_LOGIN_SYNC=1` (for CI wrappers), and set directly by the test
+    /// bootstrap (`TestProcessGuards`) so `swift test` needs no runner configuration.
+    /// `nonisolated(unsafe)`: written once, before any session runs, then only read.
+    public nonisolated(unsafe) static var disabled: Bool =
+        ProcessInfo.processInfo.environment["NUCLEIC_DISABLE_LOGIN_SYNC"] == "1"
+
     // MARK: - Reconciliation (write-back)
 
     /// If the container's credential file is a valid login **strictly newer** than the Keychain,
@@ -44,6 +55,7 @@ public enum ClaudeLoginKeychain {
     /// lineage to the shared source of truth. Best-effort and host-side; a no-op when the file is
     /// missing/older/equal, or when the Keychain can't be read (never downgrades or creates an item).
     public static func writeBackIfNewer(fromContainerFile path: String) {
+        guard !disabled else { return }
         guard let fileJSON = try? String(contentsOfFile: path, encoding: .utf8) else { return }
         lock.lock()
         defer { lock.unlock() }
@@ -100,6 +112,7 @@ public enum ClaudeLoginKeychain {
     /// The raw `Claude Code-credentials` value (the OAuth JSON), or nil when there's no such item
     /// (logged out / API-key auth) or the read is denied.
     static func read() -> String? {
+        guard !disabled else { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -118,7 +131,7 @@ public enum ClaudeLoginKeychain {
     /// the item doesn't exist (`errSecItemNotFound`): we update the user's login, never fabricate one.
     @discardableResult
     static func write(_ json: String) -> Bool {
-        guard let data = json.data(using: .utf8) else { return false }
+        guard !disabled, let data = json.data(using: .utf8) else { return false }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

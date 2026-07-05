@@ -11,5 +11,25 @@
     -->
     <key>com.apple.security.virtualization</key>
     <true/>
+
+    <!--
+      Lets Nucleic keep its OWN secrets (host Noise identity, control API key, relay credential,
+      install id, managed Git credentials) in the data-protection Keychain, where access is governed
+      by this access group rather than by a login-Keychain ACL + partition list. The owning app then
+      reads them back silently — no "Nucleic wants to use your confidential information" panel — and
+      the secrets stay gated against every other process. See KeychainOwnedAccess for the full why.
+
+      The team prefix (L7UDTQ6F5W, the paid distribution team — see signing/README.md) is written
+      literally: this file is applied by `codesign` (via its entitlements flag) in
+      scripts/package-app.sh, which does NOT do the Xcode `$(AppIdentifierPrefix)` substitution. The group has no channel suffix, so
+      every channel (canary/beta/rc/stable) shares one set of items, matching the prior shared login
+      Keychain. keychain-access-groups is NOT a restricted entitlement — it needs no provisioning
+      profile; Developer ID signing under this team is enough. Ad-hoc local builds have no Team ID and
+      so can't claim it; KeychainOwnedAccess detects that and falls back to the login Keychain.
+    -->
+    <key>keychain-access-groups</key>
+    <array>
+        <string>L7UDTQ6F5W.xyz.blakeslee.nucleic</string>
+    </array>
 </dict>
 </plist>

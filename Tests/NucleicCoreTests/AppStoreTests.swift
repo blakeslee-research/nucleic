@@ -98,7 +98,9 @@ private struct FixedTrunkSummaryIntelligence: IntelligenceProviding {
 // `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
 // main-actor contention that stretches turn pipelines past the poll timeouts and flakes
 // the timing-based assertions.
-@Suite("AppStore — object-graph root", .serialized)
+// `.isolatedContainerSettings`: registering a controlled project runs reconcileContainerService →
+// enableService(), which must land in a task-local test suite, never the process-global domain.
+@Suite("AppStore — object-graph root", .serialized, .isolatedContainerSettings)
 struct AppStoreTests {
     private func makeStore(
         repo: GitTestRepo,
@@ -2132,6 +2134,120 @@ struct AppStoreTests {
         #expect(store2.openTranscript.contains {
             if case .assistantText(let c) = $0.kind { return c.text == "hello" } else { return false }
         })
+    }
+
+    /// A session moved to another Mac (mesh P5) never rebuilds a runnable controller on relaunch,
+    /// but it still surfaces as a read-only "Moved to <Mac>" tombstone — under Archived on the Mac,
+    /// and on the wire so a phone sees where it went instead of it silently vanishing.
+    @Test func movedSessionSurfacesAsTombstoneAfterRelaunch() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        // First launch: a kept chat and one that we then tombstone as "moved to dev-B".
+        let db = try GRDBMetadataStore(path: dbPath)
+        let keepID: SessionID
+        let movedID: SessionID
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            keepID = try await store.createSession(in: project, title: "kept-chat")
+            movedID = try await store.createSession(in: project, title: "moved-chat")
+            // Simulate a completed transfer's durable tombstone (archived + moved-to columns).
+            try await db.tombstoneSession(
+                id: movedID, movedToDeviceID: "dev-B", at: Date(timeIntervalSince1970: 1_700_000_100))
+        }
+
+        // Second launch on the same DB.
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let store2 = AppStore(
+            database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+        let project = try #require(store2.projects.first)
+
+        // Live list: only the kept chat, and it isn't marked moved.
+        #expect(store2.summaries(for: project.id).map(\.id) == [keepID])
+        #expect(store2.summaries.first { $0.id == keepID }?.movedTo == nil)
+
+        // Archived list: the moved chat, tagged with where it went.
+        let archived = store2.archivedSummaries(for: project.id)
+        #expect(archived.map(\.id) == [movedID])
+        let movedRow = try #require(archived.first)
+        #expect(movedRow.archived)
+        #expect(movedRow.movedTo?.deviceID == "dev-B")
+        // No paired-device store here, so the name falls back rather than leaking the raw id.
+        #expect(movedRow.movedTo?.deviceName == "another Mac")
+
+        // The moved chat got no runnable controller (never revives on the source).
+        #expect(await store2.snapshot(movedID, sinceSeq: nil) == nil)
+
+        // Wire: a (re)subscribing phone sees the moved tombstone with its marker, plus the live chat.
+        let wire = await store2.sessionSummaries()
+        let wireMoved = try #require(wire.first { $0.sessionID == movedID })
+        #expect(wireMoved.archived)
+        #expect(wireMoved.movedTo?.deviceID == "dev-B")
+        #expect(wire.first { $0.sessionID == keepID }?.movedTo == nil)
+    }
+
+    /// A session that arrived from another Mac (mesh P5) carries its provenance: the Mac sidebar's
+    /// Core summary keeps the raw source id (name resolved live), and the wire summary bakes the
+    /// resolved name so a phone can render "Arrived from <Mac>".
+    @Test func arrivedSessionSurfacesProvenanceInSummaries() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { _ in
+            ScriptedBackend { e, _ in e.emit(.runFinished(RunFinished(outcome: .completed))) }
+        }
+
+        let sessionID: SessionID
+        let db = try GRDBMetadataStore(path: dbPath)
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            sessionID = try await store.createSession(in: project, title: "ported-work")
+            // Stamp provenance the way the importer does when a transfer lands.
+            var session = try #require(await db.loadSession(id: sessionID))
+            session.arrivedFromDeviceID = "laptop-A"
+            session.arrivedAt = Date(timeIntervalSince1970: 1_700_000_050)
+            try await db.saveSession(session)
+        }
+
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let store2 = AppStore(
+            database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+
+        // Core summary keeps the raw id (the sidebar resolves the name live from paired Macs).
+        #expect(store2.summaries.first { $0.id == sessionID }?.arrivedFromDeviceID == "laptop-A")
+        // Wire summary bakes the resolved name; with no paired store it's the safe fallback.
+        let wire = await store2.sessionSummaries()
+        let w = try #require(wire.first { $0.sessionID == sessionID })
+        #expect(w.arrivedFrom?.deviceID == "laptop-A")
+        #expect(w.arrivedFrom?.deviceName == "another Mac")
+        #expect(w.movedTo == nil)
     }
 
     @Test func backfillsDispositionForUnclassifiedSessionOnLoad() async throws {

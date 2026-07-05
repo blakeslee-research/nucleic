@@ -215,23 +215,30 @@ public actor SessionController {
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool can run a command on the macOS host (in this session's \
-                worktree) where Swift and Xcode live, but treat it as a LAST RESORT, not a normal \
-                tool. It escapes this sandbox onto the shared macOS host and every call needs \
-                explicit user approval, so reach for it ONLY when the goal is genuinely impossible \
-                in the container. Almost nothing qualifies: the container already builds and tests \
-                JavaScript/TypeScript, Python, and C/C++, and handles all ordinary shell, file, \
-                search, and network-free work — do that work here. The one thing it cannot do is \
-                the macOS-only toolchain, so `host_exec` is warranted ONLY to compile or run such a \
-                target: a Swift package, a SwiftUI/AppKit app, or an `xcodebuild`/`codesign`/`xcrun` \
-                step. Before calling it, confirm the task truly cannot run in the container. Do NOT \
-                use `host_exec` for convenience, for anything that would run fine in the container, \
-                to install software, to fetch from the network, or to run `git`/`gh` (host git/gh is \
+                worktree) where Swift and Xcode live. It escapes this sandbox onto the shared macOS \
+                host and every call needs explicit user approval, so prefer the container: it \
+                already builds and tests JavaScript/TypeScript, Python, and C/C++, and handles all \
+                ordinary shell, file, search, and network-free work — do that work here rather than \
+                on the host. The host's job is the macOS-only toolchain, which the container cannot \
+                run: compiling or running a Swift package, a SwiftUI/AppKit app, or an \
+                `xcodebuild`/`codesign`/`xcrun` step. When your task needs that toolchain, \
+                host_exec is the right and expected tool — reach for it without hesitation. Do NOT \
+                use it for convenience, for anything that would run fine in the container, to \
+                install software, to fetch from the network, or to run `git`/`gh` (host git/gh is \
                 blocked — it bypasses the shared-trunk version control; run git inside the \
-                container instead). When it IS genuinely required, prefer one combined command, \
-                e.g. `swift build && swift test` (or the project's Makefile targets, e.g. `make` / \
-                `make test`, which themselves invoke swift). Do NOT run `swift`, `xcodebuild`, or \
-                swift-backed `make` targets directly in the container — those tools are not \
-                installed there and will fail with "command not found".
+                container instead). Do NOT run `swift`, `xcodebuild`, or swift-backed `make` \
+                targets directly in the container — those tools are not installed there and will \
+                fail with "command not found"; run them via host_exec instead.
+
+                Requesting permission IS calling the tool: the host_exec call itself surfaces the \
+                approval prompt to the user. So when you need it to proceed, CALL host_exec — do \
+                NOT end your turn by asking in prose for permission or for the user to run the \
+                command; that just stalls the task, since the tool call is the only thing that \
+                actually asks. Give a clear `reason` on the call (that reason is what the user sees \
+                when approving) and let the approval flow do the rest. If the user denies it, adapt \
+                — don't silently re-request the same command. Prefer one combined command, e.g. \
+                `swift build && swift test` (or the project's Makefile targets, e.g. `make` / \
+                `make test`, which themselves invoke swift).
                 """
         }
         return base + " " + """
@@ -584,8 +591,11 @@ public actor SessionController {
     }
 
     /// The raw `Claude Code-credentials` Keychain generic-password value (the OAuth JSON),
-    /// or nil if there's no such item (e.g. API-key auth, or not logged in).
+    /// or nil if there's no such item (e.g. API-key auth, or not logged in). Honors the same
+    /// kill switch as ``ClaudeLoginKeychain``: `security find-generic-password` triggers the
+    /// very ACL prompt that can't be shown headless, and `waitUntilExit` would block on it.
     private static func readKeychainCredentials() -> String? {
+        guard !ClaudeLoginKeychain.disabled else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
@@ -845,6 +855,12 @@ public actor SessionController {
     /// each against the raw and symlink-resolved worktree path (Claude names the project dir by
     /// replacing every non-alphanumeric character of its cwd with `-`). Returns the first that
     /// exists, else `nil`.
+    /// The native agent transcript file for this session, if one exists on disk — for
+    /// session-transfer memory carry (mesh P5). Wraps the private locator.
+    public func nativeTranscriptURL() -> URL? {
+        locateNativeTranscript().map { URL(fileURLWithPath: $0) }
+    }
+
     private func locateNativeTranscript() -> String? {
         guard let sid = session.backendSessionID, !sid.isEmpty else { return nil }
         let fm = FileManager.default

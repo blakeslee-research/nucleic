@@ -274,6 +274,33 @@ public struct BalloonPolicy: Sendable, Equatable {
 }
 
 public enum ContainerServiceSettings {
+    /// Carries a UserDefaults across the task-local boundary: the type is documented thread-safe
+    /// but the SDK withholds its Sendable conformance, so the box vouches for it.
+    private struct DefaultsBox: @unchecked Sendable { let defaults: UserDefaults }
+    @TaskLocal private static var defaultsBox = DefaultsBox(defaults: .standard)
+
+    /// The store every accessor reads and `enableService()` writes. Production always resolves
+    /// to `.standard`; tests bind a fresh isolated suite via ``withDefaults(_:isolation:operation:)``
+    /// so they can flip these switches without ever mutating the process-global domain. Task-local
+    /// because swift-testing runs suites in parallel: a global (even save/restored) override of
+    /// `serviceEnabledKey` is visible to every concurrently running test, and a leaked `true`
+    /// sends SessionController tests down the real sandbox-provisioning path — seeding a
+    /// claude-home from the developer's `~/.claude` and blocking forever on the login-Keychain
+    /// ACL prompt when run headless.
+    public static var defaults: UserDefaults { defaultsBox.defaults }
+
+    /// Run `operation` with every ContainerServiceSettings accessor backed by `store`. The
+    /// binding is task-local: it flows into child tasks and `Task {}`s created inside, and is
+    /// invisible to concurrent tasks — the isolation seam tests bind a per-test suite through.
+    public static func withDefaults<R>(
+        _ store: UserDefaults,
+        isolation: isolated (any Actor)? = #isolation,
+        operation: () async throws -> R
+    ) async rethrows -> R {
+        try await $defaultsBox.withValue(
+            DefaultsBox(defaults: store), operation: operation, isolation: isolation)
+    }
+
     /// Master switch. Off → the per-project "run sessions in a sandbox container" option is
     /// unavailable and no session runs in a container, regardless of its stored setting.
     /// Turning it on only enables the *ability* to opt a project in; it does not sandbox
@@ -324,7 +351,7 @@ public enum ContainerServiceSettings {
 
     /// Configured private-registry username (UserDefaults), or `nil`/empty when unset.
     public static var registryUsername: String? {
-        let v = (UserDefaults.standard.string(forKey: registryUsernameKey) ?? "")
+        let v = (defaults.string(forKey: registryUsernameKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
@@ -349,7 +376,7 @@ public enum ContainerServiceSettings {
 
     /// Whether the container service is enabled app-wide.
     public static var serviceEnabled: Bool {
-        UserDefaults.standard.bool(forKey: serviceEnabledKey)
+        defaults.bool(forKey: serviceEnabledKey)
     }
 
     /// Set once the app has finished its first-launch bootstrap, so the one-time remnant scan
@@ -361,32 +388,32 @@ public enum ContainerServiceSettings {
     /// exists — registered, or a leftover remnant on disk from a prior install — because Control
     /// cannot function with the service off, so its presence pins the switch. Idempotent.
     public static func enableService() {
-        UserDefaults.standard.set(true, forKey: serviceEnabledKey)
+        defaults.set(true, forKey: serviceEnabledKey)
     }
 
     /// Whether new projects should default to sandboxing on. Only meaningful — and only
     /// reported true — while the container service is enabled.
     public static var sandboxByDefault: Bool {
-        serviceEnabled && UserDefaults.standard.bool(forKey: sandboxByDefaultKey)
+        serviceEnabled && defaults.bool(forKey: sandboxByDefaultKey)
     }
 
     /// Whether newly cloned projects default to Nucleic Control. Nucleic Control requires the
     /// container service (its whole point is the shared sandbox container + git interceptor), so
     /// this is only reported true while the service is on.
     public static var controlByDefault: Bool {
-        serviceEnabled && UserDefaults.standard.bool(forKey: controlByDefaultKey)
+        serviceEnabled && defaults.bool(forKey: controlByDefaultKey)
     }
 
     /// Whether new Nucleic Control projects should start with nvrsion on (NVRSION). Beta; only
     /// reported true while the container service is enabled (nvrsion needs the shared control
     /// container). A per-project setting still overrides this default.
     public static var nvrsionByDefault: Bool {
-        serviceEnabled && UserDefaults.standard.bool(forKey: nvrsionByDefaultKey)
+        serviceEnabled && defaults.bool(forKey: nvrsionByDefaultKey)
     }
 
     /// A stored integer for `key`, clamped to ≥ 1, falling back when unset/invalid.
     private static func resource(_ key: String, default fallback: Int) -> Int {
-        let v = UserDefaults.standard.integer(forKey: key)
+        let v = defaults.integer(forKey: key)
         return v > 0 ? v : fallback
     }
 
@@ -414,7 +441,7 @@ public enum ContainerServiceSettings {
     public static let controlAuthModeKey = "nucleic.container.control.authMode"
 
     public static var controlAuthMode: ControlAuthMode {
-        ControlAuthMode(rawValue: UserDefaults.standard.string(forKey: controlAuthModeKey) ?? "")
+        ControlAuthMode(rawValue: defaults.string(forKey: controlAuthModeKey) ?? "")
             ?? .oauth
     }
 
@@ -428,7 +455,7 @@ public enum ContainerServiceSettings {
     public static let splitControlContainersByBackendKey = "nucleic.container.control.splitByBackend"
 
     public static var splitControlContainersByBackend: Bool {
-        UserDefaults.standard.bool(forKey: splitControlContainersByBackendKey)
+        defaults.bool(forKey: splitControlContainersByBackendKey)
     }
 
     /// When on, a shared Nucleic Control container's control plane (the approval MCP server + the
@@ -445,7 +472,7 @@ public enum ContainerServiceSettings {
     /// stored `false` still wins. `object(forKey:)` distinguishes "unset" from a stored `false`,
     /// which `UserDefaults.bool(forKey:)` (always `false` when absent) cannot.
     public static var vsockControlPlaneEnabled: Bool {
-        UserDefaults.standard.object(forKey: vsockControlPlaneEnabledKey) as? Bool ?? true
+        defaults.object(forKey: vsockControlPlaneEnabledKey) as? Bool ?? true
     }
 
     /// Whether the in-container **bash command tracer** is active. The tracer installs a `DEBUG`/
@@ -459,7 +486,7 @@ public enum ContainerServiceSettings {
     public static let commandTracingEnabledKey = "nucleic.container.commandTracing"
 
     public static var commandTracingEnabled: Bool {
-        UserDefaults.standard.bool(forKey: commandTracingEnabledKey)
+        defaults.bool(forKey: commandTracingEnabledKey)
     }
 
     /// How aggressively running container VMs reclaim unused memory to the host (via each VM's
@@ -479,7 +506,7 @@ public enum ContainerServiceSettings {
     public static let memoryManagementKey = "nucleic.container.memoryManagement"
 
     public static var memoryManagement: MemoryManagementLevel {
-        MemoryManagementLevel(rawValue: UserDefaults.standard.string(forKey: memoryManagementKey) ?? "")
+        MemoryManagementLevel(rawValue: defaults.string(forKey: memoryManagementKey) ?? "")
             ?? .conservative
     }
 }

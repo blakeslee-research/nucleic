@@ -69,4 +69,28 @@ public protocol SessionMetadataStore: Sendable {
     /// All todos, most-recently-updated first.
     func loadTodos() async throws -> [Todo]
     func deleteTodo(id: TodoID) async throws
+
+    // MARK: - Session transfer (mesh P5)
+
+    /// Claim the transfer lock for a session. Throws `SessionTransferConflict` if that session
+    /// already has an active transfer (the UNIQUE-while-active guard).
+    func beginTransfer(_ lock: SessionTransferLock) async throws
+    /// Advance a transfer's durable state (idempotent by `transferID`).
+    func updateTransferState(transferID: String, to state: SessionTransferState, at: Date) async throws
+    /// Remove a completed/abandoned transfer's lock row.
+    func clearTransfer(transferID: String) async throws
+    func transfer(transferID: String) async throws -> SessionTransferLock?
+    /// The active transfer for a session, if any (reconcile/sweep visibility).
+    func activeTransfer(sessionID: SessionID) async throws -> SessionTransferLock?
+    /// Every active transfer — the relaunch-recovery scan.
+    func allActiveTransfers() async throws -> [SessionTransferLock]
+
+    /// Tombstone a moved session (source side) in one write: `archived = true` + `archived_at`
+    /// + the moved-to columns. Reuses the existing archived read/sweep path.
+    func tombstoneSession(id: SessionID, movedToDeviceID: String, at: Date) async throws
+
+    /// Activate a staged transferred session (destination side) atomically: insert the session
+    /// row AND advance the transfer lock to `.activated`, in one transaction. Idempotent — a
+    /// re-commit of an already-activated transfer is a no-op that still reports success.
+    func activateTransferredSession(_ session: Session, transferID: String) async throws
 }

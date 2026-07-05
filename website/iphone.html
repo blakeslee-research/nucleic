@@ -106,10 +106,14 @@
   .btn:link,.btn:visited,.btn:hover,.btn:focus,.btn:active{color:#fff}
   .btn:hover{opacity:.9;transform:translateY(-1px)}
   .btn.ghost,.btn.ghost:link,.btn.ghost:visited{background:transparent;color:var(--ink);border:1px solid var(--line)}
-  /* App Store button — placeholder until the listing is live: grayed out, inert */
+  /* TestFlight CTA — Apple mark + label, inline */
   .btn.appstore{display:inline-flex;align-items:center;gap:8px}
   .btn.appstore svg{width:16px;height:16px;flex:none;margin-top:-2px}
-  .btn.appstore.soon{opacity:.38;pointer-events:none;cursor:default}
+  /* Mac link + TestFlight CTA are hidden until the hero's TestFlight button has
+     scrolled out of view above the viewport — until then the hero carries the
+     CTA and the bar stays uncluttered (mirrors index.html's top bar). */
+  #nav-mac,#nav-dl{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
+  #nav-mac.show,#nav-dl.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
   @media (max-width:720px){ .nav .lk{display:none} .brand .tag{display:none} .bar{gap:12px} }
 
   /* ---------- hero ---------- */
@@ -127,6 +131,8 @@
   .sub{margin:22px 0 0;font-size:18px;color:var(--ink-soft);max-width:40ch}
   .cta-row{display:flex;align-items:center;gap:14px;margin-top:30px;flex-wrap:wrap}
   .cta-note{font-family:var(--mono);font-size:12px;color:var(--ink-faint)}
+  .hero-ip{font-size:14px;color:var(--ink-soft);text-decoration:none;border-bottom:1px solid var(--line)}
+  .hero-ip:hover{color:var(--ink);border-bottom-color:var(--ink)}
   .hero-badge{
     display:inline-block;
     font-size:12.5px;font-weight:500;color:var(--ink);line-height:1.3;
@@ -414,8 +420,11 @@
       <span class="tag">iPhone</span>
     </a>
     <nav class="nav">
-      <a class="lk" href="/">Mac app</a>
-      <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
+      <a class="lk" id="nav-mac" href="/">Mac app</a>
+      <a class="btn appstore" id="nav-dl" href="https://updates.nucleic.blakeslee.xyz/testflight/beta" target="_blank" rel="noopener noreferrer" title="Join the Nucleic beta on TestFlight">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 1.43c.1 1.16-.34 2.3-1.04 3.14-.72.86-1.87 1.5-3 1.42-.12-1.1.41-2.28 1.07-3.01.73-.83 1.99-1.47 2.97-1.55zM20.5 17.33c-.53 1.21-.78 1.75-1.46 2.82-.95 1.49-2.29 3.35-3.96 3.36-1.48.02-1.86-.97-3.87-.95-2.01.01-2.43.97-3.91.96-1.66-.02-2.93-1.69-3.88-3.18-2.66-4.16-2.94-9.04-1.3-11.64.97-1.55 2.49-2.45 3.92-2.45 1.46 0 2.37.97 3.58.97 1.17 0 1.88-.97 3.57-.97 1.27 0 2.62.71 3.58 1.94-3.15 1.77-2.64 6.32.73 7.14z"/></svg>
+        Available on TestFlight
+      </a>
     </nav>
   </div>
 </header>
@@ -428,13 +437,12 @@
       <h1>The cockpit,<br/><span class="em">in your pocket.</span></h1>
       <p class="sub">Nucleic's iPhone remote projects your Mac's fleet to your phone — watch sessions stream, answer approvals, and send the next prompt from wherever you are. End-to-end encrypted.</p>
       <div class="cta-row">
-        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download Nucleic for Mac</a>
-        <!-- placeholder — swap in the real App Store URL and drop .soon when the listing is live -->
-        <a class="btn appstore soon" href="https://apps.apple.com/app/nucleic-remote/id0000000000" aria-disabled="true" tabindex="-1" title="Coming soon to the App Store">
+        <a class="btn appstore" id="hero-dl" href="https://updates.nucleic.blakeslee.xyz/testflight/beta" target="_blank" rel="noopener noreferrer" title="Join the Nucleic beta on TestFlight">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 1.43c.1 1.16-.34 2.3-1.04 3.14-.72.86-1.87 1.5-3 1.42-.12-1.1.41-2.28 1.07-3.01.73-.83 1.99-1.47 2.97-1.55zM20.5 17.33c-.53 1.21-.78 1.75-1.46 2.82-.95 1.49-2.29 3.35-3.96 3.36-1.48.02-1.86-.97-3.87-.95-2.01.01-2.43.97-3.91.96-1.66-.02-2.93-1.69-3.88-3.18-2.66-4.16-2.94-9.04-1.3-11.64.97-1.55 2.49-2.45 3.92-2.45 1.46 0 2.37.97 3.58.97 1.17 0 1.88-.97 3.57-.97 1.27 0 2.62.71 3.58 1.94-3.15 1.77-2.64 6.32.73 7.14z"/></svg>
-          App&nbsp;Store — coming soon
+          Available on TestFlight
         </a>
       </div>
+      <div class="cta-row" style="margin-top:16px"><a class="hero-ip" href="/">Also on your Mac — meet the desktop cockpit →</a></div>
       <div class="cta-row"><span class="cta-note">Pairs with the Mac app by QR · private by design · end-to-end encrypted</span></div>
     </div>
 
@@ -672,6 +680,35 @@
   </div>
 </section>
 
+<!-- ===== how it connects ===== -->
+<section class="native" id="connect">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">How it reaches your Mac</div>
+      <h2>On your Wi‑Fi, or <span class="em">across the world</span>.</h2>
+      <p>The phone finds the fastest path on its own — the local network when you're near your Mac, your private tailnet when you're not — and rolls over automatically as you move. Every path runs end-to-end encrypted, with no code or diffs stored on the phone.</p>
+    </div>
+    <div class="native-grid">
+      <div class="ncard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.4 16a5 5 0 0 1 7.2 0"/><circle cx="12" cy="19.2" r="1"/></svg>
+        <h3>Local network</h3>
+        <p>On the same Wi‑Fi, the phone finds your Mac over Bonjour and connects directly.</p>
+      </div>
+      <div class="ncard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.7 2.7 2.7 15.3 0 18M12 3c-2.7 2.7-2.7 15.3 0 18"/></svg>
+        <h3>Tailnet</h3>
+        <p>Away from home, the phone reaches your Mac over your own Tailscale tailnet.</p>
+      </div>
+      <div class="ncard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4 4 0 0 1-.4-8A5 5 0 0 1 16.5 8.6 3.7 3.7 0 0 1 18 18z"/><path d="M9.5 13.5 12 11l2.5 2.5"/></svg>
+        <h3>Nucleic Private Relay</h3>
+        <p>A zero-config fallback for when neither device can reach the other. End-to-end encrypted.</p>
+      </div>
+    </div>
+    <p class="foot-note">end-to-end encrypted on every path</p>
+  </div>
+</section>
+
 <!-- ===== access ===== -->
 <section class="access" id="access">
   <div class="wrap">
@@ -718,7 +755,9 @@
   (function () {
     var frame = document.getElementById("dl-frame");
     Array.prototype.forEach.call(
-      document.querySelectorAll('a[href^="https://updates.nucleic.blakeslee.xyz/"]'),
+      // Mac download links load into the hidden frame; the TestFlight link is
+      // a redirect meant to open in a new tab, so leave it to navigate normally.
+      document.querySelectorAll('a[href^="https://updates.nucleic.blakeslee.xyz/"]:not([href*="/testflight/"])'),
       function (a) {
         a.addEventListener("click", function (e) {
           e.preventDefault();
@@ -767,6 +806,25 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fill);
   else fill();
 })();
+</script>
+
+<script>
+  // Reveal the top-bar Mac link and App Store button only once the hero's own
+  // App Store button has scrolled out of view above the viewport — until then
+  // the hero carries the CTA and the bar stays uncluttered (mirrors index.html).
+  (function () {
+    var navBtn = document.getElementById("nav-dl");
+    var navMac = document.getElementById("nav-mac");
+    var heroBtn = document.getElementById("hero-dl");
+    var items = [navBtn, navMac].filter(Boolean);
+    if (!items.length || !heroBtn) return;
+    function set(show) { items.forEach(function (el) { el.classList.toggle("show", show); }); }
+    if (!("IntersectionObserver" in window)) { set(true); return; }
+    var io = new IntersectionObserver(function (entries) {
+      set(!entries[0].isIntersecting);
+    }, { threshold: 0 });
+    io.observe(heroBtn);
+  })();
 </script>
 
 </body>

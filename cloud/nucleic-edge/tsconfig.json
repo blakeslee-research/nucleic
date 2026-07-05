@@ -3,6 +3,9 @@
     "target": "es2022",
     "module": "es2022",
     "moduleResolution": "bundler",
+    // Some intra-src value imports carry a `.ts` extension so Node's strip-types test runner can
+    // resolve them (e.g. src/room.ts → ./apns.ts); allow that under bundler resolution.
+    "allowImportingTsExtensions": true,
     "lib": ["es2022"],
     "types": ["@cloudflare/workers-types"],
     "strict": true,

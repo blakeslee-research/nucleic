@@ -14,7 +14,9 @@ struct ToolCallCard: View {
 
     var body: some View {
         let content = VStack(alignment: .leading, spacing: 8) {
-            Button { expanded.toggle() } label: { header }.buttonStyle(.plain)
+            Button { expanded.toggle() } label: { header }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
             if expanded { details }
         }
         if inGroup {
@@ -43,9 +45,23 @@ struct ToolCallCard: View {
         .contentShape(Rectangle())
     }
 
+    /// Only shell tools carry a literal command worth structuring (a git commit); everything else
+    /// keeps the plain input block, so a non-shell input can't be misread as a commit.
+    private var isShellTool: Bool { group.name == "Bash" || group.name == "Shell" }
+
     @ViewBuilder private var details: some View {
         let input = group.input.approvalDetail
-        if !input.isEmpty {
+        // A git commit reads as a structured commit card (subject + Markdown body); a multi-step or
+        // destructive shell pipeline reads as a compact step list (deletes flagged in red) — both
+        // like the Mac, with the literal command one tap away under "Show command". Everything else
+        // keeps the plain input block.
+        if isShellTool, let commit = GitCommitSummary.parse(input) {
+            GitCommitCard(commit: commit, rawCommand: input)
+        } else if isShellTool, let summary = HostCommandSummary.summary(for: input),
+                  summary.invocations.count > 1 || summary.isDestructive {
+            HostCommandBreakdown(summary: summary, showPurpose: false)
+            CommandDisclosure(command: input, accent: Palette.accent)
+        } else if !input.isEmpty {
             ToolBlock(label: "Input", text: input, mono: true)
         }
         if let result = group.result {
@@ -84,6 +100,7 @@ struct ToolBlockCard: View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .contentShape(Rectangle())
+                .hoverEffect(.highlight)
                 .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
             if expanded {
                 ForEach(groups, id: \.toolCallID) { group in

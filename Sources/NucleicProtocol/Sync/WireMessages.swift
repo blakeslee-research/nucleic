@@ -51,12 +51,24 @@ public struct Hello: Sendable, Codable, Equatable {
     /// is incompatible with its own (`ReleaseChannel.isCompatible`). Optional on the wire so a
     /// host talking to a remote that predates the field decodes it as `nil` and skips the gate.
     public let channel: ReleaseChannel?
+    /// What kind of device this is (mesh P4): `SyncTransportHint`-style raw string ("mac" /
+    /// "iphone" / "cloud"). Optional on the wire — absent means a pre-mesh iPhone.
+    public let deviceKind: String?
+    /// What the connecting client advertises about itself (mesh feature level + host/agent
+    /// capabilities). Optional; absent means pre-mesh (mesh level 0).
+    public let clientCaps: WireClientCapabilities?
+    /// Where this client can itself be dialed (mesh P4) — meaningful for a mac/cloud peer
+    /// that also hosts. The host persists these so a session transfer can dial back later.
+    /// Optional; a phone (or a pre-mesh client) omits it.
+    public let addresses: PeerAddresses?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .approve, pushToken: String? = nil,
-        channel: ReleaseChannel? = nil
+        channel: ReleaseChannel? = nil,
+        deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
+        addresses: PeerAddresses? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.deviceID = deviceID
@@ -64,10 +76,14 @@ public struct Hello: Sendable, Codable, Equatable {
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
         self.channel = channel
+        self.deviceKind = deviceKind
+        self.clientCaps = clientCaps
+        self.addresses = addresses
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, channel
+        case deviceKind, clientCaps, addresses
     }
 
     public init(from decoder: Decoder) throws {
@@ -79,7 +95,14 @@ public struct Hello: Sendable, Codable, Equatable {
         self.pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
         // Tolerate a remote that predates the channel gate.
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
+        // Mesh P4 — absent on a pre-mesh iPhone.
+        self.deviceKind = try c.decodeIfPresent(String.self, forKey: .deviceKind)
+        self.clientCaps = try c.decodeIfPresent(WireClientCapabilities.self, forKey: .clientCaps)
+        self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
     }
+
+    /// The device kind, defaulting to iPhone for pre-mesh clients.
+    public var kind: PeerKind { deviceKind.map(PeerKind.init(rawValue:)) ?? .iphone }
 }
 
 public struct HostInfo: Sendable, Codable, Equatable {
@@ -101,23 +124,48 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// offers the full-diff view when set; an older host that omits the key decodes as
     /// `false` and the phone keeps its summary fallback.
     public let canFetchDiff: Bool
+    /// Whether the host answers `ClientMsg.listPeers` with its mesh peer list (mesh P4). A
+    /// client must not send `listPeers` unless this is set — an older host would reject the
+    /// unknown tag. Omitted ⇒ `false`.
+    public let canListPeers: Bool
+    /// Whether the host accepts `ClientMsg.addressUpdate` (mesh P4) — a client refreshing the
+    /// addresses the host has on file for it mid-connection. Same gating contract as
+    /// `canListPeers`. Omitted ⇒ `false`.
+    public let canUpdateAddresses: Bool
+    /// Whether the host accepts an inbound session transfer (mesh P5) — the `transferOffer`/
+    /// `transferChunk`/`transferCommit` verbs. A source Mac must not send them unless this is
+    /// set; an older host would reject the unknown tag. Omitted ⇒ `false`.
+    public let canReceiveSessionTransfer: Bool
 
-    public init(canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope], canFetchDiff: Bool = false) {
+    public init(
+        canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
+        canFetchDiff: Bool = false, canListPeers: Bool = false,
+        canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false
+    ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
         self.canFetchDiff = canFetchDiff
+        self.canListPeers = canListPeers
+        self.canUpdateAddresses = canUpdateAddresses
+        self.canReceiveSessionTransfer = canReceiveSessionTransfer
     }
 
     private enum CodingKeys: String, CodingKey {
-        case canModifyToolInput, allowAlwaysScopes, canFetchDiff
+        case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
+        case canUpdateAddresses, canReceiveSessionTransfer
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.canModifyToolInput = try c.decode(Bool.self, forKey: .canModifyToolInput)
         self.allowAlwaysScopes = try c.decode([AlwaysScope].self, forKey: .allowAlwaysScopes)
-        // Tolerate a host that predates on-demand diff fetch.
+        // Tolerate a host that predates on-demand diff fetch / peer listing / address updates /
+        // session transfer.
         self.canFetchDiff = try c.decodeIfPresent(Bool.self, forKey: .canFetchDiff) ?? false
+        self.canListPeers = try c.decodeIfPresent(Bool.self, forKey: .canListPeers) ?? false
+        self.canUpdateAddresses = try c.decodeIfPresent(Bool.self, forKey: .canUpdateAddresses) ?? false
+        self.canReceiveSessionTransfer =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveSessionTransfer) ?? false
     }
 }
 
@@ -134,11 +182,15 @@ public struct Welcome: Sendable, Codable, Equatable {
     /// (`ReleaseChannel.isCompatible`). Optional on the wire so a remote talking to a host that
     /// predates the field decodes it as `nil` and skips the gate.
     public let channel: ReleaseChannel?
+    /// Where this host can currently be dialed (mesh P4). Clients persist these per host so
+    /// reconnect hints stay fresh without a new pairing QR. Optional; a pre-mesh host omits it.
+    public let addresses: PeerAddresses?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities,
-        modelCatalog: WireModelCatalog = .empty, channel: ReleaseChannel? = nil
+        modelCatalog: WireModelCatalog = .empty, channel: ReleaseChannel? = nil,
+        addresses: PeerAddresses? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.grantedScope = grantedScope
@@ -146,10 +198,11 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.capabilities = capabilities
         self.modelCatalog = modelCatalog
         self.channel = channel
+        self.addresses = addresses
     }
 
     private enum CodingKeys: String, CodingKey {
-        case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel
+        case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel, addresses
     }
 
     public init(from decoder: Decoder) throws {
@@ -160,6 +213,7 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.capabilities = try c.decode(WireCapabilities.self, forKey: .capabilities)
         self.modelCatalog = try c.decodeIfPresent(WireModelCatalog.self, forKey: .modelCatalog) ?? .empty
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
+        self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
     }
 }
 
@@ -177,6 +231,39 @@ public struct Subscribe: Sendable, Codable, Equatable {
 }
 
 // MARK: - Session projections
+
+/// Where a session went when it was moved to another Mac (mesh P5). Present only on a
+/// tombstoned summary (`archived == true`); `nil` on a live session. Lets any viewer render
+/// "Moved to <deviceName>" instead of the session silently vanishing from the list.
+public struct MovedDestination: Sendable, Codable, Equatable {
+    /// The destination Mac's `HostID` (full SHA-256 hex of its static key).
+    public let deviceID: String
+    /// The destination Mac's friendly name, resolved from the paired-device store when the
+    /// summary is built (falls back to a generic label when unknown), so a phone that can't
+    /// resolve the id itself still renders a name.
+    public let deviceName: String
+
+    public init(deviceID: String, deviceName: String) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+    }
+}
+
+/// Where a session came from when it was transferred here (mesh P5) — the mirror of
+/// `MovedDestination`. Present on a session that arrived from another Mac; `nil` for one created
+/// here. Lets a viewer render a subtle "Arrived from <deviceName>" note.
+public struct ArrivedFrom: Sendable, Codable, Equatable {
+    /// The source Mac's `HostID` (full SHA-256 hex of its static key).
+    public let deviceID: String
+    /// The source Mac's friendly name, resolved from the paired-device store when the summary is
+    /// built (falls back to a generic label when unknown).
+    public let deviceName: String
+
+    public init(deviceID: String, deviceName: String) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+    }
+}
 
 public struct SessionSummary: Sendable, Codable, Equatable {
     public let sessionID: SessionID
@@ -216,6 +303,14 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// phone can show a context-usage badge without scanning the transcript. `nil` if unknown.
     public let contextInputTokens: Int?
     public let updatedAt: Date
+    /// Set once this session was moved to another Mac (mesh P5) — the summary is then a
+    /// tombstone (`archived == true`) and this names where it went. `nil` for a live session.
+    /// (Optional so summaries from a host that predates the field decode as "not moved".)
+    public let movedTo: MovedDestination?
+    /// Set on a session that arrived here from another Mac (mesh P5) — names where it came from,
+    /// for a subtle "Arrived from <Mac>" note. `nil` for a session created here. (Optional so
+    /// summaries from a host that predates the field decode as "not transferred in".)
+    public let arrivedFrom: ArrivedFrom?
 
     public init(
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
@@ -225,7 +320,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         queuedMessages: [QueuedMessage] = [],
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
         shipBranch: String? = nil, contextInputTokens: Int? = nil,
-        updatedAt: Date
+        updatedAt: Date, movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
@@ -249,6 +344,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = shipBranch
         self.contextInputTokens = contextInputTokens
         self.updatedAt = updatedAt
+        self.movedTo = movedTo
+        self.arrivedFrom = arrivedFrom
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -256,6 +353,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         case lastSeq, diffStat, pendingApprovalCount, favorite, archived, queuedMessage
         case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
+        case movedTo, arrivedFrom
     }
 
     public init(from decoder: Decoder) throws {
@@ -283,6 +381,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = try c.decodeIfPresent(String.self, forKey: .shipBranch)
         self.contextInputTokens = try c.decodeIfPresent(Int.self, forKey: .contextInputTokens)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.movedTo = try c.decodeIfPresent(MovedDestination.self, forKey: .movedTo)
+        self.arrivedFrom = try c.decodeIfPresent(ArrivedFrom.self, forKey: .arrivedFrom)
     }
 }
 

@@ -1,0 +1,229 @@
+import Foundation
+import Testing
+import NucleicProtocol
+
+@testable import NucleicCore
+
+/// Mesh P4 remainder: the Mac-side `PeerClient` against a real `SyncHost` over in-memory
+/// pipes — pair via a pasted link, IK reconnect, presence, `listPeers` gating, unpair.
+@Suite struct PeerClientTests {
+    /// One "Mac" end: a SyncHost + scriptable bridge + push-on-demand listener.
+    private struct HostEnd {
+        let identity = DeviceIdentity()
+        let bridge: FakeSyncBridge
+        let store = InMemoryPairedDeviceStore()
+        let listener = ManualListener()
+        let host: SyncHost
+
+        init(bridge: FakeSyncBridge) async throws {
+            self.bridge = bridge
+            self.host = SyncHost(
+                identity: identity, bridge: bridge, store: store,
+                dedupGrace: .milliseconds(50))
+            try await host.start(listener: listener)
+        }
+    }
+
+    private func makePeerClient(
+        dialer: LoopbackPeerDialer, identity: DeviceIdentity = DeviceIdentity(),
+        store: any PairedDeviceStore = InMemoryPairedDeviceStore(), label: String = "Mac B"
+    ) -> (client: PeerClient, identity: DeviceIdentity, store: any PairedDeviceStore) {
+        let client = PeerClient(
+            identity: identity, store: store, dialer: dialer,
+            config: PeerClient.Config(
+                deviceID: identity.hostID, deviceLabel: label,
+                maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50)))
+        return (client, identity, store)
+    }
+
+    /// Pair Mac B to host A via the pasted link, then watch the manage loop reconnect over
+    /// IK — and check both sides pinned each other (the symmetric mesh invariant P5 needs).
+    @Test func pairsViaPastedLinkAndPinsBothSides() async throws {
+        let hostAddresses = PeerAddresses(lanHint: "mac-a.local:41000")
+        let bridge = FakeSyncBridge(localAddresses: hostAddresses)
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, bIdentity, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        let myAddresses = PeerAddresses(lanHint: "mac-b.local:42000")
+        await b.setLocalAddresses(myAddresses)
+
+        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        try await b.pair(with: payload.qrString())
+
+        // Host A pinned B as a control-scope mac peer, with B's addresses from its hello.
+        let pinnedOnA = await poll { await a.store.all() }
+        #expect(pinnedOnA.first?.deviceID == bIdentity.hostID)
+        #expect(pinnedOnA.first?.kind == .mac)
+        #expect(pinnedOnA.first?.capabilities == .hostAndAgents)
+        #expect(pinnedOnA.first?.scope == .control)
+        #expect(pinnedOnA.first?.addresses == myAddresses)
+        // The accepting side's confirm ran.
+        #expect(await bridge.macPairingRequests.first?.deviceID == bIdentity.hostID)
+
+        // B pinned A symmetrically: A's hostID, the Noise-verified key, A's welcome addresses.
+        let pinnedOnB = await poll { await bStore.all() }
+        #expect(pinnedOnB.first?.deviceID == a.identity.hostID)
+        #expect(pinnedOnB.first?.staticPublicKey == a.identity.staticPublicKey)
+        #expect(pinnedOnB.first?.kind == .mac)
+        #expect(pinnedOnB.first?.addresses == hostAddresses)
+
+        // The manage loop re-dials over IK and reports a live LAN connection.
+        let connected = await poll {
+            (await b.presences()).filter { $0.connected && $0.transport == .lan }
+        }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+        #expect(connected.first?.grantedScope == .control)
+        #expect(await a.host.connectedDeviceIDs() == [bIdentity.hostID])
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// A dropped connection is redialed: presence goes down, then comes back on its own.
+    @Test func reconnectsAfterTheChannelDrops() async throws {
+        let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        try await b.pair(with: payload.qrString())
+        _ = await poll { (await b.presences()).filter(\.connected) }
+
+        // Sever the live pipe; the manage loop should dial a fresh one after backoff.
+        let before = dialer.dialed.count
+        dialer.lastChannel?.close()
+        let reconnected = await poll(timeout: .seconds(5)) {
+            (await b.presences()).filter { $0.connected && dialer.dialed.count > before }
+        }
+        #expect(!reconnected.isEmpty)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// `listPeers` is sent only when the welcome advertised `canListPeers` — the capability
+    /// gate that keeps a new verb off old hosts.
+    @Test func listPeersFollowsTheAdvertisedCapability() async throws {
+        let peers = [PeerSummary(deviceID: "iphone-9", label: "iPhone", kind: .iphone)]
+
+        // A host that advertises the capability gets asked, and presence carries the answer.
+        let advertising = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canListPeers: true),
+            peers: peers,
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: advertising)
+        let dialerA = LoopbackPeerDialer()
+        dialerA.route(host: "mac-a.local", to: a.listener)
+        let (clientA, _, _) = makePeerClient(dialer: dialerA)
+        _ = await clientA.start()
+        try await clientA.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        let withPeers = await poll { (await clientA.presences()).flatMap(\.remotePeers) }
+        #expect(withPeers == peers)
+        await clientA.stop()
+        await a.host.stop()
+
+        // A host that does NOT advertise it is never asked.
+        let silent = FakeSyncBridge(
+            peers: peers,  // it would have an answer — but must never be asked
+            localAddresses: PeerAddresses(lanHint: "mac-c.local:41000"))
+        let c = try await HostEnd(bridge: silent)
+        let dialerC = LoopbackPeerDialer()
+        dialerC.route(host: "mac-c.local", to: c.listener)
+        let (clientC, _, _) = makePeerClient(dialer: dialerC)
+        _ = await clientC.start()
+        try await clientC.pair(with: (await c.host.beginPairing(lanHost: "mac-c.local", lanPort: 41000)).qrString())
+        _ = await poll { (await clientC.presences()).filter(\.connected) }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(await silent.peerSummariesCalls == 0)
+        #expect(await clientC.presences().flatMap(\.remotePeers).isEmpty)
+        await clientC.stop()
+        await c.host.stop()
+    }
+
+    /// Unpair stops dialing, drops the pin, and the host sees the connection go away.
+    @Test func unpairForgetsThePeerAndDisconnects() async throws {
+        let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        _ = await poll { (await b.presences()).filter(\.connected) }
+
+        await b.unpair(a.identity.hostID)
+        #expect(await bStore.all().isEmpty)
+        let gone = await poll(timeout: .seconds(5)) { () -> [String] in
+            let ids = await a.host.connectedDeviceIDs()
+            return ids.isEmpty ? ["gone"] : []
+        }
+        #expect(gone == ["gone"])
+        #expect(await b.presences().isEmpty)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// The accepting Mac's user declining the confirm surfaces as a typed, readable error.
+    @Test func hostDeclineSurfacesAsPairError() async throws {
+        let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        await bridge.setApproveMacPairing(false)
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        await #expect(throws: PeerPairError.declined("pairing declined on the host")) {
+            try await b.pair(with: payload.qrString())
+        }
+        #expect(await bStore.all().isEmpty)
+        #expect(await a.store.all().isEmpty)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    @Test func pastingYourOwnCodeIsRejected() async throws {
+        let dialer = LoopbackPeerDialer()
+        let identity = DeviceIdentity()
+        let (b, _, _) = makePeerClient(dialer: dialer, identity: identity)
+        let ownPayload = PairingPayload(
+            hostName: "Mac B", hostStaticKey: identity.staticPublicKey,
+            pairingSecret: PairingPayload.freshSecret(), lanHost: "mac-b.local", lanPort: 1)
+        await #expect(throws: PeerPairError.selfPairing) {
+            try await b.pair(with: ownPayload.qrString())
+        }
+    }
+
+    @Test func garbageCodeIsRejectedWithoutDialing() async throws {
+        let dialer = LoopbackPeerDialer()
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        await #expect(throws: PeerPairError.invalidCode) {
+            try await b.pair(with: "not a pairing link")
+        }
+        #expect(dialer.dialed.isEmpty)
+    }
+
+    /// Endpoint derivation: lanHint parses host:port (incl. bracketed IPv6); tailnet rides
+    /// the fixed sync port; empty addresses yield nothing.
+    @Test func endpointDerivation() {
+        let both = PeerClient.endpoints(for: PeerAddresses(lanHint: "10.0.0.4:51000", tailnet: "100.64.0.9"))
+        #expect(both == [
+            .lan(host: "10.0.0.4", port: 51000),
+            .tailnet(host: "100.64.0.9", port: SyncTransportSetting.tailnetPort),
+        ])
+        let v6 = PeerClient.endpoints(for: PeerAddresses(lanHint: "[fe80::1]:51000"))
+        #expect(v6 == [.lan(host: "fe80::1", port: 51000)])
+        #expect(PeerClient.endpoints(for: nil).isEmpty)
+        #expect(PeerClient.endpoints(for: PeerAddresses()).isEmpty)
+        #expect(PeerClient.endpoints(for: PeerAddresses(lanHint: "no-port")).isEmpty)
+    }
+}

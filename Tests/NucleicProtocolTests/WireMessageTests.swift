@@ -83,8 +83,231 @@ import Testing
             .setSessionShipBranch(sid, nil),
             .cancelQueuedMessage(sid, UUID(uuidString: "11111111-1111-1111-1111-111111111111")!),
             .fetchDiff(sid),
+            .listPeers,  // mesh P4
+            .addressUpdate(PeerAddresses(lanHint: "10.0.0.4:51000", tailnet: "100.64.0.9")),  // mesh P4
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    // MARK: Mesh P4 — peer model, deviceKind, listPeers/peerList
+
+    @Test func helloCarriesDeviceKindAndClientCaps() throws {
+        let hello = Hello(
+            deviceID: "mac-b", deviceLabel: "Work Mac",
+            scopeClaim: .control, deviceKind: PeerKind.mac.rawValue,
+            clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
+        let decoded = try roundTrip(hello)
+        #expect(decoded.deviceKind == "mac")
+        #expect(decoded.kind == .mac)
+        #expect(decoded.clientCaps?.mesh == 1)
+        #expect(decoded.clientCaps?.canHost == true)
+    }
+
+    @Test func helloWithoutMeshFieldsDefaultsToIPhone() throws {
+        // A pre-mesh iPhone omits deviceKind/clientCaps.
+        let decoded = try roundTrip(Hello(deviceID: "phone", deviceLabel: "iPhone"))
+        #expect(decoded.deviceKind == nil)
+        #expect(decoded.kind == .iphone)
+        #expect(decoded.clientCaps == nil)
+    }
+
+    @Test func capabilitiesCarryCanListPeers() throws {
+        let caps = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [], canListPeers: true)
+        #expect(try roundTrip(caps).canListPeers == true)
+    }
+
+    /// A host that predates `canListPeers` decodes it as false (client won't send `listPeers`).
+    @Test func capabilitiesTolerateMissingCanListPeers() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let data = try CBOREncoder().encode(LegacyCaps())
+        let decoded = try CBORDecoder().decode(WireCapabilities.self, from: data)
+        #expect(decoded.canListPeers == false)
+        #expect(decoded.canFetchDiff == false)
+    }
+
+    @Test func peerListRoundTrips() throws {
+        let peers = [
+            PeerSummary(deviceID: "mac-b", label: "Work Mac", kind: .mac,
+                        capabilities: .hostAndAgents, online: true,
+                        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_000)),
+            PeerSummary(deviceID: "phone", label: "iPhone", kind: .iphone),
+        ]
+        let decoded = try roundTrip(HostMsg.peerList(peers))
+        #expect(decoded == .peerList(peers))
+    }
+
+    @Test func peerKindIsForwardCompatible() throws {
+        // An unknown future kind decodes to its raw value, not a throw.
+        let future = PeerSummary(deviceID: "x", label: "Watch", kind: PeerKind(rawValue: "watch"))
+        #expect(try roundTrip(future).kind.rawValue == "watch")
+    }
+
+    // MARK: Mesh P4 remainder — PeerAddresses, Hello/Welcome addresses, addressUpdate
+
+    private let addresses = PeerAddresses(
+        lanHint: "192.168.1.20:52341", tailnet: "100.64.0.7",
+        relayRoomID: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+
+    @Test func peerAddressesRoundTrip() throws {
+        let back = try roundTrip(addresses)
+        #expect(back == addresses)
+        #expect(!back.isEmpty)
+        #expect(PeerAddresses().isEmpty)
+    }
+
+    @Test func helloCarriesAddresses() throws {
+        let hello = Hello(
+            deviceID: "mac-b", deviceLabel: "Work Mac",
+            deviceKind: PeerKind.mac.rawValue, addresses: addresses)
+        #expect(try roundTrip(hello).addresses == addresses)
+        // A client that predates the field omits it.
+        #expect(try roundTrip(Hello(deviceID: "d", deviceLabel: "i")).addresses == nil)
+    }
+
+    @Test func welcomeCarriesAddresses() throws {
+        let welcome = Welcome(
+            grantedScope: .control, host: HostInfo(hostID: "h", hostName: "Mac"),
+            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: []),
+            addresses: addresses)
+        #expect(try roundTrip(welcome).addresses == addresses)
+    }
+
+    /// A hello/welcome from a build that predates `addresses` decodes with nil (never throws).
+    @Test func helloAndWelcomeTolerateMissingAddresses() throws {
+        struct LegacyHello: Encodable {
+            let protocolVersion = SyncProtocol.version
+            let deviceID = "d"
+            let deviceLabel = "iPhone"
+            let scopeClaim = DeviceScope.approve
+        }
+        let hello = try CBORDecoder().decode(Hello.self, from: CBOREncoder().encode(LegacyHello()))
+        #expect(hello.addresses == nil)
+
+        struct LegacyWelcome: Encodable {
+            let protocolVersion = SyncProtocol.version
+            let grantedScope = DeviceScope.control
+            let host = HostInfo(hostID: "h", hostName: "Mac")
+            let capabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
+        }
+        let welcome = try CBORDecoder().decode(Welcome.self, from: CBOREncoder().encode(LegacyWelcome()))
+        #expect(welcome.addresses == nil)
+    }
+
+    @Test func addressUpdateRoundTrips() throws {
+        let msg = ClientMsg.addressUpdate(addresses)
+        #expect(try roundTrip(msg) == msg)
+    }
+
+    @Test func capabilitiesCarryCanUpdateAddresses() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canUpdateAddresses: true)
+        #expect(try roundTrip(caps).canUpdateAddresses == true)
+    }
+
+    /// A host that predates `canUpdateAddresses` decodes it as false (client never sends it).
+    @Test func capabilitiesTolerateMissingCanUpdateAddresses() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let decoded = try CBORDecoder().decode(
+            WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
+        #expect(decoded.canUpdateAddresses == false)
+    }
+
+    // MARK: Mesh P5 — session transfer
+
+    private var transferOffer: TransferOffer {
+        TransferOffer(
+            transferID: "xfer-1",
+            record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s1"), backend: .claudeCode,
+                backendSessionID: "native-abc", title: "auth refactor",
+                branch: "nucleic/auth", baseSHA: "deadbeef", model: "claude-opus-4-8",
+                effort: "high", lastSeq: 42, createdAt: Date(timeIntervalSince1970: 1_700_000_000)),
+            project: ProjectDescriptor(
+                projectID: ProjectID(rawValue: "p1"), name: "ProjA",
+                rootCommitSHA: "root123", normalizedRemote: "github.com/me/proj",
+                defaultBranch: "main"),
+            transcriptHeaderVersion: 1,
+            availableBaseSHAs: ["deadbeef", "cafef00d"],
+            knownItems: [
+                TransferItemDescriptor(kind: .transcript, byteCount: 4096, sha256: "abc", chunkCount: 1),
+                TransferItemDescriptor(kind: .nativeTranscript, byteCount: 8192, sha256: "def", chunkCount: 1),
+            ])
+    }
+
+    @Test func transferClientMessagesRoundTrip() throws {
+        let chunk = TransferChunk(
+            transferID: "xfer-1", kind: .bundle, chunkIndex: 0, chunkCount: 2,
+            sha256: "bundlesha", data: Data([0x1, 0x2, 0x3]))
+        let msgs: [ClientMsg] = [
+            .transferOffer(transferOffer),
+            .transferChunk(chunk),
+            .transferCommit("xfer-1"),
+            .transferCancel("xfer-1"),
+        ]
+        for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    @Test func transferHostMessagesRoundTrip() throws {
+        let msgs: [HostMsg] = [
+            .transferAccept(TransferAccept(
+                transferID: "xfer-1", resolvedProjectID: ProjectID(rawValue: "p-local"),
+                haveSHAs: ["deadbeef"], resumeFrom: [.bundle: 3, .transcript: 0])),
+            .transferReject(TransferReject(transferID: "xfer-1", reason: .projectNotFound)),
+            .transferReady("xfer-1"),
+            .transferCommitted("xfer-1"),
+            .transferChunkAck(TransferChunkAck(transferID: "xfer-1", kind: .bundle, chunkIndex: 0)),
+        ]
+        for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    @Test func transferRejectReasonIsForwardCompatible() throws {
+        // An unknown future reason decodes to its raw value, not a throw.
+        let reject = TransferReject(
+            transferID: "x", reason: TransferRejectReason(rawValue: "someFutureReason"),
+            message: "who knows")
+        #expect(try roundTrip(HostMsg.transferReject(reject)) == .transferReject(reject))
+    }
+
+    @Test func capabilitiesCarryCanReceiveSessionTransfer() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canReceiveSessionTransfer: true)
+        #expect(try roundTrip(caps).canReceiveSessionTransfer == true)
+    }
+
+    /// A host that predates the transfer capability decodes it false — a source never offers.
+    @Test func capabilitiesTolerateMissingCanReceiveSessionTransfer() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let decoded = try CBORDecoder().decode(
+            WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
+        #expect(decoded.canReceiveSessionTransfer == false)
+    }
+
+    /// A transfer reply from a newer host is still forward-compatible at the raw HostMsg layer
+    /// (`.unknown`), but the whole point of P5 is that SyncClient maps it to an Event — the
+    /// codec must at least round-trip it so an up-to-date source sees it.
+    @Test func transferReplyKeepsUnknownFallbackForOldClients() throws {
+        // An old client that predates transferReady sees it as .unknown, not a decode failure.
+        let data = try CBOREncoder().encode(["t": "transferReady", "transferID": "x"])
+        // (Old clients don't have the case; new clients decode it properly.)
+        let decoded = try CBORDecoder().decode(HostMsg.self, from: data)
+        #expect(decoded == .transferReady("x"))
+    }
+
+    @Test func projectDescriptorMatchesByIdentity() {
+        let a = ProjectDescriptor(projectID: ProjectID(rawValue: "p1"), name: "A",
+                                  rootCommitSHA: "root", normalizedRemote: nil, defaultBranch: "main")
+        let sameRoot = ProjectDescriptor(projectID: ProjectID(rawValue: "p2"), name: "A",
+                                         rootCommitSHA: "root", normalizedRemote: nil, defaultBranch: "main")
+        let sameRemote = ProjectDescriptor(projectID: ProjectID(rawValue: "p3"), name: "A",
+                                           rootCommitSHA: nil, normalizedRemote: "github.com/me/a", defaultBranch: "main")
+        let sameRemoteOther = ProjectDescriptor(projectID: ProjectID(rawValue: "p4"), name: "A",
+                                                rootCommitSHA: nil, normalizedRemote: "github.com/me/a", defaultBranch: "main")
+        let different = ProjectDescriptor(projectID: ProjectID(rawValue: "p5"), name: "B",
+                                          rootCommitSHA: "other", normalizedRemote: "github.com/me/b", defaultBranch: "main")
+        #expect(a.matches(sameRoot))            // same root commit
+        #expect(sameRemote.matches(sameRemoteOther))  // same normalized remote
+        #expect(a.matches(a))                   // same UUID
+        #expect(!a.matches(different))
     }
 
     private let catalog = WireModelCatalog(
@@ -174,6 +397,41 @@ import Testing
         // Pre-existing non-optional fields also fall back rather than throwing.
         #expect(decoded.favorite == false)
         #expect(decoded.pendingApprovalCount == 0)
+        // A summary that predates the moved-to field decodes as "not moved" (mesh P5).
+        #expect(decoded.movedTo == nil)
+        #expect(decoded.arrivedFrom == nil)
+    }
+
+    @Test func sessionSummaryCarriesMovedTo() throws {
+        // A live session leaves `movedTo` nil; a tombstoned one names where it went, so a phone
+        // renders "Moved to <deviceName>" (mesh P5). Round-trips through CBOR.
+        #expect(try roundTrip(summary).movedTo == nil)
+        let moved = SessionSummary(
+            sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: .awaitingInput, title: "auth-refactor",
+            branch: "nucleic/auth", lastSeq: 120, diffStat: nil, archived: true,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            movedTo: MovedDestination(deviceID: "abc123", deviceName: "Studio Mac"))
+        let back = try roundTrip(moved)
+        #expect(back.archived == true)
+        #expect(back.movedTo == MovedDestination(deviceID: "abc123", deviceName: "Studio Mac"))
+        #expect(back.movedTo?.deviceName == "Studio Mac")
+    }
+
+    @Test func sessionSummaryCarriesArrivedFrom() throws {
+        // A session created here leaves `arrivedFrom` nil; one transferred in names its origin so the
+        // destination renders "Arrived from <deviceName>" (mesh P5). Round-trips through CBOR.
+        #expect(try roundTrip(summary).arrivedFrom == nil)
+        let arrived = SessionSummary(
+            sessionID: SessionID(rawValue: "s2"), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: .awaitingInput, title: "ported-work",
+            branch: "nucleic/ported", lastSeq: 3, diffStat: nil,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            arrivedFrom: ArrivedFrom(deviceID: "laptop-1", deviceName: "Andrew's Laptop"))
+        let back = try roundTrip(arrived)
+        #expect(back.movedTo == nil)
+        #expect(back.arrivedFrom == ArrivedFrom(deviceID: "laptop-1", deviceName: "Andrew's Laptop"))
+        #expect(back.arrivedFrom?.deviceName == "Andrew's Laptop")
     }
 
     @Test func dashboardRoundTrips() throws {

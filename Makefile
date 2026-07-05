@@ -22,53 +22,67 @@
 
 BUILDSYS :=
 
-.PHONY: dev run canary beta rc stable test clean app-dev app-canary app-beta app-rc app-stable apps \
+# TailscaleKit (the embedded tsnet node behind the Tailnet sync transport) has no SwiftPM
+# distribution — scripts/build-tailscalekit.sh builds it from a pinned libtailscale commit into
+# third_party/TailscaleKit/ (untracked, ~100 MB, needs Go + Xcode). Package.swift declares the
+# binary target only when the xcframework exists; without it the app builds but reports "not
+# built in" from the Settings transport picker. Treat it as a build prerequisite so every
+# channel links Tailscale support; the file target means it's built once and skipped thereafter.
+TAILSCALE_XCFRAMEWORK := third_party/TailscaleKit/TailscaleKit.xcframework
+
+$(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
+	./scripts/build-tailscalekit.sh
+
+.PHONY: dev run canary beta rc stable test clean tailscalekit app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable \
         ios-release ios-release-beta ios-release-canary \
         sync-versions edge-deps edge-build edge-test edge-deploy
 
+## tailscalekit: build the vendored TailscaleKit.xcframework (Tailnet sync transport)
+tailscalekit: $(TAILSCALE_XCFRAMEWORK)
+
 ## dev: build the dev channel (process: nucleic-local)
-dev:
+dev: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=dev swift build $(BUILDSYS) --product nucleic-local
 
 ## run: build + launch the dev channel
-run:
+run: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=dev swift run $(BUILDSYS) nucleic-local
 
 ## canary: build the canary channel, release-optimized (process: nucleic-canary)
-canary:
+canary: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=canary swift build -c release $(BUILDSYS) --product nucleic-canary
 
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
-beta:
+beta: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=beta swift build -c release $(BUILDSYS) --product nucleic-beta
 
 ## rc: build the release-candidate channel, release-optimized (process: nucleic-rc)
-rc:
+rc: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=rc swift build -c release $(BUILDSYS) --product nucleic-rc
 
 ## stable: build the stable/prod channel, release-optimized (process: nucleic)
-stable:
+stable: $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=stable swift build -c release $(BUILDSYS) --product nucleic
 
 ## app-dev: package the dev channel as dist/Nucleic Dev.app
-app-dev:
+app-dev: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh dev
 
 ## app-canary: package the canary channel as dist/Nucleic Canary.app
-app-canary:
+app-canary: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh canary
 
 ## app-beta: package the beta channel as dist/Nucleic Beta.app
-app-beta:
+app-beta: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh beta
 
 ## app-rc: package the release-candidate channel as dist/Nucleic RC.app
-app-rc:
+app-rc: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh rc
 
 ## app-stable: package the stable channel as dist/Nucleic.app
-app-stable:
+app-stable: $(TAILSCALE_XCFRAMEWORK)
 	./scripts/package-app.sh stable
 
 ## apps: package all channels

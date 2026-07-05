@@ -39,6 +39,10 @@ final class RemoteStore: ObservableObject {
 
     @Published private(set) var connectivity: Connectivity = .unpaired
     @Published private(set) var hostName: String = ""
+    /// The paired Mac this connection currently reflects (mesh P3), by its `HostID` (fingerprint).
+    /// `hostName`/`sessions`/etc. above are that host's projection; switching hosts re-points them
+    /// (live: reconnect to a different paired Mac; demo: swap the mock host). `nil` until connected.
+    @Published private(set) var activeHostID: String?
     @Published private(set) var sessions: [WireSessionSummary] = []
     @Published private(set) var capabilities = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
     @Published private(set) var grantedScope: DeviceScope = .approve
@@ -48,6 +52,11 @@ final class RemoteStore: ObservableObject {
 
     /// Home / Projects / To-Dos state — the dashboard projection.
     @Published private(set) var dashboard = DashboardSnapshot.empty
+
+    /// The host's mesh peers (mesh P4), from `HostMsg.peerList`. Populated only when the host
+    /// advertises `capabilities.canListPeers` and the client asks; drives the future mesh device
+    /// list and session-transfer destination picker.
+    @Published private(set) var meshPeers: [PeerSummary] = []
 
     // Open session projection.
     @Published private(set) var openSessionID: SessionID?
@@ -92,8 +101,12 @@ final class RemoteStore: ObservableObject {
     /// UX_IOS §11.5, and the host dedupes/`alreadyResolved`s a lost race anyway).
     func respondFromNotification(_ id: ApprovalID, allow: Bool) {
         let decision: Decision = allow ? .allow(updatedInput: nil) : .deny(reason: nil)
-        if connectivity.isLive {
-            send(.approvalRespond(id, decision))
+        // The approval may belong to any connected Mac (mesh P3) and the notification carries no
+        // hostID — broadcast to every live connection; the owning host resolves it, the rest see an
+        // unknown/`alreadyResolved` approval and no-op.
+        let live = connections.values.filter { $0.connectivity.isLive }
+        if !live.isEmpty {
+            for conn in live { conn.send(.approvalRespond(id, decision)) }
         } else {
             pendingNotificationDecision = (id, decision, Date())
             reconnect()
@@ -105,9 +118,11 @@ final class RemoteStore: ObservableObject {
 
     private func flushPendingNotificationDecision() {
         guard let (id, decision, at) = pendingNotificationDecision else { return }
+        let live = connections.values.filter { $0.connectivity.isLive }
+        guard !live.isEmpty else { return }   // wait until something's connected
         pendingNotificationDecision = nil
         guard Date().timeIntervalSince(at) < 30 else { return }  // stale — require the app
-        send(.approvalRespond(id, decision))
+        for conn in live { conn.send(.approvalRespond(id, decision)) }
     }
 
     private static let lastOpenedKey = "nucleic.lastOpenedAt"
@@ -144,22 +159,19 @@ final class RemoteStore: ObservableObject {
 
     private let identity = IdentityStore.loadOrCreateIdentity()
     let discovery = LANDiscovery()
-    private var client: SyncClient?
-    private var eventTask: Task<Void, Never>?
-    /// In-flight async connection setup (tailnet node start + dial); cancelled on teardown.
-    private var connectTask: Task<Void, Never>?
-    /// The pending reconnect backoff timer; cancelled on teardown so a stale retry can't
-    /// tear down a newer in-flight attempt.
-    private var retryTask: Task<Void, Never>?
-    /// The transport the current connection attempt uses (drives the "Connected · …" chip).
-    private var activeTransport: SyncTransportHint = .lan
-    /// The phone's embedded Tailscale node state, for Settings (nil = not running).
+    /// One live connection per paired Mac (mesh P3 multiplexer). All connected at once; the flat
+    /// `sessions`/`connectivity`/`capabilities`/… above mirror the *active* one (`activeHostID`), so
+    /// switching hosts is instant (no reconnect). Empty in demo mode (demo seeds state directly).
+    private var connections: [String: HostConnection] = [:]
+    /// The active connection — the Mac whose projection the flat state reflects + whose transcript
+    /// is open.
+    private var activeConnection: HostConnection? { activeHostID.flatMap { connections[$0] } }
+    /// The phone's embedded Tailscale node state, for Settings (nil = not running). Shared across all
+    /// connections (one embedded node, many dials).
     @Published private(set) var tailnetStatus: String?
     /// The Tailscale interactive-login URL while the node waits for a browser login (a
     /// first tailnet start with no auth key). Auto-opened; Settings shows a re-open button.
     @Published private(set) var tailnetLoginURL: URL?
-    private var seenSeq: Set<UInt64> = []
-    private var reconnectAttempts = 0
 
     /// Offline demo mode: seeds mock state and simulates the agent locally so every surface
     /// renders — and the core loops (send, approve, start chat, to-dos) actually respond —
@@ -173,6 +185,75 @@ final class RemoteStore: ObservableObject {
         || UserDefaults.standard.bool(forKey: RemoteStore.demoModeKey)
     /// In-flight simulated-run tasks (canned streaming), cancelled on `exitDemo()`.
     private var demoTasks: [Task<Void, Never>] = []
+
+    // MARK: - Multi-host switching (mesh P3)
+
+    /// One selectable Mac for the host switcher — the paired Macs (live) or the mock hosts (demo).
+    struct HostChoice: Identifiable, Equatable {
+        let id: String       // HostID (fingerprint), or a demo id
+        let name: String
+        let isActive: Bool
+    }
+
+    /// The Macs this phone can switch between. Live: the paired-host registry. Demo: the mock hosts.
+    /// One entry ⇒ the switcher hides itself and the app reads single-host. Today the phone holds one
+    /// *live* connection at a time (switching reconnects); simultaneous connections are the deferred
+    /// multiplexer step.
+    var hostChoices: [HostChoice] {
+        if demoMode {
+            return demoHosts.map { HostChoice(id: $0.id, name: $0.name, isActive: $0.id == activeHostID) }
+        }
+        return IdentityStore.pairedHosts().map {
+            HostChoice(id: $0.fingerprint, name: $0.hostName, isActive: $0.fingerprint == activeHostID)
+        }
+    }
+
+    /// Switch which paired Mac is active. Live: every Mac is already connected, so this is instant —
+    /// close the current transcript, re-point at the target connection, and mirror its state. Demo:
+    /// swap the mock host's projection, preserving in-demo edits.
+    func switchHost(to id: String) {
+        guard id != activeHostID else { return }
+        if demoMode {
+            if let i = demoHosts.firstIndex(where: { $0.id == activeHostID }) {
+                demoHosts[i].sessions = sessions   // keep any in-demo mutations
+                demoHosts[i].dashboard = dashboard
+            }
+            guard let next = demoHosts.first(where: { $0.id == id }) else { return }
+            applyDemoHost(next)
+        } else {
+            // Close the transcript open on the old host.
+            activeConnection?.openSessionID = nil
+            openSessionID = nil; openEvents = []; openApprovals = []; openDiff = nil; diffLoading = false
+            activeHostID = id
+            // The target should already be connected; (re)dial only if it isn't.
+            if let host = IdentityStore.pairedHost(id: id) {
+                let conn = connection(for: host)
+                if !conn.connectivity.isLive { conn.reconnect(to: host) }
+            }
+            mirrorActive()
+        }
+    }
+
+    /// Mock hosts for the multi-host demo. Each carries its own name + sessions + dashboard;
+    /// switching swaps the flat active-host projection. Empty outside demo.
+    private struct DemoHost {
+        let id: String
+        let name: String
+        var sessions: [WireSessionSummary]
+        var dashboard: DashboardSnapshot
+    }
+    private var demoHosts: [DemoHost] = []
+
+    /// Project a mock host onto the flat active-host state (demo host switch).
+    private func applyDemoHost(_ host: DemoHost) {
+        activeHostID = host.id
+        hostName = host.name
+        sessions = host.sessions
+        dashboard = host.dashboard
+        openSessionID = nil; openEvents = []; openApprovals = []; openDiff = nil
+        LiveActivityManager.shared.sync(hostName: hostName, sessions: sessions)
+        NotificationRouter.shared.updateBadge(needsYouCount)
+    }
 
     var isPaired: Bool { demoMode || IdentityStore.loadPairedHost() != nil }
     var deviceFingerprint: String { identity.fingerprint }
@@ -221,13 +302,6 @@ final class RemoteStore: ObservableObject {
                 pendingApprovalCount: approvals, favorite: fav, archived: arch,
                 updatedAt: Date())
         }
-        sessions = [
-            sum("a1", p1, "nucleic", "auth-refactor", .awaitingApproval, approvals: 1, add: 312, rem: 40),
-            sum("a2", p1, "nucleic", "flaky-tests", .running, add: 88, rem: 12),
-            sum("a3", p2, "website", "graphql-migration", .awaitingInput, .awaitingInput, fav: true),
-            sum("a4", p2, "website", "docs-pass", .awaitingInput, .completed, add: 20, rem: 4),
-            sum("a5", p1, "nucleic", "old-experiment", .finished, arch: true),
-        ]
         let cal = Calendar.current
         let today = cal.startOfDay(for: Date())
         let activity = (0..<40).map { i -> ActivityDay in
@@ -236,7 +310,15 @@ final class RemoteStore: ObservableObject {
             return ActivityDay(day: cal.date(byAdding: .day, value: -i, to: today)!,
                                count: count, tokens: count * 8_500 + (i * 137) % 4_000)
         }
-        dashboard = DashboardSnapshot(
+        // Host 1 — "Andrew's Mac".
+        let host1Sessions = [
+            sum("a1", p1, "nucleic", "auth-refactor", .awaitingApproval, approvals: 1, add: 312, rem: 40),
+            sum("a2", p1, "nucleic", "flaky-tests", .running, add: 88, rem: 12),
+            sum("a3", p2, "website", "graphql-migration", .awaitingInput, .awaitingInput, fav: true),
+            sum("a4", p2, "website", "docs-pass", .awaitingInput, .completed, add: 20, rem: 4),
+            sum("a5", p1, "nucleic", "old-experiment", .finished, arch: true),
+        ]
+        let host1Dashboard = DashboardSnapshot(
             counts: DashboardCounts(
                 projects: 2, chats: 5, activeChats: 2, messages: 142, activeDays: 9, tokens: 1_284_000),
             activity: activity,
@@ -267,7 +349,32 @@ final class RemoteStore: ObservableObject {
                 ]),
                 WireStatusFeed(provider: "xai", providerName: "xAI", incidents: []),
             ])
-        LiveActivityManager.shared.sync(hostName: hostName, sessions: sessions)
+        // Host 2 — "Studio Mac" (mesh P3: a second paired Mac, for the host switcher).
+        let p3 = ProjectID(rawValue: "p3")
+        let host2Sessions = [
+            sum("b1", p3, "renderer", "shadow-mapping", .running, add: 140, rem: 22),
+            sum("b2", p3, "renderer", "gpu-profiling", .awaitingApproval, approvals: 1),
+            sum("b3", p1, "nucleic", "cloud-runtime", .awaitingInput, .completed, add: 60, rem: 8),
+        ]
+        let host2Dashboard = DashboardSnapshot(
+            counts: DashboardCounts(
+                projects: 1, chats: 3, activeChats: 2, messages: 61, activeDays: 5, tokens: 540_000),
+            activity: activity,
+            projects: [WireProject(id: p3, name: "renderer", defaultBranch: "main", sessionCount: 2, activeCount: 2)],
+            todos: [
+                WireTodo(id: TodoID(rawValue: "t4"), text: "Bake the light probes overnight", summary: "Bake light probes",
+                         projectID: p3, projectName: "renderer", status: .open, dispatchedSessionID: nil,
+                         triage: "medium", updatedAt: Date()),
+            ],
+            usage: WireSubscriptionUsage(
+                fiveHour: WireUsageWindow(utilization: 18, resetsAt: Date().addingTimeInterval(2 * 3600)),
+                sevenDay: WireUsageWindow(utilization: 40, resetsAt: nil)),
+            statusFeeds: [])
+        demoHosts = [
+            DemoHost(id: "demo-1", name: "Andrew's Mac", sessions: host1Sessions, dashboard: host1Dashboard),
+            DemoHost(id: "demo-2", name: "Studio Mac", sessions: host2Sessions, dashboard: host2Dashboard),
+        ]
+        applyDemoHost(demoHosts[0])
     }
 
     /// Offline diff fixture (NUCLEIC_DEMO) so the full-patch Diff tab renders without a host.
@@ -290,250 +397,179 @@ final class RemoteStore: ObservableObject {
             +  if (!token) throw new AuthError("missing bearer token")
                return verify(token)
              }
+            diff --git a/auth/session.ts b/auth/session.ts
+            new file mode 100644
+            --- /dev/null
+            +++ b/auth/session.ts
+            @@ -0,0 +1,6 @@
+            +export interface Session {
+            +  userId: string
+            +  issuedAt: number
+            +}
+            +
+            +export const SESSION_TTL = 3600
             """)
     }
 
-    /// One dialable way to reach the Mac. A connect builds an ordered candidate list — LAN
-    /// first (cheapest when reachable), then the tailnet (SYNC §3.2's LAN-then-fallback
-    /// ordering) — and `attempt` walks it until one carries a session.
-    private enum TransportAttempt {
-        case lan(NWEndpoint)
-        case tailnet(host: String, port: UInt16)
-    }
+    // MARK: - Connections (mesh P3 multiplexer)
 
-    /// The in-progress connect: remaining candidates plus everything needed to start a
-    /// client on whichever one succeeds. Cleared on `.ready` (chain done) and by teardown.
-    private struct ConnectPlan {
-        var remaining: [TransportAttempt]
-        let hostStaticKey: Data
-        let mode: SyncClient.Mode
-        let deviceID: String
-        let pairingPayload: PairingPayload?
-    }
-    private var connectPlan: ConnectPlan?
-    /// Kills a LAN attempt whose TCP connect just hangs (stale IP hint) so the chain can
-    /// move on — NWConnection's own timeout is far too slow for a fallback decision.
-    private var lanConnectTimeout: Task<Void, Never>?
-
-    /// Pair from a scanned QR (SYNC §4.2): try the QR's transports in order (LAN hint or
-    /// Bonjour first, then the Mac's tailnet IP via the phone's embedded node), run XXpsk0,
-    /// and on success pin the host key for future IK reconnects.
+    /// Pair a newly-scanned Mac, make it the active host, and start its connection — while any
+    /// existing connections keep running.
     func pair(with payload: PairingPayload) {
-        teardown()
-        connectivity = .connecting
-        hostName = payload.hostName
-        guard let hint = payload.transportHint else {
-            connectivity = .failed("This pairing code needs a newer version of Nucleic Remote.")
-            return
-        }
-        guard hint != .relay else {
-            connectivity = .failed("Relay connections aren't supported yet.")
-            return
-        }
-        let candidates = buildCandidates(
-            fingerprint: payload.hostStaticKey.fingerprintHex,
-            lanHost: payload.lanHost, lanPort: payload.lanPort,
-            tailnet: hint == .tailnet ? (payload.tailnetHost, payload.tailnetPort) : nil)
-        guard !candidates.isEmpty else {
-            connectivity = .failed(hint == .tailnet && !TailnetSupport.isBuiltIn
-                ? TailnetError.notBuiltIn.errorDescription ?? "Tailscale support isn't built in"
-                : "No Mac found on this network")
-            return
-        }
-        connectPlan = ConnectPlan(
-            remaining: candidates, hostStaticKey: payload.hostStaticKey,
-            mode: .pair(secret: payload.pairingSecret), deviceID: IdentityStore.deviceID(),
-            pairingPayload: payload)
-        _ = tryNextCandidate()
+        let id = payload.hostStaticKey.fingerprintHex
+        connections[id]?.teardown()
+        let conn = makeConnection(hostID: id, hostName: payload.hostName)
+        connections[id] = conn
+        activeHostID = id
+        mirrorActive()
+        conn.pair(with: payload)
     }
 
-    /// Reconnect to the already-paired host using IK against the pinned static key: LAN
-    /// when reachable, else the pairing's tailnet hint — so a phone that leaves the Mac's
-    /// Wi‑Fi rolls over to the tailnet and rolls back when it returns.
+    /// Get or build the connection for a paired Mac.
+    private func connection(for host: PairedHost) -> HostConnection {
+        if let existing = connections[host.fingerprint] { return existing }
+        let conn = makeConnection(hostID: host.fingerprint, hostName: host.hostName)
+        connections[host.fingerprint] = conn
+        return conn
+    }
+
+    private func makeConnection(hostID: String, hostName: String) -> HostConnection {
+        HostConnection(
+            hostID: hostID, hostName: hostName, identity: identity, discovery: discovery,
+            callbacks: callbacks(for: hostID))
+    }
+
+    /// The callbacks one `HostConnection` uses to drive shared/aggregate state. `hostID` is captured
+    /// so a change updates the flat projection only for the active host, while badges, notifications,
+    /// and the single open transcript are handled globally across hosts.
+    private func callbacks(for hostID: String) -> HostConnection.Callbacks {
+        var cb = HostConnection.Callbacks()
+        cb.didUpdate = { [weak self] in
+            guard let self else { return }
+            if hostID == self.activeHostID { self.mirrorActive() }
+            self.refreshAggregate()
+            self.flushPendingNotificationDecision()
+        }
+        cb.openSnapshot = { [weak self] snap in
+            guard let self, hostID == self.activeHostID, snap.summary.sessionID == self.openSessionID else { return }
+            self.openEvents = snap.recentEvents
+            self.openApprovals = snap.pendingApprovals
+        }
+        cb.openEvents = { [weak self] batch in
+            guard let self, hostID == self.activeHostID, batch.sessionID == self.openSessionID else { return }
+            self.openEvents.append(contentsOf: batch.events)
+        }
+        cb.openDiff = { [weak self] diff in
+            guard let self, hostID == self.activeHostID, diff.sessionID == self.openSessionID else { return }
+            self.openDiff = diff
+            self.diffLoading = false
+        }
+        cb.approvalRequested = { [weak self] req, title in
+            guard let self else { return }
+            if hostID == self.activeHostID, req.sessionID == self.openSessionID,
+               !self.openApprovals.contains(where: { $0.id == req.id }) {
+                self.openApprovals.append(req)
+            }
+            // Post for any host; the router suppresses the banner if the user is on this session.
+            NotificationRouter.shared.postApproval(req, sessionTitle: title)
+        }
+        cb.approvalResolved = { [weak self] resolved in
+            guard let self else { return }
+            self.openApprovals.removeAll { $0.id == resolved.id }
+            NotificationRouter.shared.withdrawApproval(resolved.id)
+        }
+        cb.sessionBecameWaiting = { [weak self] summary in
+            guard let self, !self.isActive else { return }
+            NotificationRouter.shared.postSessionUpdate(summary)
+        }
+        cb.wireError = { [weak self] error in
+            self?.showError(error.message, sessionID: error.sessionID)
+        }
+        cb.didPair = { [weak self] host in
+            guard let self else { return }
+            IdentityStore.savePairedHost(host)
+            self.activeHostID = host.fingerprint
+        }
+        cb.tailnetStatus = { [weak self] status, loginURL in
+            self?.tailnetStatus = status
+            self?.tailnetLoginURL = loginURL
+        }
+        return cb
+    }
+
+    /// Mirror the active connection's projection onto the flat @Published state the UI binds to.
+    private func mirrorActive() {
+        guard let c = activeConnection else { return }
+        connectivity = c.connectivity
+        hostName = c.hostName
+        sessions = c.sessions
+        capabilities = c.capabilities
+        grantedScope = c.grantedScope
+        modelCatalog = c.modelCatalog
+        dashboard = c.dashboard
+        meshPeers = c.meshPeers
+    }
+
+    /// Every connected Mac's live (non-archived) sessions — the aggregate the app-icon badge and
+    /// Live Activity summarize across hosts.
+    private var allLiveSessions: [WireSessionSummary] {
+        if demoMode { return demoHosts.flatMap(\.sessions).filter { !$0.archived } }
+        return connections.values.flatMap(\.sessions).filter { !$0.archived }
+    }
+
+    /// Refresh cross-host aggregates: the app-icon badge (needs-you across *all* Macs) + the Live
+    /// Activity summary.
+    private func refreshAggregate() {
+        let needs = allLiveSessions.filter { $0.status.needsYou($0.disposition) }.count
+        NotificationRouter.shared.updateBadge(needs)
+        LiveActivityManager.shared.sync(hostName: hostName, sessions: allLiveSessions)
+    }
+
+    /// Tear down every live connection (leaving the paired registry intact) — for entering demo.
+    private func teardownAll() {
+        for conn in connections.values { conn.teardown() }
+        connections.removeAll()
+    }
+
+    /// Connect to every paired Mac at once (mesh P3 multiplexer): each `HostConnection` runs its own
+    /// IK reconnect (LAN→tailnet, with backoff), so all your Macs are live simultaneously and the
+    /// switcher flips between them instantly. Idempotent — an already-live connection is left alone;
+    /// an offline one (re)dials. Connections for since-unpaired Macs are dropped. The launch +
+    /// "Reconnect" path.
     func reconnect() {
-        guard let host = IdentityStore.loadPairedHost() else { connectivity = .unpaired; return }
-        teardown()
-        connectivity = reconnectAttempts == 0 ? .connecting : .reconnecting
-        hostName = host.hostName
-        guard host.transportHint != .relay else {
-            connectivity = .failed("Relay connections aren't supported yet.")
-            return
+        let hosts = IdentityStore.pairedHosts()
+        guard !hosts.isEmpty else { connectivity = .unpaired; return }
+        let paired = Set(hosts.map(\.fingerprint))
+        for (id, conn) in connections where !paired.contains(id) { conn.teardown(); connections[id] = nil }
+        for host in hosts {
+            let conn = connection(for: host)
+            if !conn.connectivity.isLive { conn.reconnect(to: host) }
         }
-        let candidates = buildCandidates(
-            fingerprint: host.fingerprint,
-            lanHost: host.lanHost, lanPort: host.lanPort,
-            tailnet: host.transportHint == .tailnet ? (host.tailnetHost, host.tailnetPort) : nil)
-        guard !candidates.isEmpty else {
-            connectivity = .hostOffline
-            scheduleRetry()
-            return
+        if activeHostID == nil || connections[activeHostID!] == nil {
+            activeHostID = hosts.last?.fingerprint
         }
-        connectPlan = ConnectPlan(
-            remaining: candidates, hostStaticKey: host.hostStaticKey,
-            mode: .reconnect, deviceID: host.deviceID, pairingPayload: nil)
-        _ = tryNextCandidate()
+        mirrorActive()
+        refreshAggregate()
     }
 
-    /// LAN first (explicit hint, else a Bonjour match), tailnet second when the pairing
-    /// carries one and this build can dial it.
-    private func buildCandidates(
-        fingerprint: String?, lanHost: String?, lanPort: UInt16?,
-        tailnet: (host: String?, port: UInt16?)?
-    ) -> [TransportAttempt] {
-        var candidates: [TransportAttempt] = []
-        if let endpoint = resolveEndpoint(fingerprint: fingerprint, lanHost: lanHost, lanPort: lanPort) {
-            candidates.append(.lan(endpoint))
-        }
-        if let tailnet, let host = tailnet.host, let port = tailnet.port, TailnetSupport.isBuiltIn {
-            candidates.append(.tailnet(host: host, port: port))
-        }
-        return candidates
-    }
-
-    /// Pop and dial the next candidate. False when the plan is exhausted (or gone) — the
-    /// caller then applies its terminal failure handling.
-    private func tryNextCandidate() -> Bool {
-        guard var plan = connectPlan, !plan.remaining.isEmpty else { return false }
-        let next = plan.remaining.removeFirst()
-        connectPlan = plan
-        attempt(next, plan: plan)
-        return true
-    }
-
-    private func attempt(_ candidate: TransportAttempt, plan: ConnectPlan) {
-        teardownClient()
-        switch candidate {
-        case .lan(let endpoint):
-            activeTransport = .lan
-            let channel = makeChannel(endpoint)
-            // Close the channel if TCP isn't up within the window (a stale IP hint would
-            // otherwise hang the chain on NWConnection's slow timeout); the finished stream
-            // then advances to the next candidate. The timer checks readiness itself — it's
-            // bound to exactly this channel, so a stale timer can never hit a later attempt.
-            lanConnectTimeout?.cancel()
-            lanConnectTimeout = Task { [weak channel] in
-                try? await Task.sleep(for: .seconds(4))
-                guard !Task.isCancelled, let channel, !channel.isReady else { return }
-                channel.close()
-            }
-            startClient(
-                channel: channel, hostStaticKey: plan.hostStaticKey,
-                mode: plan.mode, deviceID: plan.deviceID, pairingPayload: plan.pairingPayload)
-        case .tailnet(let host, let port):
-            activeTransport = .tailnet
-            connectTask = Task { [weak self] in
-                guard let self else { return }
-                do {
-                    let channel = try await self.tailnetChannel(host: host, port: port)
-                    guard !Task.isCancelled else { channel.close(); return }
-                    self.startClient(
-                        channel: channel, hostStaticKey: plan.hostStaticKey,
-                        mode: plan.mode, deviceID: plan.deviceID, pairingPayload: plan.pairingPayload)
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    self.tailnetAttemptFailed(error, isPairing: plan.pairingPayload != nil)
-                }
-            }
-        }
-    }
-
-    /// The tailnet is always the last candidate, so its failure ends the chain: terminal
-    /// for pairing and for anything retrying can't fix; otherwise offline + backoff.
-    private func tailnetAttemptFailed(_ error: Error, isPairing: Bool) {
-        if tryNextCandidate() { return }
-        if isPairing {
-            connectivity = .failed(error.localizedDescription)
-            return
-        }
-        switch error {
-        case TailnetError.notBuiltIn, TailnetError.notConfigured:
-            connectivity = .failed(error.localizedDescription)
-        default:
-            connectivity = .hostOffline
-            scheduleRetry()
-        }
-    }
-
-
-    /// Create the `SyncClient` on an established channel and start consuming its events —
-    /// the tail of every connect path, LAN or tailnet, pair or reconnect.
-    private func startClient(
-        channel: any FrameChannel, hostStaticKey: Data, mode: SyncClient.Mode,
-        deviceID: String, pairingPayload: PairingPayload?
-    ) {
-        let client = SyncClient(
-            channel: channel, identity: identity, hostStaticKey: hostStaticKey,
-            mode: mode, deviceID: deviceID,
-            deviceLabel: UIDevice.current.name, pushToken: PushRegistrar.shared.tokenHex,
-            releaseChannel: BuildInfo.current.channel.releaseChannel)
-        self.client = client
-        consume(client, pairingPayload: pairingPayload)
-    }
-
-    /// Bring the phone's embedded Tailscale node up (first run needs the auth key from
-    /// Settings ▸ Tailscale; afterwards the on-disk state carries the registration) and dial
-    /// the Mac's tailnet address.
-    private func tailnetChannel(host: String, port: UInt16) async throws -> FDFrameChannel {
-        guard TailnetSupport.isBuiltIn else { throw TailnetError.notBuiltIn }
-        let config = Self.phoneTailnetConfig()
-        tailnetStatus = "Starting…"
-        // Mirror node status while the start is in flight. A first start with no auth key
-        // goes through the interactive browser login; pairing usually runs from the scanner
-        // sheet — not Settings — so take the user straight to the approval page.
-        let watcher = Task { [weak self] in
-            for await status in await TailnetNode.shared.statusStream() {
-                guard let self, !Task.isCancelled else { break }
-                self.tailnetStatus = status.label
-                if case .needsLogin(let url) = status, let loginURL = URL(string: url) {
-                    if self.tailnetLoginURL != loginURL {
-                        self.tailnetLoginURL = loginURL
-                        // Eject to Safari only for user-initiated pairing — the user is
-                        // actively watching. A routine reconnect that suddenly needs a
-                        // login (node revoked, state wiped) must not yank them out of the
-                        // app; Settings ▸ Tailscale carries the login link instead.
-                        if self.connectPlan?.pairingPayload != nil {
-                            UIApplication.shared.open(loginURL, options: [:], completionHandler: nil)
-                        }
-                    }
-                } else {
-                    self.tailnetLoginURL = nil
-                }
-            }
-        }
-        defer {
-            watcher.cancel()
-            tailnetLoginURL = nil
-        }
-        do {
-            try await TailnetNode.shared.ensureRunning(config: config)
-        } catch TailnetError.timedOut(let message) {
-            // A login/auth timeout won't fix itself — retrying would just block per lap.
-            // Rethrow as .notConfigured so reconnect() treats it as terminal, not offline.
-            tailnetStatus = await TailnetNode.shared.status.label
-            throw TailnetError.notConfigured(message)
-        } catch {
-            tailnetStatus = await TailnetNode.shared.status.label
-            throw error
-        }
-        tailnetStatus = await TailnetNode.shared.status.label
-        return try await TailnetNode.shared.dial(host: host, port: port)
-    }
-
-    /// The phone's embedded-node config. State lives in this app's sandboxed Application
-    /// Support (no cross-channel collision — each channel is its own app container).
-    private static func phoneTailnetConfig() -> TailnetConfig {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Nucleic", isDirectory: true)
-            .appendingPathComponent("tailnet", isDirectory: true)
-        return TailnetConfig(
-            hostName: TailnetConfig.nodeName(for: UIDevice.current.name),
-            stateDirectory: base,
-            authKey: TailnetAuthStore.loadAuthKey())
-    }
 
     func unpair() {
-        teardown()
-        IdentityStore.clearPairedHost()
+        // Forget + drop the active Mac's connection specifically (the switcher may have made it not
+        // the last). Other Macs' connections keep running.
+        if let id = activeHostID {
+            connections[id]?.teardown()
+            connections[id] = nil
+            IdentityStore.removePairedHost(id: id)
+        } else {
+            IdentityStore.clearPairedHost()
+        }
+        activeHostID = nil
+        // Mesh P3: if other Macs remain paired, switch to one (already connected) rather than unpairing.
+        if let next = IdentityStore.pairedHosts().last {
+            activeHostID = next.fingerprint
+            reconnect()
+            return
+        }
         connectivity = .unpaired
         sessions = []
         // Nothing left to dial — spin the embedded Tailscale node down if it was running.
@@ -547,10 +583,9 @@ final class RemoteStore: ObservableObject {
     /// flag so it survives relaunch (a reviewer may relaunch), and seed the mock world. `isPaired`
     /// then returns true, so `RootView` shows the full TabView.
     func enterDemo() {
-        teardown()
+        teardownAll()
         demoMode = true
         UserDefaults.standard.set(true, forKey: Self.demoModeKey)
-        reconnectAttempts = 0
         seedDemo()
     }
 
@@ -561,6 +596,8 @@ final class RemoteStore: ObservableObject {
         UserDefaults.standard.set(false, forKey: Self.demoModeKey)
         demoTasks.forEach { $0.cancel() }
         demoTasks.removeAll()
+        demoHosts = []
+        activeHostID = nil
         openSessionID = nil
         openEvents = []
         openApprovals = []
@@ -585,9 +622,11 @@ final class RemoteStore: ObservableObject {
         openApprovals = []
         openDiff = nil
         diffLoading = false
-        seenSeq.removeAll()
         markOpened(sessionID)
         if demoMode { seedDemoTranscript(sessionID); return }
+        // The open transcript belongs to the active host; tell its connection so it forwards the
+        // snapshot/events (and dedupes them), then subscribe.
+        activeConnection?.openSessionID = sessionID
         send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: nil, verbosity: .full)))
     }
 
@@ -613,6 +652,12 @@ final class RemoteStore: ObservableObject {
             AgentEvent(sessionID: sessionID, seq: seq, at: Date(), backend: .claudeCode,
                        nativeType: nil, kind: kind)
         }
+        // A realistic `git commit` (heredoc message) so the transcript's structured commit card
+        // is exercisable offline: expand the Bash call to see the subject + Markdown body.
+        let demoCommitCommand = "git commit -F - <<'EOF'\nfix: harden auth middleware\n\nRequire a Bearer token and reject a missing or blank one.\n\n- extract `requireSession`\n- add a `Bearer` prefix check\nEOF"
+        // A multi-step, destructive shell pipeline so the transcript's step list (with the delete
+        // flagged in red) is exercisable offline: expand the Bash call to see the breakdown.
+        let demoCleanupCommand = "cd ~/code/nucleic && rm -rf .worktrees/auth-old && git worktree prune && git branch -D nucleic/auth-old"
         openEvents = [
             event(1, .sessionStarted(SessionStarted(
                 backendSessionID: "demo", model: "claude-opus-4-8[1m]", cwd: "~/code/nucleic", toolNames: []))),
@@ -628,8 +673,14 @@ final class RemoteStore: ObservableObject {
             event(11, .toolCallStarted(ToolCall(toolCallID: "t3", name: "Task", input: ["description": "Audit other call sites", "prompt": "Find every caller of the old auth API."]))),
             event(12, .toolCallCompleted(ToolCall(toolCallID: "t3", name: "Task", input: ["description": "Audit other call sites"]))),
             event(13, .toolResult(ToolResult(toolCallID: "t3", content: "Checked 7 files; 1 stale caller updated.", isError: false))),
-            event(14, .usage(Usage(inputTokens: 84_300, outputTokens: 2_140, costUSD: 0.0421, contextInputTokens: 84_300))),
-            event(15, .runFinished(RunFinished(outcome: .completed, finalText: "Done."))),
+            event(14, .toolCallStarted(ToolCall(toolCallID: "t4", name: "Bash", input: ["command": .string(demoCommitCommand)]))),
+            event(15, .toolCallCompleted(ToolCall(toolCallID: "t4", name: "Bash", input: ["command": .string(demoCommitCommand)]))),
+            event(16, .toolResult(ToolResult(toolCallID: "t4", content: "[nucleic/auth-refactor 1a2b3c4] fix: harden auth middleware\n 2 files changed, 312 insertions(+), 40 deletions(-)", isError: false))),
+            event(17, .toolCallStarted(ToolCall(toolCallID: "t5", name: "Bash", input: ["command": .string(demoCleanupCommand)]))),
+            event(18, .toolCallCompleted(ToolCall(toolCallID: "t5", name: "Bash", input: ["command": .string(demoCleanupCommand)]))),
+            event(19, .toolResult(ToolResult(toolCallID: "t5", content: "Removed 1 worktree; deleted branch nucleic/auth-old.", isError: false))),
+            event(20, .usage(Usage(inputTokens: 84_300, outputTokens: 2_140, costUSD: 0.0421, contextInputTokens: 84_300))),
+            event(21, .runFinished(RunFinished(outcome: .completed, finalText: "Done."))),
         ]
         // If this session is blocked on a human, surface a real approval card so the
         // Allow/Deny loop is exercisable in the demo (the seeded `a1` session).
@@ -648,11 +699,18 @@ final class RemoteStore: ObservableObject {
         ApprovalID(rawValue: "demo-appr-\(sessionID.rawValue)")
     }
 
-    func closeOpen() {
-        if let id = openSessionID {
-            send(.unsubscribe(id))
-            markOpened(id)  // everything up to now has been seen
-        }
+    /// Close a session's live subscription. `id` names *which* session is closing — the detail
+    /// view passes its own. On iPad's split view, switching session A→B can mount B (which calls
+    /// `open(B)`, setting `openSessionID = B`) *before* A's detail disappears; so we always
+    /// unsubscribe the named session but only tear down the shared open-state when it still
+    /// belongs to that session — otherwise we'd wipe B's freshly-loaded transcript. Called with
+    /// no argument it closes whatever is currently open (the iPhone push/pop path, unchanged).
+    func closeOpen(_ id: SessionID? = nil) {
+        guard let target = id ?? openSessionID else { return }
+        send(.unsubscribe(target))
+        markOpened(target)  // everything up to now has been seen
+        guard openSessionID == target else { return }
+        activeConnection?.openSessionID = nil
         openSessionID = nil
         openEvents = []
         openApprovals = []
@@ -723,10 +781,12 @@ final class RemoteStore: ObservableObject {
 
     // MARK: - Plumbing
 
+    /// Route an intent to the active host's connection (mesh P3). Every current intent — subscribe,
+    /// send-input, approvals, favorite/archive/delete, start-chat — targets a session or project on
+    /// the Mac whose list is on screen, i.e. the active one.
     private func send(_ msg: ClientMsg) {
         if demoMode { demoHandle(msg); return }
-        guard let client else { return }
-        Task { await client.send(msg) }
+        activeConnection?.send(msg)
     }
 
     // MARK: - Demo simulator (offline, interactive)
@@ -782,8 +842,11 @@ final class RemoteStore: ObservableObject {
         case .setSessionShipBranch(let id, let branch):
             demoUpdateSession(id) { $0.demoCopy(shipBranch: .some(branch)) }
         case .hello, .listSessions, .listDashboard, .subscribe, .unsubscribe,
-             .ping, .cancelQueuedMessage, .fetchDiff:
-            break  // passive / already handled by the seeded fixtures
+             .ping, .cancelQueuedMessage, .fetchDiff, .listPeers, .addressUpdate,
+             // Session transfer (mesh P5) is a Mac↔Mac flow — the phone never originates these,
+             // and demo has no peer Macs, so they're inert here.
+             .transferOffer, .transferChunk, .transferCommit, .transferCancel:
+            break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }
 
@@ -909,30 +972,10 @@ final class RemoteStore: ObservableObject {
             todos: transform(dashboard.todos), usage: dashboard.usage, statusFeeds: dashboard.statusFeeds)
     }
 
-    private func makeChannel(_ endpoint: NWEndpoint) -> NWFrameChannel {
-        let channel = NWFrameChannel(endpoint: endpoint)
-        // Surface a transport-level failure with an actionable message. Without this, a refused
-        // connection or a denied local-network permission finished the frame stream and only
-        // showed up as a generic "handshake closed" — hiding the real (usually fixable) cause.
-        channel.onFailed = { [weak self] error in
-            Task { @MainActor in self?.handleTransportFailure(error) }
-        }
-        return channel
-    }
-
-    /// Map an `NWConnection` failure to a connectivity state the pairing/onboarding UI can act on.
-    /// Only meaningful while we're still establishing the link; once connected, a drop is the
-    /// normal `.closed` → reconnect path's job. And only when the connect chain has nothing
-    /// left to try — a failed LAN probe about to fall back to the tailnet is routine, not news.
-    private func handleTransportFailure(_ error: String) {
-        guard !connectivity.isLive else { return }
-        guard connectPlan?.remaining.isEmpty != false else { return }
-        connectivity = .failed(Self.friendlyTransportError(error))
-    }
 
     /// Turn a raw `NWError` string into a short, fixable hint. The common onboarding failures are
     /// a denied Local Network permission (EPERM / -65555) and the Mac not listening (refused).
-    private static func friendlyTransportError(_ error: String) -> String {
+    static func friendlyTransportError(_ error: String) -> String {
         let lower = error.lowercased()
         if lower.contains("denied") || lower.contains("not permitted") || lower.contains("65555") {
             return "Can't reach the local network. In Settings ▸ Nucleic, allow Local Network access, then try again."
@@ -941,142 +984,6 @@ final class RemoteStore: ObservableObject {
             return "Your Mac refused the connection. Check that remote access is still on in Nucleic ▸ Settings."
         }
         return "Couldn't connect to your Mac — make sure it's on the same Wi‑Fi and remote access is on."
-    }
-
-    private func resolveEndpoint(fingerprint: String?, lanHost: String?, lanPort: UInt16?) -> NWEndpoint? {
-        discovery.endpoint(forFingerprint: fingerprint, lanHost: lanHost, lanPort: lanPort)
-    }
-
-    private func consume(_ client: SyncClient, pairingPayload: PairingPayload?) {
-        eventTask = Task { [weak self] in
-            let stream = await client.start()
-            for await event in stream {
-                // A replaced client's tail events (`.failed` is always chased by `.closed`)
-                // must not leak into the new attempt — they'd advance the candidate chain
-                // or schedule retries against a connection that no longer exists.
-                guard let self, self.client === client else { break }
-                await self.handle(event, pairingPayload: pairingPayload)
-            }
-        }
-    }
-
-    private func handle(_ event: SyncClient.Event, pairingPayload: PairingPayload?) async {
-        switch event {
-        case .connecting:
-            break
-        case .ready(let welcome):
-            reconnectAttempts = 0
-            connectPlan = nil  // the chain found its transport
-            connectivity = .connected(activeTransport)
-            hostName = welcome.host.hostName
-            capabilities = welcome.capabilities
-            grantedScope = welcome.grantedScope
-            modelCatalog = welcome.modelCatalog
-            if let payload = pairingPayload, let hostKey = await client?.hostKey() {
-                IdentityStore.savePairedHost(PairedHost(
-                    deviceID: IdentityStore.deviceID(), hostName: welcome.host.hostName,
-                    hostStaticKey: hostKey, fingerprint: hostKey.fingerprintHex,
-                    lanHost: payload.lanHost, lanPort: payload.lanPort,
-                    transport: payload.transport, tailnetHost: payload.tailnetHost,
-                    tailnetPort: payload.tailnetPort))
-            }
-            send(.listSessions)
-            send(.listDashboard)
-            if let id = openSessionID { send(.subscribe(Subscribe(sessionID: id, sinceSeq: nil, verbosity: .full))) }
-            flushPendingNotificationDecision()
-        case .sessionList(let list):
-            sessions = list
-            NotificationRouter.shared.updateBadge(needsYouCount)
-            LiveActivityManager.shared.sync(hostName: hostName, sessions: sessions)
-        case .sessionUpdated(let summary):
-            let previous: WireSessionSummary?
-            if let i = sessions.firstIndex(where: { $0.sessionID == summary.sessionID }) {
-                previous = sessions[i]
-                sessions[i] = summary
-            } else {
-                previous = nil
-                sessions.append(summary)
-            }
-            // Notify on the transition into "waiting on you" / "finished" — only when the
-            // app isn't foreground-active (in-app, the list's washes and badges carry it).
-            let becameWaiting = summary.status == .awaitingInput
-                && previous?.status != .awaitingInput
-            if becameWaiting, !isActive, !summary.archived {
-                NotificationRouter.shared.postSessionUpdate(summary)
-            }
-            NotificationRouter.shared.updateBadge(needsYouCount)
-            LiveActivityManager.shared.sync(hostName: hostName, sessions: sessions)
-        case .dashboard(let snapshot):
-            dashboard = snapshot
-        case .snapshot(let snapshot):
-            guard snapshot.summary.sessionID == openSessionID else { break }
-            seenSeq = Set(snapshot.recentEvents.map(\.seq))
-            openEvents = snapshot.recentEvents
-            openApprovals = snapshot.pendingApprovals
-        case .events(let batch):
-            guard batch.sessionID == openSessionID else { break }
-            for e in batch.events where !seenSeq.contains(e.seq) {
-                seenSeq.insert(e.seq)
-                openEvents.append(e)
-            }
-        case .approvalRequested(let req):
-            if req.sessionID == openSessionID, !openApprovals.contains(where: { $0.id == req.id }) {
-                openApprovals.append(req)
-            }
-            // Always post; the router suppresses the banner when the user is already
-            // looking at this session, and resolution (any device) withdraws it.
-            let title = sessions.first { $0.sessionID == req.sessionID }?.title ?? "Approval"
-            NotificationRouter.shared.postApproval(req, sessionTitle: title)
-        case .approvalResolved(let resolved):
-            openApprovals.removeAll { $0.id == resolved.id }
-            NotificationRouter.shared.withdrawApproval(resolved.id)
-        case .sessionDiff(let diff):
-            guard diff.sessionID == openSessionID else { break }
-            openDiff = diff
-            diffLoading = false
-        case .wireError(let error):
-            // A channel mismatch means the host and this remote were built from incompatible
-            // release channels. Surface it as a persistent failure with a clear message rather
-            // than a transient bubble; the follow-on `.closed` still schedules a backoff retry,
-            // so the connection recovers on its own once either side is updated to a matching
-            // channel.
-            if error.code == .channelMismatch {
-                connectivity = .failed(error.message)
-                break
-            }
-            // Not fatal — surface as a transient bubble (the Mac's last-error overlay).
-            // Losing an approval race isn't an error worth interrupting for; the card
-            // collapses on the matching `approvalResolved`.
-            guard error.code != .alreadyResolved else { break }
-            // While the connect chain is still resolving a transport, a pre-ready error
-            // (e.g. "handshake closed" from a LAN probe about to fall back to tailnet) is
-            // routine, not news — the follow-on `.closed` advances the chain silently.
-            guard connectPlan == nil else { break }
-            showError(error.message, sessionID: error.sessionID)
-        case .failed(let message):
-            // Another candidate may still carry the session (e.g. LAN died → tailnet).
-            if tryNextCandidate() { break }
-            connectPlan = nil
-            // The channel's onFailed may have just surfaced a friendlier transport-level
-            // cause (denied Local Network, connection refused) — don't clobber it.
-            if case .failed = connectivity {} else { connectivity = .failed(message) }
-            scheduleRetry()
-        case .closed:
-            if !connectivity.isLive, tryNextCandidate() { break }
-            if connectivity.isLive {
-                connectivity = .reconnecting
-            } else if connectPlan?.pairingPayload != nil {
-                // A pairing chain died silently (every candidate closed pre-welcome).
-                // There's no retry loop before a pairing succeeds, so without a terminal
-                // state this would sit on "Connecting…" forever. Keep a friendlier
-                // transport-level failure if one was already surfaced.
-                if case .failed = connectivity {} else {
-                    connectivity = .failed("Couldn't connect to your Mac — check that it's reachable, then scan again.")
-                }
-            }
-            connectPlan = nil
-            scheduleRetry()
-        }
     }
 
     /// Show a transient error bubble, replacing any current one; auto-dismisses after 6s
@@ -1097,38 +1004,6 @@ final class RemoteStore: ObservableObject {
         lastError = nil
     }
 
-    private func scheduleRetry() {
-        guard isPaired else { return }
-        reconnectAttempts += 1
-        let delay = min(Double(reconnectAttempts) * 1.5, 10)
-        retryTask?.cancel()
-        retryTask = Task { [weak self] in
-            // `try?` swallows the sleep's CancellationError, so check explicitly.
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, let self, !self.connectivity.isLive else { return }
-            self.reconnect()
-        }
-    }
-
-    private func teardown() {
-        retryTask?.cancel()
-        retryTask = nil
-        connectTask?.cancel()
-        connectTask = nil
-        connectPlan = nil
-        teardownClient()
-    }
-
-    /// Drop just the current client/channel — what moving to the next transport candidate
-    /// needs, without discarding the rest of the plan.
-    private func teardownClient() {
-        lanConnectTimeout?.cancel()
-        lanConnectTimeout = nil
-        eventTask?.cancel()
-        eventTask = nil
-        if let client { Task { await client.disconnect() } }
-        client = nil
-    }
 }
 
 extension Data {
@@ -1172,6 +1047,7 @@ extension WireSessionSummary {
             auto: auto ?? self.auto, autoShip: autoShip ?? self.autoShip,
             shipBranch: shipBranch ?? self.shipBranch,
             contextInputTokens: contextInputTokens,
-            updatedAt: updatedAt ?? Date())
+            updatedAt: updatedAt ?? Date(),
+            movedTo: movedTo, arrivedFrom: arrivedFrom)
     }
 }
