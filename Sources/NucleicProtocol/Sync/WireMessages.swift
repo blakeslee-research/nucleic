@@ -142,12 +142,17 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `canListPeers`); an older host falls back to the display-only `listPeers` path. Omitted ⇒
     /// `false`.
     public let canSyncRoster: Bool
+    /// Whether this peer answers `ClientMsg.fetchTranscript` with a session's full transcript —
+    /// from a live controller OR an on-disk transcript it holds (owned or mirrored). A requester
+    /// must not send `fetchTranscript` unless this is set; an older peer throws on the unknown
+    /// tag (same gating contract as `canReceiveSessionTransfer`). Omitted ⇒ `false`.
+    public let canSyncTranscripts: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
         canFetchDiff: Bool = false, canListPeers: Bool = false,
         canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false,
-        canSyncRoster: Bool = false
+        canSyncRoster: Bool = false, canSyncTranscripts: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -156,11 +161,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canUpdateAddresses = canUpdateAddresses
         self.canReceiveSessionTransfer = canReceiveSessionTransfer
         self.canSyncRoster = canSyncRoster
+        self.canSyncTranscripts = canSyncTranscripts
     }
 
     private enum CodingKeys: String, CodingKey {
         case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
-        case canUpdateAddresses, canReceiveSessionTransfer, canSyncRoster
+        case canUpdateAddresses, canReceiveSessionTransfer, canSyncRoster, canSyncTranscripts
     }
 
     public init(from decoder: Decoder) throws {
