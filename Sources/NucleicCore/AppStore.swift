@@ -6975,7 +6975,10 @@ extension AppStore: SyncHostBridge {
             summary: wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals),
             recentEvents: events,
             pendingApprovals: snap.pendingApprovals,
-            cursor: cursor)
+            cursor: cursor,
+            // Seed the peer with any Bash summary lines already computed for this session (mesh
+            // session sync) — non-empty only when this Mac has it open, the only one it summarizes.
+            toolSummaries: toolSummaryLinesForSnapshot(id))
     }
 
     /// Serve a session's transcript events after `afterSeq` for full-transcript mesh sync
