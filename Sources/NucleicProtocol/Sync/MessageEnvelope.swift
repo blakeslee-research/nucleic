@@ -232,6 +232,8 @@ extension ClientMsg: Codable {
             self = .transferCommit(try c.decode(String.self, forKey: .transferID))
         case "transferCancel":
             self = .transferCancel(try c.decode(String.self, forKey: .transferID))
+        case "fetchTranscript":
+            self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
