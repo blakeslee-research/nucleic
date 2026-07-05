@@ -92,7 +92,7 @@ import NucleicTailnet
 
     @Test func nodeNamesAreDNSLabelSafe() {
         #expect(TailnetConfig.nodeName(for: "Andrew's MacBook Pro") == "nucleic-andrew-s-macbook-pro")
-        #expect(TailnetConfig.nodeName(for: "Mac", suffix: "-beta") == "nucleic-mac-beta")
+        #expect(TailnetConfig.nodeName(for: "Mac", channel: "beta") == "nucleic-beta-mac")
         // Nothing usable in the name → stable fallback, never an empty label.
         #expect(TailnetConfig.nodeName(for: "😀🎉") == "nucleic-device")
     }
