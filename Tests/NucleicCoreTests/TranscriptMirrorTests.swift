@@ -173,15 +173,16 @@ private func tempRoot() -> URL {
         _ = try await store.writeFull(
             sid, sourceDeviceID: "owner", header: mirrorHeader(),
             events: (1...5).map { mirrorEvent(UInt64($0)) })
-        let source = FakeSource(goodHolders: ["owner"], tip: 5)
-        let coordinator = TranscriptSyncCoordinator(mirrorStore: store, fetch: makeFetch(source))
+        let log = CallLog()
+        let coordinator = TranscriptSyncCoordinator(
+            mirrorStore: store, fetch: makeFetch(log: log, goodHolders: ["owner"], tip: 5))
 
         await coordinator.sync(
             sessions: [.init(sessionID: sid, lastSeq: 5, archived: false, ownerDeviceID: "owner")],
             candidates: ["owner"])
         await settle(coordinator, sid)
 
-        #expect(await source.callCount == 0)  // held == tip ⇒ no gap ⇒ no fetch
+        #expect(await log.count == 0)  // held == tip ⇒ no gap ⇒ no fetch
     }
 
     @Test func archivedSessionDropsMirror() async throws {
