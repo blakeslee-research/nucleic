@@ -638,6 +638,14 @@ public actor PeerClient {
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer
                     $0.lastError = nil
                 }
+                // Re-advertise where *we* can be dialed now the session is live: our hello may
+                // have carried a stale snapshot (the LAN port binds after startup, so a just-
+                // relaunched Mac dials out before it knows its own new port). This is the peer's
+                // authoritative source for redialing us, so a fresh address here is what lets it
+                // reconnect to us after we restart onto a new ephemeral port.
+                if welcome.capabilities.canUpdateAddresses, let addresses = localAddresses {
+                    await client.send(.addressUpdate(addresses))
+                }
                 if welcome.capabilities.canListPeers {
                     await client.send(.listPeers)
                 }
