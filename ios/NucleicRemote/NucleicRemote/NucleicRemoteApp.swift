@@ -28,7 +28,12 @@ struct NucleicRemoteApp: App {
                 // activity flag current so it only notifies for background transitions.
                 .onChange(of: scenePhase) { _, phase in
                     store.setScenePhaseActive(phase == .active)
-                    if phase == .active { Task { await HeartbeatReporter.reportIfDue() } }
+                    if phase == .active {
+                        // Re-plan transports immediately on foreground — the network may have
+                        // changed while suspended, so don't wait for a dead socket to notice.
+                        store.onForeground()
+                        Task { await HeartbeatReporter.reportIfDue() }
+                    }
                 }
         }
     }
