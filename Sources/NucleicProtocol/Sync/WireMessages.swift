@@ -355,6 +355,12 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// phone can show a context-usage badge without scanning the transcript. `nil` if unknown.
     public let contextInputTokens: Int?
     public let updatedAt: Date
+    /// When the user last submitted a message in this session. Drives the sidebar's recency
+    /// ordering so rows settle on the last *turn* rather than jumping on every bit of agent
+    /// activity (`updatedAt` bumps on output/diff refresh/autoship notes). `nil` = no user
+    /// message yet, or a summary from a host that predates the field — the sidebar then falls
+    /// back to recency of any activity, matching the local comparator.
+    public let lastUserMessageAt: Date?
     /// Set once this session was moved to another Mac (mesh P5) — the summary is then a
     /// tombstone (`archived == true`) and this names where it went. `nil` for a live session.
     /// (Optional so summaries from a host that predates the field decode as "not moved".)
