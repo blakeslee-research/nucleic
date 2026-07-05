@@ -833,6 +833,16 @@ public final class AppStore: ConflictArbiter {
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
     public private(set) var syncHostID: String?
+    /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
+    /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
+    /// fingerprint is stable across launches and matches the one peers see for this host, so
+    /// two Macs sharing a name stay distinguishable in the transcript.
+    public var localResponderID: String {
+        ResponderLabel.compose(name: syncHostName, fingerprint: localDeviceFingerprint)
+    }
+    /// Loaded once from the identity Keychain (independent of whether sync is running) and
+    /// cached, since the identity never changes for the life of a device.
+    private lazy var localDeviceFingerprint: String = HostIdentityStore.loadOrCreate().fingerprint
     /// Whether the iPhone remote server is currently listening.
     public private(set) var syncRunning = false
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
