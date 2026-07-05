@@ -376,6 +376,8 @@ extension HostMsg: Codable {
             try c.encode("sessionDiff", forKey: .t); try d.encode(to: encoder)
         case .peerList(let peers):
             try c.encode("peerList", forKey: .t); try c.encode(peers, forKey: .input)
+        case .meshRoster(let roster):
+            try c.encode("meshRoster", forKey: .t); try c.encode(roster, forKey: .roster)
         case .transferAccept(let a):
             try c.encode("transferAccept", forKey: .t); try c.encode(a, forKey: .accept)
         case .transferReject(let r):
