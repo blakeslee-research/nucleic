@@ -311,7 +311,9 @@ actor ConnectionHandler {
             // its own record changes, so no extra scope beyond authentication is needed.
             // Gated client-side on `WireCapabilities.canUpdateAddresses`.
             if var device = await store.device(deviceID) {
-                device.addresses = addresses
+                // Merge per-field: an `addressUpdate` that only refreshes the LAN port (the common
+                // case — it rebinds constantly) must not erase the peer's tailnet IP / relay room.
+                device.addresses = device.addresses?.merged(with: addresses) ?? addresses
                 device.lastSeenAt = Date()
                 await store.upsert(device)
                 await bridge.meshPeersChanged()
