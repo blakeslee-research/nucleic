@@ -315,15 +315,35 @@ xattr -cr "$APP"
 # is NOT a restricted/managed entitlement: it needs no special Apple approval and no
 # provisioning profile — a Developer ID cert + notarization is enough. (The
 # restricted entitlement we deliberately avoid is com.apple.vm.networking; see BUILD.md.)
+# ENTITLEMENTS also depends on the identity. signing/nucleic.entitlements claims
+# keychain-access-groups with the team prefix L7UDTQ6F5W. AMFI only honors a team-prefixed
+# access group when the signature actually belongs to that team; an ad-hoc build ("-") has
+# NO team identity, so baking the group in makes AMFI refuse to spawn the app at launch
+# ("Launchd job spawn failed", NSPOSIXErrorDomain 163) even though `codesign --verify` passes.
+# KeychainOwnedAccess already detects the missing Team ID and falls back to the login Keychain,
+# so ad-hoc builds don't need the group at all — strip it to a virtualization-only entitlements
+# file. A real Developer ID identity owns the team and gets the full file.
 if [ "$SIGN_ID" = "-" ]; then
   TS_FLAG=(--timestamp=none)          # ad-hoc: no secure timestamp available
   RT_FLAG=()                          # ad-hoc: NO hardened runtime (would force library validation
                                       #         and reject the separately-ad-hoc-signed Sparkle)
   echo "▸ Code-signing ad-hoc (local only — not distributable, not notarizable; no hardened runtime)"
+  ENTITLEMENTS="$ROOT/dist/.nucleic-adhoc.entitlements"
+  cat > "$ENTITLEMENTS" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.virtualization</key>
+    <true/>
+</dict>
+</plist>
+ENT
 else
   TS_FLAG=(--timestamp)               # Developer ID: secure timestamp for notarization
   RT_FLAG=(--options runtime)         # Developer ID: hardened runtime, required by notarization
   echo "▸ Code-signing for distribution (identity: $SIGN_ID)"
+  ENTITLEMENTS="$ROOT/signing/nucleic.entitlements"
 fi
 
 # Sign inside-out: every nested Mach-O MUST be signed BEFORE the enclosing bundle, or (for a
