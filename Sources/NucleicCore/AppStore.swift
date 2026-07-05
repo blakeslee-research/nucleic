@@ -152,8 +152,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
     /// wire summary the peer mirrors to us. Fields the wire doesn't carry are view-state the
-    /// owner tracks per-Mac (unseen dot, autoship attention markers, question counts) — they
-    /// default to their quiet values rather than guessing. `lastUserMessageAt` is carried on the
+    /// owner tracks per-Mac (unseen dot, autoship attention markers) — they default to their
+    /// quiet values rather than guessing. `pendingQuestionCount` *is* carried on the wire, so a
+    /// remote's status line reads "Question(s) Asked" for an `AskUserQuestion` block instead of
+    /// the generic "Awaiting approval", mirroring the host. `lastUserMessageAt` is carried on the
     /// wire so the shared sidebar comparators (favorites first, then last-turn recency) order
     /// remote rows on the last *user* message the way local ones do — not on every bit of agent
     /// activity, which would reshuffle the list every few seconds. `createdAt` falls back to
