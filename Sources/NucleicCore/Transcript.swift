@@ -38,6 +38,22 @@ public struct SessionHeader: Sendable, Codable, Equatable {
         self.nativeTranscriptPath = nativeTranscriptPath
         self.createdAt = createdAt
     }
+
+    /// Encode/decode the header for the wire (full-transcript mesh sync carries it as opaque
+    /// `Data` in `TranscriptFetchComplete.headerJSON`, since the wire layer can't name this type).
+    /// The exact bytes needn't match line 0 — the receiver re-encodes via `TranscriptWriter` — so
+    /// a plain iso8601 JSON coder suffices.
+    public func encodedForWire() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+
+    public static func decodeFromWire(_ data: Data) throws -> SessionHeader {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(SessionHeader.self, from: data)
+    }
 }
 
 /// Append-only JSONL transcript — the UI's source of truth (locked decision).
