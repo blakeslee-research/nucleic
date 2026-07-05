@@ -397,8 +397,6 @@ private struct PairMacSheet: View {
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
-    @State private var authKey: String = TailnetAuthStore.loadAuthKey() ?? ""
-    @FocusState private var authKeyFocused: Bool
 
     /// The enabled method set; an empty stored string defers to `resolveEnabled`, which
     /// migrates the legacy single-choice picker value.
@@ -432,8 +430,8 @@ private struct ConnectionTransportSection: View {
             Text("End-to-end encrypted on every path.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        // First tailnet start with no auth key: the node mints a browser-login URL — take
-        // the user straight there once; the button below covers re-opening.
+        // Turning Tailnet on registers the node, which mints a browser-login URL — take the
+        // user straight there once (independent of remote access); the button below re-opens.
         .onChange(of: store.tailnetLoginURL) {
             if let url = store.tailnetLoginURL { NSWorkspace.shared.open(url) }
         }
@@ -475,15 +473,6 @@ private struct ConnectionTransportSection: View {
     private var tailnetDetails: some View {
         Group {
             if TailnetSupport.isBuiltIn {
-                // Commit on editing end, not per keystroke — a per-change save would
-                // clear the valid Keychain key on the first backspace of an edit.
-                SecureField("Tailscale auth key (optional)", text: $authKey, prompt: Text("tskey-auth-…"))
-                    .autocorrectionDisabled()
-                    .focused($authKeyFocused)
-                    .onSubmit { TailnetAuthStore.saveAuthKey(authKey) }
-                    .onChange(of: authKeyFocused) {
-                        if !authKeyFocused { TailnetAuthStore.saveAuthKey(authKey) }
-                    }
                 if let status = store.tailnetStatus {
                     LabeledContent("Tailscale node", value: status)
                 }
@@ -494,9 +483,9 @@ private struct ConnectionTransportSection: View {
                         Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
                     }
                 }
-                Text("Leave the key empty to approve the Mac in your browser when remote "
-                     + "access starts, or paste an auth key from the Tailscale admin console "
-                     + "(kept in the Keychain, used once to register).")
+                Text("Approve this Mac in your browser to join it to your tailnet — the login "
+                     + "page opens as soon as you turn Tailnet on, whether or not remote access "
+                     + "is running.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -531,7 +520,14 @@ private struct ConnectionTransportSection: View {
                 if on { set.insert(hint) } else { set.remove(hint) }
                 guard !set.isEmpty else { return }  // at least one method stays enabled
                 transportsRaw = SyncTransportSetting.serializeEnabled(set)
-                restartIfRunning()
+                // Tailnet registers its node the moment it's enabled — independent of remote
+                // access — so the browser login opens right away. When remote access *is*
+                // running, the restart binds/unbinds the listener (and owns the node) instead.
+                if hint == .tailnet, !store.syncRunning {
+                    Task { on ? await store.startTailnetNode() : await store.stopTailnetNode() }
+                } else {
+                    restartIfRunning()
+                }
             })
     }
 

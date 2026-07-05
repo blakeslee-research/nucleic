@@ -641,8 +641,7 @@ final class RemoteStore: ObservableObject {
             .appendingPathComponent("tailnet", isDirectory: true)
         return TailnetConfig(
             hostName: TailnetConfig.nodeName(for: UIDevice.current.name),
-            stateDirectory: base,
-            authKey: TailnetAuthStore.loadAuthKey())
+            stateDirectory: base)
     }
 
     func unpair() {

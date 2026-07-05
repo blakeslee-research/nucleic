@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 // The Tailnet transport (SYNC_PROTOCOL §3): both devices run an embedded tsnet node
 // (TailscaleKit) on the user's own tailnet, and sync frames flow over an ordinary TCP
@@ -73,58 +72,17 @@ public struct TailnetConfig: Sendable, Equatable {
         self.ephemeral = ephemeral
     }
 
-    /// DNS-label-safe tailnet node name: "nucleic-<name>" with non-alphanumerics dashed and
-    /// runs collapsed, plus an optional suffix (the Mac uses its release channel so a beta's
-    /// node doesn't collide with a dev build's).
-    public static func nodeName(for deviceName: String, suffix: String = "") -> String {
+    /// DNS-label-safe tailnet node name: "nucleic-<channel>-<name>" with non-alphanumerics
+    /// dashed and runs collapsed. The optional channel (the Mac uses its release channel) sits
+    /// ahead of the device name so a beta's node doesn't collide with a dev build's.
+    public static func nodeName(for deviceName: String, channel: String = "") -> String {
         let dashed = deviceName.lowercased().map { ch -> Character in
             ch.isASCII && (ch.isLetter || ch.isNumber) ? ch : "-"
         }
         let collapsed = String(dashed).split(separator: "-").joined(separator: "-")
-        return "nucleic-\(collapsed.isEmpty ? "device" : collapsed)\(suffix)"
+        let device = collapsed.isEmpty ? "device" : collapsed
+        let prefix = channel.isEmpty ? "" : "\(channel)-"
+        return "nucleic-\(prefix)\(device)"
     }
 
-}
-
-/// Keychain persistence for the user's Tailscale auth key — a real credential (it can
-/// register nodes on their tailnet), so it never touches UserDefaults. Same generic-password
-/// pattern as the identity stores. The key is only read at node start; once the state
-/// directory holds a registered identity it's no longer strictly needed, but we keep it for
-/// re-registration after a revoke.
-public enum TailnetAuthStore {
-    private static let account = "xyz.blakeslee.nucleic.tailnet.authkey"
-
-    public static func loadAuthKey() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let key = String(data: data, encoding: .utf8), !key.isEmpty
-        else { return nil }
-        return key
-    }
-
-    /// Save (or, for nil/empty, remove) the auth key.
-    public static func saveAuthKey(_ key: String?) {
-        let delete: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(delete as CFDictionary)
-        guard let key, !key.isEmpty else { return }
-        var add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: Data(key.utf8),
-        ]
-        #if os(iOS)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        #endif
-        SecItemAdd(add as CFDictionary, nil)
-    }
 }
