@@ -6093,6 +6093,22 @@ public final class AppStore: ConflictArbiter {
                 await self.reconcileTranscriptSync()
             }
         }
+        // The LAN listener binds its port (`.any` → OS-assigned) asynchronously, so the address
+        // snapshot pushed above omits our LAN hint. Once it lands, re-push: our reconnect hellos
+        // then carry the port, and every connected peer gets an `addressUpdate`. Without this a
+        // sibling Mac can never relearn our address after we quit and relaunch onto a fresh
+        // ephemeral port — it keeps dialing our now-dead old port and never reconnects.
+        if syncActiveTransports.contains(.lan) {
+            Task { [weak self] in
+                for _ in 0..<50 {
+                    guard let self, self.syncHost === host else { return }
+                    if self.syncLANListener?.assignedPort != nil { break }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                guard let self, self.syncHost === host else { return }
+                await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
+            }
+        }
     }
 
     /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
