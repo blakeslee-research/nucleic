@@ -223,14 +223,22 @@ actor ConnectionHandler {
             await host?.didReceivePushToken(deviceID: deviceID, token: token)
         }
 
+        let capabilities = await bridge.capabilities
         let welcome = Welcome(
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
-            capabilities: await bridge.capabilities,
+            capabilities: capabilities,
             modelCatalog: await bridge.modelCatalog,
             channel: hostChannel,
             addresses: await bridge.localAddresses)
         send(.welcome(welcome))
+
+        // Mesh "join": push our roster right after the welcome so a device that scanned a
+        // *different* member (or reconnected) converges to the whole group. Gated both ways —
+        // only when we serve rosters and the client advertised it can merge them.
+        if capabilities.canSyncRoster, clientSyncsRoster {
+            send(.meshRoster(await bridge.meshRoster()))
+        }
     }
 
     // MARK: - Message loop
