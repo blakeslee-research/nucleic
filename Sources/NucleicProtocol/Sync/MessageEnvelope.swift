@@ -82,6 +82,12 @@ public enum HostMsg: Sendable, Equatable {
     case sessionDiff(WireSessionDiff)
     /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
     case peerList([PeerSummary])
+    /// The host's mesh roster (live members + revocation tombstones), pushed to a client that
+    /// advertised `WireClientCapabilities.canSyncRoster` (mesh "join"). The client merges it —
+    /// auto-pinning mac members it didn't know and dropping tombstoned ones — so joining via any
+    /// member converges the whole group. Safe as a new tag (`.unknown` fallback), but the client
+    /// must also have a `SyncClient.Event.meshRoster` case + `messageLoop` branch to act on it.
+    case meshRoster(MeshRosterPush)
 
     // Session transfer replies (mesh P5), dest→source. Safe as new tags (`.unknown` fallback),
     // but each ALSO needs a `SyncClient.Event` case + `messageLoop` branch, or the source —
