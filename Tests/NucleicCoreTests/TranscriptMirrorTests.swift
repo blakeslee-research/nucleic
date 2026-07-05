@@ -151,8 +151,9 @@ private func tempRoot() -> URL {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = TranscriptMirrorStore(root: root)
         // The owner is offline (not a candidate); peerB doesn't hold it, peerC does.
-        let source = FakeSource(goodHolders: ["peerC"], tip: 4)
-        let coordinator = TranscriptSyncCoordinator(mirrorStore: store, fetch: makeFetch(source))
+        let log = CallLog()
+        let coordinator = TranscriptSyncCoordinator(
+            mirrorStore: store, fetch: makeFetch(log: log, goodHolders: ["peerC"], tip: 4))
         let sid = SessionID(rawValue: "s1")
 
         await coordinator.sync(
@@ -161,7 +162,7 @@ private func tempRoot() -> URL {
         await settle(coordinator, sid)
 
         #expect(await store.heldSeq(sid) == 4)
-        #expect(await source.callCount == 2)  // probed peerB (notHeld) then peerC (served)
+        #expect(await log.count == 2)  // probed peerB (notHeld) then peerC (served)
     }
 
     @Test func noFetchWhenAlreadyCurrent() async throws {
