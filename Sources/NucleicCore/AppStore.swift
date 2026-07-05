@@ -5957,9 +5957,46 @@ extension AppStore: SyncHostBridge {
         guard syncHost != nil else { return }
         await refreshPairedDevices()
         await peerClient?.reconcile()
+        // Mesh "join": membership/addresses changed → gossip the current roster to every connected
+        // member so they converge without waiting for a reconnect. Deduped so an unchanged roster
+        // doesn't re-push (breaks a re-gossip ping-pong).
+        await gossipRosterIfChanged()
         // A peer (re)connecting is our chance to finish a transfer a crash left tombstoned (mesh P5).
         // Fire-and-forget + single-flight, so it doesn't stall the mesh refresh or double up.
         Task { [weak self] in await self?.recoverInterruptedTransfers() }
+    }
+
+    // MARK: Mesh "join" — roster gossip
+
+    /// This host's current group view (live members + revocation tombstones), built from the shared
+    /// paired-device store. Self is naturally excluded (a host isn't in its own store); every peer
+    /// we're connected to already has us pinned, so omitting self loses nothing.
+    public func meshRoster() async -> MeshRosterPush {
+        guard let store = syncPairedStore else { return MeshRosterPush() }
+        return MeshRosterPush(
+            members: await store.all().map(MeshMember.init(pinned:)),
+            tombstones: await store.tombstones())
+    }
+
+    /// Merge a roster a member pushed (mesh "join"): the one path both the accepting-host side
+    /// (`ConnectionHandler`) and the Mac-dialer side (`PeerClient`) route into. On a real change it
+    /// reconciles dial loops (picking up newly-pinned Macs) and re-gossips onward; the `changed`
+    /// guard makes the gossip converge instead of looping.
+    public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {
+        guard let store = syncPairedStore, let hostID = syncHostID else { return }
+        let changed = await MeshRosterMerge.apply(push, into: store, selfDeviceID: hostID)
+        if changed { await meshPeersChanged() }
+    }
+
+    /// Push the roster to all connected members (inbound clients + outbound peer Macs), but only
+    /// when it differs from the last one we sent.
+    private func gossipRosterIfChanged() async {
+        guard let syncHost else { return }
+        let roster = await meshRoster()
+        guard roster != lastGossipedRoster else { return }
+        lastGossipedRoster = roster
+        await syncHost.broadcastMeshRoster(roster)
+        await peerClient?.pushRoster(roster)
     }
 
     // MARK: Session transfer — destination side (mesh P5)
