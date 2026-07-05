@@ -273,7 +273,8 @@ actor ConnectionHandler {
             guard grantedScope >= .approve else {
                 send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
             }
-            await guardedCall { try await self.bridge.respondToApproval(id, decision) }
+            let responder = await responderLabel()
+            await guardedCall { try await self.bridge.respondToApproval(id, decision, by: responder) }
         case .sendInput(let id, let input):
             guard grantedScope >= .approve else {
                 send(.error(WireError(code: .unauthorized, message: "scope too low", sessionID: id))); return
