@@ -445,7 +445,7 @@ actor ConnectionHandler {
         send(.transcriptFetchComplete(TranscriptFetchComplete(
             requestID: req.requestID, sessionID: req.sessionID,
             throughSeq: events.last?.seq ?? req.afterSeq,
-            header: req.afterSeq == 0 ? header : nil)))
+            headerJSON: req.afterSeq == 0 ? (try? header?.encodedForWire()) ?? nil : nil)))
     }
 
     // MARK: - Broadcast fan-out (per-subscription + verbosity filtering, SYNC §5.5)
