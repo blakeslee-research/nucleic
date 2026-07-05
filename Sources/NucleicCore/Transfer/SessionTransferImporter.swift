@@ -222,8 +222,9 @@ public actor SessionTransferImporter {
         try? await store.clearTransfer(transferID: transferID)
     }
 
-    /// Relaunch recovery: drop staging dirs + locks for inbound transfers that never committed.
-    /// (A `ready` transfer whose source vanished can be forced-activated separately.)
+    /// Relaunch recovery: drop staging dirs + locks for inbound transfers that never finished
+    /// staging (`.staging`). A `.ready` transfer — staged + verified, but the source vanished before
+    /// commit — is recovered separately via `recoverableInboundTransfers` (activate-anyway/discard).
     public func discardStaleInboundTransfers() async {
         guard let active = try? await store.allActiveTransfers() else { return }
         for lock in active where lock.direction == .inbound && lock.state == .staging {
@@ -231,6 +232,80 @@ public actor SessionTransferImporter {
                 at: stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true))
             try? await store.clearTransfer(transferID: lock.transferID)
         }
+    }
+
+    /// A stranded inbound transfer (mesh P5): staged + verified (`.ready`) on this Mac, but the
+    /// source vanished before sending `transferCommit`. Rebuilt from the on-disk manifest after a
+    /// relaunch lost the in-memory staging, so the app can offer "Activate anyway" or "Discard".
+    public struct RecoverableInboundTransfer: Sendable, Equatable {
+        public let transferID: String
+        /// The staged destination session (from the manifest) — ready to insert on activate.
+        public let session: Session
+        /// The source Mac's `HostID` (the inbound lock's peer), for a friendly "from <Mac>" label.
+        public let sourceDeviceID: String
+    }
+
+    /// Scan for inbound transfers stranded at `.ready` and rebuild each from its persisted manifest.
+    /// A `.ready` lock whose manifest/staging is gone is unrecoverable — its orphan lock + dir are
+    /// dropped so it doesn't linger. Safe to call repeatedly (launch + on demand).
+    public func recoverableInboundTransfers() async -> [RecoverableInboundTransfer] {
+        guard let active = try? await store.allActiveTransfers() else { return [] }
+        var out: [RecoverableInboundTransfer] = []
+        for lock in active where lock.direction == .inbound && lock.state == .ready {
+            // Already staged in memory (this session, no relaunch) — recover from that.
+            if let entry = staging[lock.transferID], let session = entry.stagedSession {
+                out.append(RecoverableInboundTransfer(
+                    transferID: lock.transferID, session: session, sourceDeviceID: lock.peerDeviceID))
+                continue
+            }
+            let dir = stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true)
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent(Self.stagedManifestName)),
+                  let session = try? JSONDecoder().decode(Session.self, from: data) else {
+                // Manifest gone → nothing to activate; clear the orphan.
+                try? FileManager.default.removeItem(at: dir)
+                try? await store.clearTransfer(transferID: lock.transferID)
+                continue
+            }
+            out.append(RecoverableInboundTransfer(
+                transferID: lock.transferID, session: session, sourceDeviceID: lock.peerDeviceID))
+        }
+        return out
+    }
+
+    /// Activate a stranded inbound transfer the user chose to keep (mesh P5 "Activate anyway"):
+    /// insert the staged session row + flip the lock to `.activated` (atomic, idempotent), notify
+    /// the environment (which builds the controller + broadcasts), and clean up the staging dir.
+    /// Returns the activated session, or nil if there's nothing recoverable under `transferID`.
+    @discardableResult
+    public func activateRecoveredTransfer(_ transferID: String) async throws -> Session? {
+        let session: Session
+        if let entry = staging[transferID], let staged = entry.stagedSession {
+            session = staged
+        } else {
+            let dir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent(Self.stagedManifestName)),
+                  let decoded = try? JSONDecoder().decode(Session.self, from: data) else { return nil }
+            session = decoded
+        }
+        try await store.activateTransferredSession(session, transferID: transferID)
+        await environment.didActivateTransferredSession(session)
+        staging[transferID] = nil
+        try? FileManager.default.removeItem(
+            at: stagingRoot.appendingPathComponent(transferID, isDirectory: true))
+        return session
+    }
+
+    /// Forget a stranded inbound transfer's in-memory staging + drop its staging dir (mesh P5). The
+    /// imported worktree/branch + placed transcript are the app's to tear down (it owns the project +
+    /// worktree manager); this just clears what the importer owns, then the lock.
+    public func clearInboundStaging(_ transferID: String) async {
+        if let entry = staging[transferID] {
+            for handle in entry.handles.values { try? handle.close() }
+        }
+        staging[transferID] = nil
+        try? FileManager.default.removeItem(
+            at: stagingRoot.appendingPathComponent(transferID, isDirectory: true))
+        try? await store.clearTransfer(transferID: transferID)
     }
 
     // MARK: - Staging (build the non-runnable session)
@@ -291,16 +366,26 @@ public actor SessionTransferImporter {
         try TranscriptHeaderRewriter.rewrite(at: destTranscript, to: destHeader)
 
         // 5. Build the staged (not-yet-inserted) session. Status is quiescent — a moved session
-        //    arrives done/awaiting the user, resumable.
-        entry.stagedSession = draftSession(
+        //    arrives done/awaiting the user, resumable. Stamp its provenance (where it arrived from)
+        //    so the destination can show "Arrived from <Mac>".
+        let staged = draftSession(
             record: record, project: project, worktreePath: worktreePath,
             transcriptPath: destTranscript.path, backendSessionID: carriedBackendSessionID,
-            nativeTranscriptPath: destNativePath)
+            nativeTranscriptPath: destNativePath, arrivedFromDeviceID: entry.sourceDeviceID)
+        entry.stagedSession = staged
+
+        // 6. Persist the staged session to the staging dir so a destination relaunch (which loses
+        //    the in-memory offer + staged session) can still recover it — activate-anyway or discard
+        //    — for a transfer stranded at `.ready` because the source vanished before commit. Removed
+        //    with the staging dir on a normal commit.
+        let manifest = entry.dir.appendingPathComponent(Self.stagedManifestName)
+        try JSONEncoder().encode(staged).write(to: manifest, options: .atomic)
     }
 
     private func draftSession(
         record: SessionTransferRecord, project: Project, worktreePath: String,
-        transcriptPath: String, backendSessionID: String?, nativeTranscriptPath: String?
+        transcriptPath: String, backendSessionID: String?, nativeTranscriptPath: String?,
+        arrivedFromDeviceID: String? = nil
     ) -> Session {
         Session(
             id: record.sessionID, projectID: project.id, backend: record.backend,
@@ -309,6 +394,7 @@ public actor SessionTransferImporter {
             worktreePath: worktreePath, branch: record.branch, baseSHA: record.baseSHA,
             model: record.model, effort: record.effort, lastSeq: record.lastSeq,
             transcriptPath: transcriptPath, nativeTranscriptPath: nativeTranscriptPath,
+            arrivedFromDeviceID: arrivedFromDeviceID, arrivedAt: arrivedFromDeviceID == nil ? nil : now(),
             createdAt: record.createdAt, updatedAt: now())
     }
 
@@ -350,6 +436,10 @@ public actor SessionTransferImporter {
         case .nativeTranscript: "native.jsonl"
         }
     }
+
+    /// The staged-session manifest inside a transfer's staging dir — the JSON-encoded destination
+    /// `Session`, written at `.ready` so a relaunch can recover a stranded inbound transfer.
+    static let stagedManifestName = "staged-session.json"
 
     private func failStaging(_ entry: Staging, _ reason: TransferRejectReason, _ message: String) -> [HostMsg] {
         for handle in entry.handles.values { try? handle.close() }

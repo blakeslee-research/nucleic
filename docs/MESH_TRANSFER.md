@@ -1,11 +1,15 @@
 # Nucleic — Multi-Device Mesh + Session Transfer
 
 > **Status (2026-07-04): in progress.** Phases 1 & 4 done; Phase 2 core done (deploy-gated
-> remainder pending); Phase 5 engine + destination integration done (source-side driver + UI
-> pending); Phase 3 not started. Test counts below are green as of this writing
-> (Swift: 766 core + 105 protocol; edge: 50). Design derived from a 6-lane code explore
-> + 3 design passes + adversarial critique; full working notes in the session plan
-> `lively-puzzling-cloud.md`.
+> remainder pending); **Phase 5 feature-complete** except the two-Mac memory-carry spike (engine +
+> destination + source-driver/UI + moved-session visibility + relaunch recovery + bulk hand-off +
+> arrived-from provenance + stranded-arrival "activate anyway"); **Phase 3 in progress** —
+> iOS build unbroken (was failing since the P4/P5 merge) + `IdentityStore` multi-host registry +
+> migration + a host switcher (switch active Mac; 2-host demo, simulator-verified); the *simultaneous*
+> multiplexer + spike remain (need two Macs). Test counts below are green as of this writing (Swift:
+> 775 core + 107 protocol; edge: 50). The iOS app builds + runs in the simulator (`xcodebuild`). Design
+> derived from a 6-lane code explore + 3 design passes + adversarial critique; full working notes in
+> the session plan `lively-puzzling-cloud.md`.
 
 ## Goal
 
@@ -160,12 +164,45 @@ revoke is one-sided — the revoked Mac keeps dialing and reads as offline (it c
 revocation from the host being down). Half-open detection is TCP-keepalive on the LAN path only;
 a tailnet session's liveness is the tsnet layer's concern.
 
-### ☐ Phase 3 — iOS multi-host — NOT STARTED
+### ◐ Phase 3 — iOS multi-host — FOUNDATION STARTED
 
-Prerequisite spike (~1 h): confirm one `TailnetNode.shared` dials two Macs on the same tailnet.
-Then: `IdentityStore` single slot → `nucleic.pairedHosts` registry (+ migration); `RemoteStore`
-`[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)`; notifications /
-Live Activity host-qualified; host switcher UI; demo mode with N mock hosts.
+**iOS build unbroken first (prereq):** the P4/P5 mesh work added `ClientMsg` /
+`SyncClient.Event` cases that were never handled in `RemoteStore`'s two exhaustive switches (the
+demo-simulator `ClientMsg` handler + the event handler), so `NucleicRemote` didn't compile —
+`swift build` never builds the iOS target, so it landed unnoticed. Fixed (the new cases are inert on
+a phone). The iOS app now builds for the simulator (`xcodebuild … BUILD SUCCEEDED`), so Phase 3 work
+is compile-verifiable here.
+
+**Paired-host registry (done + iOS-build-verified):** `IdentityStore`
+([IdentityStore.swift](../ios/NucleicRemote/NucleicRemote/Models/IdentityStore.swift)) single
+`nucleic.pairedHost` slot → a `nucleic.pairedHosts` registry (ordered `[PairedHost]`, keyed by
+`fingerprint` = hostID) with a one-time migration of the legacy value. New API
+(`pairedHosts`/`pairedHost(id:)`/`upsertPairedHost`/`removePairedHost`) for the coming multiplexer; a
+single-host bridge keeps every caller + behavior unchanged (`loadPairedHost` = active/most-recent,
+`savePairedHost` = upsert+activate, `clearPairedHost` = remove active). `SettingsView` gains a
+"Paired Macs" list (each host + fingerprint + "Active" + per-host remove) — the visible artifact +
+the removal path now that a new pairing keeps (not overwrites) the prior Mac.
+
+**Host switcher + 2-host demo (done + simulator-verified):** the safe, verifiable slice — switch
+*which* paired Mac the phone views, reusing the existing (proven) single-connection reconnect rather
+than rewriting the connection state machine. `RemoteStore`
+([RemoteStore.swift](../ios/NucleicRemote/NucleicRemote/Models/RemoteStore.swift)) gains
+`activeHostID` (the Mac the flat `sessions`/`hostName`/`dashboard` projection reflects), `hostChoices`
+(paired registry live / mock hosts in demo), `switchHost(to:)` (live re-points via `reconnect()`;
+demo swaps the mock host, preserving in-demo edits); `reconnect()`/`pair()` set the active host and
+`unpair()` forgets the *active* Mac and falls back to a remaining one. Demo seeds two mock Macs; a
+toolbar host-switcher menu in `SessionsView` shows when >1 Mac. Verified in the iOS Simulator (demo):
+the menu lists both Macs and switching swaps the whole session projection + the tab badge. Single-host
+behavior is unchanged (one Mac ⇒ switcher hidden ⇒ flat state exactly as before).
+
+**Remaining (deferred — needs two real Macs):** the prerequisite spike (~1 h — confirm one
+`TailnetNode.shared` dials two Macs on the same tailnet); the *simultaneous* `RemoteStore`
+`[HostID: HostConnection]` multiplexer keyed by `(hostID, sessionID)` (connect all paired Macs at
+once, per-host sessions/dashboard/capabilities, one event task per client) — the host switcher is the
+shipped intermediate (one live connection, switch between Macs; push wakes the phone for the others
+once P2 deploys); notifications / Live Activity host-qualified (`userInfo` carries `hostID`,
+`respondFromNotification` routes to the right host). These touch the connection machine, so they
+belong in an environment where the live path can be tested.
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 
@@ -226,14 +263,77 @@ tombstoned + torn down. A "Move to Mac" submenu on the sidebar row lists connect
 advertise the capability. Tested end-to-end over a **real** `PeerClient` channel + `SyncHost`
 (`PeerTransferChannelTests`), not just the in-memory loopback.
 
-**Remaining:** bulk "Hand off active sessions…" flow and moved-row / "Arrived from <Mac>"
-rendering (the moved session currently just leaves the source's list; `WireSessionSummary` has no
-moved-to field yet, so phones can't show "Moved to <Mac>"). Relaunch recovery (scan
-`session_transfer` states; re-send commit for a `tombstoned` source; "Activate anyway" for a
-`ready` dest whose source vanished) is scaffolded in the store + importer
-(`discardStaleInboundTransfers`) but not yet driven from launch. The prerequisite spike (hand-copy
-a native transcript between two Macs, try `claude --resume`) still gates whether memory carry stays
-on by default or the importer forces the fresh-context fallback.
+**Moved-session visibility (done + tested):** a moved session no longer silently vanishes.
+`SessionSummary.movedTo: MovedDestination? {deviceID, deviceName}`
+([WireMessages.swift](../Sources/NucleicProtocol/Sync/WireMessages.swift), additive /
+decode-defaulted, trailing init param) carries where it went. The source keeps the tombstone as a
+read-only row: `AppStore.movedDestination(for:)` resolves the destination's name from the
+paired-device store; `wireSummary` stamps it; `finalizeMovedTeardown` re-upserts an archived+moved
+Core summary; `loadSessions` re-surfaces moved tombstones on relaunch **without** rebuilding a
+runnable controller; and `sessionSummaries()` includes them (from the DB) so a (re)subscribing
+phone sees them. The Mac sidebar renders "Moved to <Mac>" under Archived (name resolved live from
+`pairedDevices`, so it upgrades past the persisted fallback once the sync server loads), suppresses
+the mutating row actions, and the iOS row renders the host-baked name. Tests:
+`WireMessageTests.sessionSummaryCarriesMovedTo` (+ legacy tolerance),
+`AppStoreTests.movedSessionSurfacesAsTombstoneAfterRelaunch` (relaunch surfacing, no revive,
+wire marker). iOS view edits not compiled here (separate Xcode target).
+
+**Relaunch recovery (done + tested):** `AppStore.recoverInterruptedTransfers()` reconciles any
+transfer a crash/quit left mid-flight — driven from launch (after `loadSessions` in
+[NucleicApp.swift](../Sources/NucleicApp/NucleicApp.swift)) and again on every peer (re)connect (a
+fire-and-forget, single-flight call in `meshPeersChanged`). Abandoned pre-tombstone outbound locks
+(`.offering`/`.streaming`/`.awaitingReady`) are cleared (the source session lives here again, so the
+UNIQUE-while-active guard frees for a re-move); orphaned inbound `.staging` is dropped
+(`discardStaleInboundTransfers`); and a durably-`tombstoned` outbound source finishes its 2-phase
+commit via `SessionTransferCoordinator.recoverTombstoned` — a bounded, idempotent re-send of
+`transferCommit` to the destination peer that, on the confirm, discards the stale source worktree
+and clears the lock (a destination that also relaunched and lost its staging just leaves the lock at
+`.tombstoned`, never reviving the source). Tests: `SessionTransferTests.recoverTombstoned*` (both the
+reconnect-completes and destination-lost-staging paths, over the real loopback + GRDB) +
+`AppStoreSyncBridgeTests.recoverInterruptedTransfersCleansUpAbandonedLocks`.
+
+**Bulk hand-off (done + tested):** the "take the laptop home, hand its sessions to the Mac that
+stays" flow. `AppStore.transferableSessions()` lists the eligible live chats (session-level
+`TransferClassifier`, excluding archived / mid-transfer / mid-turn / nested / no-worktree);
+`moveSessionsToPeer(_:to:label:)` runs the selected chats through the same single-session path in
+sequence (one per-peer channel at a time), folding per-chat failures into one `lastError` rollup and
+counting a `committedButUnconfirmed` as moved. UI: a "Hand off…" button on each connected,
+transfer-capable Paired-Mac row ([RemoteAccessView.swift](../Sources/NucleicApp/RemoteAccessView.swift))
+opens a `HandoffSheet` — a select-all-by-default checklist of eligible chats with a "Move N chats"
+action. Test: `AppStoreSyncBridgeTests.bulkHandoffListsEligibleAndRollsUpFailures` (eligibility,
+archived exclusion, unreachable-peer rollup + restore).
+
+**Arrived-from provenance (done + tested):** the mirror of moved-to, on the destination. GRDB **v24**
+adds `arrived_from_device_id` / `arrived_at` to `session`; the importer stamps them at staging (source
+= the inbound offer's device id); `Session` carries the fields. Wire: additive
+`SessionSummary.arrivedFrom: ArrivedFrom? {deviceID, deviceName}` (decode-defaulted). The Core summary
+carries the *raw* source id (it rides every live-session summary, so no call site threads it) and the
+Mac sidebar resolves the name live from `pairedDevices`, showing a subtle inbound chevron with the
+source Mac in its tooltip; the wire summary bakes the resolved name (`AppStore.arrivedSource(for:)`)
+so a phone renders "Arrived from <Mac>" (iOS folds it into the row subtext). Tests:
+`WireMessageTests.sessionSummaryCarriesArrivedFrom`, `SessionTransferTests.happyPath…`
+(real GRDB v24 round-trip of the provenance), `AppStoreTests.arrivedSessionSurfacesProvenanceInSummaries`.
+
+**Stranded-arrival recovery — "Activate anyway" (done + tested):** the last 2PC gap — a destination
+that relaunches after staging (`.ready`) but before commit. At `.ready` the importer now writes the
+staged `Session` to `…/transfers/<id>/staged-session.json`
+([SessionTransferImporter.swift](../Sources/NucleicCore/Transfer/SessionTransferImporter.swift)),
+so a relaunch (which loses the in-memory offer/staged session) can rebuild it:
+`recoverableInboundTransfers()` scans `.ready` inbound locks + reads each manifest (dropping any whose
+manifest is gone as unrecoverable); `activateRecoveredTransfer(_:)` inserts the session + flips the
+lock to `.activated` (reusing the commit path) + notifies the env to build the controller;
+`clearInboundStaging(_:)` drops the staging for a discard. `AppStore.recoverInterruptedTransfers`
+surfaces these as `pendingArrivedTransfers`; `activateArrivedSession`/`discardArrivedSession` drive
+the choice (discard also tears down the imported worktree/branch + placed transcript). UI: an
+"Interrupted arrivals" section in [RemoteAccessView.swift](../Sources/NucleicApp/RemoteAccessView.swift)
+with per-chat Activate / Discard. Tests: `SessionTransferTests.recoverAndActivateStrandedInboundAfterDestRelaunch`
++ `.discardStrandedInboundClearsStagingAndLock` (real fresh-importer "relaunch" over the same
+store/stagingRoot), `AppStoreSyncBridgeTests.recoverInterruptedTransfersSurfacesStrandedArrival`.
+
+**Remaining:** the prerequisite spike (hand-copy a native transcript between two Macs, try
+`claude --resume`) still gates whether memory carry stays on by default or the importer forces the
+fresh-context fallback — the only Phase 5 item left, and it needs two physical Macs. (Nice-to-have
+follow-up: clear the arrived-from marker once the user sends their first message in an adopted session.)
 
 ---
 
@@ -246,7 +346,8 @@ on by default or the importer forces the fresh-context fallback.
 | PairedDevice JSON | + `addresses` (`PeerAddresses`), decode-defaulted | 4 ✅ |
 | PairingPayload | + optional relay `roomID`/`token`/`URL` CBOR keys | 2 ✅ |
 | iOS hosts | `nucleic.pairedHost` single → `nucleic.pairedHosts` registry | 3 ☐ |
-| GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table | 5 ✅ |
+| GRDB | + `moved_to_device_id`/`moved_at`; + `session_transfer` table (v23) | 5 ✅ |
+| GRDB | + `arrived_from_device_id`/`arrived_at` (v24, transfer provenance) | 5 ✅ |
 
 ## Known test-isolation note
 

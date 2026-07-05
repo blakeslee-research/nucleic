@@ -106,6 +106,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var movedToDeviceID: String?
     /// When the session was moved away; nil unless `movedToDeviceID` is set.
     public var movedAt: Date?
+    /// Session transfer provenance (mesh P5): the `HostID` of the Mac this session *arrived from*
+    /// when it was transferred here, set by the importer at staging. Drives a subtle "Arrived from
+    /// <Mac>" note on the destination. `nil` for a session created here.
+    public var arrivedFromDeviceID: String?
+    /// When the session arrived here; nil unless `arrivedFromDeviceID` is set.
+    public var arrivedAt: Date?
     /// The chat reached a completed state (see `SessionSummary.isCompleted`) that the
     /// local user hasn't opened yet — drives the sidebar's "unread" dot. Set when a
     /// turn finishes while the chat isn't the open one; cleared when the user opens it.
@@ -187,6 +193,8 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         archivedAt: Date? = nil,
         movedToDeviceID: String? = nil,
         movedAt: Date? = nil,
+        arrivedFromDeviceID: String? = nil,
+        arrivedAt: Date? = nil,
         unseenCompletion: Bool = false,
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
@@ -227,6 +235,8 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.archivedAt = archivedAt
         self.movedToDeviceID = movedToDeviceID
         self.movedAt = movedAt
+        self.arrivedFromDeviceID = arrivedFromDeviceID
+        self.arrivedAt = arrivedAt
         self.unseenCompletion = unseenCompletion
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed

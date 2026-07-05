@@ -397,6 +397,41 @@ import Testing
         // Pre-existing non-optional fields also fall back rather than throwing.
         #expect(decoded.favorite == false)
         #expect(decoded.pendingApprovalCount == 0)
+        // A summary that predates the moved-to field decodes as "not moved" (mesh P5).
+        #expect(decoded.movedTo == nil)
+        #expect(decoded.arrivedFrom == nil)
+    }
+
+    @Test func sessionSummaryCarriesMovedTo() throws {
+        // A live session leaves `movedTo` nil; a tombstoned one names where it went, so a phone
+        // renders "Moved to <deviceName>" (mesh P5). Round-trips through CBOR.
+        #expect(try roundTrip(summary).movedTo == nil)
+        let moved = SessionSummary(
+            sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: .awaitingInput, title: "auth-refactor",
+            branch: "nucleic/auth", lastSeq: 120, diffStat: nil, archived: true,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            movedTo: MovedDestination(deviceID: "abc123", deviceName: "Studio Mac"))
+        let back = try roundTrip(moved)
+        #expect(back.archived == true)
+        #expect(back.movedTo == MovedDestination(deviceID: "abc123", deviceName: "Studio Mac"))
+        #expect(back.movedTo?.deviceName == "Studio Mac")
+    }
+
+    @Test func sessionSummaryCarriesArrivedFrom() throws {
+        // A session created here leaves `arrivedFrom` nil; one transferred in names its origin so the
+        // destination renders "Arrived from <deviceName>" (mesh P5). Round-trips through CBOR.
+        #expect(try roundTrip(summary).arrivedFrom == nil)
+        let arrived = SessionSummary(
+            sessionID: SessionID(rawValue: "s2"), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: .awaitingInput, title: "ported-work",
+            branch: "nucleic/ported", lastSeq: 3, diffStat: nil,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            arrivedFrom: ArrivedFrom(deviceID: "laptop-1", deviceName: "Andrew's Laptop"))
+        let back = try roundTrip(arrived)
+        #expect(back.movedTo == nil)
+        #expect(back.arrivedFrom == ArrivedFrom(deviceID: "laptop-1", deviceName: "Andrew's Laptop"))
+        #expect(back.arrivedFrom?.deviceName == "Andrew's Laptop")
     }
 
     @Test func dashboardRoundTrips() throws {

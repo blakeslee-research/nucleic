@@ -232,6 +232,39 @@ public struct Subscribe: Sendable, Codable, Equatable {
 
 // MARK: - Session projections
 
+/// Where a session went when it was moved to another Mac (mesh P5). Present only on a
+/// tombstoned summary (`archived == true`); `nil` on a live session. Lets any viewer render
+/// "Moved to <deviceName>" instead of the session silently vanishing from the list.
+public struct MovedDestination: Sendable, Codable, Equatable {
+    /// The destination Mac's `HostID` (full SHA-256 hex of its static key).
+    public let deviceID: String
+    /// The destination Mac's friendly name, resolved from the paired-device store when the
+    /// summary is built (falls back to a generic label when unknown), so a phone that can't
+    /// resolve the id itself still renders a name.
+    public let deviceName: String
+
+    public init(deviceID: String, deviceName: String) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+    }
+}
+
+/// Where a session came from when it was transferred here (mesh P5) — the mirror of
+/// `MovedDestination`. Present on a session that arrived from another Mac; `nil` for one created
+/// here. Lets a viewer render a subtle "Arrived from <deviceName>" note.
+public struct ArrivedFrom: Sendable, Codable, Equatable {
+    /// The source Mac's `HostID` (full SHA-256 hex of its static key).
+    public let deviceID: String
+    /// The source Mac's friendly name, resolved from the paired-device store when the summary is
+    /// built (falls back to a generic label when unknown).
+    public let deviceName: String
+
+    public init(deviceID: String, deviceName: String) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+    }
+}
+
 public struct SessionSummary: Sendable, Codable, Equatable {
     public let sessionID: SessionID
     public let projectID: String
@@ -270,6 +303,14 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// phone can show a context-usage badge without scanning the transcript. `nil` if unknown.
     public let contextInputTokens: Int?
     public let updatedAt: Date
+    /// Set once this session was moved to another Mac (mesh P5) — the summary is then a
+    /// tombstone (`archived == true`) and this names where it went. `nil` for a live session.
+    /// (Optional so summaries from a host that predates the field decode as "not moved".)
+    public let movedTo: MovedDestination?
+    /// Set on a session that arrived here from another Mac (mesh P5) — names where it came from,
+    /// for a subtle "Arrived from <Mac>" note. `nil` for a session created here. (Optional so
+    /// summaries from a host that predates the field decode as "not transferred in".)
+    public let arrivedFrom: ArrivedFrom?
 
     public init(
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
@@ -279,7 +320,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         queuedMessages: [QueuedMessage] = [],
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
         shipBranch: String? = nil, contextInputTokens: Int? = nil,
-        updatedAt: Date
+        updatedAt: Date, movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
@@ -303,6 +344,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = shipBranch
         self.contextInputTokens = contextInputTokens
         self.updatedAt = updatedAt
+        self.movedTo = movedTo
+        self.arrivedFrom = arrivedFrom
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -310,6 +353,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         case lastSeq, diffStat, pendingApprovalCount, favorite, archived, queuedMessage
         case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
+        case movedTo, arrivedFrom
     }
 
     public init(from decoder: Decoder) throws {
@@ -337,6 +381,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = try c.decodeIfPresent(String.self, forKey: .shipBranch)
         self.contextInputTokens = try c.decodeIfPresent(Int.self, forKey: .contextInputTokens)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.movedTo = try c.decodeIfPresent(MovedDestination.self, forKey: .movedTo)
+        self.arrivedFrom = try c.decodeIfPresent(ArrivedFrom.self, forKey: .arrivedFrom)
     }
 }
 

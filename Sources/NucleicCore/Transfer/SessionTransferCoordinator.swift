@@ -143,6 +143,57 @@ public actor SessionTransferCoordinator {
         package.cleanup()
     }
 
+    /// Re-drive the commit tail of a durably-`tombstoned` transfer after a relaunch (mesh P5
+    /// recovery). The source already moved (archived + moved-to marker) but never heard the
+    /// destination's committed ack — so we re-send the idempotent `transferCommit` over a
+    /// re-established channel and, if the destination confirms, discard the now-stale source
+    /// worktree and clear the lock. Returns whether the transfer is now fully committed.
+    ///
+    /// Best-effort and safe to call repeatedly: a destination that already activated re-acks; one
+    /// that still has it staged activates now; an unreachable or since-relaunched destination
+    /// (which lost its in-memory staging) leaves the lock at `.tombstoned` for a later attempt —
+    /// the source is never revived either way. A bounded wait keeps a connected-but-silent peer
+    /// from wedging the recovery task.
+    public static func recoverTombstoned(
+        lock: SessionTransferLock, session: Session?, project: Project?,
+        channel: any TransferChannel, store: any SessionMetadataStore,
+        worktrees: any WorktreeManaging, now: Date = Date(),
+        timeout: Duration = .seconds(20)
+    ) async -> Bool {
+        await channel.send(.transferCommit(lock.transferID))
+        let confirmed = await withTaskGroup(of: Bool.self) { group -> Bool in
+            group.addTask {
+                for await reply in channel.replies() {
+                    switch reply {
+                    case .committed(let id) where id == lock.transferID: return true
+                    case .reject, .disconnected: return false
+                    default: continue   // stray ack from an interrupted stream — keep waiting
+                    }
+                }
+                return false
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return false
+            }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
+        }
+        guard confirmed else { return false }
+        // The destination owns the branch now — drop the source worktree, then clear the lock.
+        if let project, let path = session?.worktreePath, let branch = session?.branch,
+           let baseSHA = session?.baseSHA, let session {
+            let worktree = Worktree(
+                sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,
+                createdAt: session.createdAt)
+            try? await worktrees.discardAfterTransfer(worktree, in: project)
+        }
+        try? await store.updateTransferState(transferID: lock.transferID, to: .committed, at: now)
+        try? await store.clearTransfer(transferID: lock.transferID)
+        return true
+    }
+
     // MARK: - Streaming
 
     private func streamItem(_ kind: TransferItemKind, resumeFrom: Int) async throws {

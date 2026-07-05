@@ -106,8 +106,20 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// back to `createdAt` when sorting if the chat has never received one (or predates
     /// the tracking). See `Session.lastUserMessageAt`.
     public var lastUserMessageAt: Date?
+    /// Set once this session was moved to another Mac (mesh P5) — the row is then a read-only
+    /// tombstone (`archived == true`) shown under "Archived" as "Moved to <deviceName>". `nil`
+    /// for a live session. The name is resolved from the paired-device store when built.
+    public var movedTo: MovedDestination?
+    /// The `HostID` of the Mac this session arrived from (mesh P5), or `nil` for one created here.
+    /// Carried raw (not name-resolved) because it rides every live-session summary; the sidebar
+    /// resolves the display name live from the paired-device list. Populated straight from the
+    /// session, so no call site has to thread it.
+    public var arrivedFromDeviceID: String?
 
-    public init(_ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil) {
+    public init(
+        _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
+        movedTo: MovedDestination? = nil
+    ) {
         self.id = session.id
         self.projectID = session.projectID
         self.title = session.title
@@ -127,6 +139,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.createdAt = session.createdAt
         self.updatedAt = session.updatedAt
         self.lastUserMessageAt = session.lastUserMessageAt
+        self.movedTo = movedTo
+        self.arrivedFromDeviceID = session.arrivedFromDeviceID
     }
 
     /// Builds a summary from the session's pending approvals, deriving both the
@@ -760,10 +774,17 @@ public final class AppStore: ConflictArbiter {
     /// Sessions with a delete in progress (mesh P5) — a synchronous claim so a concurrent
     /// `moveSession` can't grab a session that's about to be deleted (and vice versa).
     private var deletingSessions: Set<SessionID> = []
+    /// Single-flight guard for `recoverInterruptedTransfers` (mesh P5) — the launch call and the
+    /// per-peer-connect call must not run the same reconcile twice concurrently.
+    private var isRecoveringTransfers = false
     /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
     /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
     /// pairing sheet; `resolveMacPairing` answers it.
     public private(set) var pendingMacPairRequest: MacPairRequest?
+    /// Inbound transfers stranded at `.ready` by a relaunch (mesh P5) — staged + verified here, but
+    /// the source vanished before commit. The UI offers each an "Activate anyway" / "Discard".
+    /// Populated by `recoverInterruptedTransfers`; cleared as the user resolves each.
+    public private(set) var pendingArrivedTransfers: [ArrivedTransferPrompt] = []
     private var macPairContinuation: CheckedContinuation<Bool, Never>?
     /// The fail-closed timer for the pending confirm, cancelled the instant it resolves so a
     /// stale timer from a prior attempt can never answer a later one.
@@ -930,8 +951,19 @@ public final class AppStore: ConflictArbiter {
             }
             pending.append(session)
         }
+        // Moved-away sessions (mesh P5) get no controller (see the tombstone guard above), but they
+        // still surface as read-only "Moved to <Mac>" rows so the move stays visible after a
+        // relaunch — matching the live teardown broadcast. Their project must be active to show.
+        let movedTombstones = allSessions.filter {
+            $0.movedToDeviceID != nil && controllers[$0.id] == nil
+                && activeProjectIDs.contains($0.projectID)
+        }
         // One assignment → one observable update → the sidebar fills in all at once.
-        upsertSummaries(pending.map { SessionSummary($0, pendingApprovalCount: 0) })
+        upsertSummaries(
+            pending.map { SessionSummary($0, pendingApprovalCount: 0) }
+            + movedTombstones.map {
+                SessionSummary($0, pendingApprovalCount: 0, movedTo: movedDestination(for: $0))
+            })
 
         // --- Phase 2: transcript-backed work, file reads off the main actor ---
         let calendar = Calendar.current
@@ -5525,6 +5557,25 @@ public final class AppStore: ConflictArbiter {
         injectedModelCatalog = catalog
     }
 
+    /// Where a moved session (mesh P5) went, resolved to a friendly name for the sidebar / wire.
+    /// `nil` unless the session was tombstoned by a transfer. The name comes from the paired-device
+    /// store (still present at move time); a session moved to a since-unpaired Mac falls back to a
+    /// generic label rather than exposing the raw 64-char host id.
+    func movedDestination(for session: Session) -> MovedDestination? {
+        guard let deviceID = session.movedToDeviceID else { return nil }
+        let name = pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
+        return MovedDestination(deviceID: deviceID, deviceName: name)
+    }
+
+    /// Where a session arrived from (mesh P5), resolved to a friendly name — the mirror of
+    /// `movedDestination(for:)`. `nil` unless the session was transferred in. A session that arrived
+    /// from a since-unpaired Mac falls back to a generic label rather than a raw host id.
+    func arrivedSource(for session: Session) -> ArrivedFrom? {
+        guard let deviceID = session.arrivedFromDeviceID else { return nil }
+        let name = pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
+        return ArrivedFrom(deviceID: deviceID, deviceName: name)
+    }
+
     /// Map a host `Session` to the wire `SessionSummary` the phone renders.
     fileprivate func wireSummary(for session: Session, pendingApprovals: Int = 0) -> WireSessionSummary {
         WireSessionSummary(
@@ -5548,7 +5599,26 @@ public final class AppStore: ConflictArbiter {
             auto: session.auto,
             autoShip: session.autoShip,
             shipBranch: session.shipBranch,
-            updatedAt: session.updatedAt)
+            updatedAt: session.updatedAt,
+            movedTo: movedDestination(for: session),
+            arrivedFrom: arrivedSource(for: session))
+    }
+}
+
+/// A session that arrived from a peer Mac but was stranded at `.ready` when this Mac relaunched
+/// mid-transfer (mesh P5) — what the "Interrupted arrivals" recovery UI renders per stranded chat.
+public struct ArrivedTransferPrompt: Sendable, Equatable, Identifiable {
+    public var id: String { transferID }
+    public let transferID: String
+    /// The staged chat's title, for the recovery prompt.
+    public let title: String
+    /// The source Mac's `HostID`, resolved to a friendly name by the view (live from paired Macs).
+    public let sourceDeviceID: String
+
+    public init(transferID: String, title: String, sourceDeviceID: String) {
+        self.transferID = transferID
+        self.title = title
+        self.sourceDeviceID = sourceDeviceID
     }
 }
 
@@ -5638,6 +5708,9 @@ extension AppStore: SyncHostBridge {
         guard syncHost != nil else { return }
         await refreshPairedDevices()
         await peerClient?.reconcile()
+        // A peer (re)connecting is our chance to finish a transfer a crash left tombstoned (mesh P5).
+        // Fire-and-forget + single-flight, so it doesn't stall the mesh refresh or double up.
+        Task { [weak self] in await self?.recoverInterruptedTransfers() }
     }
 
     // MARK: Session transfer — destination side (mesh P5)
@@ -5661,6 +5734,98 @@ extension AppStore: SyncHostBridge {
             now: { [now] in now() })
         _transferImporter = importer
         return importer
+    }
+
+    /// Reconcile transfers left mid-flight by a crash/quit (mesh P5 relaunch recovery). Called once
+    /// at launch (after `loadSessions`) and again whenever a peer (re)connects, so a durably-moved
+    /// source finishes its 2-phase commit the moment the destination is reachable. Single-flight and
+    /// cheap when there's nothing to reconcile.
+    ///
+    /// - outbound pre-tombstone (`.offering`/`.streaming`/`.awaitingReady`) — abandoned before the
+    ///   commit point, so the source session lives here again (loadSessions rebuilt it because
+    ///   `movedToDeviceID` is nil); free the stale lock so it can be moved again.
+    /// - outbound `.tombstoned` — durably moved but unconfirmed: re-send the idempotent commit to
+    ///   the destination peer if reachable, discarding the now-stale source worktree once it acks.
+    /// - inbound `.staging` — an orphaned partial receive: drop its staging dir + lock.
+    ///
+    /// A stranded inbound `.ready` (staged, verified, but the source vanished before commit) is left
+    /// alone here — recovering it needs a destination-side "Activate anyway" that reconstructs the
+    /// staged session from disk, which isn't built yet.
+    public func recoverInterruptedTransfers() async {
+        guard !isRecoveringTransfers else { return }
+        isRecoveringTransfers = true
+        defer { isRecoveringTransfers = false }
+        guard let locks = try? await database.allActiveTransfers(), !locks.isEmpty else { return }
+        var hadOrphanedInboundStaging = false
+        for lock in locks {
+            switch (lock.direction, lock.state) {
+            case (.outbound, .offering), (.outbound, .streaming), (.outbound, .awaitingReady):
+                try? await database.clearTransfer(transferID: lock.transferID)
+            case (.outbound, .tombstoned):
+                await completeTombstonedTransfer(lock)
+            case (.inbound, .staging):
+                hadOrphanedInboundStaging = true
+            default:
+                break   // inbound .ready (stranded, awaits activate-anyway) + terminal states
+            }
+        }
+        if hadOrphanedInboundStaging { await transferImporter().discardStaleInboundTransfers() }
+
+        // Surface any transfer stranded at `.ready` (staged here, source vanished before commit) so
+        // the user can activate it anyway or discard it. `recoverableInboundTransfers` also drops any
+        // whose on-disk manifest is gone (unrecoverable).
+        let recoverable = await transferImporter().recoverableInboundTransfers()
+        pendingArrivedTransfers = recoverable.map {
+            ArrivedTransferPrompt(
+                transferID: $0.transferID, title: $0.session.title, sourceDeviceID: $0.sourceDeviceID)
+        }
+    }
+
+    /// Activate a stranded arrival the user chose to keep (mesh P5 "Activate anyway"): the importer
+    /// inserts the staged session + the environment rebuilds its controller and broadcasts, so it
+    /// joins the live list. Clears the prompt either way.
+    public func activateArrivedSession(_ transferID: String) async {
+        do {
+            _ = try await transferImporter().activateRecoveredTransfer(transferID)
+        } catch {
+            lastError = "Couldn't activate the arrived chat: \(error.localizedDescription)"
+        }
+        pendingArrivedTransfers.removeAll { $0.transferID == transferID }
+    }
+
+    /// Discard a stranded arrival the user doesn't want (mesh P5): tear down the imported worktree +
+    /// branch and the placed transcript (the app owns those), then clear the importer's staging + the
+    /// lock. Clears the prompt.
+    public func discardArrivedSession(_ transferID: String) async {
+        let recoverable = await transferImporter().recoverableInboundTransfers()
+        if let target = recoverable.first(where: { $0.transferID == transferID }) {
+            let s = target.session
+            if let project = projectsByID[s.projectID], let path = s.worktreePath,
+               let branch = s.branch, let baseSHA = s.baseSHA {
+                let worktree = Worktree(
+                    sessionID: s.id, path: path, branch: branch, baseSHA: baseSHA, createdAt: s.createdAt)
+                try? await worktrees.discardAfterTransfer(worktree, in: project)
+            }
+            // Remove the transcript we placed for the staged (never-activated) session.
+            try? FileManager.default.removeItem(
+                at: URL(fileURLWithPath: s.transcriptPath).deletingLastPathComponent())
+        }
+        await transferImporter().clearInboundStaging(transferID)
+        pendingArrivedTransfers.removeAll { $0.transferID == transferID }
+    }
+
+    /// Re-send the idempotent commit for one `.tombstoned` outbound transfer to its destination peer,
+    /// if that peer is connected and advertising the capability. A no-op when unreachable — the lock
+    /// stays `.tombstoned` (and the source keeps reading "Moved to <Mac>") for a later attempt.
+    private func completeTombstonedTransfer(_ lock: SessionTransferLock) async {
+        guard let peerClient, await peerClient.canTransfer(to: lock.peerDeviceID),
+              let channel = await peerClient.openTransferChannel(to: lock.peerDeviceID) else { return }
+        let session = try? await database.loadSession(id: lock.sessionID)
+        let project = session.flatMap { projectsByID[$0.projectID] }
+        _ = await SessionTransferCoordinator.recoverTombstoned(
+            lock: lock, session: session, project: project, channel: channel,
+            store: database, worktrees: worktrees, now: now())
+        await peerClient.closeTransferChannel(to: lock.peerDeviceID)
     }
 
     /// Match an incoming project descriptor to a local project (mesh P5): by UUID first, then by
@@ -5832,6 +5997,10 @@ extension AppStore: SyncHostBridge {
     /// shut the controller down (backend + transcript handle), reap its container, clear the flag.
     private func finalizeMovedTeardown(_ id: SessionID, controller: SessionController) async {
         if let moved = try? await database.loadSession(id: id) {
+            // Re-surface the tombstone as a read-only "Moved to <Mac>" row (mesh P5). At move start
+            // the row was removed from `summaries` to make it inert; now it returns, archived, under
+            // the sidebar's Archived section — and the same marker rides the wire to phones.
+            upsertSummary(SessionSummary(moved, pendingApprovalCount: 0, movedTo: movedDestination(for: moved)))
             broadcast(.sessionUpdated(wireSummary(for: moved)))
         }
         await controller.shutdown()
@@ -5847,18 +6016,72 @@ extension AppStore: SyncHostBridge {
     public func moveSessionToPeer(_ id: SessionID, to peerDeviceID: String, label: String) async {
         do {
             try await moveSession(id, to: peerDeviceID)
-        } catch let error as SessionTransferError {
-            switch error {
-            case .rejected(_, let message): lastError = message
-            case .disconnected(let why): lastError = "Couldn't move to \(label): \(why)"
-            case .alreadyTransferring: lastError = "That session is already being moved."
-            case .committedButUnconfirmed:
-                lastError = "The session moved to \(label), but it hasn't confirmed yet."
-            case .unexpectedReply: lastError = "\(label) sent an unexpected response; the move was cancelled."
-            }
         } catch {
-            lastError = "Move to \(label) failed: \(error.localizedDescription)"
+            lastError = Self.transferErrorMessage(error, label: label)
         }
+    }
+
+    /// The transfer error → user-facing message mapping (mesh P5), shared by the single-session menu
+    /// and the bulk hand-off flow. `committedButUnconfirmed` is a *moved-but-unconfirmed* outcome the
+    /// bulk path counts as a success, so it's messaged as one here.
+    private static func transferErrorMessage(_ error: Error, label: String) -> String {
+        switch error {
+        case SessionTransferError.rejected(_, let message): return message
+        case SessionTransferError.disconnected(let why): return "Couldn't move to \(label): \(why)"
+        case SessionTransferError.alreadyTransferring: return "That session is already being moved."
+        case SessionTransferError.committedButUnconfirmed:
+            return "The session moved to \(label), but it hasn't confirmed yet."
+        case SessionTransferError.unexpectedReply:
+            return "\(label) sent an unexpected response; the move was cancelled."
+        default: return "Move to \(label) failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// The sessions eligible to hand off to a peer Mac right now (mesh P5 bulk hand-off): live,
+    /// non-archived, quiescent, standalone (not a nested child or a parent of a live child), and not
+    /// already moving. Repo-shape rejects (shallow/LFS/…) are only known after a git probe, so a
+    /// listed session can still fail at move time — surfaced in the batch's rollup.
+    public func transferableSessions() async -> [SessionSummary] {
+        var out: [SessionSummary] = []
+        for (id, controller) in controllers where !transferringSessions.contains(id) {
+            let session = await controller.snapshot.session
+            guard !session.archived, let project = projectsByID[session.projectID] else { continue }
+            let isParent = await isParentOfLiveChild(id)
+            if TransferClassifier.sessionReject(
+                session: session, project: project, isParentOfLiveChild: isParent) == nil {
+                out.append(SessionSummary(session, pendingApprovalCount: 0))
+            }
+        }
+        return out.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Hand several sessions off to one peer Mac in sequence (mesh P5). Each rides the single-session
+    /// path; failures are aggregated into one `lastError` rollup rather than a burst of alerts.
+    /// Sequential so the per-peer transfer channel is never opened concurrently. Returns the counts.
+    @discardableResult
+    public func moveSessionsToPeer(
+        _ ids: [SessionID], to peerDeviceID: String, label: String
+    ) async -> (moved: Int, failed: Int) {
+        var moved = 0, failed = 0
+        var firstFailure: String?
+        for id in ids {
+            do {
+                try await moveSession(id, to: peerDeviceID)
+                moved += 1
+            } catch SessionTransferError.committedButUnconfirmed {
+                moved += 1   // durably moved; only the ack is missing (recovery finishes it)
+            } catch {
+                failed += 1
+                if firstFailure == nil { firstFailure = Self.transferErrorMessage(error, label: label) }
+            }
+        }
+        if failed > 0 {
+            let total = moved + failed
+            lastError = moved == 0
+                ? "Couldn't hand off to \(label). \(firstFailure ?? "")"
+                : "Handed \(moved) of \(total) off to \(label). \(firstFailure ?? "")"
+        }
+        return (moved, failed)
     }
 
     /// Whether any live session has `id` as its parent (a stack member can't move alone).
@@ -5895,6 +6118,15 @@ extension AppStore: SyncHostBridge {
             let snap = await controller.snapshot
             result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count))
         }
+        // Moved-away sessions (mesh P5) have no controller but still ship as read-only "Moved to
+        // <Mac>" tombstones, so a phone that (re)subscribes after the move sees where the session
+        // went rather than it silently vanishing. Their project must be active (matches the sidebar).
+        let activeProjectIDs = Set(projects.map(\.id))
+        let moved = (try? await database.loadAllSessions())?.filter {
+            $0.movedToDeviceID != nil && controllers[$0.id] == nil
+                && activeProjectIDs.contains($0.projectID)
+        } ?? []
+        result += moved.map { wireSummary(for: $0) }
         return result.sorted { $0.updatedAt > $1.updatedAt }
     }
 

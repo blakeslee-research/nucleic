@@ -166,6 +166,10 @@ struct NucleicApp: App {
                     // leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
                     await store.loadSessions()
+                    // Reconcile any transfer a prior crash/quit left mid-flight (mesh P5): clear
+                    // abandoned locks now; a tombstoned source's commit finishes when its peer
+                    // reconnects (via `meshPeersChanged`).
+                    await store.recoverInterruptedTransfers()
                     await store.loadTodos()
                     await reconcileDefaultModel()
                     store.startQuotaPolling()
