@@ -24,6 +24,10 @@ public actor SyncClient {
         case sessionDiff(WireSessionDiff)
         /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
         case peerList([PeerSummary])
+        /// The host's mesh roster (mesh "join") — live members + revocation tombstones. The
+        /// initiator merges it: a Mac auto-pins unknown mac members, a phone adds them to its
+        /// paired-hosts registry, and both drop tombstoned devices.
+        case meshRoster(MeshRosterPush)
         // Session transfer replies (mesh P5) — the source drives a transfer as a client of the
         // destination and observes the destination's answers through these events.
         case transferAccept(TransferAccept)
@@ -31,6 +35,11 @@ public actor SyncClient {
         case transferReady(String)
         case transferCommitted(String)
         case transferChunkAck(TransferChunkAck)
+        // Full-transcript mesh sync replies — the requester drives a fetch as a client of the
+        // holder and observes the holder's answers through these events (keyed by requestID).
+        case transcriptChunk(TranscriptChunk)
+        case transcriptFetchComplete(TranscriptFetchComplete)
+        case transcriptUnavailable(TranscriptUnavailable)
         /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
         /// it so the relay is dialable as a fallback on the next reconnect.
         case relayMembership(WireRelayMembership)
@@ -187,11 +196,15 @@ public actor SyncClient {
             case .dashboard(let d): emit?.yield(.dashboard(d))
             case .sessionDiff(let d): emit?.yield(.sessionDiff(d))
             case .peerList(let peers): emit?.yield(.peerList(peers))
+            case .meshRoster(let roster): emit?.yield(.meshRoster(roster))
             case .transferAccept(let a): emit?.yield(.transferAccept(a))
             case .transferReject(let r): emit?.yield(.transferReject(r))
             case .transferReady(let id): emit?.yield(.transferReady(id))
             case .transferCommitted(let id): emit?.yield(.transferCommitted(id))
             case .transferChunkAck(let ack): emit?.yield(.transferChunkAck(ack))
+            case .transcriptChunk(let chunk): emit?.yield(.transcriptChunk(chunk))
+            case .transcriptFetchComplete(let done): emit?.yield(.transcriptFetchComplete(done))
+            case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break

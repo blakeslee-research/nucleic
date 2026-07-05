@@ -110,8 +110,8 @@ struct RemoteAccessSection: View {
             }
 
             Text(tailnetEnabled
-                ? "Code and transcripts are end-to-end encrypted (Noise). Pair from anywhere on your tailnet."
-                : "Code and transcripts are end-to-end encrypted (Noise). Pair over the same Wi‑Fi.")
+                ? "Code and transcripts are end-to-end encrypted (Noise). Join from anywhere on your tailnet."
+                : "Code and transcripts are end-to-end encrypted (Noise). Join over the same Wi‑Fi.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -197,11 +197,11 @@ private struct PairedMacsSection: View {
     }
 
     var body: some View {
-        Section("Paired Macs") {
+        Section("Mesh") {
             Button {
                 showPairMac = true
             } label: {
-                Label("Pair another Mac…", systemImage: "link")
+                Label("Join another Mac…", systemImage: "link")
             }
 
             ForEach(pairedMacs, id: \.deviceID) { mac in
@@ -253,8 +253,8 @@ private struct PairedMacsSection: View {
             }
 
             Text(pairedMacs.isEmpty
-                ? "Pair your Macs so they see each other's sessions — and hand chats off between them."
-                : "Paired Macs share their sessions live: each Mac's sidebar shows the others' chats while they're connected. Leaving the mesh forgets every paired Mac, and this Mac's sessions disappear from them.")
+                ? "Join your Macs into one mesh so they see each other's sessions — and hand chats off between them. Scanning any member's code joins you to the whole group."
+                : "Every Mac in the mesh shares its sessions live: each sidebar shows the others' chats while they're connected. Joining via any member joins the whole group; leaving forgets every mesh Mac, and this Mac's sessions disappear from them.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -264,7 +264,7 @@ private struct PairedMacsSection: View {
             Button("Leave mesh", role: .destructive) { Task { await store.leaveMesh() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This forgets all \(pairedMacs.count) paired Mac\(pairedMacs.count == 1 ? "" : "s") and drops every mesh connection. Your sessions stop appearing on those Macs, and theirs stop appearing here. You can re-pair anytime.")
+            Text("This leaves the group, forgetting all \(pairedMacs.count) mesh Mac\(pairedMacs.count == 1 ? "" : "s") and dropping every mesh connection. Your sessions stop appearing on those Macs, and theirs stop appearing here. The other members drop this Mac too. You can re-join anytime.")
         }
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
@@ -375,16 +375,17 @@ private struct PairMacSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Pair another Mac").font(.title2).bold()
+            Text("Join another Mac").font(.title2).bold()
             Text("On the other Mac, turn on remote access, click “Add device…”, copy the "
-                 + "pairing link, and paste it here. Its user confirms the pairing over there.")
+                 + "join link, and paste it here. Its user confirms over there — and this joins "
+                 + "you to its whole group, not just that one Mac.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            TextField("Pairing link", text: $code, prompt: Text("nucleic://pair?d=…"))
+            TextField("Join link", text: $code, prompt: Text("nucleic://pair?d=…"))
                 .autocorrectionDisabled()
                 .disabled(pairing)
             if pairing {
-                Text("Connecting — waiting for the other Mac to approve…")
+                Text("Connecting — waiting for the other Mac to let you in…")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let error {
@@ -396,7 +397,7 @@ private struct PairMacSheet: View {
                 if pairing { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Pair") { pairTask = Task { await pair() } }
+                Button("Join") { pairTask = Task { await pair() } }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .disabled(pairing || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -414,7 +415,7 @@ private struct PairMacSheet: View {
         error = nil
         defer { pairing = false }
         do {
-            try await store.pairPeerMac(code: code)
+            try await store.joinMesh(with: code)
             dismiss()
         } catch let pairError as PeerPairError {
             error = pairError.errorDescription
@@ -655,7 +656,7 @@ struct PairingQRSheet: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("Pair a device").font(.headline)
+            Text("Join this group").font(.headline)
             if let qr = store.pairingQR {
                 if let image = Self.qrImage(qr) {
                     Image(nsImage: image)
@@ -668,18 +669,20 @@ struct PairingQRSheet: View {
                 } else {
                     ProgressView().frame(width: 240, height: 240)
                 }
-                Text("iPhone or iPad: open Nucleic Remote ▸ Pair and point it here.\n"
-                     + "Another Mac: copy the link and paste it into “Pair another Mac…” over there.")
+                Text("Scanning this from any device joins it to the whole group — every Mac and "
+                     + "iPhone here sees each other.\n"
+                     + "iPhone or iPad: open Nucleic Remote ▸ Join and point it here.\n"
+                     + "Another Mac: copy the link and paste it into “Join another Mac…” over there.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                // Camera-free path: copy the pairing link and paste it into the other device's
-                // "Enter code manually" (iPhone/iPad) or "Pair another Mac…" (a sibling Mac, which
+                // Camera-free path: copy the join link and paste it into the other device's
+                // "Enter code manually" (iPhone/iPad) or "Join another Mac…" (a sibling Mac, which
                 // has no camera). Also covers an iPad whose scanner can't run while mirrored to an
                 // external display or in some Stage Manager states.
                 HStack(spacing: 6) {
                     Image(systemName: "keyboard").font(.caption).foregroundStyle(.secondary)
                     Text("Can't scan? Copy the code").font(.caption).foregroundStyle(.secondary)
-                    CopyButton(text: qr, help: "Copy pairing code")
+                    CopyButton(text: qr, help: "Copy join code")
                 }
                 .padding(.top, 2)
             } else {
@@ -690,17 +693,17 @@ struct PairingQRSheet: View {
         .padding(24)
         .frame(width: 320)
         .confirmationDialog(
-            "Pair “\(store.pendingMacPairRequest?.label ?? "another Mac")”?",
+            "Let “\(store.pendingMacPairRequest?.label ?? "another Mac")” join?",
             isPresented: Binding(
                 get: { store.pendingMacPairRequest != nil },
                 set: { if !$0 { store.resolveMacPairing(false) } }),
             titleVisibility: .visible
         ) {
-            Button("Pair") { store.resolveMacPairing(true) }
+            Button("Join") { store.resolveMacPairing(true) }
             Button("Cancel", role: .cancel) { store.resolveMacPairing(false) }
         } message: {
-            Text("It gets the same control of this Mac's sessions an iPhone does, and the "
-                 + "two Macs stay connected to each other for hand-offs.")
+            Text("It joins the whole group — it gets the same control of this Mac's sessions an "
+                 + "iPhone does, and every Mac here stays connected for hand-offs.")
         }
     }
 

@@ -48,6 +48,11 @@ public enum ClientMsg: Sendable, Equatable {
     /// own record only. Send only when `WireCapabilities.canUpdateAddresses`; an older host
     /// rejects the unknown tag.
     case addressUpdate(PeerAddresses)
+    /// Push this device's mesh roster (live members + revocation tombstones) to the host it's
+    /// talking to (mesh "join"). The host merges it, so a device that scanned a *different* member
+    /// still learns everyone. Send only when the host advertised `WireCapabilities.canSyncRoster`;
+    /// an older host rejects the unknown tag.
+    case meshRoster(MeshRosterPush)
 
     // Session transfer (mesh P5) — the source acts as a client of the destination. All gated
     // on `WireCapabilities.canReceiveSessionTransfer` + `.control` scope + a mac peer.
@@ -59,6 +64,13 @@ public enum ClientMsg: Sendable, Equatable {
     case transferCommit(String)
     /// The source is abandoning the transfer (user cancelled / error); discard any staged data.
     case transferCancel(String)
+
+    /// Ask a peer for a session's full transcript after a seq cursor (full-transcript mesh sync).
+    /// The requester acts as a client of the holder; the holder answers with `transcriptChunk`
+    /// batches then `transcriptFetchComplete`, or `transcriptUnavailable`. Read-only (scope ≥
+    /// view). Send only when the holder advertised `WireCapabilities.canSyncTranscripts`; an
+    /// older peer throws on the unknown tag.
+    case fetchTranscript(TranscriptFetch)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -77,6 +89,12 @@ public enum HostMsg: Sendable, Equatable {
     case sessionDiff(WireSessionDiff)
     /// The host's mesh peer list, answering `ClientMsg.listPeers` (mesh P4).
     case peerList([PeerSummary])
+    /// The host's mesh roster (live members + revocation tombstones), pushed to a client that
+    /// advertised `WireClientCapabilities.canSyncRoster` (mesh "join"). The client merges it —
+    /// auto-pinning mac members it didn't know and dropping tombstoned ones — so joining via any
+    /// member converges the whole group. Safe as a new tag (`.unknown` fallback), but the client
+    /// must also have a `SyncClient.Event.meshRoster` case + `messageLoop` branch to act on it.
+    case meshRoster(MeshRosterPush)
 
     // Session transfer replies (mesh P5), dest→source. Safe as new tags (`.unknown` fallback),
     // but each ALSO needs a `SyncClient.Event` case + `messageLoop` branch, or the source —
@@ -89,6 +107,16 @@ public enum HostMsg: Sendable, Equatable {
     case transferCommitted(String)
     /// Flow-control ack for one persisted chunk.
     case transferChunkAck(TransferChunkAck)
+
+    // Full-transcript mesh sync replies (holder→requester). Safe as new tags (`.unknown`
+    // fallback), but each ALSO needs a `SyncClient.Event` case + `messageLoop` branch, or a
+    // requester — which receives these as a client — silently drops them.
+    /// One ordered batch of the requested transcript events.
+    case transcriptChunk(TranscriptChunk)
+    /// Terminal success: every batch was sent (carries the tip seq and, on a full fetch, header).
+    case transcriptFetchComplete(TranscriptFetchComplete)
+    /// Terminal failure: this holder can't serve the fetch (e.g. `notHeld` while probing peers).
+    case transcriptUnavailable(TranscriptUnavailable)
 
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
     /// the Nucleic Private Relay method enabled. Devices persist it and use the relay as a
@@ -109,8 +137,12 @@ private enum EnvelopeKey: String, CodingKey {
     case model, effort, branch, messageID, addresses
     // Session transfer (mesh P5).
     case transferID, offer, chunk, accept, reject, ack
+    // Full-transcript mesh sync.
+    case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
     // Relay membership push (mesh P2).
     case membership
+    // Mesh roster gossip (mesh "join").
+    case roster
 }
 
 extension ClientMsg: Codable {
@@ -190,6 +222,8 @@ extension ClientMsg: Codable {
         case "listPeers": self = .listPeers
         case "addressUpdate":
             self = .addressUpdate(try c.decode(PeerAddresses.self, forKey: .addresses))
+        case "meshRoster":
+            self = .meshRoster(try c.decode(MeshRosterPush.self, forKey: .roster))
         case "transferOffer":
             self = .transferOffer(try c.decode(TransferOffer.self, forKey: .offer))
         case "transferChunk":
@@ -198,6 +232,8 @@ extension ClientMsg: Codable {
             self = .transferCommit(try c.decode(String.self, forKey: .transferID))
         case "transferCancel":
             self = .transferCancel(try c.decode(String.self, forKey: .transferID))
+        case "fetchTranscript":
+            self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -294,6 +330,9 @@ extension ClientMsg: Codable {
         case .addressUpdate(let addresses):
             try c.encode("addressUpdate", forKey: .t)
             try c.encode(addresses, forKey: .addresses)
+        case .meshRoster(let roster):
+            try c.encode("meshRoster", forKey: .t)
+            try c.encode(roster, forKey: .roster)
         case .transferOffer(let offer):
             try c.encode("transferOffer", forKey: .t); try c.encode(offer, forKey: .offer)
         case .transferChunk(let chunk):
@@ -302,6 +341,8 @@ extension ClientMsg: Codable {
             try c.encode("transferCommit", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferCancel(let id):
             try c.encode("transferCancel", forKey: .t); try c.encode(id, forKey: .transferID)
+        case .fetchTranscript(let f):
+            try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         }
     }
 }
@@ -321,11 +362,20 @@ extension HostMsg: Codable {
         case "dashboard": self = .dashboard(try DashboardSnapshot(from: decoder))
         case "sessionDiff": self = .sessionDiff(try WireSessionDiff(from: decoder))
         case "peerList": self = .peerList(try c.decode([PeerSummary].self, forKey: .input))
+        case "meshRoster": self = .meshRoster(try c.decode(MeshRosterPush.self, forKey: .roster))
         case "transferAccept": self = .transferAccept(try c.decode(TransferAccept.self, forKey: .accept))
         case "transferReject": self = .transferReject(try c.decode(TransferReject.self, forKey: .reject))
         case "transferReady": self = .transferReady(try c.decode(String.self, forKey: .transferID))
         case "transferCommitted": self = .transferCommitted(try c.decode(String.self, forKey: .transferID))
         case "transferChunkAck": self = .transferChunkAck(try c.decode(TransferChunkAck.self, forKey: .ack))
+        case "transcriptChunk":
+            self = .transcriptChunk(try c.decode(TranscriptChunk.self, forKey: .transcriptChunk))
+        case "transcriptComplete":
+            self = .transcriptFetchComplete(
+                try c.decode(TranscriptFetchComplete.self, forKey: .transcriptComplete))
+        case "transcriptUnavailable":
+            self = .transcriptUnavailable(
+                try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "error": self = .error(try WireError(from: decoder))
@@ -357,6 +407,8 @@ extension HostMsg: Codable {
             try c.encode("sessionDiff", forKey: .t); try d.encode(to: encoder)
         case .peerList(let peers):
             try c.encode("peerList", forKey: .t); try c.encode(peers, forKey: .input)
+        case .meshRoster(let roster):
+            try c.encode("meshRoster", forKey: .t); try c.encode(roster, forKey: .roster)
         case .transferAccept(let a):
             try c.encode("transferAccept", forKey: .t); try c.encode(a, forKey: .accept)
         case .transferReject(let r):
@@ -367,6 +419,15 @@ extension HostMsg: Codable {
             try c.encode("transferCommitted", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferChunkAck(let ack):
             try c.encode("transferChunkAck", forKey: .t); try c.encode(ack, forKey: .ack)
+        case .transcriptChunk(let chunk):
+            try c.encode("transcriptChunk", forKey: .t)
+            try c.encode(chunk, forKey: .transcriptChunk)
+        case .transcriptFetchComplete(let done):
+            try c.encode("transcriptComplete", forKey: .t)
+            try c.encode(done, forKey: .transcriptComplete)
+        case .transcriptUnavailable(let un):
+            try c.encode("transcriptUnavailable", forKey: .t)
+            try c.encode(un, forKey: .transcriptUnavailable)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .error(let e):

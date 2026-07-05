@@ -98,6 +98,76 @@ import NucleicProtocol
         #expect(devices[0].addresses == nil)
     }
 
+    // MARK: Mesh "join" — tombstones + envelope persistence
+
+    /// The pre-tombstone on-disk shape (a bare `[PairedDevice]` array) still loads through the new
+    /// envelope decoder — no migration, no data loss.
+    @Test func legacyBareArrayFileLoads() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let legacyJSON = """
+        [{"deviceID":"mac-b","label":"Work Mac","staticPublicKey":"\(Data(repeating: 0xCD, count: 32).base64EncodedString())",\
+        "scope":"control","pairedAt":760000000,"kind":"mac","capabilities":{"canHost":true,"canRunAgents":true}}]
+        """
+        try Data(legacyJSON.utf8).write(to: url)
+
+        let store = FilePairedDeviceStore(url: url)
+        #expect(await store.device("mac-b")?.kind == .mac)
+        #expect(await store.tombstones().isEmpty)
+    }
+
+    @Test func tombstonePersistsAndRemovesDevice() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = FilePairedDeviceStore(url: url)
+        await store.upsert(device("mac-b"))
+        await store.tombstone(MeshTombstone(
+            deviceID: "mac-b", revokedAt: Date(timeIntervalSince1970: 1_700_001_000)))
+
+        // The live record is gone and the death is recorded — and both survive a reopen.
+        let reopened = FilePairedDeviceStore(url: url)
+        #expect(await reopened.device("mac-b") == nil)
+        #expect(await reopened.isTombstoned("mac-b"))
+        #expect(await reopened.tombstones().count == 1)
+    }
+
+    @Test func tombstoneKeepsNewerRevocation() async throws {
+        let store = InMemoryPairedDeviceStore()
+        await store.tombstone(MeshTombstone(deviceID: "c", revokedAt: Date(timeIntervalSince1970: 200)))
+        // An older death for the same device is ignored (keep-newer).
+        await store.tombstone(MeshTombstone(deviceID: "c", revokedAt: Date(timeIntervalSince1970: 100)))
+        #expect(await store.tombstones().first?.revokedAt == Date(timeIntervalSince1970: 200))
+    }
+
+    /// A deliberate re-join (a fresh pin paired *after* the revocation) supersedes a stale
+    /// tombstone: the device comes back and the tombstone is cleared, so it stops being
+    /// re-gossiped dead.
+    @Test func rePairAfterRevokeClearsTombstone() async throws {
+        let store = InMemoryPairedDeviceStore()
+        await store.tombstone(MeshTombstone(deviceID: "c", revokedAt: Date(timeIntervalSince1970: 200)))
+        #expect(await store.isTombstoned("c"))
+
+        var revived = device("c")
+        revived.pairedAt = Date(timeIntervalSince1970: 300)  // re-paired after the revoke
+        await store.upsert(revived)
+        #expect(await store.device("c") != nil)
+        #expect(await store.isTombstoned("c") == false)
+    }
+
+    /// A *stale* tombstone (revoked before a live device was re-paired) must not kill that device.
+    @Test func staleTombstoneDoesNotKillRepairedDevice() async throws {
+        let store = InMemoryPairedDeviceStore()
+        var revived = device("c")
+        revived.pairedAt = Date(timeIntervalSince1970: 300)
+        await store.upsert(revived)
+        // A tombstone that predates the current pin is stale — ignored.
+        await store.tombstone(MeshTombstone(deviceID: "c", revokedAt: Date(timeIntervalSince1970: 200)))
+        #expect(await store.device("c") != nil)
+        #expect(await store.isTombstoned("c") == false)
+    }
+
     @Test func meshFieldsRoundTripThroughTheStore() async throws {
         let url = tempURL()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

@@ -429,23 +429,43 @@ struct RootView: View {
                     }
                 }
             }
-            // Mesh session sync: every connected peer Mac's sessions, mirrored read-only under a
-            // header per Mac. They appear when that Mac joins/connects and vanish the instant it
-            // disconnects or leaves the mesh (`store.meshHosts` drops it).
+            // Mesh session sync: every connected peer Mac's projects, mirrored read-only and shown
+            // just like this Mac's own projects — each project header over its session rows — but
+            // marked with a globe badge (the peer analogue of the Control atom / nvrsion ∞) so it
+            // reads as living on another Mac. They appear when that Mac joins/connects and vanish the
+            // instant it disconnects or leaves the mesh (`store.meshHosts` drops it).
             ForEach(store.meshHosts) { host in
-                meshHostHeader(host)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                ForEach(host.sessions.filter { !$0.archived }
-                            .sorted { $0.updatedAt > $1.updatedAt }, id: \.sessionID) { summary in
-                    MeshSessionRow(
-                        summary: summary,
-                        isOpen: store.openSessionID == summary.sessionID && store.openHostID == host.deviceID,
-                        onOpen: { store.openRemoteSession(summary, on: host.deviceID) })
+                let hostLabel = host.label.isEmpty ? "another Mac" : host.label
+                // Group the peer's live (non-archived) sessions by project so each remote project
+                // gets its own header + session list, matching the local layout above. Projects are
+                // ordered by their most-recent session activity (newest first).
+                let byProject = Dictionary(grouping: host.sessions.filter { !$0.archived },
+                                           by: { $0.projectID })
+                let orderedProjectIDs = byProject.keys.sorted { a, b in
+                    let ta = byProject[a]?.map(\.updatedAt).max() ?? .distantPast
+                    let tb = byProject[b]?.map(\.updatedAt).max() ?? .distantPast
+                    return ta > tb
+                }
+                ForEach(orderedProjectIDs, id: \.self) { projectID in
+                    let sessions = (byProject[projectID] ?? []).sorted { $0.updatedAt > $1.updatedAt }
+                    // Prefer the peer's dashboard projection for the project's name / Control status;
+                    // fall back to what the session summaries carry until that dashboard arrives.
+                    let wire = host.dashboard?.projects.first { $0.id.rawValue == projectID }
+                    let projectName = wire?.name ?? sessions.first?.projectName ?? "Project"
+                    let isControlled = wire?.isNucleicControlled ?? false
+                    remoteProjectHeader(name: projectName, isControlled: isControlled, hostLabel: hostLabel)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
+                    ForEach(sessions, id: \.sessionID) { summary in
+                        MeshSessionRow(
+                            summary: summary,
+                            isOpen: store.openSessionID == summary.sessionID && store.openHostID == host.deviceID,
+                            onOpen: { store.openRemoteSession(summary, on: host.deviceID) })
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
                 }
             }
             if !store.archivedProjects.isEmpty {
@@ -476,20 +496,32 @@ struct RootView: View {
         .scrollContentBackground(.hidden)
     }
 
-    /// Header for a connected peer Mac's mirrored sessions (mesh session sync): its name + a live
-    /// green dot, so the union in the sidebar stays clearly attributed to which Mac owns each chat.
+    /// Header for a project that lives on a peer Mac (mesh session sync) — styled exactly like a
+    /// local project header (`projectHeader`) so the peer's projects read as first-class rows in the
+    /// sidebar, but carrying a globe badge (the peer analogue of the Control atom / nvrsion ∞) to
+    /// mark it as mirrored from another Mac. `hostLabel` names that Mac for the badge's tooltip.
     @ViewBuilder
-    private func meshHostHeader(_ host: PeerClient.PeerPresence) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "desktopcomputer")
-            Text(host.label.isEmpty ? "Mac" : host.label).fontWeight(.semibold).lineLimit(1)
-            Circle().fill(.green).frame(width: 6, height: 6)
-            Spacer()
+    private func remoteProjectHeader(name: String, isControlled: Bool, hostLabel: String) -> some View {
+        HStack(spacing: 4) {
+            Text(name)
+                .font(.title3.weight(.semibold))
+                .textCase(nil)
+            // A remote Nucleic Control project keeps the same lavender atom a local one shows…
+            if isControlled {
+                Image(systemName: "atom")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.62, green: 0.51, blue: 0.93))
+                    .help("\(name) is a Nucleic Control project")
+            }
+            // …and every remote project gets a globe marking that it lives on another Mac, mirrored
+            // live over the mesh — sitting where a local project's Control/nvrsion badges would.
+            Image(systemName: "globe")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .help("\(name) is on \(hostLabel) — mirrored live over the mesh")
+            Spacer(minLength: 0)
         }
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 8).padding(.top, 12).padding(.bottom, 2)
-        .help("Sessions on \(host.label) — mirrored live over the mesh")
+        .padding(.top, 6).padding(.bottom, 6)
     }
 
     /// A hidden, non-interactive recent-session row used only to measure one card's height
@@ -1013,10 +1045,9 @@ private struct MeshSessionRow: View {
                 Circle()
                     .fill(palette.status(summary.status, disposition: summary.disposition))
                     .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
-                    Text(summary.projectName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+                // No project subtext: the row now sits under its remote project's header (grouped by
+                // project, like local session rows), so the project name would just be a repeat.
+                Text(summary.title.isEmpty ? "Untitled" : summary.title).lineLimit(1)
                 Spacer(minLength: 6)
                 if let d = summary.diffStat, d.added + d.removed > 0 {
                     Text("+\(d.added)/−\(d.removed)")

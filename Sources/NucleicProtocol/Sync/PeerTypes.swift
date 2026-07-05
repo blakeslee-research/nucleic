@@ -87,19 +87,29 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     public let mesh: Int
     public let canHost: Bool
     public let canRunAgents: Bool
+    /// Whether this device speaks mesh roster gossip (`meshRoster` in both directions) — it
+    /// pushes its own roster and merges what the host pushes. Gates the host's `HostMsg.meshRoster`
+    /// exactly like `WireCapabilities.canListPeers` gates `peerList`. Omitted ⇒ `false`, so an
+    /// older device that only knows the display-only `listPeers` path is left on it.
+    public let canSyncRoster: Bool
 
-    public init(mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false) {
+    public init(
+        mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
+        canSyncRoster: Bool = false
+    ) {
         self.mesh = mesh
         self.canHost = canHost
         self.canRunAgents = canRunAgents
+        self.canSyncRoster = canSyncRoster
     }
 
-    private enum CodingKeys: String, CodingKey { case mesh, canHost, canRunAgents }
+    private enum CodingKeys: String, CodingKey { case mesh, canHost, canRunAgents, canSyncRoster }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.mesh = try c.decodeIfPresent(Int.self, forKey: .mesh) ?? 0
         self.canHost = try c.decodeIfPresent(Bool.self, forKey: .canHost) ?? false
         self.canRunAgents = try c.decodeIfPresent(Bool.self, forKey: .canRunAgents) ?? false
+        self.canSyncRoster = try c.decodeIfPresent(Bool.self, forKey: .canSyncRoster) ?? false
     }
 }
 
@@ -138,5 +148,89 @@ public struct PeerSummary: Sendable, Codable, Equatable {
         self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
         self.online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
         self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)
+    }
+}
+
+/// A full mesh-group member, as gossiped between devices (mesh "join"). Where `PeerSummary` is
+/// display-only, a `MeshMember` carries the two things that make a peer *pinnable and dialable*
+/// without a fresh QR — its Noise `staticPublicKey` (the pin) and its `addresses` (where to dial)
+/// — plus `pairedAt`, the origin's membership-birth clock that the revocation-tombstone ordering
+/// compares against. Rides in `MeshRosterPush`; a receiver merges unknown members into its own
+/// `PairedDeviceStore` (auto-trusting the introducer) so the mesh converges: scanning any one
+/// member's QR joins the scanner to the whole group.
+public struct MeshMember: Sendable, Codable, Equatable {
+    public let deviceID: String
+    public let label: String
+    public let kind: PeerKind
+    public let capabilities: PeerCapabilities
+    /// The member's Noise static public key — the pin a receiver stores to authenticate it on an
+    /// IK reconnect. A public key, already broadcast in the pairing QR and every `Welcome`, so
+    /// gossiping it leaks nothing. For a mac/cloud member the id is `sha256(key)`, so a receiver
+    /// can verify `hostID(ofStaticKey:) == deviceID` and reject a forged (id, key) pair.
+    public let staticPublicKey: Data
+    /// Where the member can be dialed (nil for a phone, which is never dialed by a Mac).
+    public let addresses: PeerAddresses?
+    /// When the *origin* member first pinned this device — carried verbatim through every hop of
+    /// gossip (never "when I learned about them"). The tombstone rule compares `revokedAt` against
+    /// this, so a re-paired member (fresh, larger `pairedAt`) beats a stale revocation.
+    public let pairedAt: Date
+    public let lastSeenAt: Date?
+
+    public init(
+        deviceID: String, label: String, kind: PeerKind,
+        capabilities: PeerCapabilities = .none, staticPublicKey: Data,
+        addresses: PeerAddresses? = nil, pairedAt: Date, lastSeenAt: Date? = nil
+    ) {
+        self.deviceID = deviceID
+        self.label = label
+        self.kind = kind
+        self.capabilities = capabilities
+        self.staticPublicKey = staticPublicKey
+        self.addresses = addresses
+        self.pairedAt = pairedAt
+        self.lastSeenAt = lastSeenAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceID, label, kind, capabilities, staticPublicKey, addresses, pairedAt, lastSeenAt
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.deviceID = try c.decode(String.self, forKey: .deviceID)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.kind = try c.decodeIfPresent(PeerKind.self, forKey: .kind) ?? .iphone
+        self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
+        self.staticPublicKey = try c.decode(Data.self, forKey: .staticPublicKey)
+        self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
+        self.pairedAt = try c.decodeIfPresent(Date.self, forKey: .pairedAt) ?? Date(timeIntervalSince1970: 0)
+        self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)
+    }
+}
+
+/// A revocation marker (mesh "join"): the group-wide record that a device was removed, so it
+/// can't be re-gossiped back in by a member that hasn't heard yet. Rides in every `MeshRosterPush`
+/// alongside live members. `revokedAt` is the ordering clock — a member record re-enters the mesh
+/// only if it was re-paired *after* the revocation (`member.pairedAt > tombstone.revokedAt`).
+public struct MeshTombstone: Sendable, Codable, Equatable {
+    public let deviceID: String
+    public let revokedAt: Date
+
+    public init(deviceID: String, revokedAt: Date) {
+        self.deviceID = deviceID
+        self.revokedAt = revokedAt
+    }
+}
+
+/// One gossip payload (mesh "join"): the sender's current view of the group — every live member
+/// plus every revocation it knows. Pushed on connect (both directions) and whenever membership
+/// changes. Merging is idempotent and monotonic, so over-gossiping only costs a few bytes and the
+/// mesh converges once all stores agree.
+public struct MeshRosterPush: Sendable, Codable, Equatable {
+    public let members: [MeshMember]
+    public let tombstones: [MeshTombstone]
+
+    public init(members: [MeshMember] = [], tombstones: [MeshTombstone] = []) {
+        self.members = members
+        self.tombstones = tombstones
     }
 }

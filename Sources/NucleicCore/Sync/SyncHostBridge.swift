@@ -63,6 +63,16 @@ public protocol SyncHostBridge: Sendable {
     /// shouldn't advertise `canFetchDiff`.
     func sessionDiff(_ id: SessionID) async -> WireSessionDiff?
 
+    /// A session's transcript events after `afterSeq` (0 ⇒ the whole transcript, with its header
+    /// so a requester can build a faithful mirror file), for full-transcript mesh sync
+    /// (`ClientMsg.fetchTranscript`). Served from a live controller OR an on-disk transcript this
+    /// device holds — owned, or mirrored from another device — so a peer that doesn't *run* the
+    /// session can still serve its history. Returns nil when this device holds no transcript for
+    /// `id` (⇒ `transcriptUnavailable(notHeld)`). Defaulted nil so bridges that don't serve
+    /// transcripts keep compiling — they just shouldn't advertise `canSyncTranscripts`.
+    func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, events: [AgentEvent])?
+
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
@@ -88,6 +98,19 @@ public protocol SyncHostBridge: Sendable {
     /// state; defaulted no-op.
     func meshPeersChanged() async
 
+    // MARK: Mesh "join" — roster gossip
+
+    /// This host's current view of the group (live members + revocation tombstones), pushed to a
+    /// connecting client that advertised `canSyncRoster` so joining via any member converges the
+    /// whole mesh. Defaulted empty for bridges that don't participate (they shouldn't advertise
+    /// `canSyncRoster`).
+    func meshRoster() async -> MeshRosterPush
+
+    /// Merge a roster pushed by `deviceID`: auto-pin unknown mac members (auto-trusting the
+    /// introducer), apply revocation tombstones, reconcile dial loops, and re-gossip onward. The
+    /// receiving side of `ClientMsg.meshRoster` / `HostMsg.meshRoster`. Defaulted no-op.
+    func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async
+
     // MARK: Session transfer — destination importer surface (mesh P5)
     // The source drives a transfer as our client; `ConnectionHandler` forwards each verb here
     // after gating on `.control` + mac peer. Each returns the `HostMsg`s to send back, in order
@@ -108,12 +131,16 @@ public protocol SyncHostBridge: Sendable {
 
 extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
+    public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, events: [AgentEvent])? { nil }
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
     public var localAddresses: PeerAddresses? { get async { nil } }
     public func approveMacPairing(deviceID: String, label: String) async -> Bool { true }
     public func meshPeersChanged() async {}
+    public func meshRoster() async -> MeshRosterPush { MeshRosterPush() }
+    public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {}
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         [.transferReject(TransferReject(

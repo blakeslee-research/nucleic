@@ -84,6 +84,47 @@ struct AppStoreSyncBridgeTests {
         await host.stop()
     }
 
+    // MARK: Full-transcript mesh sync — serving side
+
+    @Test func bridgeAdvertisesTranscriptSyncCapability() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        #expect(await store.capabilities.canSyncTranscripts == true)
+    }
+
+    @Test func transcriptEventsServesFullHistoryAndHeader() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        // afterSeq: 0 ⇒ the WHOLE transcript (not a 200 tail) + the header, so a requester can
+        // build a faithful mirror.
+        let full = try #require(await store.transcriptEvents(sessionID, afterSeq: 0))
+        #expect(full.header != nil)
+        #expect(full.header?.sessionID == sessionID)
+        #expect(full.events.count >= 2)
+        #expect(full.events.contains {
+            if case .assistantText(let c) = $0.kind { return c.text == "on it" } else { return false }
+        })
+        // Events are canonically seq-ordered and contiguous from 1.
+        #expect(full.events.map(\.seq) == Array(1...UInt64(full.events.count)))
+
+        // A warm cursor returns only the tail after it, and no header.
+        let tipSeq = try #require(full.events.last?.seq)
+        let afterFirst = try #require(await store.transcriptEvents(sessionID, afterSeq: 1))
+        #expect(afterFirst.header == nil)
+        #expect(afterFirst.events.allSatisfy { $0.seq > 1 })
+        #expect(afterFirst.events.last?.seq == tipSeq)
+
+        // Unknown session ⇒ nil ⇒ the handler replies `notHeld`.
+        #expect(await store.transcriptEvents(SessionID(rawValue: "ghost"), afterSeq: 0) == nil)
+    }
+
     // MARK: Session transfer — destination side (mesh P5)
 
     @Test func bridgeAdvertisesTransferCapability() async throws {

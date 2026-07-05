@@ -605,6 +605,21 @@ public final class AppStore: ConflictArbiter {
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
 
+    /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync), a
+    /// sibling of the owned `sessions/` tree. Lets this Mac serve and instantly open a peer's
+    /// *full* history rather than a 200-event tail. Lazily created from `transcriptsDir`;
+    /// `@ObservationIgnored` because it's an actor handle, not observable UI state (and `@Observable`
+    /// forbids a plain `lazy var`).
+    @ObservationIgnored lazy var mirrorStore = TranscriptMirrorStore(
+        root: transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("mirrors", isDirectory: true))
+
+    /// Keeps transcript mirrors caught up with the mesh (full-transcript mesh sync). Created when
+    /// the peer client starts; nil while the sync server is down. Driven by peer presence updates
+    /// and a periodic ticker.
+    private var transcriptSyncCoordinator: TranscriptSyncCoordinator?
+    private var transcriptSyncTicker: Task<Void, Never>?
+
     /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
     private let mergeQueue = MergeQueue()
@@ -778,6 +793,13 @@ public final class AppStore: ConflictArbiter {
     /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
     private var peerClient: PeerClient?
     private var peerPresenceTask: Task<Void, Never>?
+    /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
+    /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
+    private var syncPairedStore: (any PairedDeviceStore)?
+    /// The last roster we gossiped, to skip a redundant re-push when nothing actually changed
+    /// (breaks a two-node re-gossip ping-pong — the merge already reports no-change, this guards
+    /// the membership-changed callers too).
+    private var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public private(set) var meshPeers: [PeerClient.PeerPresence] = []
 
@@ -4745,12 +4767,26 @@ public final class AppStore: ConflictArbiter {
 
     private func streamRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
         guard let pc = peerClient else { return }
-        let stream = await pc.openRemoteSession(sessionID, on: deviceID)
+        // Full-transcript mesh sync: seed the view from the local mirror (full history, instant)
+        // before the live stream lands, and resume the subscription from what we already hold so
+        // the host replays only the gap — no 200-event cap, no hole. With no mirror, `sinceSeq: 0`
+        // pulls the whole transcript on demand (what the user opening a peer session expects).
+        var seededSeq: UInt64 = 0
+        if let url = await mirrorStore.url(sessionID),
+           let mirrored = try? TranscriptReader(url: url).read().events, !mirrored.isEmpty {
+            applyOpenTranscript(mirrored, for: sessionID)
+            seededSeq = mirrored.last?.seq ?? 0
+        }
+        let stream = await pc.openRemoteSession(sessionID, on: deviceID, sinceSeq: seededSeq)
         for await update in stream {
             guard openSessionID == sessionID, openHostID == deviceID else { break }
             switch update {
             case .snapshot(let snap):
-                applyOpenTranscript(snap.recentEvents, for: sessionID)
+                // Merge (not replace) so the mirror-seeded history survives — the host's replay
+                // covers only events after our cursor.
+                let known = Set(openTranscript.map(\.seq))
+                let merged = openTranscript + snap.recentEvents.filter { !known.contains($0.seq) }
+                applyOpenTranscript(merged, for: sessionID)
                 openApprovals = snap.pendingApprovals
                 if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
                     .sessions.first(where: { $0.sessionID == sessionID }) {
@@ -5384,6 +5420,7 @@ public final class AppStore: ConflictArbiter {
         let store = FilePairedDeviceStore(
             url: transcriptsDir.deletingLastPathComponent()
                 .appendingPathComponent("paired-devices.json"))
+        syncPairedStore = store
         // Out-of-band approval push (docs/PUSH_SETUP.md §4), active only when the relay
         // is configured — a runtime setting (env vars first, then the same-named defaults
         // keys the Settings UI writes). Relay-only by design: the APNS key stays in
@@ -5601,11 +5638,16 @@ public final class AppStore: ConflictArbiter {
         resolveMacPairing(false)  // a confirm can't outlive the server it arrived on
         peerPresenceTask?.cancel()
         peerPresenceTask = nil
+        transcriptSyncTicker?.cancel()
+        transcriptSyncTicker = nil
+        transcriptSyncCoordinator = nil
         await peerClient?.stop()
         peerClient = nil
         meshPeers = []
         await syncHost?.stop()
         syncHost = nil
+        syncPairedStore = nil
+        lastGossipedRoster = nil
         syncListener = nil
         syncLANListener = nil
         syncTailnetListener = nil
@@ -5634,6 +5676,10 @@ public final class AppStore: ConflictArbiter {
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: syncHostName,
                 releaseChannel: releaseChannel))
+        // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
+        await client.setMeshRosterHandler { [weak self] push, deviceID in
+            await self?.mergeMeshRoster(push, from: deviceID)
+        }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
         await client.setLocalAddresses(await currentLocalAddresses())
@@ -5644,12 +5690,51 @@ public final class AppStore: ConflictArbiter {
         }
         // Commit synchronously — no await between the guard and here.
         peerClient = client
+        // Full-transcript mesh sync: proactively mirror peers' active-session transcripts so they
+        // open with full history (not a 200-event tail) and can be re-served to a third Mac. The
+        // fetch closure dials the peer through the same client. Mac-only by construction (this is
+        // the Mac authority; phones fetch on demand).
+        let coordinator = TranscriptSyncCoordinator(mirrorStore: mirrorStore) { [weak client] sessionID, afterSeq, deviceID in
+            guard let client else {
+                return AsyncStream<PeerClient.TranscriptFetchUpdate> { $0.finish() }
+            }
+            return await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
+        }
+        transcriptSyncCoordinator = coordinator
         peerPresenceTask = Task { [weak self] in
             for await peers in presenceStream {
                 guard let self, !Task.isCancelled else { break }
                 self.meshPeers = peers
+                await self.reconcileTranscriptSync()
             }
         }
+        // Periodic re-scan catches gaps missed between broadcasts / after a transient failure.
+        transcriptSyncTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(90))
+                guard let self, !Task.isCancelled else { break }
+                await self.reconcileTranscriptSync()
+            }
+        }
+    }
+
+    /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
+    /// is restricted to LAN/Tailnet holders — the relay stays on-demand only (bandwidth/cost).
+    private func reconcileTranscriptSync() async {
+        guard let coordinator = transcriptSyncCoordinator else { return }
+        let candidates = meshPeers
+            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
+            .map(\.deviceID)
+        var refs: [TranscriptSyncCoordinator.SessionRef] = []
+        for peer in meshPeers where peer.connected {
+            for summary in peer.sessions {
+                refs.append(TranscriptSyncCoordinator.SessionRef(
+                    sessionID: summary.sessionID, lastSeq: summary.lastSeq,
+                    archived: summary.archived, ownerDeviceID: peer.deviceID))
+            }
+        }
+        guard !refs.isEmpty else { return }
+        await coordinator.sync(sessions: refs, candidates: candidates)
     }
 
     /// Where this Mac can be dialed right now — the LAN listener's live endpoint plus the
@@ -5686,6 +5771,14 @@ public final class AppStore: ConflictArbiter {
 
     /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
     /// `PeerPairError` with user-facing text; success starts a managed connection.
+    /// Join this Mac to a mesh group by a scanned/pasted member's code (mesh "join"). Scanning any
+    /// member joins you to the whole group — the roster gossip that follows the handshake pins and
+    /// connects every other member. A thin rename of `pairPeerMac` (kept as the internal name so
+    /// the whole sync stack doesn't churn).
+    public func joinMesh(with code: String) async throws {
+        try await pairPeerMac(code: code)
+    }
+
     public func pairPeerMac(code: String) async throws {
         guard let peerClient else { throw PeerPairError.meshOffline }
         // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
@@ -5732,22 +5825,28 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func revokeDevice(_ deviceID: String) async {
-        await syncHost?.revoke(deviceID: deviceID)
-        // A revoked Mac also stops being dialed (the pin is gone from the shared store).
+        // Mesh "join" group-wide revoke: tombstone (not just remove) so the death rides gossip and
+        // other members drop the device too — and can't re-introduce it. The pin is gone, so its
+        // next handshake to us fails `.unauthorized`; it also stops being dialed.
+        await syncHost?.tombstone(deviceID: deviceID)
         await peerClient?.reconcile()
-        await refreshPairedDevices()
+        // Drop every transcript mirror synced from the revoked device (full-transcript mesh sync)
+        // — a single directory removal; we no longer trust or serve its history.
+        await mirrorStore.removeSource(deviceID)
+        await meshPeersChanged()  // refresh + gossip the tombstone to connected members
     }
 
-    /// Leave the mesh: forget every paired Mac in one action. Pairing is symmetric (one shared store
-    /// row per peer), so revoking each pin both stops us dialing it *and* makes our host reject its
-    /// dial-back — every mesh connection drops, this Mac's sessions vanish from the other Macs (their
-    /// connection to us fails its pin check), and theirs vanish from us. Paired phones are untouched.
+    /// Leave the mesh: forget every paired Mac in one action. Each is tombstoned (mesh "join"), so
+    /// the group-wide revocation propagates to still-connected members before their links drop —
+    /// this Mac's sessions vanish from the others (their connection to us fails its pin check) and
+    /// theirs vanish from us. Paired phones are untouched.
     public func leaveMesh() async {
         for mac in pairedDevices where mac.kind.canOwnSessions {
-            await syncHost?.revoke(deviceID: mac.deviceID)
+            await syncHost?.tombstone(deviceID: mac.deviceID)
+            await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
         }
         await peerClient?.reconcile()
-        await refreshPairedDevices()
+        await meshPeersChanged()
     }
 
     private func refreshPairedDevices() async {
@@ -5890,7 +5989,9 @@ extension AppStore: SyncHostBridge {
             canFetchDiff: true,
             canListPeers: true,
             canUpdateAddresses: true,
-            canReceiveSessionTransfer: true)
+            canReceiveSessionTransfer: true,
+            canSyncRoster: true,
+            canSyncTranscripts: true)
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
@@ -5942,9 +6043,46 @@ extension AppStore: SyncHostBridge {
         guard syncHost != nil else { return }
         await refreshPairedDevices()
         await peerClient?.reconcile()
+        // Mesh "join": membership/addresses changed → gossip the current roster to every connected
+        // member so they converge without waiting for a reconnect. Deduped so an unchanged roster
+        // doesn't re-push (breaks a re-gossip ping-pong).
+        await gossipRosterIfChanged()
         // A peer (re)connecting is our chance to finish a transfer a crash left tombstoned (mesh P5).
         // Fire-and-forget + single-flight, so it doesn't stall the mesh refresh or double up.
         Task { [weak self] in await self?.recoverInterruptedTransfers() }
+    }
+
+    // MARK: Mesh "join" — roster gossip
+
+    /// This host's current group view (live members + revocation tombstones), built from the shared
+    /// paired-device store. Self is naturally excluded (a host isn't in its own store); every peer
+    /// we're connected to already has us pinned, so omitting self loses nothing.
+    public func meshRoster() async -> MeshRosterPush {
+        guard let store = syncPairedStore else { return MeshRosterPush() }
+        return MeshRosterPush(
+            members: await store.all().map(MeshMember.init(pinned:)),
+            tombstones: await store.tombstones())
+    }
+
+    /// Merge a roster a member pushed (mesh "join"): the one path both the accepting-host side
+    /// (`ConnectionHandler`) and the Mac-dialer side (`PeerClient`) route into. On a real change it
+    /// reconciles dial loops (picking up newly-pinned Macs) and re-gossips onward; the `changed`
+    /// guard makes the gossip converge instead of looping.
+    public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {
+        guard let store = syncPairedStore, let hostID = syncHostID else { return }
+        let changed = await MeshRosterMerge.apply(push, into: store, selfDeviceID: hostID)
+        if changed { await meshPeersChanged() }
+    }
+
+    /// Push the roster to all connected members (inbound clients + outbound peer Macs), but only
+    /// when it differs from the last one we sent.
+    private func gossipRosterIfChanged() async {
+        guard let syncHost else { return }
+        let roster = await meshRoster()
+        guard roster != lastGossipedRoster else { return }
+        lastGossipedRoster = roster
+        await syncHost.broadcastMeshRoster(roster)
+        await peerClient?.pushRoster(roster)
     }
 
     // MARK: Session transfer — destination side (mesh P5)
@@ -6381,6 +6519,51 @@ extension AppStore: SyncHostBridge {
             recentEvents: events,
             pendingApprovals: snap.pendingApprovals,
             cursor: cursor)
+    }
+
+    /// Serve a session's transcript events after `afterSeq` for full-transcript mesh sync
+    /// (`ClientMsg.fetchTranscript`). Unlike `snapshot` (which is capped at a 200-event tail and
+    /// requires a live controller), this returns the *whole* history and falls back through three
+    /// sources so a peer that doesn't run the session can still serve it:
+    ///   1. a live controller (owned + running here) — the freshest,
+    ///   2. an owned on-disk transcript (owned but not currently controllered),
+    ///   3. a mirror synced from another device.
+    /// `afterSeq == 0` returns everything plus the header (so the requester can build a mirror
+    /// file); a positive cursor returns only `seq > afterSeq` and no header (a top-up). Returns
+    /// nil when this device holds no transcript for `id` (⇒ `transcriptUnavailable(notHeld)`).
+    public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, events: [AgentEvent])? {
+        func slice(_ all: [AgentEvent]) -> [AgentEvent] {
+            afterSeq == 0 ? all : all.filter { $0.seq > afterSeq }
+        }
+
+        // 1. Live controller.
+        if !transferringSessions.contains(id), let controller = controllers[id] {
+            let all = await controller.transcriptSoFar()
+            var header: SessionHeader?
+            if afterSeq == 0 {
+                let path = await controller.snapshot.session.transcriptPath
+                header = try? TranscriptReader(url: URL(fileURLWithPath: path)).read().header
+            }
+            return (header, slice(all))
+        }
+
+        // 2. Owned on-disk transcript (session exists here but no live controller).
+        if let session = try? await database.loadSession(id: id) {
+            let url = URL(fileURLWithPath: session.transcriptPath)
+            if FileManager.default.fileExists(atPath: url.path),
+               let (header, all) = try? TranscriptReader(url: url).read() {
+                return (afterSeq == 0 ? header : nil, slice(all))
+            }
+        }
+
+        // 3. Mirror synced from another device.
+        if let url = await mirrorStore.url(id),
+           let (header, all) = try? TranscriptReader(url: url).read() {
+            return (afterSeq == 0 ? header : nil, slice(all))
+        }
+
+        return nil
     }
 
     // MARK: Dashboard + control actions (control scope)
