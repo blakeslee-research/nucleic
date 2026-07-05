@@ -498,6 +498,10 @@ final class HostConnection {
             // `fetchTranscript` this device sent. A phone pulls full history on demand via a
             // dedicated fetch path (not this subscribe stream), so nothing to do here yet.
             break
+        case .toolSummaries:
+            // Collapsed Bash summary lines the owner pushes to peer *Macs* (mesh session sync).
+            // The phone renders its own deterministic command summaries, so it ignores these.
+            break
         case .relayMembership(let membership):
             // The host issued/refreshed this device's relay credential (mesh P2). Persist it
             // in place (no reordering — this can arrive from a non-active Mac) so the relay
