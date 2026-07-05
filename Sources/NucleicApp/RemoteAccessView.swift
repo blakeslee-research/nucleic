@@ -367,10 +367,10 @@ private struct PairMacSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Join another Mac").font(.title2).bold()
-            Text("On the other Mac, turn on remote access, click “Add device…”, copy the "
-                 + "join link, and paste it here. Its user confirms over there — and this joins "
-                 + "you to its whole group, not just that one Mac.")
+            Text("Join mesh").font(.title2).bold()
+            Text("On a Mac already in the mesh, enable the meshing service, click “Add device…”, "
+                 + "copy the join code, and paste it here. Its user confirms over there — and this "
+                 + "joins you to the whole group, not just that one Mac.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             TextField("Join link", text: $code, prompt: Text("nucleic://pair?d=…"))
