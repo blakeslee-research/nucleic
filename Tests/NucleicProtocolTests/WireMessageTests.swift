@@ -607,6 +607,38 @@ import Testing
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
     }
 
+    @Test func toolSummariesRoundTrip() throws {
+        let batch = ToolSummaryBatch(
+            sessionID: summary.sessionID,
+            summaries: [
+                ToolSummaryLine(toolCallID: "call-1", line: "Ran the test suite"),
+                ToolSummaryLine(toolCallID: "call-2", line: "Built the `nucleic-local` app"),
+            ])
+        #expect(try roundTrip(HostMsg.toolSummaries(batch)) == .toolSummaries(batch))
+    }
+
+    /// A snapshot carries its seeded Bash summaries, and a snapshot from an owner that predates
+    /// the field decodes to an empty set rather than failing (mesh session sync back-compat).
+    @Test func snapshotToolSummariesAreWireOptional() throws {
+        let seeded = SessionSnapshot(
+            summary: summary, recentEvents: [], pendingApprovals: [], cursor: 5,
+            toolSummaries: [ToolSummaryLine(toolCallID: "b1", line: "Searched the codebase")])
+        #expect(try roundTrip(seeded).toolSummaries == seeded.toolSummaries)
+
+        // An older owner omits the key entirely — the decode must default it to [].
+        let legacy = try CBOREncoder().encode([
+            "t": "snapshot",
+            "summary": try jsonValue(summary),
+            "recentEvents": .array([]),
+            "pendingApprovals": .array([]),
+            "cursor": .number(5),
+        ] as [String: JSONValue])
+        guard case .snapshot(let decoded) = try CBORDecoder().decode(HostMsg.self, from: legacy) else {
+            Issue.record("expected a snapshot"); return
+        }
+        #expect(decoded.toolSummaries.isEmpty)
+    }
+
     @Test func unknownHostTagIsForwardCompatible() throws {
         // Simulate a newer host sending a tag this client doesn't know.
         let future: [String: String] = ["t": "futureThing"]
