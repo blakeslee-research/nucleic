@@ -4281,7 +4281,7 @@ public final class AppStore: ConflictArbiter {
             if sessionID == openSessionID {
                 let snapshot = await controller.snapshot
                 openSession = snapshot.session
-                broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+                broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
             }
         } catch {
             lastError = "Send failed: \(error)"
@@ -4324,7 +4324,7 @@ public final class AppStore: ConflictArbiter {
         let removed = await controller.cancelQueuedMessage(id: id)
         let snapshot = await controller.snapshot
         if sessionID == openSessionID { openSession = snapshot.session }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         return removed
     }
 
@@ -4659,7 +4659,7 @@ public final class AppStore: ConflictArbiter {
         // push the refreshed summary explicitly — connected viewers (phones, peer Macs
         // mirroring this sidebar) would otherwise not see the change until the next event.
         broadcast(.sessionUpdated(
-            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
     }
 
     /// Append a system log line to the open session's chat (e.g. header git actions).
@@ -5015,7 +5015,7 @@ public final class AppStore: ConflictArbiter {
         case .approvalResolved(let res): broadcast(.approvalResolved(res))
         default: break
         }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         // A finished turn shifts the aggregate counts (active chats, messages); refresh the
         // dashboard caches and push so the phone's Home/Projects stay live without polling.
         if case .runFinished = event.kind, syncBroadcastContinuation != nil {
@@ -6894,7 +6894,7 @@ extension AppStore: SyncHostBridge {
         var result: [WireSessionSummary] = []
         for (id, controller) in controllers where !transferringSessions.contains(id) {
             let snap = await controller.snapshot
-            result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count))
+            result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals))
         }
         // Moved-away sessions (mesh P5) have no controller but still ship as read-only "Moved to
         // <Mac>" tombstones, so a phone that (re)subscribes after the move sees where the session
@@ -6921,7 +6921,7 @@ extension AppStore: SyncHostBridge {
         }
         let cursor = all.last?.seq ?? snap.session.lastSeq
         return SessionSnapshot(
-            summary: wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count),
+            summary: wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals),
             recentEvents: events,
             pendingApprovals: snap.pendingApprovals,
             cursor: cursor)
@@ -7133,7 +7133,7 @@ extension AppStore: SyncHostBridge {
         broadcast(.dashboard(await dashboardSnapshot()))
     }
 
-    public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+    public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
         // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
         if let hostID = openHostID {
@@ -7146,12 +7146,22 @@ extension AppStore: SyncHostBridge {
         for (_, controller) in controllers {
             let pending = await controller.snapshot.pendingApprovals
             if pending.contains(where: { $0.id == id }) {
-                try await controller.respondToApproval(id, decision)
+                try await controller.respondToApproval(id, decision, by: responder)
                 return
             }
         }
         throw WireError(code: .alreadyResolved, message: "approval already resolved")
     }
+
+    /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
+    /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
+    /// fingerprint is stable across launches and matches the one peers see for this host, so
+    /// two Macs sharing a name stay distinguishable in the transcript.
+    public var localResponderID: String {
+        ResponderLabel.compose(name: syncHostName, fingerprint: localDeviceFingerprint)
+    }
+
+    private lazy var localDeviceFingerprint: String = HostIdentityStore.loadOrCreate().fingerprint
 
     public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
         // A session mid-transfer (or already moved) is inert here — it must not accept a turn
@@ -7166,7 +7176,7 @@ extension AppStore: SyncHostBridge {
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
         let snapshot = await controller.snapshot
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         if id == openSessionID { openSession = snapshot.session }
     }
 
@@ -7187,7 +7197,7 @@ extension AppStore: SyncHostBridge {
         _ = await controller.cancelQueuedMessage(id: messageID)
         let snapshot = await controller.snapshot
         if id == openSessionID { openSession = snapshot.session }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
     }
 
     // MARK: Mid-session model / reasoning / automation (control scope)
@@ -7225,7 +7235,7 @@ extension AppStore: SyncHostBridge {
         // wire is the same mutation the local UI makes, and must render the same way.
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         broadcast(.sessionUpdated(
-            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
     }
 
     public func broadcasts() async -> AsyncStream<HostBroadcast> {
