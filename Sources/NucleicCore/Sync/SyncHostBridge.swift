@@ -63,6 +63,16 @@ public protocol SyncHostBridge: Sendable {
     /// shouldn't advertise `canFetchDiff`.
     func sessionDiff(_ id: SessionID) async -> WireSessionDiff?
 
+    /// A session's transcript events after `afterSeq` (0 ⇒ the whole transcript, with its header
+    /// so a requester can build a faithful mirror file), for full-transcript mesh sync
+    /// (`ClientMsg.fetchTranscript`). Served from a live controller OR an on-disk transcript this
+    /// device holds — owned, or mirrored from another device — so a peer that doesn't *run* the
+    /// session can still serve its history. Returns nil when this device holds no transcript for
+    /// `id` (⇒ `transcriptUnavailable(notHeld)`). Defaulted nil so bridges that don't serve
+    /// transcripts keep compiling — they just shouldn't advertise `canSyncTranscripts`.
+    func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, events: [AgentEvent])?
+
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
