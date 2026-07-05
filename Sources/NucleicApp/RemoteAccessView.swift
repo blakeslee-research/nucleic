@@ -473,15 +473,6 @@ private struct ConnectionTransportSection: View {
     private var tailnetDetails: some View {
         Group {
             if TailnetSupport.isBuiltIn {
-                // Commit on editing end, not per keystroke — a per-change save would
-                // clear the valid Keychain key on the first backspace of an edit.
-                SecureField("Tailscale auth key (optional)", text: $authKey, prompt: Text("tskey-auth-…"))
-                    .autocorrectionDisabled()
-                    .focused($authKeyFocused)
-                    .onSubmit { TailnetAuthStore.saveAuthKey(authKey) }
-                    .onChange(of: authKeyFocused) {
-                        if !authKeyFocused { TailnetAuthStore.saveAuthKey(authKey) }
-                    }
                 if let status = store.tailnetStatus {
                     LabeledContent("Tailscale node", value: status)
                 }
@@ -492,9 +483,9 @@ private struct ConnectionTransportSection: View {
                         Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
                     }
                 }
-                Text("Leave the key empty to approve the Mac in your browser when remote "
-                     + "access starts, or paste an auth key from the Tailscale admin console "
-                     + "(kept in the Keychain, used once to register).")
+                Text("Approve this Mac in your browser to join it to your tailnet — the login "
+                     + "page opens as soon as you turn Tailnet on, whether or not remote access "
+                     + "is running.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
