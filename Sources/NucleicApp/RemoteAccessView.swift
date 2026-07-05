@@ -107,6 +107,11 @@ struct RemoteAccessSection: View {
                         .font(.callout)
                     }
                 }
+
+                // The sibling Macs meshed with this one (mesh P4): join, live presence,
+                // and leaving — folded into this section now that "Remote access" and
+                // "Mesh" are one. Only meaningful while the meshing service runs.
+                MeshMacsView()
             }
 
             Text(tailnetEnabled
