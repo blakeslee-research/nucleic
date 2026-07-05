@@ -96,6 +96,7 @@ struct StartChatComposer: View {
                             baseBranch: branch.isEmpty ? nil : branch,
                             useWorktree: useWorktree, auto: auto)
                         draft = ""
+                        onStart?()
                     }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title)
