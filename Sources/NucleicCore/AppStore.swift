@@ -5839,6 +5839,7 @@ public final class AppStore: ConflictArbiter {
     public func leaveMesh() async {
         for mac in pairedDevices where mac.kind.canOwnSessions {
             await syncHost?.tombstone(deviceID: mac.deviceID)
+            await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
         }
         await peerClient?.reconcile()
         await meshPeersChanged()
