@@ -211,6 +211,8 @@ final class LoopbackPeerDialer: PeerDialer, @unchecked Sendable {
     func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
         let host = switch endpoint {
         case .lan(let h, _), .tailnet(let h, _): h
+        case .bonjour(let name, _): name
+        case .relay(_, let membershipToken): membershipToken
         }
         let listener = lock.withLock { () -> ManualListener? in
             dialedEndpoints.append(endpoint)
@@ -221,6 +223,15 @@ final class LoopbackPeerDialer: PeerDialer, @unchecked Sendable {
         lock.withLock { channels.append(client) }
         listener.push(server)
         return client
+    }
+}
+
+/// A canned `PeerLANBrowsing` for mesh Bonjour-rediscovery tests: returns the endpoint mapped to a
+/// peer's static-key fingerprint, or nil when it isn't "on the LAN".
+struct StubLANBrowser: PeerLANBrowsing {
+    let byFingerprint: [String: PeerEndpoint]
+    func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint? {
+        byFingerprint[fingerprint]
     }
 }
 

@@ -7,13 +7,34 @@ import NucleicTailnet
 public enum PeerEndpoint: Sendable, Equatable {
     case lan(host: String, port: UInt16)
     case tailnet(host: String, port: UInt16)
+    /// A peer rediscovered live on the LAN via Bonjour (`_nucleic._tcp`), matched on its static-key
+    /// fingerprint in the TXT record. Dialed as a `.service` endpoint (Bonjour resolves it to the
+    /// peer's *current* address at connect time), so it finds a sibling whose OS-assigned LAN port
+    /// changed on relaunch even before any stored hint refreshes. Same-subnet only.
+    case bonjour(serviceName: String, domain: String)
+    /// The peer's relay room, reached with the membership token it issued us. Port-independent:
+    /// the room is the peer's permanent identity, so this reconnects a sibling Mac whose LAN port
+    /// churned on relaunch/update — the last-resort candidate no address staleness can invalidate.
+    /// `baseURLString` is a dev/self-host override (nil ⇒ production relay).
+    case relay(baseURLString: String?, membershipToken: String)
 
     public var transport: SyncTransportHint {
         switch self {
         case .lan: .lan
+        case .bonjour: .lan
         case .tailnet: .tailnet
+        case .relay: .relay
         }
     }
+}
+
+/// Resolves a live LAN address for a peer, keyed by its static-key fingerprint (mesh Bonjour
+/// rediscovery). The app backs this with `LANBrowser`; `PeerClient` holds it behind this portable
+/// protocol so its dial loop can prefer a freshly-discovered endpoint over a stale stored one.
+public protocol PeerLANBrowsing: Sendable {
+    /// The current Bonjour endpoint for the peer whose static key hashes to `fingerprint`, or nil
+    /// when it isn't visible on this LAN right now.
+    func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint?
 }
 
 /// Turns one endpoint into a live `FrameChannel`, or throws. The seam that keeps `PeerClient`
@@ -47,8 +68,18 @@ public struct MacPeerDialer: PeerDialer {
             #else
             throw PeerDialError.unreachable("LAN dialing unavailable on this platform")
             #endif
+        case .bonjour(let serviceName, let domain):
+            #if canImport(Network)
+            return try await LANDialChannel.dial(
+                serviceName: serviceName, domain: domain, timeout: lanTimeout)
+            #else
+            throw PeerDialError.unreachable("Bonjour dialing unavailable on this platform")
+            #endif
         case .tailnet(let host, let port):
             return try await TailnetNode.shared.dial(host: host, port: port)
+        case .relay(let baseURLString, let membershipToken):
+            return try await RelayFrameChannel.dial(
+                base: RelayAPI.baseURL(baseURLString), membershipToken: membershipToken)
         }
     }
 }
@@ -76,7 +107,24 @@ public final class LANDialChannel: FrameChannel, @unchecked Sendable {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw PeerDialError.unreachable("bad port \(port)")
         }
-        let channel = LANDialChannel(endpoint: .hostPort(host: .init(host), port: nwPort))
+        return try await dial(endpoint: .hostPort(host: .init(host), port: nwPort), timeout: timeout)
+    }
+
+    /// Dial a Bonjour service by name (mesh LAN rediscovery). Bonjour resolves the peer's *current*
+    /// address when the connection opens, so a sibling that moved to a new OS-assigned port is still
+    /// reached without any stored hint.
+    public static func dial(
+        serviceName: String, domain: String, timeout: Duration = .seconds(4)
+    ) async throws -> LANDialChannel {
+        let endpoint = NWEndpoint.service(
+            name: serviceName, type: LANListener.serviceType, domain: domain, interface: nil)
+        return try await dial(endpoint: endpoint, timeout: timeout)
+    }
+
+    private static func dial(
+        endpoint: NWEndpoint, timeout: Duration
+    ) async throws -> LANDialChannel {
+        let channel = LANDialChannel(endpoint: endpoint)
         // The timeout resolves the gate (and tears the connection down) only if TCP hasn't
         // already reached `.ready` — `ReadyGate.resolve` is first-writer-wins.
         let timeoutTask = Task {

@@ -818,6 +818,12 @@ public final class AppStore: ConflictArbiter {
     private var syncLANListener: LANListener?
     private var syncTailnetListener: TailnetListener?
     private var syncRelayListener: RelayListener?
+    /// Bonjour browser for sibling Macs (mesh LAN reconnect) — resolves a peer's live endpoint by
+    /// fingerprint so `PeerClient` can redial a Mac that relaunched onto a new OS-assigned port
+    /// without waiting for a stored-hint refresh. Runs only while the LAN method is active.
+    #if canImport(Network)
+    private var syncLANBrowser: LANBrowser?
+    #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
     /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
     /// the membership provider passed to `SyncHost` reads it, so it mints only while the
@@ -5895,7 +5901,13 @@ public final class AppStore: ConflictArbiter {
                 }
             }
             if enabled.contains(.lan) {
-                let lanListener = LANListener(identityFingerprint: identity.fingerprint)
+                // Reuse last launch's LAN port so a sibling Mac's stored `lanHint` survives our
+                // relaunch/update. The OS otherwise assigns a fresh ephemeral port each launch, which
+                // stranded peers dialing our now-dead old port (they only relearn a port over a live
+                // connection — and after a coordinated update, none exists to bootstrap from).
+                let lanListener = LANListener(
+                    preferredPort: Self.preferredLANPort(),
+                    identityFingerprint: identity.fingerprint)
                 syncLANListener = lanListener
                 children.append((.lan, lanListener))
             }
@@ -6088,6 +6100,10 @@ public final class AppStore: ConflictArbiter {
         await peerClient?.stop()
         peerClient = nil
         meshPeers = []
+        #if canImport(Network)
+        syncLANBrowser?.stop()
+        syncLANBrowser = nil
+        #endif
         await syncHost?.stop()
         syncHost = nil
         syncPairedStore = nil
@@ -6115,11 +6131,24 @@ public final class AppStore: ConflictArbiter {
     private func startPeerClient(
         identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
     ) async {
+        // Bonjour rediscovery for sibling Macs (mesh LAN reconnect), live only while the LAN method
+        // is up. Lets the dialer find a peer that relaunched onto a new OS-assigned port before any
+        // stored hint refreshes — the direct-LAN counterpart to the relay's off-LAN healing.
+        var discovery: (any PeerLANBrowsing)?
+        #if canImport(Network)
+        if syncActiveTransports.contains(.lan) {
+            let browser = LANBrowser()
+            browser.start()
+            syncLANBrowser = browser
+            discovery = browser
+        }
+        #endif
         let client = PeerClient(
             identity: identity, store: store, dialer: MacPeerDialer(),
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: syncHostName,
-                releaseChannel: releaseChannel))
+                releaseChannel: releaseChannel),
+            discovery: discovery)
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
@@ -6173,9 +6202,28 @@ public final class AppStore: ConflictArbiter {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
                 guard let self, self.syncHost === host else { return }
+                // Persist the live port so the next launch prefers it (stable-hint reconnect).
+                Self.persistLANPort(self.syncLANListener?.assignedPort)
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
             }
         }
+    }
+
+    /// UserDefaults key holding the last LAN listener port, so a relaunch can reuse it and keep a
+    /// sibling Mac's stored `lanHint` dialable across the restart. `0`/absent ⇒ let the OS pick.
+    private static let lanPortDefaultsKey = "nucleic.sync.lanPort"
+
+    /// The LAN port to prefer at startup — the one this Mac bound last launch, or `nil` to let the
+    /// OS assign a fresh one (first launch, or after a `.any` fallback that never got persisted).
+    static func preferredLANPort() -> UInt16? {
+        let raw = UserDefaults.standard.integer(forKey: lanPortDefaultsKey)
+        return (raw > 0 && raw <= 65_535) ? UInt16(raw) : nil
+    }
+
+    /// Remember the port the LAN listener actually bound, for next launch to reuse.
+    static func persistLANPort(_ port: UInt16?) {
+        guard let port else { return }
+        UserDefaults.standard.set(Int(port), forKey: lanPortDefaultsKey)
     }
 
     /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill

@@ -26,14 +26,82 @@ import NucleicProtocol
 
     private func makePeerClient(
         dialer: LoopbackPeerDialer, identity: DeviceIdentity = DeviceIdentity(),
-        store: any PairedDeviceStore = InMemoryPairedDeviceStore(), label: String = "Mac B"
+        store: any PairedDeviceStore = InMemoryPairedDeviceStore(), label: String = "Mac B",
+        discovery: (any PeerLANBrowsing)? = nil
     ) -> (client: PeerClient, identity: DeviceIdentity, store: any PairedDeviceStore) {
         let client = PeerClient(
             identity: identity, store: store, dialer: dialer,
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: label,
-                maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50)))
+                maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50)),
+            discovery: discovery)
         return (client, identity, store)
+    }
+
+    /// A peer already known to us but with no dialable direct address (its LAN port churned and no
+    /// tailnet) still reconnects over the relay room, using the membership token it issued us. This
+    /// is the port-independent healing path for a mesh that no live LAN connection could bootstrap.
+    @Test func dialsPeerOverRelayWhenDirectAddressIsStale() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge)
+        let bIdentity = DeviceIdentity()
+        // A must already pin B for B's IK reconnect to be accepted.
+        await a.store.upsert(PairedDevice(
+            deviceID: bIdentity.hostID, label: "Mac B", staticPublicKey: bIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        // B knows A only by its relay membership — no LAN hint, no tailnet.
+        let bStore = InMemoryPairedDeviceStore()
+        await bStore.upsert(PairedDevice(
+            deviceID: a.identity.hostID, label: "Mac A", staticPublicKey: a.identity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            relayMembershipToken: "relay-tok-a"))
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "relay-tok-a", to: a.listener)  // loopback routes relay by its token
+        let (b, _, _) = makePeerClient(dialer: dialer, identity: bIdentity, store: bStore)
+        _ = await b.start()
+
+        let connected = await poll {
+            (await b.presences()).filter { $0.connected && $0.transport == .relay }
+        }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+        #expect(dialer.dialed.contains(.relay(baseURLString: nil, membershipToken: "relay-tok-a")))
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// Bonjour rediscovery beats a stale stored hint: a peer advertising on the LAN is dialed at its
+    /// live endpoint (resolved by fingerprint) *before* the stored `lanHint`, so a Mac that
+    /// relaunched onto a new OS-assigned port reconnects without waiting for any hint refresh.
+    @Test func prefersBonjourEndpointOverStoredHint() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge)
+        let bIdentity = DeviceIdentity()
+        await a.store.upsert(PairedDevice(
+            deviceID: bIdentity.hostID, label: "Mac B", staticPublicKey: bIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        // B's stored hint points at A's dead old port; only Bonjour reaches A's live listener.
+        let bStore = InMemoryPairedDeviceStore()
+        await bStore.upsert(PairedDevice(
+            deviceID: a.identity.hostID, label: "Mac A", staticPublicKey: a.identity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            addresses: PeerAddresses(lanHint: "mac-a-old.local:40000")))
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a-live", to: a.listener)  // the Bonjour service name resolves here
+        let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: a.identity.staticPublicKey)
+        let discovery = StubLANBrowser(byFingerprint: [
+            fingerprint: .bonjour(serviceName: "mac-a-live", domain: "local.")])
+        let (b, _, _) = makePeerClient(
+            dialer: dialer, identity: bIdentity, store: bStore, discovery: discovery)
+        _ = await b.start()
+
+        let connected = await poll { (await b.presences()).filter(\.connected) }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+        // Bonjour was tried first (inserted ahead of the stale stored hint).
+        #expect(dialer.dialed.first == .bonjour(serviceName: "mac-a-live", domain: "local."))
+
+        await b.stop()
+        await a.host.stop()
     }
 
     /// Pair Mac B to host A via the pasted link, then watch the manage loop reconnect over

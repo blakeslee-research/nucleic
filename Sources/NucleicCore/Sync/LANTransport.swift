@@ -10,30 +10,27 @@ import Network
 public final class LANListener: SyncListener, @unchecked Sendable {
     public static let serviceType = "_nucleic._tcp"
 
-    private let port: NWEndpoint.Port
+    private let preferredPort: NWEndpoint.Port
     private let fingerprint: String
     private let queue = DispatchQueue(label: "nucleic.sync.listener")
     private var listener: NWListener?
     private var continuation: AsyncStream<any FrameChannel>.Continuation?
 
     /// - Parameters:
-    ///   - port: `.any` lets the OS pick; pass a fixed port to advertise it in the QR.
+    ///   - preferredPort: the port to try first — the one this Mac bound last launch, persisted so
+    ///     the LAN hint a sibling stored stays valid across a quit/relaunch/update (an OS-assigned
+    ///     port changes every launch, which is what stranded reconnecting Macs). `nil` ⇒ let the OS
+    ///     pick. A taken preferred port silently falls back to an OS-assigned one, so this is a
+    ///     best-effort reuse, never a hard requirement.
     ///   - identityFingerprint: the host static-key fingerprint, advertised in the TXT record
     ///     so a browsing client can sanity-check before connecting (structural metadata only).
-    public init(port: NWEndpoint.Port = .any, identityFingerprint: String) {
-        self.port = port
+    public init(preferredPort: UInt16? = nil, identityFingerprint: String) {
+        self.preferredPort = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
         self.fingerprint = identityFingerprint
     }
 
     public func start() throws -> AsyncStream<any FrameChannel> {
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        let listener: NWListener
-        do {
-            listener = try NWListener(using: params, on: port)
-        } catch {
-            throw SyncTransportError.listenerFailed("\(error)")
-        }
+        let listener = try Self.bind(preferredPort)
         self.listener = listener
 
         let txt = NWTXTRecord(["fp": fingerprint, "v": String(SyncProtocol.version)])
@@ -60,8 +57,27 @@ public final class LANListener: SyncListener, @unchecked Sendable {
         continuation?.finish()
     }
 
-    /// The OS-assigned port once the listener is ready (for the pairing QR's LAN hint).
+    /// The live listener port once ready — the persisted `preferredPort` when it was free, else the
+    /// OS-assigned fallback. Feeds the pairing QR's LAN hint *and* is persisted so the next launch
+    /// can reuse it (keeping a sibling's stored `lanHint` dialable across relaunches).
     public var assignedPort: UInt16? { listener?.port?.rawValue }
+
+    /// Bind the preferred port; on failure (a fixed port a lingering socket or another process
+    /// still holds) retry with an OS-assigned port. Only a `.any` failure is a true "can't listen".
+    private static func bind(_ preferred: NWEndpoint.Port) throws -> NWListener {
+        func make(_ port: NWEndpoint.Port) throws -> NWListener {
+            let params = NWParameters.tcp
+            params.includePeerToPeer = true
+            return try NWListener(using: params, on: port)
+        }
+        do {
+            return try make(preferred)
+        } catch {
+            guard preferred != .any else { throw SyncTransportError.listenerFailed("\(error)") }
+            do { return try make(.any) }
+            catch { throw SyncTransportError.listenerFailed("\(error)") }
+        }
+    }
 }
 
 /// Wraps one `NWConnection` as a `FrameChannel`: de-frames inbound bytes with a
