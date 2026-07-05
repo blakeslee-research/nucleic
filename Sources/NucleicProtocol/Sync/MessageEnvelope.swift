@@ -48,6 +48,11 @@ public enum ClientMsg: Sendable, Equatable {
     /// own record only. Send only when `WireCapabilities.canUpdateAddresses`; an older host
     /// rejects the unknown tag.
     case addressUpdate(PeerAddresses)
+    /// Push this device's mesh roster (live members + revocation tombstones) to the host it's
+    /// talking to (mesh "join"). The host merges it, so a device that scanned a *different* member
+    /// still learns everyone. Send only when the host advertised `WireCapabilities.canSyncRoster`;
+    /// an older host rejects the unknown tag.
+    case meshRoster(MeshRosterPush)
 
     // Session transfer (mesh P5) — the source acts as a client of the destination. All gated
     // on `WireCapabilities.canReceiveSessionTransfer` + `.control` scope + a mac peer.
