@@ -842,6 +842,7 @@ public final class AppStore: ConflictArbiter {
     }
     /// Loaded once from the identity Keychain (independent of whether sync is running) and
     /// cached, since the identity never changes for the life of a device.
+    @ObservationIgnored
     private lazy var localDeviceFingerprint: String = HostIdentityStore.loadOrCreate().fingerprint
     /// Whether the iPhone remote server is currently listening.
     public private(set) var syncRunning = false
