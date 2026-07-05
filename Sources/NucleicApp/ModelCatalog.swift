@@ -12,6 +12,7 @@ enum ModelCatalog {
         "claude-fable-5",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
+        "claude-sonnet-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
         "gpt-5.5",
@@ -148,6 +149,7 @@ enum ModelCatalog {
         case "claude-fable-5": return "Fable 5"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
+        case "claude-sonnet-5": return "Sonnet 5"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
         case "gpt-5.5": return "GPT-5.5"
@@ -195,10 +197,10 @@ enum ModelCatalog {
         switch sku {
         case "claude-fable-5": return "gpt-5.5"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
-        case "claude-sonnet-4-6": return "gpt-5.4"
+        case "claude-sonnet-5", "claude-sonnet-4-6": return "gpt-5.4"
         case "claude-haiku-4-5": return "gpt-5.4-mini"
         case "gpt-5.5": return "claude-opus-4-8[1m]"
-        case "gpt-5.4": return "claude-sonnet-4-6"
+        case "gpt-5.4": return "claude-sonnet-5"
         case "gpt-5.4-mini": return "claude-haiku-4-5"
         default: return nil
         }
@@ -210,6 +212,7 @@ enum ModelCatalog {
     static func contextWindow(for sku: String) -> Int {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5: 1M (max and default)
+        if sku.hasPrefix("claude-sonnet-5") { return 1_000_000 }  // Sonnet 5: 1M
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)

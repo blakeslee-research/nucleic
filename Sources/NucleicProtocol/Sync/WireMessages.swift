@@ -330,6 +330,12 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public let lastSeq: UInt64
     public let diffStat: DiffStat?
     public let pendingApprovalCount: Int
+    /// When the active pending block is an `AskUserQuestion`, the number of questions it
+    /// asks; `nil` when the block is a plain approval or there's none. Lets a remote name
+    /// that block "Question(s) Asked" instead of the generic "Awaiting approval", matching
+    /// the host sidebar. (Optional so summaries from a host that predates the field decode
+    /// as "not a question".)
+    public let pendingQuestionCount: Int?
     public let favorite: Bool
     public let archived: Bool
     /// A follow-up the user submitted while the agent was mid-turn, held to send the moment
@@ -355,6 +361,12 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// phone can show a context-usage badge without scanning the transcript. `nil` if unknown.
     public let contextInputTokens: Int?
     public let updatedAt: Date
+    /// When the user last submitted a message in this session. Drives the sidebar's recency
+    /// ordering so rows settle on the last *turn* rather than jumping on every bit of agent
+    /// activity (`updatedAt` bumps on output/diff refresh/autoship notes). `nil` = no user
+    /// message yet, or a summary from a host that predates the field — the sidebar then falls
+    /// back to recency of any activity, matching the local comparator.
+    public let lastUserMessageAt: Date?
     /// Set once this session was moved to another Mac (mesh P5) — the summary is then a
     /// tombstone (`archived == true`) and this names where it went. `nil` for a live session.
     /// (Optional so summaries from a host that predates the field decode as "not moved".)
@@ -368,11 +380,13 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
         status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
         lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
+        pendingQuestionCount: Int? = nil,
         favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
         queuedMessages: [QueuedMessage] = [],
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
         shipBranch: String? = nil, contextInputTokens: Int? = nil,
-        updatedAt: Date, movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
+        updatedAt: Date, lastUserMessageAt: Date? = nil,
+        movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
@@ -385,6 +399,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.lastSeq = lastSeq
         self.diffStat = diffStat
         self.pendingApprovalCount = pendingApprovalCount
+        self.pendingQuestionCount = pendingQuestionCount
         self.favorite = favorite
         self.archived = archived
         self.queuedMessage = queuedMessage
@@ -396,15 +411,17 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = shipBranch
         self.contextInputTokens = contextInputTokens
         self.updatedAt = updatedAt
+        self.lastUserMessageAt = lastUserMessageAt
         self.movedTo = movedTo
         self.arrivedFrom = arrivedFrom
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, projectID, projectName, backend, status, disposition, title, branch
-        case lastSeq, diffStat, pendingApprovalCount, favorite, archived, queuedMessage
+        case lastSeq, diffStat, pendingApprovalCount, pendingQuestionCount, favorite, archived, queuedMessage
         case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
+        case lastUserMessageAt
         case movedTo, arrivedFrom
     }
 
@@ -421,6 +438,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
         self.diffStat = try c.decodeIfPresent(DiffStat.self, forKey: .diffStat)
         self.pendingApprovalCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalCount) ?? 0
+        self.pendingQuestionCount = try c.decodeIfPresent(Int.self, forKey: .pendingQuestionCount)
         self.favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         self.queuedMessage = try c.decodeIfPresent(String.self, forKey: .queuedMessage)
@@ -433,6 +451,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.shipBranch = try c.decodeIfPresent(String.self, forKey: .shipBranch)
         self.contextInputTokens = try c.decodeIfPresent(Int.self, forKey: .contextInputTokens)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.lastUserMessageAt = try c.decodeIfPresent(Date.self, forKey: .lastUserMessageAt)
         self.movedTo = try c.decodeIfPresent(MovedDestination.self, forKey: .movedTo)
         self.arrivedFrom = try c.decodeIfPresent(ArrivedFrom.self, forKey: .arrivedFrom)
     }
@@ -451,15 +470,47 @@ public struct SessionSnapshot: Sendable, Codable, Equatable {
     public let pendingApprovals: [ApprovalRequest]
     /// Client continues (`subscribe sinceSeq`) from here.
     public let cursor: UInt64
+    /// The session's current collapsed Bash summary lines (mesh session sync), so a peer
+    /// subscribing mid-session seeds every already-computed card without waiting for the next
+    /// live `HostMsg.toolSummaries`. Non-empty only when this snapshot's owner has the session
+    /// open (that's the only session it summarizes); empty otherwise. Wire-optional, defaulted
+    /// `[]`, so an older owner that omits it still decodes.
+    public let toolSummaries: [ToolSummaryLine]
 
     public init(
         summary: SessionSummary, recentEvents: [AgentEvent],
-        pendingApprovals: [ApprovalRequest], cursor: UInt64
+        pendingApprovals: [ApprovalRequest], cursor: UInt64,
+        toolSummaries: [ToolSummaryLine] = []
     ) {
         self.summary = summary
         self.recentEvents = recentEvents
         self.pendingApprovals = pendingApprovals
         self.cursor = cursor
+        self.toolSummaries = toolSummaries
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case summary, recentEvents, pendingApprovals, cursor, toolSummaries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.summary = try c.decode(SessionSummary.self, forKey: .summary)
+        self.recentEvents = try c.decode([AgentEvent].self, forKey: .recentEvents)
+        self.pendingApprovals = try c.decode([ApprovalRequest].self, forKey: .pendingApprovals)
+        self.cursor = try c.decode(UInt64.self, forKey: .cursor)
+        self.toolSummaries =
+            try c.decodeIfPresent([ToolSummaryLine].self, forKey: .toolSummaries) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(summary, forKey: .summary)
+        try c.encode(recentEvents, forKey: .recentEvents)
+        try c.encode(pendingApprovals, forKey: .pendingApprovals)
+        try c.encode(cursor, forKey: .cursor)
+        // Omit an empty set so the common no-summaries snapshot stays byte-for-byte as before.
+        if !toolSummaries.isEmpty { try c.encode(toolSummaries, forKey: .toolSummaries) }
     }
 }
 

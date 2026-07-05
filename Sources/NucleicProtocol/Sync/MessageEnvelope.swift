@@ -129,6 +129,12 @@ public enum HostMsg: Sendable, Equatable {
     /// Terminal failure: this holder can't serve the fetch (e.g. `notHeld` while probing peers).
     case transcriptUnavailable(TranscriptUnavailable)
 
+    /// The current collapsed Bash summary lines for a subscribed session (mesh session sync),
+    /// pushed to peers viewing it as the owner (re)computes them. Safe as a new tag (`.unknown`
+    /// fallback), but a client that acts on it ALSO needs a `SyncClient.Event.toolSummaries`
+    /// case + `messageLoop` branch, or it silently drops them.
+    case toolSummaries(ToolSummaryBatch)
+
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
     /// the Nucleic Private Relay method enabled. Devices persist it and use the relay as a
     /// dial fallback; devices paired before the relay adopt it from this push alone.
@@ -150,6 +156,8 @@ private enum EnvelopeKey: String, CodingKey {
     case transferID, offer, chunk, accept, reject, ack
     // Full-transcript mesh sync.
     case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
+    // Collapsed tool-call summaries (mesh session sync).
+    case toolSummaries
     // Relay membership push (mesh P2).
     case membership
     // Mesh roster gossip (mesh "join").
@@ -402,6 +410,8 @@ extension HostMsg: Codable {
         case "transcriptUnavailable":
             self = .transcriptUnavailable(
                 try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
+        case "toolSummaries":
+            self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "error": self = .error(try WireError(from: decoder))
@@ -454,6 +464,9 @@ extension HostMsg: Codable {
         case .transcriptUnavailable(let un):
             try c.encode("transcriptUnavailable", forKey: .t)
             try c.encode(un, forKey: .transcriptUnavailable)
+        case .toolSummaries(let batch):
+            try c.encode("toolSummaries", forKey: .t)
+            try c.encode(batch, forKey: .toolSummaries)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .error(let e):

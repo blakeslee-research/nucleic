@@ -218,8 +218,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         try handle.writeLine(Self.userMessageLine(for: input))
     }
 
-    public func respond(to approvalID: ApprovalID, _ decision: Decision) async throws {
-        let outcome = await approvals.resolve(approvalID, decision, by: "mac-ui")
+    public func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {
+        let outcome = await approvals.resolve(approvalID, decision, by: responder)
         if outcome == .unknownID {
             throw BackendError.protocolViolation("No outstanding approval \(approvalID)")
         }
@@ -911,7 +911,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // FIFO wait: queue behind the running twin(s), poll until it's our turn, then run.
                     // A nil reply means the run was interrupted (Stop) before the slot freed.
                     if let reply = await waitForHostCommandSlot(
-                        sessionID: sid, command: call.command, workdir: workdir, coordinator: coordinator)
+                        sessionID: sid, command: call.command, workdir: workdir,
+                        conflicts: conflicts, coordinator: coordinator)
                     {
                         return reply
                     }
@@ -939,10 +940,21 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `nil` if the run was interrupted (Stop) before the slot freed — the caller turns that into a
     /// cancellation result. The queue keeps our place across polls, so waiters proceed in the order
     /// they chose Wait.
+    ///
+    /// Narrates the wait into the transcript so a parked run doesn't read as a hang: one muted note
+    /// when we start waiting (naming the conflicting session), and another when the slot frees and the
+    /// command actually starts. Mirrors the lock-event notes.
     private func waitForHostCommandSlot(
-        sessionID sid: SessionID, command: String, workdir: String, coordinator: ConflictCoordinator
+        sessionID sid: SessionID, command: String, workdir: String,
+        conflicts: [HostCommandConflict], coordinator: ConflictCoordinator
     ) async -> MCPApprovalServer.HostExecReply? {
         await coordinator.enqueueHostCommandWait(sessionID: sid, command: command)
+        emit(
+            .note(NoteEvent(
+                text: "Waiting for \(Self.conflictSessionNames(conflicts)) to finish a similar "
+                    + "host command, then running: \(Self.oneLine(command))",
+                icon: "hourglass")),
+            nativeType: nil)
         while true {
             // Bail the moment the user stops the run — don't leave a phantom in the queue.
             if interruptRequested {
@@ -951,6 +963,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             switch await coordinator.claimQueuedHostCommand(sessionID: sid, command: command) {
             case .clear:
+                emit(
+                    .note(NoteEvent(
+                        text: "The host is free — now running: \(Self.oneLine(command))",
+                        icon: "play.fill")),
+                    nativeType: nil)
                 let reply = await runOnHost(command: command, workdir: workdir)
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply

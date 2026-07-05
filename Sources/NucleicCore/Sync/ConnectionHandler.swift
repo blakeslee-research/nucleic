@@ -72,6 +72,16 @@ actor ConnectionHandler {
     /// to skip pushing to phones that already hold a live socket.
     func connectedDeviceID() -> String { deviceID }
 
+    /// The authenticated peer's `ResponderLabel` — its paired name (falling back to its device
+    /// kind) plus the short fingerprint of its identity key — stamped as `decidedBy` when it
+    /// answers an approval. The `deviceID` is the full host id (SHA-256 hex of the static key),
+    /// whose 16-char prefix is exactly that key's fingerprint.
+    private func responderLabel() async -> String {
+        let paired = await store.device(deviceID)?.label
+        let name = paired.flatMap { $0.isEmpty ? nil : $0 } ?? peerKind.displayName
+        return ResponderLabel.compose(name: name, fingerprint: String(deviceID.prefix(16)))
+    }
+
     // MARK: - Lifecycle
 
     func run() async {
@@ -273,7 +283,8 @@ actor ConnectionHandler {
             guard grantedScope >= .approve else {
                 send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
             }
-            await guardedCall { try await self.bridge.respondToApproval(id, decision) }
+            let responder = await responderLabel()
+            await guardedCall { try await self.bridge.respondToApproval(id, decision, by: responder) }
         case .sendInput(let id, let input):
             guard grantedScope >= .approve else {
                 send(.error(WireError(code: .unauthorized, message: "scope too low", sessionID: id))); return
@@ -482,6 +493,13 @@ actor ConnectionHandler {
             send(.sessionList(list))  // a deletion: clients replace their mirrored list
         case .dashboard(let snapshot):
             send(.dashboard(snapshot))  // Home/Projects/To-Dos refresh
+        case .toolSummaries(let sid, let summaries):
+            // Only viewers actually subscribed to this session care (mesh session sync); scope it
+            // like `.events`. Verbosity is irrelevant — a summary line is a tiny status detail, so
+            // even a statusOnly subscriber gets it. An empty set carries nothing, so skip it.
+            if subscriptions[sid] != nil, !summaries.isEmpty {
+                send(.toolSummaries(ToolSummaryBatch(sessionID: sid, summaries: summaries)))
+            }
         }
     }
 

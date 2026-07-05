@@ -248,7 +248,7 @@ struct SessionControllerTests {
                 events.append(event)
                 if case .approvalRequested(let req) = event.kind {
                     statusAtApproval.set(await controller.snapshot.session.status)
-                    try? await controller.respondToApproval(req.id, .allow())
+                    try? await controller.respondToApproval(req.id, .allow(), by: "test-ui")
                 }
             }
             return events
@@ -1183,7 +1183,7 @@ private final class GatedTurnBackend: AgentBackend, @unchecked Sendable {
     func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> { self.run(run.sessionID) }
     func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> { run(resume.sessionID) }
     func send(_ input: AgentInput) async throws {}
-    func respond(to approvalID: ApprovalID, _ decision: Decision) async throws {}
+    func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {}
     func interrupt() async {}
     func shutdown() async {
         let g = gates.get()

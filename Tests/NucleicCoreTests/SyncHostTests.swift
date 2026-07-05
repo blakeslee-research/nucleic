@@ -480,6 +480,12 @@ import NucleicProtocol
         let recorded = await poll { await bridge.respondedApprovals }
         #expect(recorded.count == 1)
         #expect(recorded.first?.0 == approval.id)
+        // The remote answer is stamped with the authenticated peer's ResponderLabel — its
+        // name paired with its identity fingerprint — not the local "mac-ui" placeholder.
+        let responder = try #require(recorded.first?.2)
+        let parts = ResponderLabel.split(responder)
+        #expect(parts.fingerprint != nil)
+        #expect(responder != "mac-ui")
         await host.stop()
     }
 

@@ -22,7 +22,7 @@ import NucleicProtocol
 
         func sessionSummaries() async -> [WireSessionSummary] { [] }
         func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { nil }
-        func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {}
+        func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {}
         func sendInput(_ id: SessionID, _ input: AgentInput) async throws {}
         func interrupt(_ id: SessionID) async throws {}
         func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {}

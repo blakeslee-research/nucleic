@@ -313,8 +313,9 @@ public protocol AgentBackend: Sendable {
     /// Queue a follow-up user turn on a running session.
     func send(_ input: AgentInput) async throws
 
-    /// Answer an outstanding approval. Throws if the backend lacks interactive approvals.
-    func respond(to approvalID: ApprovalID, _ decision: Decision) async throws
+    /// Answer an outstanding approval. `responder` is the resolving device's `ResponderLabel`,
+    /// recorded as `ApprovalResolved.decidedBy`. Throws if the backend lacks interactive approvals.
+    func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws
 
     /// Cooperative interrupt of the current turn (keeps session resumable).
     func interrupt() async

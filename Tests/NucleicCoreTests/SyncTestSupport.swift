@@ -73,7 +73,7 @@ actor FakeSyncBridge: SyncHostBridge {
     private var peers: [PeerSummary]
     private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
 
-    private(set) var respondedApprovals: [(ApprovalID, Decision)] = []
+    private(set) var respondedApprovals: [(ApprovalID, Decision, String)] = []
     private(set) var sentInputs: [(SessionID, AgentInput)] = []
     private(set) var interrupts: [SessionID] = []
     var failApprovalWith: WireError?
@@ -130,9 +130,9 @@ actor FakeSyncBridge: SyncHostBridge {
         receivedRosters.append((push, deviceID))
     }
 
-    func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+    func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
         if let failApprovalWith { throw failApprovalWith }
-        respondedApprovals.append((id, decision))
+        respondedApprovals.append((id, decision, responder))
     }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws { sentInputs.append((id, input)) }
     func interrupt(_ id: SessionID) async throws { interrupts.append(id) }

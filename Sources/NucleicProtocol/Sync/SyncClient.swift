@@ -40,6 +40,9 @@ public actor SyncClient {
         case transcriptChunk(TranscriptChunk)
         case transcriptFetchComplete(TranscriptFetchComplete)
         case transcriptUnavailable(TranscriptUnavailable)
+        /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
+        /// session sync) — a viewer drops each line onto its matching card.
+        case toolSummaries(ToolSummaryBatch)
         /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
         /// it so the relay is dialable as a fallback on the next reconnect.
         case relayMembership(WireRelayMembership)
@@ -68,6 +71,19 @@ public actor SyncClient {
     private var pending: [Data] = []
     private var waiter: CheckedContinuation<Data?, Never>?
     private var inboundFinished = false
+
+    // Application-level keepalive. The transport layers can't all detect a silently-dead link:
+    // LAN has TCP keepalive and relay has a WebSocket ping, but the tailnet channel is a raw
+    // socketpair fd pumped by the embedded node — a half-open WireGuard tunnel never delivers an
+    // EOF, so the fd stays "open", `messageLoop` blocks forever, and the app is stranded in a
+    // phantom `.connected` state that only a full re-pair clears. Driving the wire's existing
+    // ping/pong (the host answers a `.ping` with a `.pong`) and enforcing a deadline on *any*
+    // inbound frame gives every transport a liveness probe: a missed deadline closes the channel,
+    // which surfaces as `.closed` and lets the host connection reconnect.
+    private static let pingInterval: Duration = .seconds(20)
+    private static let livenessDeadline: Duration = .seconds(55)
+    private var lastInboundAt: ContinuousClock.Instant?
+    private var keepaliveTask: Task<Void, Never>?
 
     public init(
         channel: any FrameChannel, identity: DeviceIdentity, hostStaticKey: Data,
@@ -106,7 +122,7 @@ public actor SyncClient {
         if let frame = try? session.seal(msg) { channel.send(frame) }
     }
 
-    public func disconnect() { channel.close() }
+    public func disconnect() { keepaliveTask?.cancel(); keepaliveTask = nil; channel.close() }
 
     // MARK: - Run
 
@@ -117,15 +133,47 @@ public actor SyncClient {
             let secure = try await handshake()
             session = secure
             try await helloWelcome()
+            startKeepalive()
             try await messageLoop()
         } catch let wire as WireError {
             emit?.yield(.wireError(wire))
         } catch {
             emit?.yield(.failed("\(error)"))
         }
+        keepaliveTask?.cancel(); keepaliveTask = nil
         emit?.yield(.closed)
         emit?.finish()
         channel.close()
+    }
+
+    // MARK: - Keepalive / liveness
+
+    /// Start probing the link once the session is up: ping on an interval, and close the channel if
+    /// nothing at all has arrived within the deadline (a half-open transport). Runs on the actor.
+    private func startKeepalive() {
+        lastInboundAt = ContinuousClock.now
+        keepaliveTask?.cancel()
+        keepaliveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.pingInterval)
+                guard !Task.isCancelled else { break }
+                let dead = await self?.probeLiveness() ?? true
+                if dead { break }
+            }
+        }
+    }
+
+    /// One keepalive tick: if the deadline lapsed with no inbound frame the transport is dead in all
+    /// but name — close it (→ `.closed` → reconnect). Otherwise nudge the host; its `.pong` (or any
+    /// frame) refreshes the deadline, and the ping doubles as a NAT-binding keepalive. Returns
+    /// whether the link was torn down.
+    private func probeLiveness() -> Bool {
+        if let last = lastInboundAt, last.duration(to: ContinuousClock.now) > Self.livenessDeadline {
+            channel.close()
+            return true
+        }
+        send(.ping)
+        return false
     }
 
     private func handshake() async throws -> SecureSession {
@@ -205,6 +253,7 @@ public actor SyncClient {
             case .transcriptChunk(let chunk): emit?.yield(.transcriptChunk(chunk))
             case .transcriptFetchComplete(let done): emit?.yield(.transcriptFetchComplete(done))
             case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
+            case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
@@ -215,6 +264,7 @@ public actor SyncClient {
     // MARK: - Inbound FIFO
 
     private func feed(_ frame: Data) {
+        lastInboundAt = ContinuousClock.now   // any inbound frame is proof of life — refresh the keepalive deadline
         if let w = waiter { waiter = nil; w.resume(returning: frame) }
         else { pending.append(frame) }
     }

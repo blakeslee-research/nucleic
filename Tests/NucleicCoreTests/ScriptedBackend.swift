@@ -124,8 +124,8 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
         await sendHandler?(input)
     }
 
-    func respond(to approvalID: ApprovalID, _ decision: Decision) async throws {
-        let outcome = await approvals.resolve(approvalID, decision, by: "test-ui")
+    func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {
+        let outcome = await approvals.resolve(approvalID, decision, by: responder)
         if outcome == .unknownID {
             throw BackendError.protocolViolation("no outstanding approval \(approvalID)")
         }

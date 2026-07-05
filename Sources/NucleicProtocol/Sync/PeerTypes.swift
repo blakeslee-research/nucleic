@@ -13,6 +13,16 @@ public struct PeerKind: RawRepresentable, Sendable, Codable, Equatable, Hashable
 
     /// Whether this kind can own sessions / accept transfers (Mac and cloud, not a phone).
     public var canOwnSessions: Bool { self == .mac || self == .cloud }
+
+    /// A human label for when a paired device carries no custom name of its own.
+    public var displayName: String {
+        switch rawValue {
+        case "mac": return "Mac"
+        case "iphone": return "iPhone"
+        case "cloud": return "Cloud"
+        default: return rawValue.isEmpty ? "Device" : rawValue.capitalized
+        }
+    }
 }
 
 /// What a peer can *do*, orthogonal to what it's *allowed* (`DeviceScope`). All fields decode with

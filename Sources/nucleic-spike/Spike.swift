@@ -104,7 +104,7 @@ struct Spike {
 
                 if case .approvalRequested(let request) = event.kind {
                     let decision = decide(request, mode: options.approvalMode)
-                    try await backend.respond(to: request.id, decision)
+                    try await backend.respond(to: request.id, decision, by: "spike")
                 }
                 if case .runFinished(let finished) = event.kind {
                     outcome = finished.outcome

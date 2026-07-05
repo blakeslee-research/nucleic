@@ -213,7 +213,9 @@ The host broadcasts `approvalRequested` to every subscriber of that session (and
 The **first** valid `approvalRespond` the host accepts wins; it forwards the `Decision` to the
 backend (BACKEND_PROTOCOL §4) and broadcasts `approvalResolved` so other clients dismiss the
 prompt. Late responses get `error(.alreadyResolved)`. `decidedBy` on `ApprovalResolved`
-records which device answered.
+records which device answered — a `ResponderLabel` (`"<device name> · <fingerprint>"`) built
+from the local Mac's identity, or, for a remote answer, the authenticated peer's name + the
+short fingerprint of its key.
 
 ### 5.5 Throttling / verbosity (ties to BACKEND_PROTOCOL open-Q #4)
 

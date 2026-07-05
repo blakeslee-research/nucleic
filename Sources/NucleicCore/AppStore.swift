@@ -152,10 +152,15 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
     /// wire summary the peer mirrors to us. Fields the wire doesn't carry are view-state the
-    /// owner tracks per-Mac (unseen dot, autoship attention markers, question counts) — they
-    /// default to their quiet values rather than guessing. `createdAt`/`lastUserMessageAt`
-    /// fall back to `updatedAt`, so the shared sidebar comparators (favorites first, then
-    /// recency) order remote rows the way local ones sort.
+    /// owner tracks per-Mac (unseen dot, autoship attention markers) — they default to their
+    /// quiet values rather than guessing. `pendingQuestionCount` *is* carried on the wire, so a
+    /// remote's status line reads "Question(s) Asked" for an `AskUserQuestion` block instead of
+    /// the generic "Awaiting approval", mirroring the host. `lastUserMessageAt` is carried on the
+    /// wire so the shared sidebar comparators (favorites first, then last-turn recency) order
+    /// remote rows on the last *user* message the way local ones do — not on every bit of agent
+    /// activity, which would reshuffle the list every few seconds. `createdAt` falls back to
+    /// `updatedAt` (the wire omits it); when a peer predates the field, `lastUserMessageAt` is
+    /// `nil` and the comparator falls back to that, matching the old activity-based order.
     public init(wire: WireSessionSummary, hostID: String) {
         self.id = wire.sessionID
         self.projectID = ProjectID(rawValue: wire.projectID)
@@ -164,7 +169,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.disposition = wire.disposition
         self.diffStat = wire.diffStat
         self.pendingApprovalCount = wire.pendingApprovalCount
-        self.pendingQuestionCount = nil
+        self.pendingQuestionCount = wire.pendingQuestionCount
         self.auto = wire.auto
         self.effort = wire.effort
         self.favorite = wire.favorite
@@ -175,7 +180,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.autoShipConflict = false
         self.createdAt = wire.updatedAt
         self.updatedAt = wire.updatedAt
-        self.lastUserMessageAt = nil
+        self.lastUserMessageAt = wire.lastUserMessageAt
         self.movedTo = wire.movedTo
         self.arrivedFromDeviceID = wire.arrivedFrom?.deviceID
         self.hostID = hostID
@@ -200,7 +205,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
 
     /// The number of questions an `AskUserQuestion` approval is asking, or `nil` if the
     /// active block isn't one (a plain approval, or none).
-    private static func questionCount(of approval: ApprovalRequest?) -> Int? {
+    static func questionCount(of approval: ApprovalRequest?) -> Int? {
         guard let approval, approval.toolName == AskUserQuestion.toolName,
             let questions = AskUserQuestion.questions(from: approval.input)
         else { return nil }
@@ -828,6 +833,17 @@ public final class AppStore: ConflictArbiter {
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
     public private(set) var syncHostID: String?
+    /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
+    /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
+    /// fingerprint is stable across launches and matches the one peers see for this host, so
+    /// two Macs sharing a name stay distinguishable in the transcript.
+    public var localResponderID: String {
+        ResponderLabel.compose(name: syncHostName, fingerprint: localDeviceFingerprint)
+    }
+    /// Loaded once from the identity Keychain (independent of whether sync is running) and
+    /// cached, since the identity never changes for the life of a device.
+    @ObservationIgnored
+    private lazy var localDeviceFingerprint: String = HostIdentityStore.loadOrCreate().fingerprint
     /// Whether the iPhone remote server is currently listening.
     public private(set) var syncRunning = false
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
@@ -4245,7 +4261,7 @@ public final class AppStore: ConflictArbiter {
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        do { try await controller.respondToApproval(id, decision) }
+        do { try await controller.respondToApproval(id, decision, by: localResponderID) }
         catch { lastError = "Approval failed: \(error)" }
     }
 
@@ -4276,7 +4292,7 @@ public final class AppStore: ConflictArbiter {
             if sessionID == openSessionID {
                 let snapshot = await controller.snapshot
                 openSession = snapshot.session
-                broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+                broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
             }
         } catch {
             lastError = "Send failed: \(error)"
@@ -4319,7 +4335,7 @@ public final class AppStore: ConflictArbiter {
         let removed = await controller.cancelQueuedMessage(id: id)
         let snapshot = await controller.snapshot
         if sessionID == openSessionID { openSession = snapshot.session }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         return removed
     }
 
@@ -4654,7 +4670,7 @@ public final class AppStore: ConflictArbiter {
         // push the refreshed summary explicitly — connected viewers (phones, peer Macs
         // mirroring this sidebar) would otherwise not see the change until the next event.
         broadcast(.sessionUpdated(
-            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
     }
 
     /// Append a system log line to the open session's chat (e.g. header git actions).
@@ -5010,7 +5026,7 @@ public final class AppStore: ConflictArbiter {
         case .approvalResolved(let res): broadcast(.approvalResolved(res))
         default: break
         }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         // A finished turn shifts the aggregate counts (active chats, messages); refresh the
         // dashboard caches and push so the phone's Home/Projects stay live without polling.
         if case .runFinished = event.kind, syncBroadcastContinuation != nil {
@@ -5159,6 +5175,9 @@ public final class AppStore: ConflictArbiter {
                 let merged = openTranscript + snap.recentEvents.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
                 openApprovals = snap.pendingApprovals
+                // Seed the owner's already-computed Bash summary lines (mesh session sync) so a
+                // card collapsed on the owner reads the same here, not a spinning placeholder.
+                applyRemoteToolSummaries(snap.toolSummaries, for: sessionID)
                 if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
                     .sessions.first(where: { $0.sessionID == sessionID }) {
                     openSession = Self.remoteSession(from: s)
@@ -5171,6 +5190,9 @@ public final class AppStore: ConflictArbiter {
                 if !openApprovals.contains(where: { $0.id == req.id }) { openApprovals.append(req) }
             case .approvalResolved(let res):
                 openApprovals.removeAll { $0.id == res.id }
+            case .toolSummaries(let lines):
+                // Live update as the owner (re)computes a line for this session.
+                applyRemoteToolSummaries(lines, for: sessionID)
             case .disconnected:
                 lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
                 return
@@ -5241,6 +5263,41 @@ public final class AppStore: ConflictArbiter {
     /// or nil while pending — the view shows a loading placeholder until then.
     public func toolFamilyLines(_ signature: Int) -> [String]? { familySummaryLines[signature] }
 
+    // MARK: Bash summary mesh sync (owner → viewer)
+
+    /// The open session's collapsed Bash summary lines, as wire records keyed by block id — what
+    /// the owner ships to peers viewing the same session (mesh session sync). Bash blocks only:
+    /// their block id is a `toolCallID`, stable across Macs, unlike a family's per-process hash.
+    private func openToolSummaryLines() -> [ToolSummaryLine] {
+        bashBlockLines.map { ToolSummaryLine(toolCallID: $0.key, line: $0.value) }
+    }
+
+    /// The current Bash summary lines to seed a subscriber with (mesh session sync). Non-empty
+    /// only for the session this Mac has open — the only one it summarizes — so a peer viewing a
+    /// session the owner isn't looking at simply gets none (its cards stay on the placeholder,
+    /// exactly as before this sync existed).
+    func toolSummaryLinesForSnapshot(_ id: SessionID) -> [ToolSummaryLine] {
+        id == openSessionID ? openToolSummaryLines() : []
+    }
+
+    /// Push the open session's current Bash summary lines to any peer viewing it (mesh session
+    /// sync). Cheap and idempotent: a no-op when the sync server is off or nothing is open, and a
+    /// subscriber only re-applies lines it may already hold. Called whenever a line changes.
+    private func broadcastOpenToolSummaries() {
+        guard syncBroadcastContinuation != nil, let id = openSessionID else { return }
+        broadcast(.toolSummaries(id, openToolSummaryLines()))
+    }
+
+    /// Apply Bash summary lines a peer owner pushed for the session being viewed (mesh session
+    /// sync), dropping each onto its matching card by `toolCallID`. Guarded to the open remote
+    /// session so a late frame from a session we've navigated away from is ignored. On a viewer
+    /// the local summary engine never runs for a remote session, so these are the only writer of
+    /// `bashBlockLines` — no race with `regenerateToolGroupSummaries`.
+    private func applyRemoteToolSummaries(_ lines: [ToolSummaryLine], for sessionID: SessionID) {
+        guard sessionID == openSessionID else { return }
+        for line in lines { bashBlockLines[line.toolCallID] = line.line }
+    }
+
     /// Drops every cached tool-call summary (and in-flight bookkeeping). Used when the open
     /// session changes, the scope changes, or summarization is turned off.
     private func clearToolGroupSummaries() {
@@ -5270,6 +5327,8 @@ public final class AppStore: ConflictArbiter {
                 }
             }
         }
+        // Seeded history now has its final lines — push them to any peer viewing this session.
+        broadcastOpenToolSummaries()
     }
 
     /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are
@@ -5364,6 +5423,8 @@ public final class AppStore: ConflictArbiter {
             }
             self.bashBlockLines[blockID] = line
             self.bashBlockInputs[blockID] = self.hashStrings(gists)
+            // The line just changed — push it to any peer viewing this session (mesh session sync).
+            self.broadcastOpenToolSummaries()
             // Clear in-flight BEFORE re-checking so a command that landed while we were
             // working gets picked up now (a fresh task), rather than waiting for the next
             // transcript event. Converges: the input-signature guard makes this a no-op once
@@ -5557,6 +5618,12 @@ public final class AppStore: ConflictArbiter {
             self.upsertSummary(SessionSummary(
                 snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if sessionID == self.openSessionID { self.openSession = snapshot.session }
+            // Project the disposition flip to connected remotes (SYNC §5). Unlike a status
+            // change, this classification is applied here — outside the ingest pipeline that
+            // broadcasts at AppStore §ingestUI — so without this the host shows "Done" while
+            // remote viewers stay stuck on the "Awaiting input" they last received.
+            self.broadcast(.sessionUpdated(self.wireSummary(
+                for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
@@ -6093,6 +6160,22 @@ public final class AppStore: ConflictArbiter {
                 await self.reconcileTranscriptSync()
             }
         }
+        // The LAN listener binds its port (`.any` → OS-assigned) asynchronously, so the address
+        // snapshot pushed above omits our LAN hint. Once it lands, re-push: our reconnect hellos
+        // then carry the port, and every connected peer gets an `addressUpdate`. Without this a
+        // sibling Mac can never relearn our address after we quit and relaunch onto a fresh
+        // ephemeral port — it keeps dialing our now-dead old port and never reconnects.
+        if syncActiveTransports.contains(.lan) {
+            Task { [weak self] in
+                for _ in 0..<50 {
+                    guard let self, self.syncHost === host else { return }
+                    if self.syncLANListener?.assignedPort != nil { break }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                guard let self, self.syncHost === host else { return }
+                await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
+            }
+        }
     }
 
     /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
@@ -6286,8 +6369,10 @@ public final class AppStore: ConflictArbiter {
         return ArrivedFrom(deviceID: deviceID, deviceName: name)
     }
 
-    /// Map a host `Session` to the wire `SessionSummary` the phone renders.
-    fileprivate func wireSummary(for session: Session, pendingApprovals: Int = 0) -> WireSessionSummary {
+    /// Map a host `Session` to the wire `SessionSummary` the phone renders. Takes the session's
+    /// pending approvals (not just their count) so it can carry `pendingQuestionCount` for an
+    /// `AskUserQuestion` block, letting remotes name it "Question(s) Asked" like the host does.
+    fileprivate func wireSummary(for session: Session, pendingApprovals: [ApprovalRequest] = []) -> WireSessionSummary {
         WireSessionSummary(
             sessionID: session.id,
             projectID: session.projectID.rawValue,
@@ -6299,7 +6384,8 @@ public final class AppStore: ConflictArbiter {
             branch: session.branch ?? "",
             lastSeq: session.lastSeq,
             diffStat: session.diffStat,
-            pendingApprovalCount: pendingApprovals,
+            pendingApprovalCount: pendingApprovals.count,
+            pendingQuestionCount: SessionSummary.questionCount(of: pendingApprovals.first),
             favorite: session.favorite,
             archived: session.archived,
             queuedMessage: session.queuedMessage,
@@ -6310,6 +6396,7 @@ public final class AppStore: ConflictArbiter {
             autoShip: session.autoShip,
             shipBranch: session.shipBranch,
             updatedAt: session.updatedAt,
+            lastUserMessageAt: session.lastUserMessageAt,
             movedTo: movedDestination(for: session),
             arrivedFrom: arrivedSource(for: session))
     }
@@ -6869,7 +6956,7 @@ extension AppStore: SyncHostBridge {
         var result: [WireSessionSummary] = []
         for (id, controller) in controllers where !transferringSessions.contains(id) {
             let snap = await controller.snapshot
-            result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count))
+            result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals))
         }
         // Moved-away sessions (mesh P5) have no controller but still ship as read-only "Moved to
         // <Mac>" tombstones, so a phone that (re)subscribes after the move sees where the session
@@ -6896,10 +6983,13 @@ extension AppStore: SyncHostBridge {
         }
         let cursor = all.last?.seq ?? snap.session.lastSeq
         return SessionSnapshot(
-            summary: wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals.count),
+            summary: wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals),
             recentEvents: events,
             pendingApprovals: snap.pendingApprovals,
-            cursor: cursor)
+            cursor: cursor,
+            // Seed the peer with any Bash summary lines already computed for this session (mesh
+            // session sync) — non-empty only when this Mac has it open, the only one it summarizes.
+            toolSummaries: toolSummaryLinesForSnapshot(id))
     }
 
     /// Serve a session's transcript events after `afterSeq` for full-transcript mesh sync
@@ -7108,7 +7198,7 @@ extension AppStore: SyncHostBridge {
         broadcast(.dashboard(await dashboardSnapshot()))
     }
 
-    public func respondToApproval(_ id: ApprovalID, _ decision: Decision) async throws {
+    public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
         // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
         if let hostID = openHostID {
@@ -7121,7 +7211,7 @@ extension AppStore: SyncHostBridge {
         for (_, controller) in controllers {
             let pending = await controller.snapshot.pendingApprovals
             if pending.contains(where: { $0.id == id }) {
-                try await controller.respondToApproval(id, decision)
+                try await controller.respondToApproval(id, decision, by: responder)
                 return
             }
         }
@@ -7141,7 +7231,7 @@ extension AppStore: SyncHostBridge {
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
         let snapshot = await controller.snapshot
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         if id == openSessionID { openSession = snapshot.session }
     }
 
@@ -7162,7 +7252,7 @@ extension AppStore: SyncHostBridge {
         _ = await controller.cancelQueuedMessage(id: messageID)
         let snapshot = await controller.snapshot
         if id == openSessionID { openSession = snapshot.session }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
     }
 
     // MARK: Mid-session model / reasoning / automation (control scope)
@@ -7200,7 +7290,7 @@ extension AppStore: SyncHostBridge {
         // wire is the same mutation the local UI makes, and must render the same way.
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         broadcast(.sessionUpdated(
-            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals.count)))
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
     }
 
     public func broadcasts() async -> AsyncStream<HostBroadcast> {

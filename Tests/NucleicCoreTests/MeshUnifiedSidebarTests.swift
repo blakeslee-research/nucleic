@@ -31,7 +31,7 @@ struct MeshUnifiedSidebarTests {
     private func wireSession(
         _ id: String, project: String = "remote-p1", projectName: String = "Remote Project",
         title: String = "remote chat", favorite: Bool = false, archived: Bool = false,
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil, lastUserMessageAt: Date? = nil
     ) -> WireSessionSummary {
         WireSessionSummary(
             sessionID: SessionID(rawValue: id), projectID: project, projectName: projectName,
@@ -39,7 +39,7 @@ struct MeshUnifiedSidebarTests {
             branch: "nucleic/x", lastSeq: 3, diffStat: DiffStat(filesChanged: 1, added: 2, removed: 1),
             pendingApprovalCount: 1, favorite: favorite, archived: archived,
             model: "claude-x", effort: "high", auto: true,
-            updatedAt: updatedAt ?? t0)
+            updatedAt: updatedAt ?? t0, lastUserMessageAt: lastUserMessageAt)
     }
 
     private func peer(
@@ -59,8 +59,11 @@ struct MeshUnifiedSidebarTests {
     // MARK: Wire → local summary mapping
 
     @Test func wireSummaryMapsIntoLocalShapeWithOrigin() {
-        let wire = wireSession("s-1", favorite: true)
+        let wire = wireSession("s-1", favorite: true, lastUserMessageAt: t0.addingTimeInterval(-30))
         let summary = SessionSummary(wire: wire, hostID: "peer-A")
+        // The last-user-message stamp is carried on the wire, so the sidebar orders remote rows
+        // on the last turn rather than reshuffling on every bit of agent activity.
+        #expect(summary.lastUserMessageAt == wire.lastUserMessageAt)
         #expect(summary.id.rawValue == "s-1")
         #expect(summary.projectID.rawValue == "remote-p1")
         #expect(summary.title == "remote chat")
@@ -150,6 +153,26 @@ struct MeshUnifiedSidebarTests {
         let archived = store.archivedSummaries(for: project)
         #expect(archived.map(\.title) == ["gone"])
         #expect(archived.first?.hostID == "peer-A")
+    }
+
+    /// Remote rows order on the last *user* message, not on `updatedAt`. `updatedAt` bumps on any
+    /// agent activity (output, diff refresh, autoship notes), which reshuffled the list every few
+    /// seconds; the last-turn stamp keeps a chat's position steady until the user speaks again.
+    @Test func remoteSessionsOrderByLastUserMessageNotActivity() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        // "chatty" has the newest activity but the oldest user message; "quiet" is the reverse.
+        // Ordering by activity would put chatty first; ordering by last turn puts quiet first.
+        store.setMeshPeersForTesting([peer(sessions: [
+            wireSession("s-chatty", title: "chatty",
+                        updatedAt: t0, lastUserMessageAt: t0.addingTimeInterval(-500)),
+            wireSession("s-quiet", title: "quiet",
+                        updatedAt: t0.addingTimeInterval(-400), lastUserMessageAt: t0.addingTimeInterval(-100)),
+        ])])
+
+        let project = try #require(store.projectSummary(ProjectID(rawValue: "remote-p1")))
+        #expect(store.summaries(for: project).map(\.title) == ["quiet", "chatty"])
     }
 
     /// Two Macs holding the same ProjectID (a migrated app database) must not cross their
