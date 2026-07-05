@@ -309,6 +309,9 @@ extension ClientMsg: Codable {
         case .addressUpdate(let addresses):
             try c.encode("addressUpdate", forKey: .t)
             try c.encode(addresses, forKey: .addresses)
+        case .meshRoster(let roster):
+            try c.encode("meshRoster", forKey: .t)
+            try c.encode(roster, forKey: .roster)
         case .transferOffer(let offer):
             try c.encode("transferOffer", forKey: .t); try c.encode(offer, forKey: .offer)
         case .transferChunk(let chunk):
