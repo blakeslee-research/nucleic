@@ -778,6 +778,13 @@ public final class AppStore: ConflictArbiter {
     /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
     private var peerClient: PeerClient?
     private var peerPresenceTask: Task<Void, Never>?
+    /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
+    /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
+    private var syncPairedStore: (any PairedDeviceStore)?
+    /// The last roster we gossiped, to skip a redundant re-push when nothing actually changed
+    /// (breaks a two-node re-gossip ping-pong — the merge already reports no-change, this guards
+    /// the membership-changed callers too).
+    private var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public private(set) var meshPeers: [PeerClient.PeerPresence] = []
 
