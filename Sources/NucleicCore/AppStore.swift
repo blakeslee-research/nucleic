@@ -5360,11 +5360,22 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
-    /// tailnet port. With a Keychain auth key (or existing node state) this is silent; a
-    /// first start with neither goes through the interactive browser login — the node's
-    /// status stream carries the login URL, mirrored here so Settings can open it.
+    /// tailnet port. The node may already be registered — the user can turn the Tailnet
+    /// method on before remote access, which brings it up early — so `bringUpTailnetNode`
+    /// is idempotent for an unchanged config.
     private func startTailnetListener() async throws -> TailnetListener {
         guard TailnetSupport.isBuiltIn else { throw TailnetError.notBuiltIn }
+        try await bringUpTailnetNode()
+        return try await TailnetNode.shared.makeListener(port: SyncTransportSetting.tailnetPort)
+    }
+
+    /// Register this Mac's embedded Tailscale node and mirror its status here. The node has
+    /// no auth key, so a first start with no existing node state always goes through the
+    /// interactive browser login — the node's status stream carries the login URL, surfaced
+    /// on `tailnetLoginURL` so Settings can open it. Idempotent: an already-running node for
+    /// an unchanged config returns at once.
+    private func bringUpTailnetNode() async throws {
+        if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
         let config = SyncTransportSetting.nodeConfig(hostName: syncHostName)
         tailnetStatus = "Starting…"
         let watcher = Task { [weak self] in
@@ -5384,7 +5395,36 @@ public final class AppStore: ConflictArbiter {
         }
         try await TailnetNode.shared.ensureRunning(config: config)
         tailnetStatus = await TailnetNode.shared.status.label
-        return try await TailnetNode.shared.makeListener(port: SyncTransportSetting.tailnetPort)
+    }
+
+    /// Bring the tailnet node online on its own, the moment the user enables the Tailnet
+    /// connection method — so the browser login opens immediately instead of waiting for
+    /// remote access to be turned on. When remote access later starts, `startTailnetListener`
+    /// finds the node already registered and just binds its listener. A no-op while a sync
+    /// start is already in flight (that path brings the node up itself).
+    public func startTailnetNode() async {
+        guard TailnetSupport.isBuiltIn, !syncStartInFlight else { return }
+        syncTransportHealth[.tailnet] = nil
+        do {
+            try await bringUpTailnetNode()
+        } catch {
+            tailnetStatus = await TailnetNode.shared.status.label
+            // A half-started node must not linger — nothing else owns it while remote
+            // access is off.
+            await TailnetNode.shared.stop()
+            syncTransportHealth[.tailnet] = "Tailscale: \(error.localizedDescription)"
+        }
+    }
+
+    /// Spin the standalone tailnet node down when the user disables the Tailnet method while
+    /// remote access is off. A no-op once remote access is running — the sync server owns the
+    /// node's lifecycle then, and `stopSyncServer` tears it down.
+    public func stopTailnetNode() async {
+        guard !syncRunning, syncTailnetListener == nil else { return }
+        await TailnetNode.shared.stop()
+        tailnetStatus = nil
+        tailnetLoginURL = nil
+        syncTransportHealth[.tailnet] = nil
     }
 
     public func stopSyncServer() async {
