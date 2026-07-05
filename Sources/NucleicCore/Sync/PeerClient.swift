@@ -699,6 +699,10 @@ public actor PeerClient {
                 if let sub = openSessionSub, sub.deviceID == deviceID {
                     sub.continuation.yield(.approvalResolved(res))
                 }
+            case .toolSummaries(let batch):
+                if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == batch.sessionID {
+                    sub.continuation.yield(.toolSummaries(batch.summaries))
+                }
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).
             case .transferAccept(let a): transferSinks[deviceID]?.yield(.accept(a))
