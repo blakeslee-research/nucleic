@@ -319,6 +319,7 @@ public actor MacVMEngine {
     public func stop(name: String) async {
         guard let entry = live[name] else { return }
         #if arch(arm64)
+        if case .available(let client) = entry.agent { await client.close() }
         await entry.instance.stop()
         #endif
         live[name] = nil
