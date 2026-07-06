@@ -102,13 +102,23 @@ extension MacVMEngine {
         action == "screenshot" ? "Screenshot of the macOS VM screen." : "Did '\(action)'; here's the screen now."
     }
 
-    /// Capture the guest screen and return a pure (whitespace-stripped) base64 PNG, or `nil` if the
-    /// capture was empty. Uses the uncapped stdout path so a multi-hundred-KB image isn't truncated.
+    /// Capture the guest screen and return a pure (whitespace-stripped) base64 JPEG, or `nil` if the
+    /// capture was empty or too large. JPEG (not PNG) keeps the per-action payload ~10× smaller so a
+    /// screenshot→act loop doesn't blow up the model context; the bounded drain discards a pathological
+    /// oversize capture (a truncated base64 would be unusable anyway).
     func captureScreenshotBase64(name: String) async throws -> String? {
-        let raw = try await rawStdout(name: name, command: Self.screenshotCommand())
+        let (raw, truncated) = try await rawStdout(name: name, command: Self.screenshotCommand())
+        if truncated { return nil }
         // `base64` wraps at 76 columns; strip all whitespace so the MCP image `data` is clean base64.
         let b64 = raw.filter { !$0.isWhitespace }
         return b64.isEmpty ? nil : b64
+    }
+
+    /// Parse `cliclick p` output ("x,y") into a point.
+    static func parseCursor(_ s: String) -> (Int, Int)? {
+        let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
+        guard parts.count == 2, let x = Int(parts[0]), let y = Int(parts[1]) else { return nil }
+        return (x, y)
     }
 
     // MARK: - Pure command builders (in-guest shell, Aqua-dispatched). Unit-tested.
