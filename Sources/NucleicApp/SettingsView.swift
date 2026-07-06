@@ -338,11 +338,13 @@ private struct GeneralSettingsTab: View {
         .formStyle(.grouped)
     }
 
-    /// "Version 0.1.0 (build a1b2c3d)" — the marketing version (`CFBundleShortVersionString`)
-    /// and the commit the binary was built from, both resolved once by `BuildInfo`.
+    /// "Version 0.1.0 (build a1b2c3d 863)" — the marketing version (`CFBundleShortVersionString`),
+    /// the commit the binary was built from, and the monotonic `CFBundleVersion` build number,
+    /// all resolved once by `BuildInfo`.
     private static var versionFooter: String {
         let info = BuildInfo.current
-        return "Version \(info.version ?? "—") (build \(info.buildLabel))"
+        let build = [info.buildLabel, info.buildNumber].compactMap { $0 }.joined(separator: " ")
+        return "Version \(info.version ?? "—") (build \(build))"
     }
 
     /// The text/spinner shown next to the update button, reflecting the last manual check.
