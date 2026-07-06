@@ -195,4 +195,9 @@ public enum HostBroadcast: Sendable {
     /// session's subscribers as `HostMsg.toolSummaries` so peer viewers can resolve the loading
     /// placeholder on each card without recomputing the model work themselves.
     case toolSummaries(SessionID, [ToolSummaryLine])
+    /// A Mac is mid-pairing and needs allow/deny (mesh P4) — fanned out to control-scope clients so
+    /// the phone that shared the join code can approve it (`HostMsg.macPairRequested`).
+    case macPairRequested(WireMacPairRequest)
+    /// The pending Mac-pair was answered/withdrawn — clients dismiss the forwarded prompt.
+    case macPairResolved(deviceID: String, approved: Bool)
 }
