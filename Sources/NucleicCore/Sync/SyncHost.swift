@@ -225,7 +225,12 @@ public actor SyncHost {
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
-                guard lastLiveActivity[deviceID] != snapshot else { continue }
+                // Gate on the attention signature, not the whole snapshot: the churn totals change
+                // on every mid-turn transcript edit, and pushing those would hammer APNs and the
+                // phone's battery for no status change. Push when the *meaning* shifts (counts or a
+                // session's kind); the fresh churn rides along on that push.
+                guard lastLiveActivity[deviceID]?.attentionSignature != snapshot.attentionSignature
+                else { continue }
                 lastLiveActivity[deviceID] = snapshot
                 await pushRelay.updateLiveActivity(
                     deviceID: deviceID, token: token, topic: topic, snapshot: snapshot)
