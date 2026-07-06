@@ -1100,6 +1100,8 @@ public actor MCPApprovalServer {
                     x: arguments?["x"]?.intValue,
                     y: arguments?["y"]?.intValue,
                     text: arguments?["text"]?.stringValue,
+                    ref: arguments?["ref"]?.stringValue,
+                    value: arguments?["value"]?.stringValue,
                     scrollDirection: arguments?["scroll_direction"]?.stringValue,
                     scrollAmount: arguments?["scroll_amount"]?.intValue,
                     durationMs: arguments?["duration_ms"]?.intValue)
