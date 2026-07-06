@@ -314,6 +314,7 @@ private struct MacVMSettingsTab: View {
 
     @State private var baseProgress: MacVMBaseProgress?
     @State private var runningVMs: [MacVMEntry] = []
+    @State private var baseOSVersion: String?
     @State private var buildError: String?
     @State private var building = false
 
