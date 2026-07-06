@@ -166,7 +166,7 @@ struct NewChatAffordance: ViewModifier {
         content
             // The "+" disc — hidden while the composer is up so it doesn't sit over the bar.
             .overlay(alignment: .bottomTrailing) {
-                if canStart && !isPresented {
+                if showsButton && canStart && !isPresented {
                     Button { isPresented = true } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 22, weight: .semibold))
