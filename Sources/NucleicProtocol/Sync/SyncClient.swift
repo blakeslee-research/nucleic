@@ -265,6 +265,8 @@ public actor SyncClient {
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .pairingCode(let qr): emit?.yield(.pairingCode(qr))
+            case .macPairRequested(let req): emit?.yield(.macPairRequested(req))
+            case .macPairResolved(let id, let ok): emit?.yield(.macPairResolved(id, ok))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }
