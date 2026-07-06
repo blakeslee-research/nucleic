@@ -195,7 +195,7 @@ struct NucleicTabBar: View {
             }
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 8)
+        .padding(.vertical, 5)
         .glassBar()
         // Drive the bubble's slide (and the label/tint crossfade) off the selection itself, so any
         // change — tap here or a programmatic jump from a notification — springs across.
