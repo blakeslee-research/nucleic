@@ -8,7 +8,7 @@
 
 import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
-import { apnsConfig, approvalPayload, liveActivityPayload, sendApns, sendLiveActivityApns } from "./apns";
+import { apnsConfig, approvalPayload, clearPayload, liveActivityPayload, sendApns, sendApnsClear, sendLiveActivityApns } from "./apns";
 import { authedHostId, enrollHost, registerPushToken, wakeableRecord, type PushRegisterBody } from "./push";
 import { handleApply, handleReview } from "./testers";
 import {
