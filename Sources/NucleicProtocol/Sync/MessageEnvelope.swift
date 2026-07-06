@@ -199,6 +199,8 @@ private enum EnvelopeKey: String, CodingKey {
     case pushToken, activityID
     // Remote pairing-code mint ("add a device to this mesh").
     case qr
+    // Forwarded Mac-pair approval (approve a Mac join from the phone).
+    case macPairRequest, deviceID, approved
 }
 
 extension ClientMsg: Codable {
