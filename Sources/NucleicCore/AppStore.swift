@@ -6235,6 +6235,22 @@ public final class AppStore: ConflictArbiter {
                 }
             }
         }
+        // Proactively re-plan the mesh on a network path change (Fix for "connection doesn't re-form
+        // over tailnet after LAN → cellular"): drop connections orphaned by the switch so they redial
+        // over a still-valid path, and re-publish our own addresses (our LAN IP just changed / went
+        // away). Runs off the monitor's queue → bounce onto the main actor to touch `AppStore`.
+        #if canImport(Network)
+        meshPathMonitor?.stop()
+        let monitor = MeshPathMonitor { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.syncHost === host else { return }
+                await self.peerClient?.networkPathChanged()
+                await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
+            }
+        }
+        meshPathMonitor = monitor
+        monitor.start()
+        #endif
     }
 
     /// UserDefaults key holding the last LAN listener port, so a relaunch can reuse it and keep a
