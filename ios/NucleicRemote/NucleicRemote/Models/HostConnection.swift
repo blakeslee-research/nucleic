@@ -808,6 +808,7 @@ final class HostConnection {
         retryTask?.cancel(); retryTask = nil
         revalidateTask?.cancel(); revalidateTask = nil
         connectTask?.cancel(); connectTask = nil
+        lanUpgradeProbe?.cancel(); lanUpgradeProbe = nil
         connectPlan = nil
         teardownClient()
     }
