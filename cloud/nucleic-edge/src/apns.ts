@@ -139,8 +139,17 @@ export interface ApnsResult {
   reason?: string;
 }
 
+/** Per-request APNs header overrides. `collapseId` sets `apns-collapse-id` (coalesce/recall);
+ * `priority` overrides the default `10` — a `background` clear must ride `5`, which Apple requires
+ * for `content-available`-only pushes (a `10` is rejected). */
+interface PostOptions {
+  collapseId?: string;
+  priority?: string;
+}
+
 /** POST one APNS request. `pushType`/`topic` vary by kind: an `alert` tickle rides the bare
- * bundle topic; a `liveactivity` push rides `<bundle>.push-type.liveactivity`. */
+ * bundle topic; a `liveactivity` push rides `<bundle>.push-type.liveactivity`; a `background`
+ * clear rides the bare topic at priority 5. */
 async function postApns(
   cfg: ApnsConfig,
   deviceToken: string,
@@ -149,17 +158,20 @@ async function postApns(
   topic: string,
   now: number,
   fetchImpl: typeof fetch,
+  opts: PostOptions = {},
 ): Promise<ApnsResult> {
   const host = cfg.env === "production" ? "https://api.push.apple.com" : "https://api.sandbox.push.apple.com";
   const jwt = await apnsJwt(cfg, now);
+  const headers: Record<string, string> = {
+    authorization: `bearer ${jwt}`,
+    "apns-topic": topic,
+    "apns-push-type": pushType,
+    "apns-priority": opts.priority ?? "10",
+  };
+  if (opts.collapseId) headers["apns-collapse-id"] = opts.collapseId;
   const res = await fetchImpl(`${host}/3/device/${deviceToken}`, {
     method: "POST",
-    headers: {
-      authorization: `bearer ${jwt}`,
-      "apns-topic": topic,
-      "apns-push-type": pushType,
-      "apns-priority": "10",
-    },
+    headers,
     body: JSON.stringify(payload),
   });
   const id = res.headers.get("apns-id") ?? undefined;
