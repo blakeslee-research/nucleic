@@ -180,6 +180,8 @@ private enum EnvelopeKey: String, CodingKey {
     case roster
     // Live Activity push registration (UX_IOS §5.3).
     case pushToken, activityID
+    // Remote pairing-code mint ("add a device to this mesh").
+    case qr
 }
 
 extension ClientMsg: Codable {
