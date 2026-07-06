@@ -73,6 +73,14 @@ export async function apnsJwt(cfg: ApnsConfig, now = Date.now(), cache: JwtCache
   return token;
 }
 
+/** The `apns-collapse-id` shared by the approval wake tickle and its clear. A stable id makes the
+ * tickle *replaceable and recallable*: iOS coalesces repeated wakes into one lock-screen alert
+ * (rather than stacking one per approval), and — because a remote notification's delivered
+ * identifier equals its collapse-id — the phone can `removeDeliveredNotifications` for this exact id
+ * when the approval is resolved elsewhere. Kept ≤64 bytes per Apple's limit, and mirrored by
+ * `NotificationRouter.approvalTickleIdentifier` on the phone. */
+export const APPROVAL_COLLAPSE_ID = "approval-pending";
+
 /** A wake "tickle": carries no code, transcript, or approval detail. */
 export function approvalPayload(): Record<string, unknown> {
   return {
@@ -82,6 +90,17 @@ export function approvalPayload(): Record<string, unknown> {
       sound: "default",
     },
     nudge: 1,
+  };
+}
+
+/** A content-free *recall* of the wake tickle. A silent background push (`content-available`, no
+ * alert/sound) that wakes the phone in the background so it can `removeDeliveredNotifications` the
+ * tickle once an approval is resolved on another device (docs/CLOUD_INFRA.md §3). Carries only a
+ * `clear` marker — like the tickle it leaks nothing. */
+export function clearPayload(): Record<string, unknown> {
+  return {
+    aps: { "content-available": 1 },
+    clear: 1,
   };
 }
 
