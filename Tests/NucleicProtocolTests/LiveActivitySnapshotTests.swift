@@ -102,8 +102,17 @@ import Testing
         #expect(back == reg)
         let end = ClientMsg.endLiveActivity("activity-1")
         #expect(try CBORDecoder().decode(ClientMsg.self, from: CBOREncoder().encode(end)) == end)
-        let caps = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [], canPushLiveActivity: true)
+        let start = ClientMsg.registerPushToStartToken("cafef00d")
+        #expect(try CBORDecoder().decode(ClientMsg.self, from: CBOREncoder().encode(start)) == start)
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [],
+            canPushLiveActivity: true, canPushToStartLiveActivity: true)
         let capsBack = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(caps))
         #expect(capsBack.canPushLiveActivity)
+        #expect(capsBack.canPushToStartLiveActivity)
+        // A host that predates the bit decodes it as false (gate skipped), not a decode error.
+        let old = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [], canPushLiveActivity: true)
+        #expect(try CBORDecoder().decode(
+            WireCapabilities.self, from: CBOREncoder().encode(old)).canPushToStartLiveActivity == false)
     }
 }

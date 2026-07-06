@@ -104,14 +104,38 @@ export function clearPayload(): Record<string, unknown> {
   };
 }
 
+/** A silent wake that asks the phone to adopt a push-started Live Activity (iOS 17.2+): come online
+ * and register the new activity's update token so the host can keep the glance fresh and end it
+ * cleanly (UX_IOS §5.3). Like `clearPayload` it's a content-free `content-available` background push
+ * — it grants the app a moment of runtime and leaks nothing. Carries an `adopt` marker so the phone
+ * routes it distinctly from the approval `clear`. */
+export function adoptLiveActivityPayload(): Record<string, unknown> {
+  return {
+    aps: { "content-available": 1 },
+    adopt: 1,
+  };
+}
+
 /** How long a "Done" end push lingers on screen before iOS dismisses it — long enough to read the
  * finished glance, short enough not to loiter (UX_IOS §5.3). Kept in step with the phone's
  * `LiveActivityManager.doneLinger`. */
 const DONE_LINGER_SECONDS = 4;
 
-/** A Live Activity update/end push (UX_IOS §5.3). Unlike the wake tickle this carries the
+/** Static attributes + type name a push-to-start push must carry (iOS 17.2+) so ActivityKit knows
+ * which Activity to create and how to decode it. `type` must equal the phone's `ActivityAttributes`
+ * conformer name; `attributes` are its stored properties (the host name). */
+interface StartAttributes {
+  type: string;
+  attributes: unknown;
+}
+
+/** A Live Activity start/update/end push (UX_IOS §5.3). Unlike the wake tickle these carry the
  * aggregate glance (`content-state`) so the phone's lock screen stays fresh while backgrounded —
  * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here.
+ *
+ * A `start` (iOS 17.2+ push-to-start) *creates* the Activity even when the app is closed/terminated,
+ * so the glance appears without the user opening the app first — it must carry `attributes-type` +
+ * `attributes` (the static state) alongside the initial `content-state`.
  *
  * An `end` normally dismisses at once. But an `end` that *carries* a content-state is a "Done"
  * flash: iOS shows that final glance until a future `dismissal-date`, so a completed run reads as
@@ -120,15 +144,21 @@ export function liveActivityPayload(
   event: string,
   contentState: unknown | null,
   now = Date.now(),
+  start: StartAttributes | null = null,
 ): Record<string, unknown> {
   const ts = Math.floor(now / 1000);
-  const aps: Record<string, unknown> = { timestamp: ts, event: event === "end" ? "end" : "update" };
-  if (event === "end") {
+  const kind = event === "end" ? "end" : event === "start" ? "start" : "update";
+  const aps: Record<string, unknown> = { timestamp: ts, event: kind };
+  if (kind === "end") {
     // A "Done" end (content-state present) lingers; a bare end dismisses immediately.
     aps["dismissal-date"] = contentState ? ts + DONE_LINGER_SECONDS : ts;
     if (contentState) aps["content-state"] = contentState;
-  } else if (contentState) {
-    aps["content-state"] = contentState;
+  } else {
+    if (contentState) aps["content-state"] = contentState;
+    if (kind === "start" && start) {
+      aps["attributes-type"] = start.type;
+      aps["attributes"] = start.attributes;
+    }
   }
   return { aps };
 }
@@ -212,6 +242,20 @@ export async function sendApnsClear(
     collapseId: APPROVAL_COLLAPSE_ID,
     priority: "5",
   });
+}
+
+/** Send the silent "adopt" wake (a `background` push at priority 5, Apple's requirement for a
+ * `content-available`-only push). Unlike the approval clear it rides no collapse-id — it isn't
+ * recalling a delivered alert, just granting the app runtime to register a push-started activity's
+ * token — so it must not coalesce with (or evict) the approval tickle. */
+export async function sendApnsAdopt(
+  cfg: ApnsConfig,
+  deviceToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, deviceToken, payload, "background", cfg.topic, now, fetchImpl, { priority: "5" });
 }
 
 /** Send to a Live Activity's per-activity push token (a different topic + push type than an
