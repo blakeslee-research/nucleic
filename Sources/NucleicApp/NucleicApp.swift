@@ -63,7 +63,8 @@ struct NucleicApp: App {
             let conflictCoordinator = ConflictCoordinator()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-                containerManager: containerManager, conflictCoordinator: conflictCoordinator
+                containerManager: containerManager, macVMManager: macVMManager,
+                conflictCoordinator: conflictCoordinator
             ) { session in
                 switch session.backend {
                 case .codex:
