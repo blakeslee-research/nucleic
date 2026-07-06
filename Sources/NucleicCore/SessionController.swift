@@ -125,12 +125,14 @@ public actor SessionController {
         return sandbox.allowHostExec
     }
 
-    /// macOS-VM opt-in: exposes the `mac_vm_exec` tool (an isolated per-session macOS VM) only when
-    /// the macOS-VM service is enabled app-wide, the session is sandboxed (so the agent otherwise
-    /// lacks the Mac toolchain), and the host is Apple silicon. The per-agent-VM safe alternative to
-    /// the shared-host `host_exec` for Mac-only builds/tests (docs/MACOS_VM.md).
+    /// macOS-VM opt-in: exposes the `mac_vm_exec` tool (an isolated per-session macOS VM) only when the
+    /// user has opted sandboxed sessions in (`MacVMSettings.exposeByDefault`, which itself requires the
+    /// service enabled), the session is sandboxed (so the agent otherwise lacks the Mac toolchain), and
+    /// the host is Apple silicon. Off by default — a macOS VM is heavy — so enabling the service alone
+    /// doesn't hand every session a real Mac. The per-agent-VM safe alternative to the shared-host
+    /// `host_exec` for Mac-only builds/tests (docs/MACOS_VM.md).
     private var allowsMacVMExec: Bool {
-        guard MacVMSettings.serviceEnabled, MacVMManager.isSupported else { return false }
+        guard MacVMSettings.exposeByDefault, MacVMManager.isSupported else { return false }
         return isSandboxed
     }
 
