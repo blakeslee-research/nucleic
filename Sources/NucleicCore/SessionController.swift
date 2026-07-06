@@ -215,13 +215,26 @@ public actor SessionController {
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
     /// (Node/npm, Python/pip, make/gcc — see containers/nucleic-sandbox/Dockerfile) and routes
     /// Swift/macOS builds to the host via `host_exec` when that's permitted.
-    static func sandboxBuildGuidance(allowHostExec: Bool) -> String {
+    static func sandboxBuildGuidance(allowHostExec: Bool, allowMacVMExec: Bool = false) -> String {
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
             host. The container has Node/npm, Python 3 (python3/pip), and a C/C++ toolchain \
             (make, gcc, g++) — use these to build and test JavaScript, Python, and C/C++ code \
             directly. It does NOT have the Swift or Xcode toolchain installed.
             """
+        // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
+        // body below, so the agent learns it has an isolated Mac available for end-to-end work.
+        let macVM = allowMacVMExec ? "\n\n" + """
+            You also have a `mac_vm_exec` tool: it runs a command inside THIS session's own isolated \
+            macOS VM (a real, disposable Mac, separate from both this container and the shared host). \
+            PREFER it over host_exec for Mac-only work — Xcode builds, `xcrun simctl` simulator runs, \
+            running a built .app, codesign, or any true end-to-end test of a Mac/iOS build — because \
+            each agent gets its own VM, so parallel agents never corrupt each other's builds the way \
+            they can on the one shared host. Your repo is shared into the VM at \
+            `/Volumes/My Shared Files/workspace`. Like host_exec, calling the tool IS how you request \
+            approval; pass a `reason` explaining why the task needs the macOS toolchain. The first \
+            call boots the VM (a minute or two); later calls reuse it.
+            """ : ""
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
