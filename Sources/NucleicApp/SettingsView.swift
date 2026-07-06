@@ -41,8 +41,10 @@ struct SettingsView: View {
                 sidebarSection(.connectivity)
             }
             .navigationSplitViewColumnWidth(min: 224, ideal: 224, max: 260)
-            // Settings should always show its sidebar, so drop the collapse control.
+            // Settings should always show its sidebar: drop the manual collapse control, and pin the
+            // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
+            .background { SidebarColumnConfigurator(controller: sidebarColumn) }
         } detail: {
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
