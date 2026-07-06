@@ -643,12 +643,6 @@ private struct ControlSettingsTab: View {
     var body: some View {
         Form {
             Section("Nucleic Control") {
-                Text("Nucleic Control repos are cloned under ~/.nucleic/control/ and managed by "
-                     + "Nucleic — kept out of iCloud, sandboxed in one shared container, with a "
-                     + "`git` interceptor for reliable merge detection and file locking, and "
-                     + "eligible for autoship. It requires the container service.")
-                    .settingsCaption()
-
                 if !containerServiceEnabled {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
