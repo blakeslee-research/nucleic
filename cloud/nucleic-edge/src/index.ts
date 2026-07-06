@@ -253,7 +253,7 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
   if (!cfg) return new Response("apns not configured", { status: 503 });
 
   const body = (await safeJson(request)) as
-    | { deviceId?: string; token?: string; env?: string; event?: string; contentState?: unknown }
+    | { deviceId?: string; token?: string; env?: string; topic?: string; event?: string; contentState?: unknown }
     | null;
   if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
   // Same scoping as wake: a host may only reach devices it registered (404 either way).
@@ -262,8 +262,12 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
 
   const apsEnv =
     body.env === "production" ? "production" : body.env === "sandbox" ? "sandbox" : (rec.env ?? cfg.env);
+  // The push body's topic wins (freshest, from this phone's hello), then the stored record, then
+  // the worker's configured fallback. `sendLiveActivityApns` appends `.push-type.liveactivity`.
+  const topic = body.topic ?? rec.topic ?? cfg.topic;
   const payload = liveActivityPayload(body.event ?? "update", body.contentState ?? null);
-  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv }, body.token, payload);
+  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv, topic }, body.token, payload);
+  logPush("liveActivity", body.deviceId, `${topic}.push-type.liveactivity`, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
 }
 
