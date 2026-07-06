@@ -17,7 +17,11 @@
 #   5. CRITICAL: appends the toolchain PATH to /etc/zshenv so NON-login, non-interactive SSH shells
 #      (how the engine runs commands) can see node/npm/python/xcodebuild. .zprofile/.zshrc are NOT
 #      sourced by those shells; /etc/zshenv always is.
-#   6. Warms the iOS simulator, then shuts the guest DOWN cleanly so the base can be cloned.
+#   6. Warms the iOS simulator.
+#   7. COMPUTER USE (GUI automation): installs cliclick at /usr/local/bin, enables auto-login for the
+#      agent (so a headless boot has an Aqua session), and pre-grants Screen Recording + Accessibility
+#      in the SYSTEM TCC.db so screencapture/cliclick work unattended (needs SIP off — see Phase 7).
+#   8. Shuts the guest DOWN cleanly so the base can be cloned.
 #
 # Run it as the `agent` user (it will `sudo` for the system-level bits). It's idempotent — safe to
 # re-run. Some steps (Remote Login, first-launch) may prompt or need Full Disk Access for Terminal.
