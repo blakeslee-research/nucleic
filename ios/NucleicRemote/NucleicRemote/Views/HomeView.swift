@@ -96,8 +96,6 @@ struct HomeView: View {
                     if !running.isEmpty { InProgressSessions(sessions: running) }
 
                     QuickTodos()
-
-                    StartChatComposer(focusNewChat: focusNewChat)
                 }
                 .padding()
                 // Cap + center the dashboard on a wide iPad so it reads like the Mac home rather
