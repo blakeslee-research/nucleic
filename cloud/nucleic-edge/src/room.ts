@@ -210,6 +210,14 @@ export class Room implements DurableObject {
         }
         break;
       }
+      case "clear": {
+        // The counterpart to "wake": recall a disconnected phone's approval tickle once the
+        // approval was resolved elsewhere. Host-only, same as wake.
+        if (me?.role === "host" && typeof msg.deviceId === "string") {
+          await this.clear(msg.deviceId);
+        }
+        break;
+      }
     }
   }
 
