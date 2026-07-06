@@ -409,6 +409,17 @@ around it.
    API today; a future revision could move guest interaction onto **vsock** (as the container control
    plane did — see [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md)) to drop the NAT/DHCP dependency and
    the local-`ssh`-client indirection entirely. 🟡
+7. **Residual shared-*source* collision under nvrsion.** Each session gets its own VM, so the
+   per-VM isolation removes the shared-host-toolchain thrash and the shared-DerivedData corruption
+   (`xcodebuild` writes DerivedData to a VM-local `~/Library/Developer/Xcode/DerivedData`, so two
+   agents building the same source in different VMs do **not** collide). The one residual case: a
+   tool that writes its build products *into the source tree* — notably SwiftPM's `.build/` — under
+   an **nvrsion** project, where sessions share one trunk worktree and the VM shares that live host
+   directory read-write into each guest. Two concurrent in-VM `swift build`s there would write the
+   same `.build/`. Non-nvrsion sessions each have their own worktree, so they're unaffected; and the
+   dominant Xcode case is VM-local. Mitigation if it bites: redirect SwiftPM's `--scratch-path` to a
+   VM-local dir, or route `mac_vm_exec` through the existing host-command concurrency gate
+   ([HOST_EXEC_CONCURRENCY](HOST_EXEC_CONCURRENCY.md)) for shared-trunk sessions. 🟡
 
 ---
 
