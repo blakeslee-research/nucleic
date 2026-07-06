@@ -232,6 +232,24 @@ struct SessionDetailView: View {
                 withAnimation { summaryExpanded = true }
             }
         }
+        // Re-arm the composer's orchestra glow for whichever chat is on screen — a fresh chat (or a
+        // switch back to one that already ran an orchestra turn) starts the announcement over.
+        .onChange(of: store.openSessionID, initial: true) { _, id in
+            orchestraGlowSession = id
+            orchestraTurnStarted = false
+            orchestraTurnElapsed = false
+        }
+        // Retire that glow once a turn has run start-to-finish under orchestra: arm on an orchestra
+        // turn beginning, extinguish when it ends. Guarded to the open chat so a trailing status
+        // change from a chat we just left can't touch the new one's glow.
+        .onChange(of: isBusy) { _, busy in
+            guard orchestraGlowSession == store.openSessionID else { return }
+            if busy {
+                if isOrchestra { orchestraTurnStarted = true }
+            } else if orchestraTurnStarted {
+                orchestraTurnElapsed = true
+            }
+        }
         // While a turn is in flight, keep the shared-container download indicator fresh so the
         // working row can attribute a slow first response to the sandbox still downloading. Cheap
         // (one actor hop, no I/O); polls only while busy and refreshes once on the way out to clear
