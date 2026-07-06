@@ -951,6 +951,77 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Gate + run a `mac_vm_exec` call: like `host_exec`, it always surfaces an explicit approval
+    /// (unless the user chose "Allow for this session"), then boots or reuses **this session's own**
+    /// isolated macOS VM and runs the command inside it over SSH. `hostWorktree` is shared into the VM
+    /// so the build sees the repo (guest path `/Volumes/My Shared Files/workspace`). Because each
+    /// session gets a distinct VM, there is no shared-host concurrency gate — parallel agents don't
+    /// collide the way they do on `host_exec`.
+    private func handleMacVMExecCall(
+        _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMExecReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        // Every accepted call must justify why it needs the macOS VM; empty/vague is refused (reuse the
+        // host_exec reason gate — same "deliberate escape hatch" intent).
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+
+        if !macVMExecSessionGranted {
+            let request = ApprovalRequest(
+                id: .generate(),
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+                toolCallID: nil,
+                toolName: MCPApprovalServer.qualifiedMacVMExecToolName,
+                input: .object([
+                    "command": .string(call.command),
+                    "reason": .string(call.reason),
+                ]),
+                title: "Run in macOS VM: \(Self.oneLine(call.command))",
+                risk: .hostExec,
+                createdAt: configuration.now())
+            emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+            let resolved = await approvals.waitForDecision(request)
+            emit(.approvalResolved(resolved), nativeType: nil)
+            switch resolved.decision {
+            case .deny(let reason):
+                return .denied(message: reason ?? "The user denied running in the macOS VM.")
+            case .cancelRun:
+                interruptRequested = true
+                handle?.sendSignal(SIGINT)
+                return .denied(message: "The user cancelled the run.")
+            case .allowAlways:
+                macVMExecSessionGranted = true
+            case .allow:
+                break
+            }
+        }
+
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        let vmName = MacVMManager.vmName(for: sid)
+        let shareName = "workspace"
+        let guestWorkdir = "/Volumes/My Shared Files/\(shareName)"
+        let spec = MacVMSpec(
+            name: vmName,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: guestWorkdir)
+        do {
+            // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
+            let (name, _) = try await manager.ensureRunning(spec)
+            activeMacVMName = name
+            defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
+            let result = try await manager.run(
+                name: name, command: call.command, workdir: guestWorkdir)
+            return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
+        } catch {
+            return .denied(message: "macOS VM error: \(String(describing: error))")
+        }
+    }
+
     /// How the user answered a host-command conflict prompt (HOST_EXEC §concurrency).
     private enum HostConflictResolution {
         /// "Run anyway" — a false positive; override the detector and claim the slot now.
