@@ -711,8 +711,6 @@ private struct ControlSettingsTab: View {
             Section("Nucleic Control container") {
                 LabeledContent("CPUs", value: "Auto")
                 LabeledContent("Memory", value: "Auto")
-                Text("Nucleic Control container resources are controlled dynamically and cannot be set.")
-                    .settingsCaption()
 
                 Picker("Memory management", selection: $memoryManagement) {
                     ForEach(MemoryManagementLevel.allCases, id: \.rawValue) { level in
@@ -720,41 +718,15 @@ private struct ControlSettingsTab: View {
                     }
                 }
                 .disabled(!containerServiceEnabled)
-                Text("How aggressively running sandbox VMs hand unused memory back to your Mac (via a "
-                     + "memory balloon). Conservative leaves the most headroom and reclaims the least; "
-                     + "Aggressive frees the most but is likeliest to squeeze a spiky workload. "
-                     + "Switching between levels takes effect within seconds. Requires the container "
-                     + "service.")
-                    .settingsCaption()
 
                 Toggle("Agent Lifecycle Protection", isOn: $splitContainersByBackend)
                     .disabled(!containerServiceEnabled)
-                Text("Its actual effect is agent separation: each kind of agent gets its own sandbox "
-                     + "so competing agents can't kill each other's processes (\"agenticide\"). Claude, "
-                     + "GPT (Codex), and xAI (Grok) Control sessions each get a separate shared "
-                     + "container instead of sharing one. Takes effect for sessions started after the "
-                     + "change. Requires the container service.")
-                    .settingsCaption()
 
                 Toggle("Control plane over vsock", isOn: $vsockControlPlane)
                     .disabled(!containerServiceEnabled)
-                Text("On by default: runs a Nucleic Control container's approval + interceptor "
-                     + "channel over a vsock-relayed socket instead of TCP on the VM gateway, so "
-                     + "macOS stops asking to allow incoming network connections / local-network "
-                     + "access. The agent's own internet egress still uses the gateway. Turn OFF only "
-                     + "to fall back to the legacy gateway-TCP path. Takes effect for containers "
-                     + "started after the change; requires a sandbox image with the control bridge "
-                     + "(v4+).")
-                    .settingsCaption()
 
                 Toggle("Trace shell commands", isOn: $commandTracing)
                     .disabled(!containerServiceEnabled)
-                Text("Records every command the agent runs in a Bash tool call (command line, cwd, "
-                     + "exit code, duration) for the activity feed, via a bash trap that fires before "
-                     + "each command. Adds per-command shell overhead on build/test-heavy turns, so "
-                     + "it's off by default. The git/gh interception the conflict and merge system "
-                     + "relies on is unaffected. Takes effect for agent turns started after the change.")
-                    .settingsCaption()
             }
 
             Section("Maintenance") {
