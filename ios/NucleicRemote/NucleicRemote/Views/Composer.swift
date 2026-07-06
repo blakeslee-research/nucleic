@@ -97,7 +97,7 @@ struct StartChatComposer: View {
                     .lineLimit(1...5)
                     .padding(.vertical, 3)
                     .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
-                    .keyboardDismissable()
+                    .focused(focus)
                 Button {
                     if let project = selected {
                         let branch = baseBranch.trimmingCharacters(in: .whitespaces)
