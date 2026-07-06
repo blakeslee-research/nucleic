@@ -82,6 +82,15 @@ public enum ClientMsg: Sendable, Equatable {
     /// The phone's Live Activity ended (dismissed / all idle) — stop pushing to it. Carries the
     /// activity id. Same gating as `registerLiveActivity`.
     case endLiveActivity(String)
+
+    /// Ask a connected Mac to open a pairing window and hand back its join code so the phone can
+    /// display it — the "add a device to this mesh" button. The host answers with
+    /// `HostMsg.pairingCode`. `.control` scope; send only when the host advertised
+    /// `WireCapabilities.canMintPairingCode` (an older host throws on the unknown tag).
+    case requestPairingCode
+    /// Close the pairing window opened by `requestPairingCode` (the phone dismissed the sheet) so
+    /// the one-time secret doesn't stay armed. Same gating as `requestPairingCode`.
+    case cancelPairingCode
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
