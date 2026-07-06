@@ -132,12 +132,17 @@ public actor PushRelayClient {
         }
     }
 
-    /// Ask the relay to wake a phone (content-free APNS tickle). Throttled per device.
-    public func wake(deviceID: String) async {
+    /// Ask the relay to wake a phone (content-free APNS tickle). Throttled per device. `question`
+    /// tags the wake so the relay's alert reads "waiting for your answer" when the block is an agent
+    /// question (`AskUserQuestion`) rather than a tool approval — the only detail the content-free
+    /// tickle carries is this block *category*, not the question itself.
+    public func wake(deviceID: String, question: Bool = false) async {
         let now = Date()
         if let last = lastWake[deviceID], now.timeIntervalSince(last) < Self.wakeInterval { return }
         lastWake[deviceID] = now
-        _ = await authedPost("/v1/push/notify", body: ["deviceId": deviceID])
+        var body = ["deviceId": deviceID]
+        if question { body["kind"] = "question" }
+        _ = await authedPost("/v1/push/notify", body: body)
     }
 
     /// Ask the relay to silently wake a phone so it comes online and registers a push-started Live

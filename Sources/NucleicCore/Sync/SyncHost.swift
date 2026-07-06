@@ -330,38 +330,28 @@ public actor SyncHost {
         }
     }
 
-    /// Pending approvals across every live session — the same aggregate the Live Activity glance
-    /// sums. Zero means no session is blocked on a human, so the wake tickle can be recalled.
-    private func totalPendingApprovals() async -> Int {
-        await bridge.sessionSummaries().reduce(0) { $0 + $1.pendingApprovalCount }
-    }
-
     private func fanout(_ broadcast: HostBroadcast) async {
         for handler in handlers { await handler.deliver(broadcast) }
         // An approval blocks its session on a human — wake paired phones that aren't
         // connected right now (a connected one already got the broadcast frame). The
         // push is a content-free tickle (UX_IOS §5.1); the relay throttles per device.
-        if case .approvalRequested = broadcast, let pushRelay {
+        if case .approvalRequested(let req) = broadcast, let pushRelay {
+            // An `AskUserQuestion` block waits for an *answer*, not an approval — tag the wake so the
+            // phone's lock-screen alert reads accurately (the tickle stays content-free otherwise).
+            let question = req.toolName == AskUserQuestion.toolName
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID) else { continue }
-                Task { await pushRelay.wake(deviceID: device.deviceID) }
+                Task { await pushRelay.wake(deviceID: device.deviceID, question: question) }
             }
         }
-        // The mirror image: once an approval is resolved and nothing else is pending anywhere,
-        // recall the "waiting for your approval" tickle from phones that got it while away.
-        // Gated on the aggregate hitting zero so a still-pending approval's nudge isn't dropped
-        // (its own wake already fired and won't re-fire). A connected phone clears the tickle
-        // itself off the broadcast frame; these are the ones that never saw the resolution.
-        if case .approvalResolved = broadcast, let pushRelay, await totalPendingApprovals() == 0 {
-            let connected = await connectedDeviceIDs()
-            for device in await store.all() {
-                guard let token = device.pushToken, !token.isEmpty,
-                      !connected.contains(device.deviceID) else { continue }
-                Task { await pushRelay.clear(deviceID: device.deviceID) }
-            }
-        }
+        // Note: recalling the "waiting for your approval" tickle after a resolution is handled on the
+        // phone, not by a push from here. A connected phone clears the tickle off the `approvalResolved`
+        // broadcast (and reconciles the shared tickle when nothing's left); an away phone clears it on
+        // its next foreground. We deliberately do *not* send a silent background "clear" push: that
+        // relaunches a terminated app, and a background relaunch that reconnects into an empty session
+        // list can tear down a push-started Live Activity before the app re-adopts it.
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —
         // refresh the Live Activity for phones registered for push. Off the fanout path (a
         // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.

@@ -81,11 +81,14 @@ export async function apnsJwt(cfg: ApnsConfig, now = Date.now(), cache: JwtCache
  * `NotificationRouter.approvalTickleIdentifier` on the phone. */
 export const APPROVAL_COLLAPSE_ID = "approval-pending";
 
-/** A wake "tickle": carries no code, transcript, or approval detail. */
-export function approvalPayload(): Record<string, unknown> {
+/** A wake "tickle": carries no code, transcript, or approval detail — just the *category* of block
+ * so the phone shows an accurate alert. `question` picks the wording: an agent question
+ * (`AskUserQuestion`) waits for an *answer*, everything else waits for an *approval*. Both ride the
+ * same collapse-id (a session blocked on either is one attention item, recalled by one clear). */
+export function approvalPayload(question = false): Record<string, unknown> {
   return {
     aps: {
-      alert: { "loc-key": "approval.pending" },
+      alert: { "loc-key": question ? "question.pending" : "approval.pending" },
       "interruption-level": "time-sensitive",
       sound: "default",
     },

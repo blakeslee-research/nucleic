@@ -161,10 +161,9 @@ struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
     let days: Int
     /// Streak freezes in reserve (one earned per five days), each able to cover a missed day.
-    /// Shown as a small iced-blue snowflake tally beside the count when any are banked.
+    /// Surfaced only in the tooltip (`helpText`), not as an on-card counter.
     var freezes: Int = 0
 
-    @Environment(\.appPalette) private var palette
     /// Drives the repeating charge pulse; toggled on appear so the animation runs forever.
     @State private var charged = false
 
@@ -209,22 +208,16 @@ struct StreakBadge: View {
                 .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
                            value: pulsing)
                 .onAppear { charged = true }
+                // A fixed leading slot pins the bolt in place: the glyph grows with the streak
+                // but its footprint doesn't, so it stays locked to the left of the count and
+                // never drifts into or overlaps the "day streak" label.
+                .frame(width: 32, alignment: .center)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(days)")
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
                 Text("day streak")
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
-            }
-            // Banked freezes: a small iced-blue snowflake tally, shown only when the streak is
-            // live and at least one freeze is in reserve.
-            if active && freezes > 0 {
-                HStack(spacing: 3) {
-                    Image(systemName: "snowflake")
-                    Text("\(freezes)").monospacedDigit()
-                }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(palette.frozen)
             }
         }
         .opacity(active ? 1 : 0.55)

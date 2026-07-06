@@ -241,7 +241,10 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
   [cloudflare-apns2](https://github.com/FiveSheepCo/cloudflare-apns2).
 - Content-free payload, e.g.
   `{"aps":{"alert":{"loc-key":"approval.pending"},"interruption-level":"time-sensitive","sound":"default"},"roomID":"…","nudge":1}`.
-  Optionally pair a `content-available:1` background push so the app can pre-connect silently.
+  The only detail it carries is the block *category*: a `notify` tagged `kind:"question"` swaps the
+  `loc-key` to `question.pending` ("…waiting for your answer") for an `AskUserQuestion` block, vs
+  `approval.pending` ("…waiting for your approval") for a tool approval. Optionally pair a
+  `content-available:1` background push so the app can pre-connect silently.
 - **Recall (`/v1/push/clear`).** The tickle rides a stable `apns-collapse-id` (`approval-pending`),
   so repeat wakes coalesce into one lock-screen alert *and* the delivered notification has a known
   identifier. When an approval is resolved on any device and nothing else is pending, the host asks
