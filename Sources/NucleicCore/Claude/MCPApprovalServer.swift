@@ -1059,6 +1059,33 @@ public actor MCPApprovalServer {
                 let reply = await macVMExecHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
+            case Self.macVMComputerToolName:
+                let call = MacVMComputerCall(
+                    action: arguments?["action"]?.stringValue ?? "screenshot",
+                    x: arguments?["x"]?.intValue,
+                    y: arguments?["y"]?.intValue,
+                    text: arguments?["text"]?.stringValue,
+                    scrollDirection: arguments?["scroll_direction"]?.stringValue,
+                    scrollAmount: arguments?["scroll_amount"]?.intValue,
+                    durationMs: arguments?["duration_ms"]?.intValue)
+                guard let macVMComputerHandler = macVMComputerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMComputerReply.denied(message: "VM computer-use is not enabled.")
+                            .deniedJSON())
+                }
+                // Runs the action in the VM and returns the post-action screenshot as image content.
+                switch await macVMComputerHandler(call) {
+                case .denied(let message):
+                    return toolResult(
+                        id: id, text: MacVMComputerReply.denied(message: message).deniedJSON())
+                case .ok(let text, let image):
+                    if let image {
+                        return toolResult(id: id, text: text, imagePNGBase64: image)
+                    }
+                    return toolResult(id: id, text: text)
+                }
+
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
             }
