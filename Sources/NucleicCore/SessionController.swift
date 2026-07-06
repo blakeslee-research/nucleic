@@ -250,6 +250,18 @@ public actor SessionController {
             approval; pass a `reason` explaining why the task needs the macOS toolchain. The first \
             call boots the VM (a minute or two); later calls reuse it.
             """ : ""
+        let computer = allowMacVMComputer ? "\n\n" + """
+            You can also SEE and OPERATE the macOS VM's screen with the `mac_vm_computer` tool — use \
+            the VM as your own Mac. It's a computer-use loop: each call performs one action (screenshot, \
+            click, type, key, launch_app, …) and returns a screenshot of the VM screen, so work \
+            iteratively: screenshot → decide → act → screenshot. Reach for it to visually debug a \
+            macOS/iOS app you built (launch it and look at / click through its window), drive the Xcode \
+            or Simulator UI, or check how something renders — things a headless command can't show you. \
+            Coordinates are the screen's real pixels (target exactly what you see). These actions run in \
+            the VM sandbox and are NOT individually approved, so you can move quickly. Prefer \
+            `mac_vm_exec` for headless build/test; use `mac_vm_computer` when you need to look at or \
+            operate the screen.
+            """ : ""
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
