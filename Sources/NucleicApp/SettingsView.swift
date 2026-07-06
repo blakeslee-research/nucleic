@@ -50,6 +50,15 @@ struct SettingsView: View {
         .onChange(of: selection) { _, pane in if let pane { storedPane = pane.rawValue } }
     }
 
+    /// One titled sidebar section listing its group's panes as selectable rows.
+    private func sidebarSection(_ group: SettingsGroup) -> some View {
+        Section(group.title) {
+            ForEach(group.panes) { pane in
+                Label(pane.title, systemImage: pane.symbol).tag(pane)
+            }
+        }
+    }
+
     /// The content column for the current selection. Each case is an existing `Form`-based pane view.
     @ViewBuilder private var detailPane: some View {
         switch selection ?? .general {
