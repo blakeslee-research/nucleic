@@ -1,6 +1,12 @@
 import Foundation
 import NucleicProtocol
 import Security
+import os
+
+/// Push failures are best-effort and were previously silent; log them so a mis-addressed push
+/// (e.g. APNs `BadTopic` for a per-channel build, `BadDeviceToken` for an env mismatch) is
+/// visible in the Mac's Console instead of vanishing. The relay logs the APNs `reason` itself.
+private let pushLog = Logger(subsystem: "com.nucleic", category: "push")
 
 /// The host's out-of-band push path (docs/CLOUD_INFRA.md §3): upload each paired phone's
 /// APNS token to the relay (`POST /v1/push/register`) and ask it to wake a phone that isn't
