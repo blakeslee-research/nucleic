@@ -6,11 +6,17 @@ capture, **CGEvent** for raw input — reached from the host over **vsock**. It 
 `mac_vm_computer` transport (SSH → `launchctl asuser` → `screencapture`/`cliclick` → base64), which is
 a stack of shims over those same frameworks.
 
-**Status:** design / spec. Not implemented. The vsock transport and the AXUIElement surface below are
-verified against Apple's live documentation (see §11 sources); the one empirical claim to validate on a
-real guest (guest-side vsock `listen`, and AX/CGEvent behaviour under the Tahoe framebuffer bug) is
-called out in §9 and §10. Companion to [MACOS_VM](MACOS_VM.md) (which this augments) and
-[VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the Linux container).
+**Status:** implemented through §13 phases 1–4 (code + provisioning), **pending real-guest
+validation** (§13 phase 5 / §14). What exists: the guest agent (`guest/NucleicVMAgent` — its own
+SwiftPM package, macOS 14 floor — vsock listener, all §4 ops), the host side (`MacVMAgentClient` +
+the `VZVirtioSocketDevice` config + the ping-probe/fallback routing in `MacVMEngine+ComputerAgent`),
+the extended `mac_vm_computer` tool surface (`ax_*` actions + `ref`/`value`), the app-bundle build
+(`scripts/build-vm-agent.sh`), and provisioning Phase 7d (`scripts/provision-macos-guest.sh`). The
+empirical claims to validate on a real guest (guest-side vsock `listen`, and AX/CGEvent behaviour
+under the Tahoe framebuffer bug) are called out in §9 and §10 — until then the SSH path remains the
+proven default and the agent is strictly additive. Companion to [MACOS_VM](MACOS_VM.md) (which this
+augments) and [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the
+Linux container).
 
 ---
 
