@@ -85,9 +85,18 @@ export function approvalPayload(): Record<string, unknown> {
   };
 }
 
+/** How long a "Done" end push lingers on screen before iOS dismisses it — long enough to read the
+ * finished glance, short enough not to loiter (UX_IOS §5.3). Kept in step with the phone's
+ * `LiveActivityManager.doneLinger`. */
+const DONE_LINGER_SECONDS = 4;
+
 /** A Live Activity update/end push (UX_IOS §5.3). Unlike the wake tickle this carries the
  * aggregate glance (`content-state`) so the phone's lock screen stays fresh while backgrounded —
- * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here. */
+ * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here.
+ *
+ * An `end` normally dismisses at once. But an `end` that *carries* a content-state is a "Done"
+ * flash: iOS shows that final glance until a future `dismissal-date`, so a completed run reads as
+ * finished for a beat before it clears rather than vanishing the instant it ends. */
 export function liveActivityPayload(
   event: string,
   contentState: unknown | null,
@@ -95,8 +104,13 @@ export function liveActivityPayload(
 ): Record<string, unknown> {
   const ts = Math.floor(now / 1000);
   const aps: Record<string, unknown> = { timestamp: ts, event: event === "end" ? "end" : "update" };
-  if (event === "end") aps["dismissal-date"] = ts;
-  else if (contentState) aps["content-state"] = contentState;
+  if (event === "end") {
+    // A "Done" end (content-state present) lingers; a bare end dismisses immediately.
+    aps["dismissal-date"] = contentState ? ts + DONE_LINGER_SECONDS : ts;
+    if (contentState) aps["content-state"] = contentState;
+  } else if (contentState) {
+    aps["content-state"] = contentState;
+  }
   return { aps };
 }
 
