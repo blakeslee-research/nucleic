@@ -354,25 +354,31 @@ extension MacVMEngine {
     // MARK: - Restore-image API bridges (completion-handler → async)
 
     static func fetchLatestRestoreImage() async throws -> VZMacOSRestoreImage {
-        try await withCheckedThrowingContinuation { cont in
+        // `VZMacOSRestoreImage` isn't Sendable; box it to cross the completion-handler → continuation
+        // boundary (it's freshly minted here and untouched until it reaches the actor — a safe hand-off).
+        let box: UncheckedSendableBox<VZMacOSRestoreImage> = try await withCheckedThrowingContinuation {
+            cont in
             VZMacOSRestoreImage.fetchLatestSupported { result in
                 switch result {
-                case .success(let image): cont.resume(returning: image)
+                case .success(let image): cont.resume(returning: UncheckedSendableBox(value: image))
                 case .failure(let error): cont.resume(throwing: error)
                 }
             }
         }
+        return box.value
     }
 
     static func loadRestoreImage(at url: URL) async throws -> VZMacOSRestoreImage {
-        try await withCheckedThrowingContinuation { cont in
+        let box: UncheckedSendableBox<VZMacOSRestoreImage> = try await withCheckedThrowingContinuation {
+            cont in
             VZMacOSRestoreImage.load(from: url) { result in
                 switch result {
-                case .success(let image): cont.resume(returning: image)
+                case .success(let image): cont.resume(returning: UncheckedSendableBox(value: image))
                 case .failure(let error): cont.resume(throwing: error)
                 }
             }
         }
+        return box.value
     }
 
     /// Create a sparse disk image file of `sizeBytes` (grows on demand on APFS).
