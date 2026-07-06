@@ -201,6 +201,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canSyncTranscripts) ?? false
         self.canPushLiveActivity =
             try c.decodeIfPresent(Bool.self, forKey: .canPushLiveActivity) ?? false
+        self.canMintPairingCode =
+            try c.decodeIfPresent(Bool.self, forKey: .canMintPairingCode) ?? false
     }
 }
 
