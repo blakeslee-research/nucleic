@@ -373,6 +373,17 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleHostExecCall(call, workdir: workdir)
                 }
             }
+            // macOS-VM bridge: when this run opts in AND a VM manager is wired, expose `mac_vm_exec`.
+            // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
+            // once granted, boots/reuses this session's isolated macOS VM and runs the command inside
+            // it over SSH — the Mac-native, per-agent alternative to the shared-host `host_exec`.
+            if run.allowMacVMExec, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerMacVMExec(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMExecCall(call, hostWorktree: hostWorktree)
+                }
+            }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
