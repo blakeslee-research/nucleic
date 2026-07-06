@@ -3,11 +3,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   APPROVAL_COLLAPSE_ID,
+  adoptLiveActivityPayload,
   apnsJwt,
   approvalPayload,
   clearPayload,
   liveActivityPayload,
   sendApns,
+  sendApnsAdopt,
   sendApnsClear,
   sendLiveActivityApns,
   type ApnsConfig,
