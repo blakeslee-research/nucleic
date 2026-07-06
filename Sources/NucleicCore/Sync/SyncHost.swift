@@ -33,6 +33,11 @@ public actor SyncHost {
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+    /// Each phone's APNs topic (its own bundle id), reported in its `hello`. Per-channel builds
+    /// are suffixed (…`.canary`), and APNs `BadTopic`-rejects a push whose topic isn't the target
+    /// app's bundle id — so wake + Live Activity pushes must carry *this* device's topic, not one
+    /// hardcoded relay-side. Kept across disconnects alongside the Live Activity token.
+    private var deviceTopics: [String: String] = [:]
 
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
