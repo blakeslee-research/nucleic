@@ -1,8 +1,8 @@
 import Foundation
 import NucleicProtocol
-#if arch(arm64)
+// Unconditional: `VZVirtioSocketConnection` (unlike the arm64-only `VZMac*` guest APIs) exists on
+// both architectures, and the client actor must be a real type wherever the engine compiles.
 import Virtualization
-#endif
 
 /// Wire constants + framing for the host ⇄ in-guest-agent protocol
 /// (docs/MACOS_VM_NATIVE_AGENT.md §3–§4): NDJSON over vsock — one JSON request object per line
