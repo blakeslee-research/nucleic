@@ -771,11 +771,6 @@ private struct ControlSettingsTab: View {
                     }
                 }
                 .disabled(!containerServiceEnabled || recreating || restarting)
-                Text("Deletes the shared Nucleic Control container and its sandbox image, then "
-                     + "rebuilds both from scratch on the next Control session — use this to pick "
-                     + "up a new toolchain or recover a wedged container. A Control session that's "
-                     + "mid-turn will lose its container and need to retry.")
-                    .settingsCaption()
             }
         }
         .formStyle(.grouped)
