@@ -182,7 +182,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canFetchDiff: Bool = false, canListPeers: Bool = false,
         canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false,
         canSyncRoster: Bool = false, canSyncTranscripts: Bool = false,
-        canPushLiveActivity: Bool = false, canMintPairingCode: Bool = false
+        canPushLiveActivity: Bool = false, canPushToStartLiveActivity: Bool = false,
+        canMintPairingCode: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
