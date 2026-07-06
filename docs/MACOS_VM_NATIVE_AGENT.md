@@ -325,11 +325,22 @@ present.
   bounced after provisioning writes the rows. If a grant is missing at runtime the agent reports it in the
   `ping` reply (via `AXIsProcessTrusted` + the `CGPreflight*` checks) so the host can surface an actionable
   "agent present but not authorized" state rather than silently failing.
-- **Packaging:** build + code-sign `NucleicVMAgent.app` on the host (ad-hoc or Developer ID is fine for a
-  local VM; no notarization needed to run inside the guest, and no special entitlements beyond TCC).
-  Bake it into the base image (e.g. `/Library/Nucleic/NucleicVMAgent.app`) and install a LaunchAgent
-  (`~agent/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist`, `RunAtLoad`, `KeepAlive`) so it
-  starts in the Aqua session at auto-login. This extends `scripts/provision-macos-guest.sh` Phase 7.
+- **Packaging:** a real signed **`.app` bundle** is mandatory-in-practice, not just tidy — on macOS 26
+  (Tahoe) ScreenCaptureKit returns error **`-3801` ("declined")** for a bare (non-bundled) executable
+  *even when its TCC row shows `auth_value=2`*, and the binary doesn't even appear in the Screen Recording
+  settings list. So: ship `NucleicVMAgent.app` with a `CFBundleIdentifier`, an `NSScreenCaptureUsageDescription`,
+  and **hardened runtime** (`codesign --options runtime`). **Sign with a stable identity** (Developer ID, or a
+  self-signed cert baked into the image) — **not ad-hoc**: TCC keys the grant to the app's *designated
+  requirement* (the `csreq` blob), and an ad-hoc signature changes identity every build, so a pre-inserted
+  TCC row stops matching after a rebuild. **Notarization is not required** (the app is never quarantined
+  inside the guest); strip any quarantine xattr (`xattr -dr com.apple.quarantine`) when baking it in.
+  Install to e.g. `/Applications/NucleicVMAgent.app` + a LaunchAgent at
+  `/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist` (`ProgramArguments` → the bundle's
+  `Contents/MacOS/NucleicVMAgent`, `RunAtLoad`, `KeepAlive`, `LimitLoadToSessionType=Aqua`,
+  `AssociatedBundleIdentifiers`) so it runs in the auto-login Aqua session. This extends
+  `scripts/provision-macos-guest.sh` Phase 7. The TCC pre-grant rows use `client_type=0` (bundle id),
+  `auth_value=2`, and the app's `csreq` blob (`codesign -d -r- … | csreq -r- -b …`) in the **system**
+  `TCC.db`; reboot so `tccd` reloads.
 - **macOS 27 note:** `VZMacGuestProvisioningOptions` (27 host+guest) could later inject the account +
   enable auto-login declaratively, trimming the manual Setup-Assistant step — orthogonal to this agent,
   but it pairs well (both reduce base-image hand-work). See [MACOS_VM](MACOS_VM.md) §4.4.
