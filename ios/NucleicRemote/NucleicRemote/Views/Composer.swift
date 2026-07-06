@@ -1,9 +1,9 @@
 import SwiftUI
 import NucleicProtocol
 
-/// Start a new chat, presented in the `NewChatSheet` that the floating "+" opens. Styled as the
-/// same Liquid Glass composer bar the open session carries, for consistency: picks a project (or
-/// is scoped to one), types a prompt, optionally toggles Auto.
+/// Start a new chat, revealed as a floating bar when the "+" is tapped (see `NewChatAffordance`).
+/// Styled as the same Liquid Glass composer bar the open session carries, for consistency: picks a
+/// project (or is scoped to one), types a prompt, optionally toggles Auto.
 struct StartChatComposer: View {
     @EnvironmentObject var store: RemoteStore
     /// Called after a chat is kicked off, so the presenting sheet can dismiss itself.
