@@ -306,6 +306,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
     @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
     @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
+    @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
