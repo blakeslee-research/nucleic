@@ -983,6 +983,8 @@ final class RemoteStore: ObservableObject {
         connection(owningSession: target)?.openSessionID = nil
         openSessionID = nil
         openSessionHostID = nil
+        // Persist the final transcript before clearing it, so it's warm for the next open / offline.
+        flushOpenTranscript(target, openEvents)
         openEvents = []
         openApprovals = []
         openDiff = nil
