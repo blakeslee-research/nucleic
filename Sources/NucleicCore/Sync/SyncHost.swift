@@ -255,7 +255,7 @@ public actor SyncHost {
     /// Recompute the aggregate glance from the host's live sessions and push it to every
     /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
     private func performLiveActivityPush() async {
-        guard let pushRelay, !liveActivityTokens.isEmpty else { return }
+        guard let pushRelay, !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty else { return }
         let summaries = await bridge.sessionSummaries()
         let snapshot = LiveActivitySnapshot.build(from: summaries)
         // When work just finished, the end push carries a "Done" glance (with a lingered dismissal
