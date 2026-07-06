@@ -141,7 +141,7 @@ sudo xcodebuild -runFirstLaunch 2>/dev/null || true
 sudo xcodebuild -license accept 2>/dev/null || true
 
 # ── Phase 4: Homebrew + dev tools ────────────────────────────────────────────────────────────────
-echo "▸ [4/6] Installing Homebrew + dev tools …"
+echo "▸ [4/8] Installing Homebrew + dev tools …"
 # Apple silicon Homebrew lives in /opt/homebrew. Install non-interactively if absent.
 if [ -x /opt/homebrew/bin/brew ]; then
   BREW=/opt/homebrew/bin/brew
