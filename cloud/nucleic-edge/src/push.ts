@@ -69,6 +69,10 @@ export interface PushRegisterBody {
   deviceId?: string;
   token?: string;
   env?: string;
+  /** The phone's APNs topic = its own bundle id. Per-channel builds are suffixed
+   * (…`.beta` / …`.canary`); APNs `BadTopic`-rejects a push whose topic isn't the target
+   * app's bundle id, so the host reports it and we address every push to this device with it. */
+  topic?: string;
 }
 
 /** The device-token record. `hostId` scopes wakes: "admin" records predate host auth or
