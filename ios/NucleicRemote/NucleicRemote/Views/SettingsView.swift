@@ -126,7 +126,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Transcript")
                 } footer: {
-                    Text("Raw events are unrecognized backend output, shown for debugging.")
+                    Text("")
                 }
 
                 Section {
@@ -134,7 +134,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Privacy")
                 } footer: {
-                    Text("A once-a-day anonymous ping — a random install ID, app version, iOS version, and language — so we can count active installs. No account, no IP, no content.")
+                    Text("")
                 }
 
                 Section {
