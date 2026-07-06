@@ -6550,7 +6550,24 @@ extension AppStore: SyncHostBridge {
             canReceiveSessionTransfer: true,
             canSyncRoster: true,
             canSyncTranscripts: true,
-            canPushLiveActivity: true)
+            canPushLiveActivity: true,
+            canMintPairingCode: true)
+    }
+
+    /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
+    /// .requestPairingCode`): open a pairing window here — arming the one-time secret and
+    /// producing the QR, exactly as the Mac's own "Add device…" button does — and return its
+    /// join string. Nil when the sync server isn't running (no host to pair against).
+    public func mintPairingCode() async -> String? {
+        guard syncHost != nil else { return nil }
+        await beginPairing()
+        return pairingQR
+    }
+
+    /// Close the pairing window a `mintPairingCode` opened (the relaying phone dismissed its
+    /// sheet), so the one-time secret doesn't linger armed.
+    public func cancelPairingCode() async {
+        await endPairing()
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
