@@ -47,6 +47,13 @@ public struct Hello: Sendable, Codable, Equatable {
     public let scopeClaim: DeviceScope
     /// APNs token for background wake (SYNC §6); nil until push ships (M5).
     public let pushToken: String?
+    /// The client's APNs topic — its own bundle id (`Bundle.main.bundleIdentifier`). The relay
+    /// needs this to address pushes: per-channel builds have suffixed bundle ids (…`.beta` /
+    /// …`.canary`), and APNs rejects any push whose `apns-topic` isn't the target app's bundle id
+    /// with `BadTopic`. The host forwards it to the relay so wake + Live Activity pushes carry the
+    /// right topic for *this* phone's build (not a single hardcoded one). Optional on the wire — a
+    /// remote that predates it decodes as `nil` and the relay falls back to its configured topic.
+    public let pushTopic: String?
     /// The build channel this remote was cut from. The host rejects a `hello` whose channel
     /// is incompatible with its own (`ReleaseChannel.isCompatible`). Optional on the wire so a
     /// host talking to a remote that predates the field decodes it as `nil` and skips the gate.
@@ -66,6 +73,7 @@ public struct Hello: Sendable, Codable, Equatable {
         protocolVersion: Int = SyncProtocol.version,
         deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .approve, pushToken: String? = nil,
+        pushTopic: String? = nil,
         channel: ReleaseChannel? = nil,
         deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
         addresses: PeerAddresses? = nil
@@ -75,6 +83,7 @@ public struct Hello: Sendable, Codable, Equatable {
         self.deviceLabel = deviceLabel
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
+        self.pushTopic = pushTopic
         self.channel = channel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
@@ -82,7 +91,7 @@ public struct Hello: Sendable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, channel
+        case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, pushTopic, channel
         case deviceKind, clientCaps, addresses
     }
 
@@ -93,6 +102,7 @@ public struct Hello: Sendable, Codable, Equatable {
         self.deviceLabel = try c.decode(String.self, forKey: .deviceLabel)
         self.scopeClaim = try c.decode(DeviceScope.self, forKey: .scopeClaim)
         self.pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
+        self.pushTopic = try c.decodeIfPresent(String.self, forKey: .pushTopic)
         // Tolerate a remote that predates the channel gate.
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
         // Mesh P4 — absent on a pre-mesh iPhone.

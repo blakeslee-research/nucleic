@@ -173,7 +173,7 @@ export class Room implements DurableObject {
   // MARK: - Control plane (text JSON)
 
   private async handleControl(ws: WebSocket, raw: string): Promise<void> {
-    let msg: { t?: string; pushToken?: unknown; env?: unknown; deviceId?: unknown };
+    let msg: { t?: string; pushToken?: unknown; env?: unknown; topic?: unknown; deviceId?: unknown };
     try {
       msg = JSON.parse(raw);
     } catch {
@@ -189,11 +189,17 @@ export class Room implements DurableObject {
         if (me?.deviceId && typeof msg.pushToken === "string") {
           const env = msg.env === "production" ? "production" : "sandbox";
           const hostId = `room:${this.state.id.toString()}`;
-          await this.env.NUCLEIC_PUSH_TOKENS.put(
-            me.deviceId,
-            JSON.stringify({ token: msg.pushToken, env, hostId }),
-            { expirationTtl: 90 * 24 * 60 * 60 },
-          );
+          // Per-channel builds have suffixed bundle ids; store the phone's topic so `wake`
+          // addresses APNs correctly (omitted → the wake falls back to the configured topic).
+          const record: { token: string; env: string; topic?: string; hostId: string } = {
+            token: msg.pushToken,
+            env,
+            hostId,
+          };
+          if (typeof msg.topic === "string" && msg.topic) record.topic = msg.topic;
+          await this.env.NUCLEIC_PUSH_TOKENS.put(me.deviceId, JSON.stringify(record), {
+            expirationTtl: 90 * 24 * 60 * 60,
+          });
         }
         break;
       }
@@ -218,10 +224,15 @@ export class Room implements DurableObject {
     if (!cfg) return;
     const rec = await this.env.NUCLEIC_PUSH_TOKENS.get(deviceId);
     if (!rec) return;
-    const { token, env } = JSON.parse(rec) as { token: string; env?: "sandbox" | "production" };
-    // The record's environment wins (set by the phone at registration); the global
-    // APNS_ENV secret only backstops records that predate it.
-    await sendApns({ ...cfg, env: env ?? cfg.env }, token, approvalPayload());
+    const { token, env, topic } = JSON.parse(rec) as {
+      token: string;
+      env?: "sandbox" | "production";
+      topic?: string;
+    };
+    // The record's environment + topic win (set when the phone/host registered — they know the
+    // build's env and per-channel bundle id); the global APNS_ENV / APNS_TOPIC only backstop
+    // records that predate them. A wrong topic is `BadTopic`-rejected by APNs.
+    await sendApns({ ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, approvalPayload());
   }
 
   private broadcastPresence(): void {

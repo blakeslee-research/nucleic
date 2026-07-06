@@ -33,6 +33,11 @@ public actor SyncHost {
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+    /// Each phone's APNs topic (its own bundle id), reported in its `hello`. Per-channel builds
+    /// are suffixed (…`.canary`), and APNs `BadTopic`-rejects a push whose topic isn't the target
+    /// app's bundle id — so wake + Live Activity pushes must carry *this* device's topic, not one
+    /// hardcoded relay-side. Kept across disconnects alongside the Live Activity token.
+    private var deviceTopics: [String: String] = [:]
 
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
@@ -144,7 +149,16 @@ public actor SyncHost {
     /// out-of-band wake path works even for LAN-only pairings. Best-effort, off-path.
     func didReceivePushToken(deviceID: String, token: String) {
         guard let pushRelay else { return }
-        Task { await pushRelay.registerToken(deviceID: deviceID, token: token) }
+        let topic = deviceTopics[deviceID]
+        Task { await pushRelay.registerToken(deviceID: deviceID, token: token, topic: topic) }
+    }
+
+    /// Record a phone's APNs topic (its bundle id, from `hello`). Used to address every push to
+    /// that device; stored independently of the token so a Live-Activity-only phone still gets
+    /// the right topic. An empty/absent topic leaves the relay to fall back to its configured one.
+    func setPushTopic(deviceID: String, topic: String?) {
+        guard let topic, !topic.isEmpty else { return }
+        deviceTopics[deviceID] = topic
     }
 
     // MARK: - Live Activity push (UX_IOS §5.3)
@@ -163,7 +177,8 @@ public actor SyncHost {
         guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
         lastLiveActivity[deviceID] = nil
         if let pushRelay {
-            Task { await pushRelay.endLiveActivity(deviceID: deviceID, token: token) }
+            let topic = deviceTopics[deviceID]
+            Task { await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic) }
         }
     }
 
@@ -173,15 +188,17 @@ public actor SyncHost {
         guard let pushRelay, !liveActivityTokens.isEmpty else { return }
         let snapshot = LiveActivitySnapshot.build(from: await bridge.sessionSummaries())
         for (deviceID, token) in liveActivityTokens {
+            let topic = deviceTopics[deviceID]
             if let snapshot {
                 guard lastLiveActivity[deviceID] != snapshot else { continue }
                 lastLiveActivity[deviceID] = snapshot
-                await pushRelay.updateLiveActivity(deviceID: deviceID, token: token, snapshot: snapshot)
+                await pushRelay.updateLiveActivity(
+                    deviceID: deviceID, token: token, topic: topic, snapshot: snapshot)
             } else {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
                 lastLiveActivity[deviceID] = nil
-                await pushRelay.endLiveActivity(deviceID: deviceID, token: token)
+                await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic)
             }
         }
     }

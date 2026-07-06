@@ -205,6 +205,14 @@ public struct RunSpec: Sendable {
     /// Expose the `host_exec` tool so the (sandboxed) agent can request to build/run on the
     /// host, each call approval-gated and never auto-approved (HOST_EXEC).
     public let allowHostExec: Bool
+    /// Expose the `mac_vm_exec` tool so the agent can run Mac-only work (xcodebuild, simulators,
+    /// codesign) inside this session's isolated macOS VM instead of on the shared host. Each call is
+    /// approval-gated and never auto-approved. See docs/MACOS_VM.md.
+    public let allowMacVMExec: Bool
+    /// Expose the `mac_vm_computer` tool so the agent can drive the macOS VM's GUI (screenshots +
+    /// mouse/keyboard) as a Mac dev simulator. Actions run in the VM sandbox and are NOT individually
+    /// approval-gated. Needs a computer-use-provisioned base image. See docs/MACOS_VM.md.
+    public let allowMacVMComputer: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
     /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
@@ -227,6 +235,8 @@ public struct RunSpec: Sendable {
         sandbox: SandboxMode? = nil,
         container: ContainerSpec? = nil,
         allowHostExec: Bool = false,
+        allowMacVMExec: Bool = false,
+        allowMacVMComputer: Bool = false,
         orchestraActive: Bool = false,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
@@ -243,6 +253,8 @@ public struct RunSpec: Sendable {
         self.sandbox = sandbox
         self.container = container
         self.allowHostExec = allowHostExec
+        self.allowMacVMExec = allowMacVMExec
+        self.allowMacVMComputer = allowMacVMComputer
         self.orchestraActive = orchestraActive
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
@@ -265,6 +277,11 @@ public struct ResumeSpec: Sendable {
     public let container: ContainerSpec?
     /// Expose the `host_exec` tool on this resumed turn (HOST_EXEC). See `RunSpec`.
     public let allowHostExec: Bool
+    /// Expose the `mac_vm_exec` tool on this resumed turn. Re-applied each turn (the CLI doesn't
+    /// persist `--allowedTools` across `--resume`). See `RunSpec`.
+    public let allowMacVMExec: Bool
+    /// Expose the `mac_vm_computer` tool on this resumed turn (re-applied each turn). See `RunSpec`.
+    public let allowMacVMComputer: Bool
     /// Orchestra is in effect for this resumed turn — pre-allow the subagent-spawn tools so a
     /// fan-out isn't interrupted by an approval prompt on every spawn. Re-applied each turn (the
     /// CLI doesn't persist `--allowedTools` across `--resume`), since every follow-up Claude turn
@@ -278,7 +295,8 @@ public struct ResumeSpec: Sendable {
         sessionID: SessionID, backendSessionID: String, worktree: WorktreePath,
         prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil,
         autoApprove: Bool = false, fork: Bool = false, container: ContainerSpec? = nil,
-        allowHostExec: Bool = false, orchestraActive: Bool = false,
+        allowHostExec: Bool = false, allowMacVMExec: Bool = false,
+        allowMacVMComputer: Bool = false, orchestraActive: Bool = false,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -291,6 +309,8 @@ public struct ResumeSpec: Sendable {
         self.fork = fork
         self.container = container
         self.allowHostExec = allowHostExec
+        self.allowMacVMExec = allowMacVMExec
+        self.allowMacVMComputer = allowMacVMComputer
         self.orchestraActive = orchestraActive
         self.appendSystemPrompt = appendSystemPrompt
     }

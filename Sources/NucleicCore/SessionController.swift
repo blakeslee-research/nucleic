@@ -125,6 +125,27 @@ public actor SessionController {
         return sandbox.allowHostExec
     }
 
+    /// macOS-VM opt-in: exposes the `mac_vm_exec` tool (an isolated per-session macOS VM) only when the
+    /// user has opted sandboxed sessions in (`MacVMSettings.exposeByDefault`, which itself requires the
+    /// service enabled), the session is sandboxed (so the agent otherwise lacks the Mac toolchain), and
+    /// the host is Apple silicon. Off by default — a macOS VM is heavy — so enabling the service alone
+    /// doesn't hand every session a real Mac. The per-agent-VM safe alternative to the shared-host
+    /// `host_exec` for Mac-only builds/tests (docs/MACOS_VM.md).
+    private var allowsMacVMExec: Bool {
+        guard MacVMSettings.exposeByDefault, MacVMManager.isSupported else { return false }
+        return isSandboxed
+    }
+
+    /// Computer-use opt-in: exposes the `mac_vm_computer` tool (GUI screenshots + mouse/keyboard over
+    /// the session's macOS VM) when the user has opted in (`MacVMSettings.computerUseByDefault`), the
+    /// session is sandboxed, and the host is Apple silicon. Separate from `allowsMacVMExec` because
+    /// computer-use needs a base image provisioned for the GUI (auto-login, cliclick, TCC). See
+    /// docs/MACOS_VM.md.
+    private var allowsMacVMComputer: Bool {
+        guard MacVMSettings.computerUseByDefault, MacVMManager.isSupported else { return false }
+        return isSandboxed
+    }
+
     /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
     /// uses, minus the side effects of building the spec). When false the agent runs on the host
     /// and already has the full toolchain, so no build-environment guidance is needed.
@@ -141,7 +162,9 @@ public actor SessionController {
     /// `nil` for host runs (toolchain already present).
     private var environmentSystemPrompt: String? {
         guard isSandboxed else { return nil }
-        return Self.sandboxBuildGuidance(allowHostExec: allowsHostExec)
+        return Self.sandboxBuildGuidance(
+            allowHostExec: allowsHostExec, allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer)
     }
 
     /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
@@ -205,13 +228,40 @@ public actor SessionController {
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
     /// (Node/npm, Python/pip, make/gcc — see containers/nucleic-sandbox/Dockerfile) and routes
     /// Swift/macOS builds to the host via `host_exec` when that's permitted.
-    static func sandboxBuildGuidance(allowHostExec: Bool) -> String {
+    static func sandboxBuildGuidance(
+        allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false
+    ) -> String {
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
             host. The container has Node/npm, Python 3 (python3/pip), and a C/C++ toolchain \
             (make, gcc, g++) — use these to build and test JavaScript, Python, and C/C++ code \
             directly. It does NOT have the Swift or Xcode toolchain installed.
             """
+        // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
+        // body below, so the agent learns it has an isolated Mac available for end-to-end work.
+        let macVM = allowMacVMExec ? "\n\n" + """
+            You also have a `mac_vm_exec` tool: it runs a command inside THIS session's own isolated \
+            macOS VM (a real, disposable Mac, separate from both this container and the shared host). \
+            PREFER it over host_exec for Mac-only work — Xcode builds, `xcrun simctl` simulator runs, \
+            running a built .app, codesign, or any true end-to-end test of a Mac/iOS build — because \
+            each agent gets its own VM with its own Mac toolchain, so parallel Mac builds don't thrash \
+            the one shared host the way host_exec does. Your repo is shared into the VM at \
+            `/Volumes/My Shared Files/workspace`. Like host_exec, calling the tool IS how you request \
+            approval; pass a `reason` explaining why the task needs the macOS toolchain. The first \
+            call boots the VM (a minute or two); later calls reuse it.
+            """ : ""
+        let computer = allowMacVMComputer ? "\n\n" + """
+            You can also SEE and OPERATE the macOS VM's screen with the `mac_vm_computer` tool — use \
+            the VM as your own Mac. It's a computer-use loop: each call performs one action (screenshot, \
+            click, type, key, launch_app, …) and returns a screenshot of the VM screen, so work \
+            iteratively: screenshot → decide → act → screenshot. Reach for it to visually debug a \
+            macOS/iOS app you built (launch it and look at / click through its window), drive the Xcode \
+            or Simulator UI, or check how something renders — things a headless command can't show you. \
+            Coordinates are the screen's real pixels (target exactly what you see). These actions run in \
+            the VM sandbox and are NOT individually approved, so you can move quickly. Prefer \
+            `mac_vm_exec` for headless build/test; use `mac_vm_computer` when you need to look at or \
+            operate the screen.
+            """ : ""
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
@@ -240,14 +290,14 @@ public actor SessionController {
                 host_exec for work the container can do, for installing software, or for \
                 `git`/`gh` (host git/gh is blocked — it bypasses the shared-trunk version control; \
                 run git in the container instead).
-                """
+                """ + macVM + computer
         }
         return base + " " + """
             Host execution is disabled for this session, so the Swift/Xcode toolchain is \
             unavailable: Swift packages and macOS apps cannot be built, run, or tested here. Do \
             not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
             task requires building or running a Swift/macOS target, say so rather than guessing.
-            """
+            """ + macVM + computer
     }
 
     /// The nvrsion version-control guidance text (NVRSION). Separated like `sandboxBuildGuidance`
@@ -629,6 +679,8 @@ public actor SessionController {
             approvalPolicy: .interactive,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
@@ -646,6 +698,8 @@ public actor SessionController {
             worktree: worktreePath,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
@@ -785,6 +839,8 @@ public actor SessionController {
                 worktree: worktreePath, prompt: input,
                 model: session.model, effort: resolvedEffort, autoApprove: session.auto,
                 container: container, allowHostExec: allowsHostExec,
+                allowMacVMExec: allowsMacVMExec,
+                allowMacVMComputer: allowsMacVMComputer,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
@@ -795,6 +851,8 @@ public actor SessionController {
                 model: session.model, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
+                allowMacVMExec: allowsMacVMExec,
+                allowMacVMComputer: allowsMacVMComputer,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)

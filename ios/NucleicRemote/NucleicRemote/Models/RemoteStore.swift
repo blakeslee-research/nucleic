@@ -831,6 +831,12 @@ final class RemoteStore: ObservableObject {
 
     func open(_ sessionID: SessionID) {
         openSessionID = sessionID
+        // Hide the compact shell's floating tab bar the instant a session view opens — from *any*
+        // entry point (Sessions, Home, Projects, a notification tap), since every one funnels
+        // through here. Tied to the session view opening rather than the Sessions list being
+        // navigated away from, so the bar slides out even when the chat wasn't launched from that
+        // list. `SessionsView` still clears it early on back-swipe for a responsive re-show.
+        compactDetailPresented = true
         // Record which Mac owns this session (mesh P3) so its connection forwards the transcript and
         // the host-specific projected values follow it.
         openSessionHostID = connection(owningSession: sessionID)?.hostID
@@ -985,6 +991,10 @@ final class RemoteStore: ObservableObject {
         guard openSessionID == target else { return }
         connection(owningSession: target)?.openSessionID = nil
         openSessionID = nil
+        // Session view closed — restore the compact tab bar (the counterpart to `open`'s hide).
+        // On the Sessions tab the back-swipe has usually already cleared this early for a snappy
+        // re-show; this is the catch-all for the other entry points and programmatic closes.
+        compactDetailPresented = false
         openSessionHostID = nil
         // Persist the final transcript before clearing it, so it's warm for the next open / offline.
         flushOpenTranscript(target, openEvents)

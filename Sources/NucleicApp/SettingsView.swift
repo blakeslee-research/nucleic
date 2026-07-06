@@ -3,53 +3,164 @@ import AppKit
 import NucleicCore
 import NucleicProtocol
 
-/// App settings, organized into focused tabs so the panel stays legible as the
-/// number of preferences grows: General (appearance included), Chats, Agents,
-/// Sandbox, Control, Git, Intelligence, Orbital.
+/// App settings. A source-list sidebar groups the panes into sections — Interface, Agents & AI,
+/// Environments, Connectivity — so the panel stays legible and keeps scaling as areas mature. It
+/// replaces the original horizontal tab bar, which had run out of room at nine tabs (and dated from
+/// when there were only a few). Each pane is a self-contained `Form`; the sidebar just picks which
+/// one the detail column shows, and the choice is remembered across launches.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+    /// Persists the last-open pane so reopening Settings returns you where you left off.
+    @AppStorage("nucleic.settings.selectedPane") private var storedPane = SettingsPane.general.rawValue
 
-    /// Starts unset so the first `onAppear` assignment counts as a selection
-    /// change — without it the initially-selected tab renders without its Liquid
-    /// Glass highlight until the user switches tabs and back.
-    @State private var selection: Int?
+    /// Starts unset so the first `onAppear` assignment restores `storedPane` — resolving it inline in
+    /// the initializer would fight the sidebar's selection binding on first render.
+    @State private var selection: SettingsPane?
+
+    /// Pins the sidebar open: sets `canCollapse = false` on the AppKit split-view item so the column
+    /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
+    /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
+    /// they make the sidebar impossible to hide.
+    @State private var sidebarColumn = SidebarColumnController()
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
 
     var body: some View {
-        TabView(selection: $selection) {
-            GeneralSettingsTab()
-                .tabItem { Label("General", systemImage: "gearshape") }
-                .tag(0 as Int?)
-            ChatSettingsTab()
-                .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
-                .tag(2 as Int?)
-            AgentsSettingsTab()
-                .tabItem { Label("Agents", systemImage: "cpu") }
-                .tag(3 as Int?)
-            SandboxSettingsTab()
-                .tabItem { Label("Sandbox", systemImage: "shippingbox") }
-                .tag(6 as Int?)
-            ControlSettingsTab()
-                .tabItem { Label("Control", systemImage: "lock.shield") }
-                .tag(7 as Int?)
-            GitSettingsTab()
-                .tabItem { Label("Git", systemImage: "arrow.triangle.branch") }
-                .tag(8 as Int?)
-            IntelligenceSettingsTab()
-                .tabItem { Label("Intelligence", systemImage: "sparkles") }
-                .tag(4 as Int?)
-            RemoteSettingsTab()
-                .tabItem { Label("Orbital", systemImage: "network") }
-                .tag(5 as Int?)
+        NavigationSplitView {
+            List(selection: $selection) {
+                // Emit each Section explicitly rather than through a `ForEach` over the groups:
+                // on macOS a sidebar `List` whose top-level `ForEach` yields `Section`s drops
+                // alternating sections, so the odd groups (Agents & AI, Connectivity) rendered as
+                // empty headers. Spelling out the sections sidesteps that; adding a future group is
+                // still a one-liner here plus a case in `SettingsGroup`.
+                sidebarSection(.interface)
+                sidebarSection(.agents)
+                sidebarSection(.environments)
+                sidebarSection(.connectivity)
+            }
+            .navigationSplitViewColumnWidth(min: 224, ideal: 224, max: 260)
+            // Settings should always show its sidebar: drop the manual collapse control, and pin the
+            // AppKit split-view item open so a narrow window can't auto-collapse it either.
+            .toolbar(removing: .sidebarToggle)
+            .background { SidebarColumnConfigurator(controller: sidebarColumn) }
+        } detail: {
+            detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 520, maxWidth: 520, minHeight: 560, maxHeight: .infinity)
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 560, idealWidth: 580, maxWidth: 780, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
-        .background(SettingsWindowConfigurator(reapplyToken: selection))
-        .onAppear { if selection == nil { selection = 0 } }
+        .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
+        .onAppear { if selection == nil { selection = SettingsPane(rawValue: storedPane) ?? .general } }
+        .onChange(of: selection) { _, pane in if let pane { storedPane = pane.rawValue } }
+    }
+
+    /// One titled sidebar section listing its group's panes as selectable rows.
+    private func sidebarSection(_ group: SettingsGroup) -> some View {
+        Section(group.title) {
+            ForEach(group.panes) { pane in
+                Label(pane.title, systemImage: pane.symbol).tag(pane)
+            }
+        }
+    }
+
+    /// The content column for the current selection. Each case is an existing `Form`-based pane view.
+    @ViewBuilder private var detailPane: some View {
+        switch selection ?? .general {
+        case .general: GeneralSettingsTab()
+        case .appearance: AppearanceSettingsTab()
+        case .notifications: NotificationSettingsTab()
+        case .chats: ChatSettingsTab()
+        case .agents: AgentsSettingsTab()
+        case .intelligence: IntelligenceSettingsTab()
+        case .sandbox: SandboxSettingsTab()
+        case .virtualMachines: MacVMSettingsTab()
+        case .control: ControlSettingsTab()
+        case .git: GitSettingsTab()
+        case .orbital: RemoteSettingsTab()
+        }
+    }
+}
+
+/// One selectable pane in the Settings sidebar. Raw values are stable (they back the persisted
+/// last-open pane) and need not be contiguous, so panes can be reordered or inserted freely.
+private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
+    case general = 0
+    case appearance = 1
+    case notifications = 2
+    case chats = 3
+    case agents = 4
+    case intelligence = 5
+    case sandbox = 6
+    case virtualMachines = 7
+    case control = 8
+    case git = 9
+    case orbital = 10
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .appearance: "Appearance"
+        case .notifications: "Notifications"
+        case .chats: "Chats"
+        case .agents: "Agents"
+        case .intelligence: "Intelligence"
+        case .sandbox: "Sandbox"
+        case .virtualMachines: "Virtual Machines"
+        case .control: "Control"
+        case .git: "Git"
+        case .orbital: "Orbital"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: "gearshape"
+        case .appearance: "paintbrush"
+        case .notifications: "bell.badge"
+        case .chats: "bubble.left.and.bubble.right"
+        case .agents: "cpu"
+        case .intelligence: "sparkles"
+        case .sandbox: "shippingbox"
+        case .virtualMachines: "desktopcomputer"
+        case .control: "lock.shield"
+        case .git: "arrow.triangle.branch"
+        case .orbital: "network"
+        }
+    }
+}
+
+/// A titled section in the sidebar. Declaration order here is the on-screen order of both the
+/// sections and the panes within them.
+private enum SettingsGroup: Int, Identifiable, CaseIterable {
+    case interface
+    case agents
+    case environments
+    case connectivity
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .interface: "Interface"
+        case .agents: "Agents & AI"
+        case .environments: "Environments"
+        case .connectivity: "Connectivity"
+        }
+    }
+
+    var panes: [SettingsPane] {
+        switch self {
+        case .interface: [.general, .appearance, .notifications, .chats]
+        case .agents: [.agents, .intelligence]
+        case .environments: [.sandbox, .virtualMachines, .control]
+        case .connectivity: [.git, .orbital]
+        }
     }
 }
 
@@ -74,26 +185,13 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
     }
 }
 
-/// General interface preferences: appearance (theme, text size, color vision) plus home,
-/// to-do, and diagnostics behavior. Appearance lives here rather than in its own tab to keep
-/// the tab bar compact.
-private struct GeneralSettingsTab: View {
+/// Appearance: the theme, text size, and color-vision accommodation. Split into its own pane (it
+/// used to sit atop the General tab) so the sidebar has a dedicated, discoverable home for how the
+/// app looks — the conventional place a mature macOS app keeps these.
+private struct AppearanceSettingsTab: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
-    @AppStorage(StreakBadge.showKey) private var showStreak = true
-    @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
-    @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
-    @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
-    @AppStorage(DockBounce.enabledKey) private var bounceDock = true
-    @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
-    @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
-    @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
-    @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
-    @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
-    /// Auto-update controller (shared with the sidebar banner). Drives the "Updates" section's
-    /// manual check; its background updates surface in the sidebar, not here.
-    @EnvironmentObject private var updater: AppUpdater
 
     var body: some View {
         Form {
@@ -109,11 +207,22 @@ private struct GeneralSettingsTab: View {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
             }
+        }
+        .formStyle(.grouped)
+    }
+}
 
-            Section("Home") {
-                Toggle("Show streak counter", isOn: $showStreak)
-            }
+/// Notifications: how a chat calls you back when it finishes or needs you — completion and blocked
+/// sounds, the escalating alarm, and Dock bouncing. Gathered from the old General tab into one pane
+/// since they're all facets of the same "get my attention" behavior.
+private struct NotificationSettingsTab: View {
+    @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
+    @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
+    @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
+    @AppStorage(DockBounce.enabledKey) private var bounceDock = true
 
+    var body: some View {
+        Form {
             Section("Sounds") {
                 Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
 
@@ -130,6 +239,30 @@ private struct GeneralSettingsTab: View {
                     .onChange(of: bounceDock) { _, isOn in
                         if !isOn { DockBounce.shared.setPending(false) }  // stop any bounce in progress
                     }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// General: app-wide behavior that doesn't belong to a more specific pane — the home streak, power
+/// (sleep) management, to-do labeling, diagnostics, privacy, updates, and the version footer.
+/// Appearance and notification behaviors now have their own panes, leaving this one focused.
+private struct GeneralSettingsTab: View {
+    @AppStorage(StreakBadge.showKey) private var showStreak = true
+    @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
+    @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
+    @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
+    @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
+    @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
+    /// Auto-update controller (shared with the sidebar banner). Drives the "Updates" section's
+    /// manual check; its background updates surface in the sidebar, not here.
+    @EnvironmentObject private var updater: AppUpdater
+
+    var body: some View {
+        Form {
+            Section("Home") {
+                Toggle("Show streak counter", isOn: $showStreak)
             }
 
             Section("Power") {
@@ -289,6 +422,154 @@ private struct SandboxSettingsTab: View {
             .opacity(0.5)
         }
         .formStyle(.grouped)
+    }
+}
+
+/// The Virtual Machines tab: the macOS-guest VM service (Apple `Virtualization`). Enables the
+/// `mac_vm_exec` tool — each agent session gets its own isolated macOS VM for Xcode/simulator work,
+/// the per-agent alternative to the shared-host `host_exec` (see docs/MACOS_VM.md). Also drives the
+/// one-time golden base-image build and shows the live VMs.
+private struct MacVMSettingsTab: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(MacVMSettings.serviceEnabledKey) private var serviceEnabled = false
+    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = false
+    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
+    @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
+    @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
+    @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
+    @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
+    @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
+    @AppStorage(MacVMSettings.maxConcurrentVMsKey)
+    private var maxConcurrent = MacVMSettings.defaultMaxConcurrentVMs
+
+    @State private var baseProgress: MacVMBaseProgress?
+    @State private var runningVMs: [MacVMEntry] = []
+    @State private var baseOSVersion: String?
+    @State private var buildError: String?
+    @State private var building = false
+
+    private var supported: Bool { store.macVMSupported }
+
+    var body: some View {
+        Form {
+            Section("macOS virtual machines") {
+                Toggle("Enable macOS VM service", isOn: $serviceEnabled)
+                    .disabled(!supported)
+                if !supported {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("Running macOS guests requires Apple silicon.").font(.caption)
+                    }
+                } else {
+                    Text("Gives each sandboxed agent its own isolated macOS VM (the `mac_vm_exec` "
+                        + "tool) for Xcode, the simulators, and codesign — so parallel agents run "
+                        + "Mac builds without colliding on the shared host. Heavy: several GB of RAM "
+                        + "per VM, plus a one-time base-image install.")
+                        .settingsCaption()
+                }
+                Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
+                    .disabled(!serviceEnabled || !supported)
+                Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
+                    .disabled(!serviceEnabled || !supported)
+                if computerUseByDefault {
+                    Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
+                        + "dev simulator. Needs a base image provisioned for it (auto-login, cliclick, "
+                        + "Screen Recording + Accessibility permissions). On a macOS 26 guest, a known VZ "
+                        + "bug can blank app windows in screenshots — use a macOS 15 base image for "
+                        + "reliable app-debugging. See docs/MACOS_VM.md.")
+                        .settingsCaption()
+                }
+            }
+
+            Section("Base image") {
+                if let baseOSVersion {
+                    LabeledContent("Installed guest macOS", value: baseOSVersion)
+                }
+                if let baseProgress {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(baseProgress.label).font(.caption)
+                        if let fraction = baseProgress.fraction {
+                            ProgressView(value: fraction)
+                        } else {
+                            ProgressView()
+                        }
+                    }
+                } else {
+                    Button {
+                        Task { await runBaseBuild() }
+                    } label: {
+                        Label("Build base image", systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .disabled(!supported || building)
+                    Text("Installs macOS from Apple's restore image (~14 GB), then you provision the "
+                        + "dev toolchain (Xcode, simulators, node, python) once. See docs/MACOS_VM.md "
+                        + "and scripts/build-macos-base.sh. Or point at a prebuilt bundle below.")
+                        .settingsCaption()
+                }
+                if let buildError {
+                    Text(buildError).font(.caption).foregroundStyle(.red)
+                }
+                LabeledContent("Prebuilt base bundle") {
+                    TextField("optional path", text: $basePrebuiltPath)
+                        .textFieldStyle(.roundedBorder)
+                }
+                LabeledContent("Restore image (.ipsw)") {
+                    TextField("optional local path", text: $restoreImagePath)
+                        .textFieldStyle(.roundedBorder)
+                }
+                LabeledContent("Restore image URL") {
+                    TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Text("Leave the path and URL empty to install the newest macOS the host can run (a "
+                    + "macOS N guest needs a macOS N+ host). Supply a version-specific .ipsw or URL to "
+                    + "pin a version — e.g. a macOS 15 image for reliable computer-use. See docs/MACOS_VM.md.")
+                    .settingsCaption()
+            }
+            .disabled(!supported)
+
+            Section("Per-session VM resources") {
+                Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
+                Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
+                Stepper("Max concurrent VMs: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
+                Text("macOS caps how many macOS guests run at once (2 on recent releases); extra "
+                    + "agents queue for a VM rather than failing.")
+                    .settingsCaption()
+            }
+            .disabled(!serviceEnabled || !supported)
+
+            if !runningVMs.isEmpty {
+                Section("Running now") {
+                    ForEach(runningVMs, id: \.name) { vm in
+                        LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task { await poll() }
+    }
+
+    private func runBaseBuild() async {
+        building = true
+        buildError = nil
+        defer { building = false }
+        do {
+            let path = restoreImagePath.trimmingCharacters(in: .whitespaces)
+            try await store.buildMacVMBaseImage(localRestoreImagePath: path.isEmpty ? nil : path)
+        } catch {
+            buildError = "\(error)"
+        }
+    }
+
+    /// Poll base-build progress + the live VM list while the tab is open.
+    private func poll() async {
+        while !Task.isCancelled {
+            baseProgress = await store.macVMBaseProgress()
+            runningVMs = await store.runningMacVMs()
+            baseOSVersion = await store.macVMBaseOSVersion()
+            try? await Task.sleep(for: .seconds(2))
+        }
     }
 }
 

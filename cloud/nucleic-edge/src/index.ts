@@ -219,10 +219,28 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
   const rec = await wakeableRecord(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body.deviceId, caller.isAdmin);
   if (!rec) return new Response("no push token for device", { status: 404 });
 
-  // The device record's environment wins (the host knows which build its phone runs);
-  // the global APNS_ENV secret is only the fallback for records that predate it.
-  const result = await sendApns({ ...cfg, env: rec.env ?? cfg.env }, rec.token, approvalPayload());
+  // The device record's environment + topic win (the host knows which build/channel its phone
+  // runs); the global APNS_ENV / APNS_TOPIC secrets only back records that predate them.
+  const apsEnv = rec.env ?? cfg.env;
+  const topic = rec.topic ?? cfg.topic;
+  const result = await sendApns({ ...cfg, env: apsEnv, topic }, rec.token, approvalPayload());
+  logPush("notify", body.deviceId, topic, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
+}
+
+/** Surface a push send in `wrangler tail` — previously every APNs failure (a `BadTopic` for a
+ * mis-addressed per-channel build, a `BadDeviceToken` for an env mismatch) vanished silently.
+ * `result.reason` carries APNs's rejection string. */
+function logPush(
+  kind: string,
+  deviceId: string,
+  topic: string,
+  env: string,
+  result: { status: number; reason?: string },
+): void {
+  const line = `push ${kind} device=${deviceId} topic=${topic} env=${env} status=${result.status}${result.reason ? ` reason=${result.reason}` : ""}`;
+  if (result.status === 200) console.log(line);
+  else console.warn(line);
 }
 
 /** Push a Live Activity content-state update to a phone's activity (UX_IOS §5.3). The activity's
@@ -235,7 +253,7 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
   if (!cfg) return new Response("apns not configured", { status: 503 });
 
   const body = (await safeJson(request)) as
-    | { deviceId?: string; token?: string; env?: string; event?: string; contentState?: unknown }
+    | { deviceId?: string; token?: string; env?: string; topic?: string; event?: string; contentState?: unknown }
     | null;
   if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
   // Same scoping as wake: a host may only reach devices it registered (404 either way).
@@ -244,8 +262,12 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
 
   const apsEnv =
     body.env === "production" ? "production" : body.env === "sandbox" ? "sandbox" : (rec.env ?? cfg.env);
+  // The push body's topic wins (freshest, from this phone's hello), then the stored record, then
+  // the worker's configured fallback. `sendLiveActivityApns` appends `.push-type.liveactivity`.
+  const topic = body.topic ?? rec.topic ?? cfg.topic;
   const payload = liveActivityPayload(body.event ?? "update", body.contentState ?? null);
-  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv }, body.token, payload);
+  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv, topic }, body.token, payload);
+  logPush("liveActivity", body.deviceId, `${topic}.push-type.liveactivity`, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
 }
 
