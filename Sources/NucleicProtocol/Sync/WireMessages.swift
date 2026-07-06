@@ -176,12 +176,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canSyncRoster = canSyncRoster
         self.canSyncTranscripts = canSyncTranscripts
         self.canPushLiveActivity = canPushLiveActivity
+        self.canMintPairingCode = canMintPairingCode
     }
 
     private enum CodingKeys: String, CodingKey {
         case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
         case canUpdateAddresses, canReceiveSessionTransfer, canSyncRoster, canSyncTranscripts
-        case canPushLiveActivity
+        case canPushLiveActivity, canMintPairingCode
     }
 
     public init(from decoder: Decoder) throws {
