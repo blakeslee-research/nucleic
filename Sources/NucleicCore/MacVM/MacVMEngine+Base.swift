@@ -383,7 +383,7 @@ extension MacVMInstance {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             queue.async { [self] in
                 let installer = VZMacOSInstaller(
-                    virtualMachine: vmForInstaller, restoringFromImageAt: restoreImageURL)
+                    virtualMachine: vm, restoringFromImageAt: restoreImageURL)
                 let observation = installer.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
                     progress(p.fractionCompleted)
                 }
