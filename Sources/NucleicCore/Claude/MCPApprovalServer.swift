@@ -158,6 +158,59 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_computer` tool call: one **computer-use action** against the session's macOS VM —
+    /// the agent driving the guest's GUI like its own Mac (Anthropic computer-use shape). The handler
+    /// performs the action in the guest over SSH and returns a fresh screenshot so the agent can see
+    /// the result. Runs inside the isolated, disposable VM, so — unlike `host_exec`/`mac_vm_exec` — it
+    /// is NOT per-action approval-gated (a per-click prompt would make a navigation loop unusable);
+    /// exposure is the opt-in boundary.
+    public struct MacVMComputerCall: Sendable {
+        /// The action verb: `screenshot`, `left_click`, `right_click`, `double_click`, `mouse_move`,
+        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`.
+        public let action: String
+        /// Target point (screen pixels; the screenshot is 1:1 so the agent targets what it sees).
+        public let x: Int?
+        public let y: Int?
+        /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`), or
+        /// `launch_app` (an application name).
+        public let text: String?
+        /// For `scroll`: `up`/`down`/`left`/`right` and a click/step amount.
+        public let scrollDirection: String?
+        public let scrollAmount: Int?
+        /// For `wait`: milliseconds to pause before the screenshot (e.g. let a window open).
+        public let durationMs: Int?
+
+        public init(
+            action: String, x: Int? = nil, y: Int? = nil, text: String? = nil,
+            scrollDirection: String? = nil, scrollAmount: Int? = nil, durationMs: Int? = nil
+        ) {
+            self.action = action
+            self.x = x
+            self.y = y
+            self.text = text
+            self.scrollDirection = scrollDirection
+            self.scrollAmount = scrollAmount
+            self.durationMs = durationMs
+        }
+    }
+
+    public enum MacVMComputerReply: Sendable {
+        case denied(message: String)
+        /// The action ran; `text` is a short summary (e.g. cursor position / screen size), and
+        /// `imagePNGBase64` is the post-action screenshot (nil only if capture failed).
+        case ok(text: String, imagePNGBase64: String?)
+
+        /// Denial JSON for the text-only failure path.
+        public func deniedJSON() -> String {
+            if case .denied(let message) = self {
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            }
+            return JSONValue.object([:]).canonicalString()
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
