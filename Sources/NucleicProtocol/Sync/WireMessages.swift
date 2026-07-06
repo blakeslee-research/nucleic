@@ -73,6 +73,7 @@ public struct Hello: Sendable, Codable, Equatable {
         protocolVersion: Int = SyncProtocol.version,
         deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .approve, pushToken: String? = nil,
+        pushTopic: String? = nil,
         channel: ReleaseChannel? = nil,
         deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
         addresses: PeerAddresses? = nil
@@ -82,6 +83,7 @@ public struct Hello: Sendable, Codable, Equatable {
         self.deviceLabel = deviceLabel
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
+        self.pushTopic = pushTopic
         self.channel = channel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
