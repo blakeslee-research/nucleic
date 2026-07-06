@@ -271,6 +271,9 @@ public struct ResumeSpec: Sendable {
     public let container: ContainerSpec?
     /// Expose the `host_exec` tool on this resumed turn (HOST_EXEC). See `RunSpec`.
     public let allowHostExec: Bool
+    /// Expose the `mac_vm_exec` tool on this resumed turn. Re-applied each turn (the CLI doesn't
+    /// persist `--allowedTools` across `--resume`). See `RunSpec`.
+    public let allowMacVMExec: Bool
     /// Orchestra is in effect for this resumed turn — pre-allow the subagent-spawn tools so a
     /// fan-out isn't interrupted by an approval prompt on every spawn. Re-applied each turn (the
     /// CLI doesn't persist `--allowedTools` across `--resume`), since every follow-up Claude turn
