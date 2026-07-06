@@ -659,6 +659,9 @@ public final class AppStore: ConflictArbiter {
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
     private let containerManager: ContainerManager?
+    /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
+    /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
+    let macVMManager: MacVMManager?
     /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
     /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
     private let conflictCoordinator: ConflictCoordinator?
