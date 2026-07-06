@@ -1,0 +1,174 @@
+import Foundation
+
+/// One running macOS guest, for the VM settings panel.
+public struct MacVMEntry: Sendable, Equatable {
+    public let name: String
+    public let ipAddress: String?
+    public init(name: String, ipAddress: String?) {
+        self.name = name
+        self.ipAddress = ipAddress
+    }
+}
+
+/// App-level coordinator for per-session **macOS guest VMs** (injected like ``ContainerManager``).
+/// Owns the lifecycle policy the low-level ``MacVMEngine`` doesn't track: one long-lived VM per
+/// session, an idle timer that stops it after inactivity, teardown on session end, on-disk
+/// reconciliation at launch, and — unique to macOS guests — a **concurrent-VM ceiling** (macOS caps
+/// how many macOS guests run at once), so a fan-out of agents queues instead of failing a boot.
+///
+/// Activity is reference-counted exactly like the container manager: `ensureRunning` (start of every
+/// turn that uses the VM) marks it busy and disarms the idle timer; `finished` marks the turn done and
+/// re-arms it. The VM is only stopped when no turn is in flight.
+public actor MacVMManager {
+    private let engine: MacVMEngine
+
+    private var active: [String: Int] = [:]              // in-flight turn count, by VM name
+    private var idleTimeouts: [String: TimeInterval] = [:]
+    private var idleTimers: [String: Task<Void, Never>] = [:]
+
+    public init(engine: MacVMEngine = MacVMEngine()) {
+        self.engine = engine
+    }
+
+    /// Whether the macOS-guest runtime is usable on this machine (Apple silicon). A `nil`
+    /// ``MacVMEngine/unsupportedReason``.
+    public nonisolated static var isSupported: Bool { MacVMEngine.isSupported }
+
+    /// Stable macOS-VM name for a session — the `nucleic-mac-<short>` sibling of a container's
+    /// `nucleic-<short>`. Lowercased (matches the container/disk-GC convention) and carrying the same
+    /// per-channel suffix as containers so several installed Nucleic builds don't collide on the shared
+    /// on-disk clone store.
+    public nonisolated static func vmName(for session: SessionID) -> String {
+        "nucleic-mac-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
+    }
+
+    /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
+    /// in-flight; pair with ``finished(name:)``. Enforces the concurrent-guest ceiling: if this would be
+    /// a *new* boot beyond the limit, throws ``MacVMError/concurrencyLimit(_:)`` rather than letting the
+    /// OS reject the start opaquely — the caller can surface "another agent is using the Macs, retry".
+    public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
+        cancelIdleTimer(spec.name)
+        // Gate only genuinely-new boots; an already-live VM is idempotent and always allowed through.
+        if await !engine.isRunning(spec.name) {
+            let limit = MacVMSettings.maxConcurrentVMs
+            if await engine.runningCount() >= limit {
+                throw MacVMError.concurrencyLimit(limit)
+            }
+        }
+        active[spec.name, default: 0] += 1
+        idleTimeouts[spec.name] = spec.idleTimeout
+        do {
+            return try await engine.ensureRunning(spec)
+        } catch {
+            finishBookkeeping(spec.name)  // roll back the activity bump so a failed boot doesn't pin busy
+            throw error
+        }
+    }
+
+    /// Run `argv` inside the named VM over SSH, returning a process handle (forwards to the engine; no
+    /// lifecycle effect). Satisfies the same ``ProcessHandle`` contract a host/container exec does.
+    public func exec(
+        name: String, workdir: String?, env: [String: String], argv: [String]
+    ) async throws -> any ProcessHandle {
+        try await engine.exec(name: name, workdir: workdir, env: env, argv: argv)
+    }
+
+    /// One-shot: run a shell `command` in the named VM and capture exit code + stdout/stderr (the
+    /// `mac_vm_exec` tool path). No lifecycle effect.
+    public func run(
+        name: String, command: String, workdir: String?, env: [String: String] = [:]
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        try await engine.run(name: name, command: command, workdir: workdir, env: env)
+    }
+
+    /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
+    public func finished(name: String) { finishBookkeeping(name) }
+
+    private func finishBookkeeping(_ name: String) {
+        let remaining = max(0, (active[name] ?? 0) - 1)
+        active[name] = remaining
+        if remaining == 0 { armIdleTimer(name) }
+    }
+
+    /// Stop and remove the session's VM (and its on-disk clone). Returns the name if it could NOT be
+    /// removed, else `nil` (including when no such VM existed).
+    @discardableResult
+    public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
+        let name = Self.vmName(for: session)
+        if waitForActive { await waitUntilIdle(name) }
+        cancelIdleTimer(name)
+        active[name] = nil
+        idleTimeouts[name] = nil
+        let removed = await engine.remove(name: name)
+        return removed ? nil : name
+    }
+
+    /// Restart the session's VM in place (reclaims host RAM). Skips if a turn is in flight.
+    public func restart(_ session: SessionID) async {
+        let name = Self.vmName(for: session)
+        guard (active[name] ?? 0) == 0 else { return }
+        cancelIdleTimer(name)
+        await engine.restart(name: name)
+    }
+
+    /// The macOS VMs currently running this process, for the settings panel.
+    public func runningVMs() async -> [MacVMEntry] {
+        var out: [MacVMEntry] = []
+        for name in await engine.list() {
+            let ip = await engine.sampleResourceUsage(name: name) != nil ? nil : nil  // placeholder
+            out.append(MacVMEntry(name: name, ipAddress: ip))
+        }
+        return out
+    }
+
+    /// The one-time base-image build progress (download/install/provision), for the settings panel.
+    public func baseProgress() async -> MacVMBaseProgress? {
+        await engine.currentBaseProgress()
+    }
+
+    /// Kick off (or no-op if already present) the golden base image build. Long-running; progress is
+    /// polled via ``baseProgress()``.
+    public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {
+        try await engine.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
+    }
+
+    /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
+    /// so this is on-disk GC).
+    public func reconcile(activeSessions: [SessionID]) async {
+        let keep = Set(activeSessions.map { Self.vmName(for: $0) })
+        await engine.reconcileDisk(keepNames: keep)
+    }
+
+    // MARK: - Idle timer
+
+    private func armIdleTimer(_ name: String) {
+        cancelIdleTimer(name)
+        let timeout = idleTimeouts[name] ?? TimeInterval(MacVMSettings.defaultIdleTimeoutSeconds)
+        idleTimers[name] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.stopIfIdle(name)
+        }
+    }
+
+    private func cancelIdleTimer(_ name: String) {
+        idleTimers[name]?.cancel()
+        idleTimers[name] = nil
+    }
+
+    private func stopIfIdle(_ name: String) async {
+        idleTimers[name] = nil
+        guard (active[name] ?? 0) == 0 else { return }
+        await engine.stop(name: name)  // keep the clone on disk — idle-restart reuses it
+    }
+
+    private func waitUntilIdle(_ name: String) async {
+        let pollNanos: UInt64 = 200_000_000
+        let maxPolls = 3_000  // ~10 min ceiling
+        var polls = 0
+        while (active[name] ?? 0) > 0 && polls < maxPolls {
+            try? await Task.sleep(nanoseconds: pollNanos)
+            polls += 1
+        }
+    }
+}
