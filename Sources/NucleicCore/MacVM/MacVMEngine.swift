@@ -528,7 +528,15 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
         }
     }
 
+    /// Register a one-shot hook fired when the guest stops on its own (power-off / panic / error).
+    /// Assigned on `queue` so `onStop` stays confined to the VM queue — the same queue the delegate
+    /// callbacks (hence `fireStop`) run on, so there's no cross-thread access to the reference.
+    func setOnStop(_ hook: @escaping @Sendable () -> Void) {
+        queue.async { [self] in onStop = hook }
+    }
+
     // VZVirtualMachineDelegate — the guest stopped on its own or errored. Fire the hook (once).
+    // Delivered by VZ on `queue`, so `onStop` is read/cleared here on its owning queue.
     func guestDidStop(_ virtualMachine: VZVirtualMachine) { fireStop() }
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         fireStop()
