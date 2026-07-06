@@ -50,7 +50,7 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 640, idealWidth: 660, maxWidth: 920, minHeight: 560, maxHeight: .infinity)
+        .frame(minWidth: 560, idealWidth: 580, maxWidth: 780, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
