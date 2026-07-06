@@ -431,9 +431,11 @@ public actor MacVMEngine {
 /// boxes but performs every VM operation through this narrow, queue-correct surface.
 final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     let queue: DispatchQueue
-    private let vm: VZVirtualMachine
+    /// The wrapped VM. Internal (not private) so the install extension in `MacVMEngine+Base` can drive
+    /// `VZMacOSInstaller` against it — but ONLY ever touched on `queue`.
+    let vm: VZVirtualMachine
     /// Fired (once) when the guest powers itself off or stops with an error.
-    private var onStop: (@Sendable () -> Void)?
+    private var onStop: (@Sendable () -> Void)? = nil
 
     init(configuration: VZVirtualMachineConfiguration, label: String) {
         let q = DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)")
