@@ -99,6 +99,9 @@ public actor PushRelayClient {
     private let session: URLSession
     private var credential: RelayHostCredential?
     private var lastWake: [String: Date] = [:]
+    /// Per-device throttle for the Live Activity "adopt" wake — separate from `lastWake` so an
+    /// adopt nudge and an approval tickle don't throttle each other.
+    private var lastAdoptWake: [String: Date] = [:]
     /// Tokens already uploaded this run (re-uploading on every reconnect is redundant).
     private var registered: Set<String> = []
     /// Enrollment backoff so a down relay isn't hammered on every approval.
