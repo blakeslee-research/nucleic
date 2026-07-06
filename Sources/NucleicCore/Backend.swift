@@ -209,6 +209,10 @@ public struct RunSpec: Sendable {
     /// codesign) inside this session's isolated macOS VM instead of on the shared host. Each call is
     /// approval-gated and never auto-approved. See docs/MACOS_VM.md.
     public let allowMacVMExec: Bool
+    /// Expose the `mac_vm_computer` tool so the agent can drive the macOS VM's GUI (screenshots +
+    /// mouse/keyboard) as a Mac dev simulator. Actions run in the VM sandbox and are NOT individually
+    /// approval-gated. Needs a computer-use-provisioned base image. See docs/MACOS_VM.md.
+    public let allowMacVMComputer: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
     /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
