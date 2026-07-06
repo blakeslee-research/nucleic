@@ -254,6 +254,7 @@ public struct RunSpec: Sendable {
         self.container = container
         self.allowHostExec = allowHostExec
         self.allowMacVMExec = allowMacVMExec
+        self.allowMacVMComputer = allowMacVMComputer
         self.orchestraActive = orchestraActive
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
