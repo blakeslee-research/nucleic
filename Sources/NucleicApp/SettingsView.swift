@@ -352,6 +352,9 @@ private struct MacVMSettingsTab: View {
             }
 
             Section("Base image") {
+                if let baseOSVersion {
+                    LabeledContent("Installed guest macOS", value: baseOSVersion)
+                }
                 if let baseProgress {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(baseProgress.label).font(.caption)
