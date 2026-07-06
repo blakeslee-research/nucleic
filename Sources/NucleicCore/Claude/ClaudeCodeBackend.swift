@@ -1073,7 +1073,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
                 scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
                 durationMs: call.durationMs)
-            return .ok(text: summary, imagePNGBase64: image)
+            return .ok(text: summary, imageBase64: image)
         } catch {
             return .denied(message: "macOS VM error: \(String(describing: error))")
         }
