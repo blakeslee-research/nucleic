@@ -22,8 +22,10 @@
 #      sourced by those shells; /etc/zshenv always is.
 #   6. Warms the iOS simulator.
 #   7. COMPUTER USE (GUI automation): installs cliclick at /usr/local/bin, enables auto-login for the
-#      agent (so a headless boot has an Aqua session), and pre-grants Screen Recording + Accessibility
-#      in the SYSTEM TCC.db so screencapture/cliclick work unattended (needs SIP off — see Phase 7).
+#      agent (so a headless boot has an Aqua session), pre-grants Screen Recording + Accessibility
+#      in the SYSTEM TCC.db so screencapture/cliclick work unattended (needs SIP off — see Phase 7),
+#      and installs the NATIVE IN-GUEST AGENT (NucleicVMAgent.app + its LaunchAgent + TCC grants)
+#      when the app is staged alongside this script — see docs/MACOS_VM_NATIVE_AGENT.md.
 #   8. Shuts the guest DOWN cleanly so the base can be cloned.
 #
 # Run it as the `agent` user (it will `sudo` for the system-level bits). It's idempotent — safe to
