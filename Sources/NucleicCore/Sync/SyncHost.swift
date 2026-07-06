@@ -251,11 +251,11 @@ public actor SyncHost {
         }
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —
         // refresh the Live Activity for phones registered for push. Off the fanout path (a
-        // network round-trip must not stall broadcast delivery); `pushLiveActivity` dedupes.
+        // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.
         switch broadcast {
         case .sessionUpdated, .sessionList, .approvalRequested, .approvalResolved:
             if !liveActivityTokens.isEmpty {
-                Task { [weak self] in await self?.pushLiveActivity() }
+                scheduleLiveActivityPush()
             }
         case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved:
             break
