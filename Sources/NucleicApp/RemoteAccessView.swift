@@ -556,12 +556,6 @@ private struct PushRelaySection: View {
                 }
                 .onChange(of: apnsEnv) { restartIfRunning() }
             }
-
-            Text(relayEnabled
-                ? "Paired iPhones get a wake notification when a chat needs approval, even when the app isn't open. The push carries no code or approval detail — the phone pulls the real approval over the encrypted channel."
-                : "Off: iPhones only see approvals while connected on the local network.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
