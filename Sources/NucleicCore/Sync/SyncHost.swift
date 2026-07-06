@@ -330,12 +330,6 @@ public actor SyncHost {
         }
     }
 
-    /// Pending approvals across every live session — the same aggregate the Live Activity glance
-    /// sums. Zero means no session is blocked on a human, so the wake tickle can be recalled.
-    private func totalPendingApprovals() async -> Int {
-        await bridge.sessionSummaries().reduce(0) { $0 + $1.pendingApprovalCount }
-    }
-
     private func fanout(_ broadcast: HostBroadcast) async {
         for handler in handlers { await handler.deliver(broadcast) }
         // An approval blocks its session on a human — wake paired phones that aren't
