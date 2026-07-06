@@ -104,6 +104,18 @@ export function clearPayload(): Record<string, unknown> {
   };
 }
 
+/** A silent wake that asks the phone to adopt a push-started Live Activity (iOS 17.2+): come online
+ * and register the new activity's update token so the host can keep the glance fresh and end it
+ * cleanly (UX_IOS §5.3). Like `clearPayload` it's a content-free `content-available` background push
+ * — it grants the app a moment of runtime and leaks nothing. Carries an `adopt` marker so the phone
+ * routes it distinctly from the approval `clear`. */
+export function adoptLiveActivityPayload(): Record<string, unknown> {
+  return {
+    aps: { "content-available": 1 },
+    adopt: 1,
+  };
+}
+
 /** How long a "Done" end push lingers on screen before iOS dismisses it — long enough to read the
  * finished glance, short enough not to loiter (UX_IOS §5.3). Kept in step with the phone's
  * `LiveActivityManager.doneLinger`. */
