@@ -86,6 +86,7 @@ private struct GeneralSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
     @AppStorage(DockBounce.enabledKey) private var bounceDock = true
+    @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
