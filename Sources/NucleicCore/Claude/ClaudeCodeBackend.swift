@@ -1005,10 +1005,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         let vmName = MacVMManager.vmName(for: sid)
         let shareName = "workspace"
         let guestWorkdir = "/Volumes/My Shared Files/\(shareName)"
+        // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
+        // Machines), not the bare `MacVMSpec` defaults.
         let spec = MacVMSpec(
             name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
-            workdir: guestWorkdir)
+            workdir: guestWorkdir,
+            sshUser: MacVMSettings.sshUser)
         do {
             // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
             let (name, _) = try await manager.ensureRunning(spec)
