@@ -68,6 +68,7 @@ public actor SyncClient {
     private let deviceLabel: String
     private let scopeClaim: DeviceScope
     private let pushToken: String?
+    private let pushTopic: String?
     private let releaseChannel: ReleaseChannel?
     private let deviceKind: String?
     private let clientCaps: WireClientCapabilities?
