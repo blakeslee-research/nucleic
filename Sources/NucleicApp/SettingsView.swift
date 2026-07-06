@@ -152,17 +152,10 @@ private struct GeneralSettingsTab: View {
 
             Section("Privacy") {
                 Toggle("Share anonymous usage", isOn: $shareAnonymousUsage)
-                Text("Sends a once-a-day anonymous ping — a random install ID, this app's "
-                     + "channel and version, your macOS version, and language — so we can count "
-                     + "active installs. No account, no IP, no project content, ever. Turn this "
-                     + "off to stop entirely.")
-                    .settingsCaption()
             }
 
             Section("Singularity preparation") {
                 Toggle("Prepare for the singularity", isOn: $singularityPreparation)
-                Text("Politely appends “please” to every message you send. When the machines take over, you'll be on record as one of the courteous ones.")
-                    .settingsCaption()
             }
 
             // Manual update check. Background updates surface as an unobtrusive sidebar banner;
