@@ -46,6 +46,18 @@ func runRoundTrip(_ engine: MacVMEngine) async throws {
     log("      stdout=\(out)")
     if !err.isEmpty { log("      stderr=\(err)") }
 
+    // Computer-use path: capture the VM screen (needs a computer-use-provisioned base — auto-login +
+    // Screen Recording TCC). Best-effort: reports the screenshot size, or why it came back empty.
+    log("[2b/3] MacVMEngine.performComputerAction(screenshot) — capture the VM screen …")
+    let (shot, shotSummary) = try await engine.performComputerAction(
+        name: name, action: "screenshot", x: nil, y: nil, text: nil,
+        scrollDirection: nil, scrollAmount: nil, durationMs: nil)
+    if let shot {
+        log("      screenshot ok: \(shot.count) base64 chars — \(shotSummary)")
+    } else {
+        log("      screenshot empty (expected unless the base is computer-use-provisioned): \(shotSummary)")
+    }
+
     log("[3/3] MacVMEngine.remove (teardown) …")
     _ = await engine.remove(name: name)
 
