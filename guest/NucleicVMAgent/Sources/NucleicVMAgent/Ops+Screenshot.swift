@@ -41,9 +41,11 @@ extension ConnectionHandler {
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let configuration = SCStreamConfiguration()
-            // Capture at the filter's native pixel size (`SCDisplay.width/height` are points).
-            configuration.width = Int(filter.contentRect.width * filter.pointPixelScale)
-            configuration.height = Int(filter.contentRect.height * filter.pointPixelScale)
+            // Capture at the filter's native pixel size (`contentRect` is points; the scale is the
+            // point→pixel factor — Float in the SDK, hence the CGFloat conversion).
+            let scale = CGFloat(filter.pointPixelScale)
+            configuration.width = Int(filter.contentRect.width * scale)
+            configuration.height = Int(filter.contentRect.height * scale)
             configuration.showsCursor = true
 
             let image = try await SCScreenshotManager.captureImage(
