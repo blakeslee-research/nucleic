@@ -82,6 +82,13 @@ public enum ClientMsg: Sendable, Equatable {
     /// The phone's Live Activity ended (dismissed / all idle) — stop pushing to it. Carries the
     /// activity id. Same gating as `registerLiveActivity`.
     case endLiveActivity(String)
+    /// Register (or refresh) this device's **push-to-start** token (iOS 17.2+) — the device-scoped
+    /// token that lets the host *create* the Live Activity over APNs when a session starts while the
+    /// app is closed/backgrounded, without the user first having to open it (UX_IOS §5.3). Distinct
+    /// from `registerLiveActivity`'s per-activity update token: this one exists before any Activity
+    /// does and survives app termination. Read-only (scope ≥ view) and same gating as
+    /// `registerLiveActivity` — send only when the host advertised `WireCapabilities.canPushLiveActivity`.
+    case registerPushToStartToken(String)
 
     /// Ask a connected Mac to open a pairing window and hand back its join code so the phone can
     /// display it — the "add a device to this mesh" button. The host answers with
