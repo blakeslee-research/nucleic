@@ -273,12 +273,6 @@ private struct SandboxSettingsTab: View {
             Section("Per-Session sandbox (coming soon)") {
                 Stepper("CPUs: \(sessionCPUs)", value: $sessionCPUs, in: 1...32)
                 Stepper("Memory: \(sessionMemoryGiB) GB", value: $sessionMemoryGiB, in: 1...128)
-                Text("Resources for a container dedicated to one session (non-control sandboxed "
-                     + "projects). Resource changes take effect for containers created after the "
-                     + "change; a running container keeps its resources until recreated. Containers "
-                     + "are torn down when Nucleic quits and rebuilt on demand next launch. Requires "
-                     + "the container service.")
-                    .settingsCaption()
             }
             .disabled(true)
             .opacity(0.5)
