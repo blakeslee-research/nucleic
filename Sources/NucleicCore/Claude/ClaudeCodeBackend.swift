@@ -174,6 +174,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
     /// only an explicit user choice does. Persists across turns (actor lives for the session).
     private var hostExecSessionGranted = false
+    /// As ``hostExecSessionGranted``, for `mac_vm_exec` — set when the user picks "Allow for this
+    /// session" on a macOS-VM prompt, so further in-VM commands run without re-prompting.
+    private var macVMExecSessionGranted = false
+    /// Name of the macOS VM the current session booted for `mac_vm_exec` (for the `finished` callback).
+    private var activeMacVMName: String?
     public private(set) var backendSessionID: String?
 
     public init(
@@ -182,6 +187,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
@@ -190,6 +196,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.approvalServer = approvalServer
         self.approvals = approvals
         self.containerManager = containerManager
+        self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
     }
