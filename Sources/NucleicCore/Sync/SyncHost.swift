@@ -216,7 +216,12 @@ public actor SyncHost {
     /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
     private func performLiveActivityPush() async {
         guard let pushRelay, !liveActivityTokens.isEmpty else { return }
-        let snapshot = LiveActivitySnapshot.build(from: await bridge.sessionSummaries())
+        let summaries = await bridge.sessionSummaries()
+        let snapshot = LiveActivitySnapshot.build(from: summaries)
+        // When work just finished, the end push carries a "Done" glance (with a lingered dismissal
+        // baked in by the relay) so the run reads as finished for a beat before it clears — instead
+        // of vanishing the instant it ends. Nil ⇒ nothing completed to show ⇒ dismiss immediately.
+        let doneGlance = snapshot == nil ? LiveActivitySnapshot.done(from: summaries) : nil
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
@@ -228,7 +233,8 @@ public actor SyncHost {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
                 lastLiveActivity[deviceID] = nil
-                await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic)
+                await pushRelay.endLiveActivity(
+                    deviceID: deviceID, token: token, topic: topic, done: doneGlance)
             }
         }
     }
