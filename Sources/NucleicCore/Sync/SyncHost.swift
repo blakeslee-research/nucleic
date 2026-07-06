@@ -149,7 +149,16 @@ public actor SyncHost {
     /// out-of-band wake path works even for LAN-only pairings. Best-effort, off-path.
     func didReceivePushToken(deviceID: String, token: String) {
         guard let pushRelay else { return }
-        Task { await pushRelay.registerToken(deviceID: deviceID, token: token) }
+        let topic = deviceTopics[deviceID]
+        Task { await pushRelay.registerToken(deviceID: deviceID, token: token, topic: topic) }
+    }
+
+    /// Record a phone's APNs topic (its bundle id, from `hello`). Used to address every push to
+    /// that device; stored independently of the token so a Live-Activity-only phone still gets
+    /// the right topic. An empty/absent topic leaves the relay to fall back to its configured one.
+    func setPushTopic(deviceID: String, topic: String?) {
+        guard let topic, !topic.isEmpty else { return }
+        deviceTopics[deviceID] = topic
     }
 
     // MARK: - Live Activity push (UX_IOS §5.3)
