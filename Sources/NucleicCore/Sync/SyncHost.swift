@@ -289,26 +289,44 @@ public actor SyncHost {
             }
         }
 
-        // Push-to-start: for phones that gave us a push-to-start token but have no live Activity yet
-        // (no per-activity update token), *create* the glance over APNs when there's work to show —
-        // so a session starting while the app is closed surfaces on the lock screen without the user
-        // opening the app first (UX_IOS §5.3). Once created and adopted, the phone registers the
-        // activity's update token and it moves onto the update path above. Nothing to start when the
-        // aggregate is empty (idle) — `build` returned nil.
-        guard let snapshot, !pushToStartTokens.isEmpty else { return }
-        let hostName = await bridge.hostInfo.hostName
-        for (deviceID, token) in pushToStartTokens {
-            // Skip devices that already have a live activity to update, and ones we've already
-            // started (a second `start` push would stack a duplicate glance).
-            guard liveActivityTokens[deviceID] == nil, !pushStarted.contains(deviceID) else { continue }
-            pushStarted.insert(deviceID)
-            // Seed the dedup state so the first *update* push (once the activity's token arrives)
-            // is a no-op unless the glance actually moved on since this start.
-            lastLiveActivity[deviceID] = snapshot
-            lastLiveActivityPushAt[deviceID] = Date()
-            let topic = deviceTopics[deviceID]
-            await pushRelay.startLiveActivity(
-                deviceID: deviceID, token: token, topic: topic, hostName: hostName, snapshot: snapshot)
+        // Push-to-start (iOS 17.2+) for phones that gave us a push-to-start token. Only relevant for
+        // phones whose app isn't currently connected: a connected phone creates and registers the
+        // activity itself over the sync socket (the normal local path), so push-starting it would
+        // just risk a duplicate glance.
+        guard !pushToStartTokens.isEmpty else { return }
+        let connected = await connectedDeviceIDs()
+
+        // Create the glance over APNs when work exists and the app is closed — so a session starting
+        // while the app is closed surfaces on the lock screen without the user opening the app first
+        // (UX_IOS §5.3). Nothing to start when the aggregate is empty (idle) — `build` returned nil.
+        if let snapshot {
+            let hostName = await bridge.hostInfo.hostName
+            for (deviceID, token) in pushToStartTokens {
+                // Skip devices that already have a live activity to update, ones already started (a
+                // second `start` push stacks a duplicate glance), and connected ones (they self-create).
+                guard liveActivityTokens[deviceID] == nil, !pushStarted.contains(deviceID),
+                      !connected.contains(deviceID) else { continue }
+                pushStarted.insert(deviceID)
+                // Seed the dedup state so the first *update* push (once the activity's token arrives)
+                // is a no-op unless the glance actually moved on since this start.
+                lastLiveActivity[deviceID] = snapshot
+                lastLiveActivityPushAt[deviceID] = Date()
+                let topic = deviceTopics[deviceID]
+                await pushRelay.startLiveActivity(
+                    deviceID: deviceID, token: token, topic: topic, hostName: hostName, snapshot: snapshot)
+            }
+        }
+
+        // Nudge phones we've push-started but not yet heard back from (no per-activity update token)
+        // to come online in the background and register that token — so live updates, and a clean
+        // end, resume without the user opening the app. A push-started activity's update token can
+        // only be harvested by the app, which needs a moment of runtime to do it; this silent wake
+        // buys that runtime. Throttled relay-side, and skipped once the phone reconnects (it then
+        // registers the token over the socket). Runs whether work is active or now idle — an idle
+        // nudge lets the woken app end the orphaned glance it can't otherwise reach.
+        for deviceID in pushStarted
+        where liveActivityTokens[deviceID] == nil && !connected.contains(deviceID) {
+            await pushRelay.wakeForLiveActivityAdopt(deviceID: deviceID)
         }
     }
 
