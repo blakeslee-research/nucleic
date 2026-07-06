@@ -424,6 +424,10 @@ extension ClientMsg: Codable {
             try c.encode("requestPairingCode", forKey: .t)
         case .cancelPairingCode:
             try c.encode("cancelPairingCode", forKey: .t)
+        case .respondMacPair(let deviceID, let approve):
+            try c.encode("respondMacPair", forKey: .t)
+            try c.encode(deviceID, forKey: .deviceID)
+            try c.encode(approve, forKey: .approved)
         }
     }
 }
