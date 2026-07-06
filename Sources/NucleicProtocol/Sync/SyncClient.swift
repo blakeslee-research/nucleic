@@ -216,7 +216,8 @@ public actor SyncClient {
     private func helloWelcome() async throws {
         let hello = Hello(
             deviceID: deviceID, deviceLabel: deviceLabel,
-            scopeClaim: scopeClaim, pushToken: pushToken, channel: releaseChannel,
+            scopeClaim: scopeClaim, pushToken: pushToken, pushTopic: pushTopic,
+            channel: releaseChannel,
             deviceKind: deviceKind, clientCaps: clientCaps, addresses: addresses)
         send(.hello(hello))
         guard let frame = await nextFrame() else { throw WireError(code: .unauthorized, message: "closed before welcome") }
