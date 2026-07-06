@@ -221,10 +221,10 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
 
   // The device record's environment + topic win (the host knows which build/channel its phone
   // runs); the global APNS_ENV / APNS_TOPIC secrets only back records that predate them.
-  const env = rec.env ?? cfg.env;
+  const apsEnv = rec.env ?? cfg.env;
   const topic = rec.topic ?? cfg.topic;
-  const result = await sendApns({ ...cfg, env, topic }, rec.token, approvalPayload());
-  logPush("notify", body.deviceId, topic, env, result);
+  const result = await sendApns({ ...cfg, env: apsEnv, topic }, rec.token, approvalPayload());
+  logPush("notify", body.deviceId, topic, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
 }
 
