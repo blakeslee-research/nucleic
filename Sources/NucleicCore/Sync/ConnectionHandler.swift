@@ -437,6 +437,11 @@ actor ConnectionHandler {
             await host?.registerLiveActivity(deviceID: deviceID, token: token)
         case .endLiveActivity:
             await host?.endLiveActivity(deviceID: deviceID)
+        case .registerPushToStartToken(let token):
+            // Read-only, like `registerLiveActivity`: it only lets the host *create* the same
+            // aggregate glance the phone already renders — over APNs when work starts while the app
+            // is closed, so it appears without the user opening the app first (UX_IOS §5.3).
+            await host?.registerPushToStartToken(deviceID: deviceID, token: token)
         }
     }
 
