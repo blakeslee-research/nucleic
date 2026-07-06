@@ -243,6 +243,24 @@ export class Room implements DurableObject {
     await sendApns({ ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, approvalPayload());
   }
 
+  /** Recall a phone's approval tickle (silent background push). Unlike `wake` this is worth
+   * sending even to a *present* device — a phone that saw the tickle while its socket was down and
+   * only just reconnected still has the notification on screen; a live socket's `approvalResolved`
+   * frame also clears it, so the redundant clear is harmless. */
+  private async clear(deviceId: string): Promise<void> {
+    const cfg = apnsConfig(this.env);
+    if (!cfg) return;
+    const rec = await this.env.NUCLEIC_PUSH_TOKENS.get(deviceId);
+    if (!rec) return;
+    const { token, env, topic } = JSON.parse(rec) as {
+      token: string;
+      env?: "sandbox" | "production";
+      topic?: string;
+    };
+    await sendApnsClear(
+      { ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, clearPayload());
+  }
+
   private broadcastPresence(): void {
     const sockets = this.state.getWebSockets();
     const peers = sockets.map((w) => {
