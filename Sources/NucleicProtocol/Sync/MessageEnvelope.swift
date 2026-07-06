@@ -279,6 +279,8 @@ extension ClientMsg: Codable {
                 try c.decode(String.self, forKey: .activityID))
         case "endLiveActivity":
             self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
+        case "requestPairingCode": self = .requestPairingCode
+        case "cancelPairingCode": self = .cancelPairingCode
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
