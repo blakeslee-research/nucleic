@@ -99,6 +99,7 @@ public actor SyncClient {
         channel: any FrameChannel, identity: DeviceIdentity, hostStaticKey: Data,
         mode: Mode, deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .control, pushToken: String? = nil,
+        pushTopic: String? = nil,
         releaseChannel: ReleaseChannel? = nil,
         deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
         addresses: PeerAddresses? = nil
@@ -111,6 +112,7 @@ public actor SyncClient {
         self.deviceLabel = deviceLabel
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
+        self.pushTopic = pushTopic
         self.releaseChannel = releaseChannel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
