@@ -197,6 +197,7 @@ public actor SyncHost {
     func endLiveActivity(deviceID: String) {
         guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
         lastLiveActivity[deviceID] = nil
+        lastLiveActivityPushAt[deviceID] = nil
         if let pushRelay {
             let topic = deviceTopics[deviceID]
             Task { await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic) }
