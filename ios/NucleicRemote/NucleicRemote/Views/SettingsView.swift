@@ -183,6 +183,9 @@ struct SettingsView: View {
                     store.pair(with: payload)
                 }
             }
+            .sheet(isPresented: $showAddDevice, onDismiss: { store.cancelPairingCode() }) {
+                AddDeviceView()
+            }
         }
     }
 
