@@ -6115,6 +6115,8 @@ public final class AppStore: ConflictArbiter {
         #if canImport(Network)
         syncLANBrowser?.stop()
         syncLANBrowser = nil
+        meshPathMonitor?.stop()
+        meshPathMonitor = nil
         #endif
         await syncHost?.stop()
         syncHost = nil
