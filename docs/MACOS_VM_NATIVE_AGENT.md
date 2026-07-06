@@ -353,20 +353,28 @@ present.
 
 ---
 
-## 12. Fit with the existing code (when built)
+## 12. Fit with the existing code (as built)
 
-- **New target `NucleicVMAgent`** — a macOS executable built into a `.app` bundle (its own SwiftPM
-  executable target or a small Xcode target invoked from the base-image build). Uses `ApplicationServices`,
-  `ScreenCaptureKit`, `CoreGraphics`, `AppKit`.
-- **`MacVMEngine`** — add `VZVirtioSocketDeviceConfiguration` in `buildConfiguration`; a `MacVMAgentClient`
-  (vsock connect on the VM queue, NDJSON request/reply); a `ping`-based capability check cached per live VM.
-- **`MacVMEngine+Computer`** — route `performComputerAction` through the agent when present, SSH/cliclick
-  otherwise; add the `ax_*` ops (no SSH fallback for those).
-- **`MCPApprovalServer`** — extend the `mac_vm_computer` schema with the AX actions + `ref`/`value` fields;
-  return the AX tree as text content (and screenshots as image content, as now).
-- **`scripts/provision-macos-guest.sh`** — install the agent app + LaunchAgent + its TCC grants.
-- **`MacVMSettings`** — a toggle is optional; the agent is auto-preferred when baked in, so no new
-  user-facing switch is strictly required (a "prefer native agent" override could aid debugging).
+- **`guest/NucleicVMAgent`** — the agent, as its own SwiftPM **package** (not a target of the main
+  one): the main package's platform floor is macOS 26, but the agent must run on a macOS 14/15
+  (Sequoia) guest, and SwiftPM has no per-target floors. Targets: `CVsock` (C shim — Swift's Darwin
+  overlay doesn't surface `sockaddr_vm`), `VMAgentCore` (pure wire/keymap logic, unit-tested), and
+  the `NucleicVMAgent` executable (`ApplicationServices`, `ScreenCaptureKit`, `CoreGraphics`,
+  `AppKit`). `scripts/build-vm-agent.sh` wraps it into the signed `.app` (+ the LaunchAgent plist).
+- **`MacVMEngine`** — `buildConfiguration` attaches one `VZVirtioSocketDeviceConfiguration`;
+  `MacVMAgentClient.swift` holds the NDJSON client (an actor over the vsock fd), the wire constants
+  (`MacVMAgentWire`, port 2035 — mirrored in `VMAgentCore.AgentWire`), and the `ping`-probe
+  capability cache per live VM (`LiveVM.agent`: unprobed → available/unavailable; a transport
+  failure re-probes once, an absent agent stays absent for the VM's lifetime).
+- **`MacVMEngine+ComputerAgent`** — routes `performComputerAction` through the agent when present
+  (action ran natively ⇒ never re-run over SSH; capture-only fallbacks after), SSH/cliclick
+  otherwise; implements the `ax_*` ops (no SSH fallback for those).
+- **`MCPApprovalServer`** — the `mac_vm_computer` schema carries the AX actions + `ref`/`value`
+  fields; the AX tree returns as text content (and screenshots as image content, as before).
+- **`scripts/provision-macos-guest.sh`** — Phase 7d installs the agent app + LaunchAgent + its three
+  TCC grants (bundle-id-keyed rows), skipping gracefully when the app isn't staged or SIP is on.
+- **`MacVMSettings`** — no new toggle: the agent is auto-preferred when present (the ping probe is
+  the switch), and the SSH path engages transparently otherwise.
 
 ---
 
