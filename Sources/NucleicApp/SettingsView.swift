@@ -24,13 +24,15 @@ struct SettingsView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                ForEach(SettingsGroup.allCases) { group in
-                    Section(group.title) {
-                        ForEach(group.panes) { pane in
-                            Label(pane.title, systemImage: pane.symbol).tag(pane)
-                        }
-                    }
-                }
+                // Emit each Section explicitly rather than through a `ForEach` over the groups:
+                // on macOS a sidebar `List` whose top-level `ForEach` yields `Section`s drops
+                // alternating sections, so the odd groups (Agents & AI, Connectivity) rendered as
+                // empty headers. Spelling out the sections sidesteps that; adding a future group is
+                // still a one-liner here plus a case in `SettingsGroup`.
+                sidebarSection(.interface)
+                sidebarSection(.agents)
+                sidebarSection(.environments)
+                sidebarSection(.connectivity)
             }
             .navigationSplitViewColumnWidth(min: 224, ideal: 224, max: 260)
             // Settings should always show its sidebar, so drop the collapse control.
@@ -46,6 +48,15 @@ struct SettingsView: View {
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
         .onAppear { if selection == nil { selection = SettingsPane(rawValue: storedPane) ?? .general } }
         .onChange(of: selection) { _, pane in if let pane { storedPane = pane.rawValue } }
+    }
+
+    /// One titled sidebar section listing its group's panes as selectable rows.
+    private func sidebarSection(_ group: SettingsGroup) -> some View {
+        Section(group.title) {
+            ForEach(group.panes) { pane in
+                Label(pane.title, systemImage: pane.symbol).tag(pane)
+            }
+        }
     }
 
     /// The content column for the current selection. Each case is an existing `Form`-based pane view.
