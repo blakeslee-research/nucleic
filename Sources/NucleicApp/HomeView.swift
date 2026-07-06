@@ -161,7 +161,7 @@ struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
     let days: Int
     /// Streak freezes in reserve (one earned per five days), each able to cover a missed day.
-    /// Shown as a small iced-blue snowflake tally beside the count when any are banked.
+    /// Surfaced only in the tooltip (`helpText`), not as an on-card counter.
     var freezes: Int = 0
 
     /// Drives the repeating charge pulse; toggled on appear so the animation runs forever.
