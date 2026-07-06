@@ -102,6 +102,7 @@ public struct Hello: Sendable, Codable, Equatable {
         self.deviceLabel = try c.decode(String.self, forKey: .deviceLabel)
         self.scopeClaim = try c.decode(DeviceScope.self, forKey: .scopeClaim)
         self.pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
+        self.pushTopic = try c.decodeIfPresent(String.self, forKey: .pushTopic)
         // Tolerate a remote that predates the channel gate.
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
         // Mesh P4 — absent on a pre-mesh iPhone.
