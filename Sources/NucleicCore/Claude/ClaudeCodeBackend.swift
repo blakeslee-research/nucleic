@@ -1042,6 +1042,43 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Perform one `mac_vm_computer` computer-use action against this session's macOS VM and return the
+    /// post-action screenshot (as an MCP image the model sees) plus a short summary. Boots/reuses the
+    /// SAME VM `mac_vm_exec` uses. Unlike `host_exec`/`mac_vm_exec`, actions are NOT individually
+    /// approval-gated — a per-click prompt would make a navigation loop unusable, and the blast radius
+    /// is the agent's own disposable VM. Exposure (the tool being advertised at all) is the opt-in gate.
+    private func handleMacVMComputerCall(
+        _ call: MCPApprovalServer.MacVMComputerCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMComputerReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        let vmName = MacVMManager.vmName(for: sid)
+        let shareName = "workspace"
+        let spec = MacVMSpec(
+            name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: "/Volumes/My Shared Files/\(shareName)",
+            sshUser: MacVMSettings.sshUser)
+        do {
+            let (name, _) = try await manager.ensureRunning(spec)
+            activeMacVMName = name
+            defer { Task { await manager.finished(name: name) } }
+            let (image, summary) = try await manager.performComputerAction(
+                name: name, action: call.action, x: call.x, y: call.y, text: call.text,
+                scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
+                durationMs: call.durationMs)
+            return .ok(text: summary, imagePNGBase64: image)
+        } catch {
+            return .denied(message: "macOS VM error: \(String(describing: error))")
+        }
+    }
+
     /// How the user answered a host-command conflict prompt (HOST_EXEC §concurrency).
     private enum HostConflictResolution {
         /// "Run anyway" — a false positive; override the detector and claim the slot now.
