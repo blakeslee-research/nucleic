@@ -157,6 +157,10 @@ public actor MacVMEngine {
     /// dedup/ceiling gate, so it never double-boots a name or overshoots the ceiling.
     private func performBoot(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         #if arch(arm64)
+        // Guarantee the host SSH keypair exists before we try to reach the guest, so `ssh -i <key>`
+        // never points at a missing file (a prebuilt base can be booted without the in-app build path
+        // ever having generated it). The guest must authorize this key's public half (provisioning).
+        try ensureSSHKey()
         // Resolve (building if necessary) the golden base, then clone it for this session.
         let base = try await ensureBaseBundle()
         let bundle = instanceBundle(for: spec.name)
