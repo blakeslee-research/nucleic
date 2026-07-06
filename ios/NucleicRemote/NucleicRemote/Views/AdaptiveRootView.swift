@@ -374,9 +374,6 @@ private struct SplitSidebar: View {
                 .help("Refresh (⌘R)")
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            ConnectionChip().padding(.bottom, 10)
-        }
     }
 }
 
