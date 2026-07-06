@@ -35,6 +35,7 @@ struct ProjectsView: View {
                             }
                         }
                     }
+                    .compactTabBarInset()
                 }
             }
             .navigationTitle("Projects")
@@ -71,6 +72,7 @@ struct ProjectDetailView: View {
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .compactTabBarInset()
         // A floating "+" scoped to this project — the glass composer opens pre-locked to it. Only
         // at regular width; on compact the shared tab-bar "+" (project picker) covers new chats.
         .newChatAffordance(project: project, isPresented: $showNewChat, enabled: sizeClass == .regular)

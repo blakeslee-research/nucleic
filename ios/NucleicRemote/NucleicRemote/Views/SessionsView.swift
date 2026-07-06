@@ -59,6 +59,7 @@ struct SessionsView: View {
                     }
                     .listStyle(.insetGrouped)
                     .refreshable { store.refreshSessions() }
+                    .compactTabBarInset()
                 }
             }
             .navigationTitle("Sessions")

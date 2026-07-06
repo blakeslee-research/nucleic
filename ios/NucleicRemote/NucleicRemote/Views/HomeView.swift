@@ -105,6 +105,7 @@ struct HomeView: View {
             }
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)
+            .compactTabBarInset()
             .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
             .onChange(of: focusNewChat.wrappedValue) { _, want in

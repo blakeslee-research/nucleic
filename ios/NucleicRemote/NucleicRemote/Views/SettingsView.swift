@@ -158,6 +158,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .compactTabBarInset()
             .sheet(isPresented: $showScanner) {
                 PairingScannerView { payload in
                     showScanner = false
