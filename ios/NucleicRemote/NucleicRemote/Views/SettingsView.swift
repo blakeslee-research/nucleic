@@ -27,7 +27,7 @@ struct SettingsView: View {
                     } header: {
                         Text("Demo")
                     } footer: {
-                        Text("You're exploring Nucleic with sample data and a simulated agent. Leave the demo to pair with your Mac.")
+                        Text("")
                     }
                 }
 
@@ -50,7 +50,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Appearance")
                 } footer: {
-                    Text("Color vision remaps status colors to hues that stay distinguishable. Every status also carries a text label, so color is never the only cue.")
+                    Text("")
                 }
 
                 Section("Connection") {
@@ -111,7 +111,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Tailscale")
                 } footer: {
-                    Text("Needed only when your Mac shares over Tailscale (Mac ▸ Settings ▸ Remote ▸ Connection methods). This iPhone joins your tailnet in the browser on first connect.")
+                    Text("")
                 }
 
                 Section("This device") {
@@ -126,7 +126,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Transcript")
                 } footer: {
-                    Text("Raw events are unrecognized backend output, shown for debugging.")
+                    Text("")
                 }
 
                 Section {
@@ -134,7 +134,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Privacy")
                 } footer: {
-                    Text("A once-a-day anonymous ping — a random install ID, app version, iOS version, and language — so we can count active installs. No account, no IP, no content.")
+                    Text("")
                 }
 
                 Section {
@@ -154,7 +154,7 @@ struct SettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("Code and diffs are end-to-end encrypted. The Nucleic Private Relay can't read them.")
+                    Text("")
                 }
             }
             .navigationTitle("Settings")
