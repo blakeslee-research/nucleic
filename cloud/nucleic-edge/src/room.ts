@@ -23,7 +23,7 @@
 import type { Env } from "./env";
 // `.ts` extension so `node --experimental-strip-types` can resolve this value import when the
 // Room class is pulled into a test (test/room.test.ts); esbuild/wrangler accept it too.
-import { apnsConfig, approvalPayload, sendApns } from "./apns.ts";
+import { apnsConfig, approvalPayload, clearPayload, sendApns, sendApnsClear } from "./apns.ts";
 
 interface SocketMeta {
   role: "host" | "client";
