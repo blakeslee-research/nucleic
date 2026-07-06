@@ -702,6 +702,7 @@ final class RemoteStore: ObservableObject {
         demoTasks.forEach { $0.cancel() }
         demoTasks.removeAll()
         openSessionID = nil
+        compactDetailPresented = false
         openSessionHostID = nil
         openEvents = []
         openApprovals = []
