@@ -669,9 +669,6 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Use nvrsion for new Control projects", isOn: $nvrsionByDefault)
                     .disabled(!containerServiceEnabled)
-                Text("New Nucleic Control projects start with nvrsion on. Override it per project "
-                     + "from its settings.")
-                    .settingsCaption()
             } header: {
                 HStack(spacing: 6) {
                     Text("nvrsion")
