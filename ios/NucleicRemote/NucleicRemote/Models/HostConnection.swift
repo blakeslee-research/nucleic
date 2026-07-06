@@ -730,6 +730,7 @@ final class HostConnection {
 
     func teardown() {
         retryTask?.cancel(); retryTask = nil
+        revalidateTask?.cancel(); revalidateTask = nil
         connectTask?.cancel(); connectTask = nil
         connectPlan = nil
         teardownClient()
