@@ -385,6 +385,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleMacVMExecCall(call, hostWorktree: hostWorktree)
                 }
             }
+            // macOS-VM computer-use bridge: when opted in, expose `mac_vm_computer` so the agent can
+            // see and drive the VM's GUI. Actions run in the VM sandbox and are NOT per-action gated.
+            if run.allowMacVMComputer, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerMacVMComputer(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
+                }
+            }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
