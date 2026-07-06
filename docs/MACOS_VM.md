@@ -222,6 +222,46 @@ A user who already has a provisioned base can set `MacVMSettings.basePrebuiltPat
 directory. When it's complete, the engine clones it directly and skips install + provision entirely —
 useful for sharing one prepared base across machines, or for CI-produced bases.
 
+### 4.4 Guest macOS version (up to macOS 27)
+
+The guest's macOS version is whatever the **restore image** is. Three ways to choose it, in precedence
+order (`resolveRestoreImage`):
+
+1. **Local `.ipsw`** (`MacVMSettings.restoreImagePath`) — pins an exact version you downloaded.
+2. **Remote `.ipsw` URL** (`MacVMSettings.restoreImageURL`) — pins a version by URL; the engine
+   downloads + caches it (keyed by filename). `VZMacOSRestoreImage.load(from:)` is **local-file-only**
+   (it raises on a remote URL), so Nucleic always downloads to a local file first, then loads it.
+3. **`latestSupported`** (default) — the newest macOS **the host can run**.
+
+**The hard constraint: host ≥ guest.** A macOS *N* guest requires a macOS *N*-or-newer **host** — the
+set of runnable guests is gated by the host's installed `Virtualization` framework
+(`VZMacHardwareModel.isSupported`). So:
+
+| Host | Guests it can install/run | macOS 27 guest? |
+| --- | --- | --- |
+| macOS ≤ 25 | up to the host's own version | no |
+| macOS 26 | 12 … 26 | **no** — a 26 host can't install 27 (a guest can't be newer than the host; Apple has also confirmed a specific 26.6↔27-IPSW `VZMacOSInstaller` incompatibility) |
+| **macOS 27** | 12 … **27** | **yes** — the minimum host for a 27 guest |
+
+`latestSupported` is host-capped and always network-fetched, so on a macOS 27 host it returns a 27
+image and the filename-keyed cache picks it up automatically. When the host is too old for a requested
+image, `mostFeaturefulSupportedConfiguration` is `nil` / `hardwareModel.isSupported` is false and
+`buildBaseImage` throws a message naming the guest and host versions; a newer-than-host guest that
+slips past the model check still fails at install with the same hint.
+
+**Where per-version IPSWs come from:** Apple's `mesu`/`gdmf` feeds (look for the `VirtualMac2,1`
+model), or tooling like `ipsw.me`, the `ipsw` CLI, or `mist-cli`. The installed version + build are
+recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" in Settings.
+
+> **No macOS 27 SDK or deployment-target bump is needed** to install/run a 27 guest — the stable
+> `VZMacOSRestoreImage`/`VZMacOSInstaller`/`VZVirtualMachine` API (macOS 12→27) is version-agnostic and
+> `Virtualization.framework` is resolved at runtime from the host. The package stays at `.macOS(26)`.
+> macOS 27 does add *opt-in* APIs — notably **`VZMacGuestProvisioningOptions`** (declarative first-boot
+> that injects the account and enables auto-login + SSH, potentially retiring the manual Setup-Assistant
+> + kcpassword provisioning for 27 guests), plus DiskImageKit and USB pass-through — but these require
+> the macOS 27 SDK + `if #available(macOS 27, *)` and are beta-rough, so they're future work, not wired
+> in yet.
+
 ---
 
 ## 5. Guest interaction — SSH over NAT
