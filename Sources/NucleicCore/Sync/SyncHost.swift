@@ -179,7 +179,7 @@ public actor SyncHost {
         guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
         liveActivityTokens[deviceID] = token
         lastLiveActivity[deviceID] = nil  // force the next push to send the current state
-        Task { [weak self] in await self?.pushLiveActivity() }
+        scheduleLiveActivityPush()
     }
 
     /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
