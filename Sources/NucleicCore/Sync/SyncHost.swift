@@ -341,12 +341,15 @@ public actor SyncHost {
         // An approval blocks its session on a human — wake paired phones that aren't
         // connected right now (a connected one already got the broadcast frame). The
         // push is a content-free tickle (UX_IOS §5.1); the relay throttles per device.
-        if case .approvalRequested = broadcast, let pushRelay {
+        if case .approvalRequested(let req) = broadcast, let pushRelay {
+            // An `AskUserQuestion` block waits for an *answer*, not an approval — tag the wake so the
+            // phone's lock-screen alert reads accurately (the tickle stays content-free otherwise).
+            let question = req.toolName == AskUserQuestion.toolName
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID) else { continue }
-                Task { await pushRelay.wake(deviceID: device.deviceID) }
+                Task { await pushRelay.wake(deviceID: device.deviceID, question: question) }
             }
         }
         // The mirror image: once an approval is resolved and nothing else is pending anywhere,
