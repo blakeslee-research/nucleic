@@ -780,6 +780,9 @@ final class RemoteStore: ObservableObject {
         openSessionHostID = nil
         openEvents = []; openApprovals = []; openDiff = nil; diffLoading = false
         connectivity = .unpaired
+        // No Mac left whose history to hold — drop the offline cache too.
+        cachedSummaries = []
+        SessionCache.clear()
         sessions = []
         dashboard = .empty
         // Nothing left to dial — spin the embedded Tailscale node down if it was running.
