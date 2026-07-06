@@ -210,7 +210,7 @@ echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
 # ── Phase 6: warm the simulator + shut down clean ────────────────────────────────────────────────
 # Pre-accept / warm the iOS simulator first-launch so the first real agent turn isn't slowed by it.
 # Harmless (and skipped) if only the CLT are installed and no runtimes exist yet.
-echo "▸ [6/6] Warming the iOS simulator (best effort) …"
+echo "▸ [6/8] Warming the iOS simulator (best effort) …"
 xcrun simctl list >/dev/null 2>&1 && echo "  ✓ simctl responsive." || echo "  (simctl not available yet — full Xcode/runtimes not installed.)"
 
 echo ""
