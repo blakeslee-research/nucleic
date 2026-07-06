@@ -81,6 +81,9 @@ export interface PushRegisterBody {
 export interface PushTokenRecord {
   token: string;
   env: "sandbox" | "production";
+  /** The device's APNs topic (its bundle id). Absent on records that predate per-channel
+   * topics → the caller falls back to the worker's configured `APNS_TOPIC`. */
+  topic?: string;
   hostId?: string;
 }
 
