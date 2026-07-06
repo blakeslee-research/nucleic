@@ -58,7 +58,7 @@ sudo -v
 # Nucleic reaches the guest over SSH; without this the base is unreachable. On recent macOS,
 # `systemsetup -setremotelogin on` may require the caller (Terminal) to have Full Disk Access and can
 # prompt interactively — if it fails, enable it by hand in System Settings ▸ General ▸ Sharing.
-echo "▸ [1/6] Enabling Remote Login (sshd) …"
+echo "▸ [1/8] Enabling Remote Login (sshd) …"
 if sudo systemsetup -setremotelogin on 2>/dev/null; then
   echo "  ✓ Remote Login on."
 else
