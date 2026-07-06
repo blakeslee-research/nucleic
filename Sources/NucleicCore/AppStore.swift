@@ -823,6 +823,11 @@ public final class AppStore: ConflictArbiter {
     /// without waiting for a stored-hint refresh. Runs only while the LAN method is active.
     #if canImport(Network)
     private var syncLANBrowser: LANBrowser?
+    /// Watches this Mac's network path and nudges the mesh dialer to re-plan transports the moment
+    /// the link changes (Wi-Fi ⇄ cellular/wired), so a peer connection stuck on a now-dead LAN socket
+    /// re-forms over the tailnet immediately instead of waiting out TCP keepalive. Rides the sync
+    /// server lifecycle alongside the peer client.
+    private var meshPathMonitor: MeshPathMonitor?
     #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
     /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
