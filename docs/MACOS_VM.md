@@ -390,7 +390,123 @@ around it.
 
 ---
 
-## 12. Limitations & future work
+## 12. Computer use (screen + input)
+
+Beyond `mac_vm_exec`'s headless SSH command channel, the guest can be driven as a **GUI Mac dev
+simulator** — the agent takes a screenshot, decides, acts (click/type/scroll/launch), takes another
+screenshot, and loops. This is exposed as the `mac_vm_computer` MCP tool
+(`mcp__nucleic__mac_vm_computer`), a computer-use loop where **each action returns the resulting
+screenshot as an MCP image content block** the model sees directly — the same shape as Anthropic's
+computer-use tool, but pointed at the VM instead of the host.
+
+### 12.1 Actions
+
+One tool, an `action` discriminator:
+
+- `screenshot` — capture the current screen (returned as an image block).
+- `left_click` / `right_click` / `double_click` at `x,y`.
+- `mouse_move` to `x,y`; `left_click_drag` from the current point to `x,y`.
+- `type` — type a UTF-8 string; `key` — press a chord like `cmd+s` or `cmd+shift+4`.
+- `scroll` — **approximated via arrow keys** (see the note below); there's no pixel-precise scroll
+  primitive in the input path, so a scroll maps to repeated arrow-key presses in the intended
+  direction. Treat it as coarse.
+- `launch_app` — bring up an app by name (`open -a`).
+- `cursor_position` — read back where the pointer is.
+- `wait` — sleep briefly to let the UI settle between actions.
+
+Every acting variant follows the act with a fresh screenshot, so the model always closes the loop on
+what it actually did.
+
+### 12.2 How it works
+
+Each screen/input command is dispatched into the console user's **Aqua GUI session** — not just any
+SSH shell — because screencapture and input synthesis only work against a live window server. The
+engine composes, over the same SSH channel as §5:
+
+```
+launchctl asuser $(id -u) <ABSOLUTE-PATH> …
+```
+
+- **Screenshots** — `/usr/sbin/screencapture -x -t png <file>` (`-x` = no shutter sound), then
+  `base64 -i <file>` to bring the PNG back over SSH. The base64 payload is **uncapped** (a full-screen
+  PNG is large, and the model needs the whole frame), decoded host-side into the MCP image block.
+- **Input** — `/usr/local/bin/cliclick` (called at exactly that path — see §12.4) with its verbs:
+  `c:`/`dc:`/`rc:` (click/double/right-click), `m:` (move), `dd:`/`du:` (drag down/up), `t:` (type),
+  `kp:`/`kd:`/`ku:` (key press/down/up), `p` (print cursor position).
+- **Apps** — `/usr/bin/open -a <name>`.
+
+Because the VZ display is **1920×1200 @ 80 PPI** — a **1× (non-Retina) display** — screenshot pixels
+map **1:1 to click coordinates**. There is **no backing-scale factor to divide by**: an object the
+model sees at pixel `(x, y)` is clicked at `cliclick c:x,y` with no scaling. This is a deliberate
+config choice; a 2× display would force the loop to halve every coordinate.
+
+### 12.3 Gating & approval
+
+Unlike `mac_vm_exec` (§8), computer use is **not per-action approval-gated** — a tight
+screenshot→act→screenshot loop with a prompt per click would be unusable, and the VM is a disposable
+sandbox, so the blast radius is contained to the guest. Instead it's **opt-in at the settings level**:
+
+- `MacVMSettings.computerUseByDefault` — the master opt-in (surfaced as **Settings ▸ Virtual
+  Machines ▸ "Enable computer use"**).
+- `SessionController.allowsMacVMComputer` gates whether the tool is advertised for a session (it
+  builds on the same `allowsMacVMExec` preconditions — service on, sandboxed, Apple silicon — plus
+  the computer-use opt-in).
+- `ClaudeCodeBackend.handleMacVMComputerCall` handles the calls (booting/reusing this session's VM
+  exactly like the exec path, then dispatching the action).
+
+### 12.4 Base-image prerequisites
+
+Computer use needs three things baked into the golden base, all set up by
+`scripts/provision-macos-guest.sh` Phase 7 (§4.2):
+
+1. **`agent` auto-login** — so a headless clone boots straight into an Aqua session (no login window
+   ⇒ no window server ⇒ black screenshots, no-op clicks). Requires **FileVault OFF**.
+2. **cliclick at `/usr/local/bin/cliclick`** — Homebrew installs it under `/opt/homebrew/bin`, but the
+   engine calls the canonical `/usr/local/bin/cliclick`, so provisioning **copies** it there (a copy,
+   not a symlink, so the code signature and the TCC-attributed path are a real file).
+3. **TCC pre-grant** — Screen Recording (`kTCCServiceScreenCapture`) for `/usr/sbin/screencapture` and
+   Accessibility (`kTCCServiceAccessibility`) for `/usr/local/bin/cliclick`, written into the system
+   TCC.db.
+
+### 12.5 The TCC / SIP reality (honest)
+
+Pre-granting TCC unattended is the sharp edge, and there's no clean path:
+
+- The grants live in the **system** db `/Library/Application Support/com.apple.TCC/TCC.db`, which SIP
+  protects from writes.
+- `tccutil` can only **reset**, never **add**, a grant. A **PPPC/MDM** profile can pre-approve
+  Accessibility but can **never silently grant Screen Recording** — Apple forces a manual user click
+  for `kTCCServiceScreenCapture`.
+- So the **only** unattended path is **SIP disabled in the guest**, then a direct `sqlite3` INSERT
+  into the system TCC.db (named-column, `client_type=1` path-scoped, `auth_value=2` allowed), followed
+  by `killall tccd`. Provisioning does exactly this — but detects SIP state and **skips gracefully**
+  when SIP is on rather than failing.
+- **`csrutil disable` is a one-time MANUAL step**: it must run from **recoveryOS**, which has no SSH
+  and no scripting hook, so a human boots the base VM into recoveryOS once, runs `csrutil disable`,
+  and re-runs the provisioner. There is no way around this on stock macOS.
+
+If screenshots come back black or clicks no-op on a live base, check (in the guest) that SIP is
+disabled (`csrutil status`), the TCC rows exist and are allowed
+(`sudo sqlite3 "…/TCC.db" "SELECT service,client,auth_value FROM access;"`), and `agent` is
+auto-logged-in (an Aqua session, not the login window).
+
+### 12.6 ⚠ macOS 26 (Tahoe) framebuffer bug — use a Sequoia base for app debugging
+
+There is a **confirmed open Virtualization bug on macOS 26 (Tahoe)** guests
+([trycua/cua #912](https://github.com/trycua/cua/issues/912)): guest **app windows do not render into
+the framebuffer**. Screenshots show the **desktop and Dock**, but application windows come back
+**blank** — which specifically defeats the app-debugging use case (you can launch an app but can't see
+or drive its UI). This is a guest-side rendering defect, not a Nucleic issue, and there is no known
+workaround on Tahoe.
+
+**Recommendation:** for computer-use / app-debugging work, build the base from a **macOS 15 (Sequoia)**
+restore image until the bug is fixed. Supply a Sequoia `.ipsw` via `MacVMSettings.restoreImagePath`
+(§9) so `buildBaseImage` installs Sequoia instead of fetching the latest (Tahoe) image. Headless
+`mac_vm_exec` work is unaffected by the bug; only the on-screen computer-use path needs Sequoia.
+
+---
+
+## 13. Limitations & future work
 
 1. **Base build/provisioning is partly manual.** Setup Assistant has no unattended path outside
    MDM/DEP, so producing the golden base needs a human once (§4.2). The GUI window helper for the
