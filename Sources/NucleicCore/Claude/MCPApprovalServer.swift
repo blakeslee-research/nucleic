@@ -121,8 +121,8 @@ public actor MCPApprovalServer {
     /// A `mac_vm_exec` tool call: the agent asks to run a shell command inside its session's isolated
     /// **macOS guest VM** (Apple Virtualization framework) — for Mac-only work like `xcodebuild`, an
     /// `xcrun simctl` simulator run, or `codesign`. Unlike `host_exec` (which escapes onto the one
-    /// shared host), each session gets its own VM, so parallel agents never collide on the host
-    /// toolchain or a shared build directory. The handler suspends (like `approve`) until the user
+    /// shared host), each session gets its own VM with its own Mac toolchain, so parallel Mac builds
+    /// don't thrash the one shared host. The handler suspends (like `approve`) until the user
     /// approves and the in-VM command finishes, then returns its output. Always gated; never
     /// auto-approved.
     public struct MacVMExecCall: Sendable {
