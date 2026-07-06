@@ -406,6 +406,13 @@ struct SessionDetailView: View {
         isOrchestra && !isArchived ? AppTheme.orchestra : palette.accent
     }
 
+    /// Whether the composer wears the orchestra glow: orchestra is the active effort, the chat
+    /// isn't archived (inert), and a full turn hasn't yet elapsed under orchestra — the glow is an
+    /// announcement that fades once you've run a turn with it (see the glow state above).
+    private var showsOrchestraGlow: Bool {
+        isOrchestra && !isArchived && !orchestraTurnElapsed
+    }
+
     /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
     /// Resolved through `projectSummary` so a Control chat on a peer Mac themes and gates
     /// identically to a local one (mesh session sync; the owner applies the real control gate).
