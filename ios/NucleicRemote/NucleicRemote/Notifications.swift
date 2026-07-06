@@ -121,7 +121,7 @@ final class NotificationRouter: NSObject {
         center.getDeliveredNotifications { delivered in
             let stale = delivered.map(\.request.identifier).filter { $0.hasPrefix("approval-") }
             guard !stale.isEmpty else { return }
-            center.removeDeliveredNotifications(withIdentifiers: stale)
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
         }
     }
 
