@@ -288,11 +288,14 @@ extension MacVMEngine {
                 at: tmpBundle.diskImageURL,
                 sizeBytes: UInt64(MacVMSettings.baseDiskGiB) * 1024 * 1024 * 1024)
 
+            // The install MAC is reused for the (macOS 27+) first-boot provisioning pass below —
+            // the DHCP lease keyed to it is how that pass finds the guest's IP.
+            let installMAC = Self.randomMAC()
             let config = try buildConfiguration(
                 bundle: tmpBundle,
                 cpus: max(requirements.minimumSupportedCPUCount, MacVMSettings.defaultVMCPUs),
                 memoryGiB: MacVMSettings.defaultVMMemoryGiB,
-                mac: Self.randomMAC(), mounts: [])
+                mac: installMAC, mounts: [])
 
             let instance = MacVMInstance(configuration: config, label: "base-install")
             try await instance.installMacOS(restoreImageURL: restoreURL) { [weak self] fraction in
@@ -300,10 +303,20 @@ extension MacVMEngine {
             }
             await instance.stop()
 
+            // macOS 27 host + 27 guest: declarative first-boot provisioning creates the agent
+            // account, auto-login, and Remote Login unattended, and authorizes Nucleic's key —
+            // retiring the manual Setup-Assistant step for the latest guests (docs/MACOS_VM.md
+            // §4.4). Best-effort: a failure leaves the installed base for the manual path.
+            var accountProvisioned = false
+            if #available(macOS 27.0, *), osv.majorVersion >= 27 {
+                accountProvisioned = await firstBootProvisionAccount(config: config, mac: installMAC)
+            }
+
             // Record the installed guest macOS version so the app can display it and validate host
             // compatibility on reload.
             let meta: [String: Any] = [
                 "installed": true, "provisioned": false,
+                "accountProvisioned": accountProvisioned,
                 "osVersion": guestVersion, "buildVersion": restoreImage.buildVersion,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: meta) {
