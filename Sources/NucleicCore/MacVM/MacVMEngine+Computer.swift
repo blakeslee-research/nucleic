@@ -126,24 +126,30 @@ extension MacVMEngine {
     /// Wrap a command so it runs in the console user's Aqua GUI session (required for screen/input).
     static func asuser(_ command: String) -> String { "launchctl asuser $(id -u) \(command)" }
 
-    /// Capture the full screen to a temp PNG and emit it base64 on stdout, then clean up.
+    /// Capture the full screen to a temp JPEG and emit it base64 on stdout, then clean up. JPEG keeps
+    /// the payload small enough to return on every action in a loop.
     static func screenshotCommand() -> String {
-        let f = "/tmp/nucleic-shot-$$.png"
-        return asuser("\(screencapturePath) -x -t png \(f)")
+        let f = "/tmp/nucleic-shot-$$.jpg"
+        return asuser("\(screencapturePath) -x -t jpg \(f)")
             + " >/dev/null 2>&1; base64 -i \(f) 2>/dev/null; rm -f \(f)"
     }
 
-    /// `cliclick` pointer command for a click/move/drag action at (x,y).
+    /// `cliclick` pointer command for a click/move action at (x,y).
     static func pointerCommand(action: String, x: Int, y: Int) -> String {
         let verb: String
         switch action {
         case "right_click": verb = "rc:\(x),\(y)"
         case "double_click": verb = "dc:\(x),\(y)"
         case "mouse_move": verb = "m:\(x),\(y)"
-        case "left_click_drag": verb = "dd:. du:\(x),\(y)"  // press at current, release at target
         default: verb = "c:\(x),\(y)"  // left_click
         }
         return asuser("\(cliclickPath) \(verb)")
+    }
+
+    /// `cliclick` drag from an explicit start to a target (both coordinates required — the `dd:`/`du:`
+    /// verbs don't accept the `.` current-position placeholder).
+    static func dragCommand(fromX: Int, fromY: Int, toX: Int, toY: Int) -> String {
+        asuser("\(cliclickPath) dd:\(fromX),\(fromY) du:\(toX),\(toY)")
     }
 
     /// Type a literal string (a small inter-keystroke delay improves reliability).
