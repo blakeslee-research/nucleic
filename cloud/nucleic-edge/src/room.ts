@@ -240,7 +240,7 @@ export class Room implements DurableObject {
     // The record's environment + topic win (set when the phone/host registered — they know the
     // build's env and per-channel bundle id); the global APNS_ENV / APNS_TOPIC only backstop
     // records that predate them. A wrong topic is `BadTopic`-rejected by APNs.
-    await sendApns({ ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, approvalPayload());
+    await sendApns({ ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, approvalPayload(question));
   }
 
   /** Recall a phone's approval tickle (silent background push). Unlike `wake` this is worth
