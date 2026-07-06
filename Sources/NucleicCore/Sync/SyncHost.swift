@@ -245,14 +245,24 @@ public actor SyncHost {
         // connected right now (a connected one already got the broadcast frame). The
         // push is a content-free tickle (UX_IOS §5.1); the relay throttles per device.
         if case .approvalRequested = broadcast, let pushRelay {
-            var connected: Set<String> = []
-            for handler in handlers {
-                connected.insert(await handler.connectedDeviceID())
-            }
+            let connected = await connectedDeviceIDs()
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID) else { continue }
                 Task { await pushRelay.wake(deviceID: device.deviceID) }
+            }
+        }
+        // The mirror image: once an approval is resolved and nothing else is pending anywhere,
+        // recall the "waiting for your approval" tickle from phones that got it while away.
+        // Gated on the aggregate hitting zero so a still-pending approval's nudge isn't dropped
+        // (its own wake already fired and won't re-fire). A connected phone clears the tickle
+        // itself off the broadcast frame; these are the ones that never saw the resolution.
+        if case .approvalResolved = broadcast, let pushRelay, await totalPendingApprovals() == 0 {
+            let connected = await connectedDeviceIDs()
+            for device in await store.all() {
+                guard let token = device.pushToken, !token.isEmpty,
+                      !connected.contains(device.deviceID) else { continue }
+                Task { await pushRelay.clear(deviceID: device.deviceID) }
             }
         }
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —
