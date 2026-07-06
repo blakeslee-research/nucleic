@@ -154,7 +154,7 @@ struct SettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("Code and diffs are end-to-end encrypted. The Nucleic Private Relay can't read them.")
+                    Text("")
                 }
             }
             .navigationTitle("Settings")
