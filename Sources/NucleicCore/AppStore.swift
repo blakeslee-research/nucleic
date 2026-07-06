@@ -1247,6 +1247,8 @@ public final class AppStore: ConflictArbiter {
 
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
+        // Same on-disk GC for macOS-VM clones (daemonless — no live guest survives the process).
+        await macVMManager?.reconcile(activeSessions: Array(controllers.keys))
         // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
         await reconstructLocks()
         // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
