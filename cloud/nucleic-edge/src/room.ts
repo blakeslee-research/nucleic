@@ -206,7 +206,7 @@ export class Room implements DurableObject {
       case "wake": {
         // Only the host may ask the relay to wake a phone, and only when it isn't connected.
         if (me?.role === "host" && typeof msg.deviceId === "string") {
-          await this.wake(msg.deviceId);
+          await this.wake(msg.deviceId, msg.kind === "question");
         }
         break;
       }
