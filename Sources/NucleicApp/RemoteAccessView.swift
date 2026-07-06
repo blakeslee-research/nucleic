@@ -18,15 +18,6 @@ struct RemoteAccessSection: View {
         return (parsed.isEmpty ? SyncTransportSetting.resolveEnabled() : parsed).contains(.tailnet)
     }
 
-    /// The Canary iOS companion is gated to trusted testers, so surface that requirement — but only
-    /// until an iPhone actually pairs, which itself proves the user already has trusted-tester access.
-    private var isCanaryBuild: Bool {
-        switch BuildInfo.current.channel {
-        case .local, .canary: true          // local is dev-interchangeable with canary
-        case .beta, .releaseCandidate, .release: false
-        }
-    }
-
     /// Paired phones (Macs get their own section below).
     private var pairedPhones: [PairedDevice] {
         store.pairedDevices.filter { $0.kind != .mac }
