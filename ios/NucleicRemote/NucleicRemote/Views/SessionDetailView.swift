@@ -18,6 +18,9 @@ struct SessionDetailView: View {
     // Bumped on send to jump the transcript to the bottom, even if the user had scrolled up to
     // read history — sending is a deliberate "show me what happens next" (mirrors the Mac).
     @State private var scrollToBottomRequest = 0
+    // Owned here (not inside `TranscriptList`) so the jump-to-bottom chevron can ride in the chat
+    // bar just above the composer. `TranscriptList` drives it from the scroll geometry.
+    @State private var isScrolledToBottom = true
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
