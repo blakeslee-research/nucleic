@@ -45,6 +45,7 @@ struct ProjectsView: View {
 
 struct ProjectDetailView: View {
     @EnvironmentObject var store: RemoteStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let project: WireProject
     @State private var showNewChat = false
 
