@@ -181,10 +181,19 @@ BREW_PREFIX="$("$BREW" --prefix)"                       # /opt/homebrew (arm64) 
 ZSHENV=/etc/zshenv
 MARKER="# >>> nucleic macvm toolchain PATH >>>"
 END_MARKER="# <<< nucleic macvm toolchain PATH <<<"
-# Idempotent: replace any existing Nucleic block rather than appending a duplicate on re-run.
+# Idempotent: strip any existing Nucleic block first, then append a fresh one — so re-runs never
+# duplicate the block or leave a stale PATH. awk matches the markers as FIXED strings (index()),
+# avoiding all the regex-escaping hazards of doing this with sed.
 if [ -f "$ZSHENV" ] && grep -qF "$MARKER" "$ZSHENV"; then
   echo "  ✓ /etc/zshenv already has the Nucleic PATH block (refreshing it)."
-  sudo /usr/bin/sed -i '' "/$(printf '%s' "$MARKER" | sed 's/[][\\/.*^$]/\\&/g')/,/$(printf '%s' "$END_MARKER" | sed 's/[][\\/.*^$]/\\&/g')/d" "$ZSHENV" 2>/dev/null || true
+  TMP_ZSHENV="$(mktemp)"
+  awk -v start="$MARKER" -v end="$END_MARKER" '
+    index($0, start) { skip = 1 }
+    !skip           { print }
+    index($0, end)  { skip = 0 }
+  ' "$ZSHENV" > "$TMP_ZSHENV"
+  sudo cp "$TMP_ZSHENV" "$ZSHENV"
+  rm -f "$TMP_ZSHENV"
 fi
 sudo tee -a "$ZSHENV" >/dev/null <<EOF
 $MARKER
