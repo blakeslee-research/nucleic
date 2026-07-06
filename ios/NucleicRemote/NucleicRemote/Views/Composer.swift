@@ -235,8 +235,9 @@ struct NewChatAffordance: ViewModifier {
 extension View {
     /// Add the floating "+" start-chat affordance (glass circle → glass composer sheet). See
     /// `NewChatAffordance`.
-    func newChatAffordance(project: WireProject? = nil, isPresented: Binding<Bool>) -> some View {
-        modifier(NewChatAffordance(project: project, isPresented: isPresented))
+    func newChatAffordance(project: WireProject? = nil, isPresented: Binding<Bool>,
+                           showsButton: Bool = true) -> some View {
+        modifier(NewChatAffordance(project: project, isPresented: isPresented, showsButton: showsButton))
     }
 }
 
