@@ -310,6 +310,7 @@ public struct ResumeSpec: Sendable {
         self.container = container
         self.allowHostExec = allowHostExec
         self.allowMacVMExec = allowMacVMExec
+        self.allowMacVMComputer = allowMacVMComputer
         self.orchestraActive = orchestraActive
         self.appendSystemPrompt = appendSystemPrompt
     }
