@@ -6604,6 +6604,7 @@ extension AppStore: SyncHostBridge {
             canSyncRoster: true,
             canSyncTranscripts: true,
             canPushLiveActivity: true,
+            canPushToStartLiveActivity: true,
             canMintPairingCode: true)
     }
 

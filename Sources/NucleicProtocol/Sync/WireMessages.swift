@@ -162,6 +162,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `ClientMsg.registerLiveActivity` unless this is set; an older host throws on the unknown
     /// tag (same gating contract as `canSyncRoster`). Omitted ⇒ `false`.
     public let canPushLiveActivity: Bool
+    /// Whether the host can **push-to-start** a Live Activity (iOS 17.2+) — create the lock-screen
+    /// glance over APNs when work starts while the app is closed, so it appears without the user
+    /// opening the app first (UX_IOS §5.3). A *separate* bit from `canPushLiveActivity` on purpose:
+    /// a host that predates push-to-start can advertise `canPushLiveActivity` but would throw on the
+    /// unknown `registerPushToStartToken` tag, so the phone must gate that message on *this* bit, not
+    /// on the older one. Omitted ⇒ `false`.
+    public let canPushToStartLiveActivity: Bool
     /// Whether the host will mint a pairing code on demand for a client to relay — the phone's
     /// "add a device to this mesh" button asks a connected Mac to open a pairing window and
     /// returns its QR/join code (`ClientMsg.requestPairingCode` → `HostMsg.pairingCode`). A
@@ -175,7 +182,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canFetchDiff: Bool = false, canListPeers: Bool = false,
         canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false,
         canSyncRoster: Bool = false, canSyncTranscripts: Bool = false,
-        canPushLiveActivity: Bool = false, canMintPairingCode: Bool = false
+        canPushLiveActivity: Bool = false, canPushToStartLiveActivity: Bool = false,
+        canMintPairingCode: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -186,13 +194,14 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canSyncRoster = canSyncRoster
         self.canSyncTranscripts = canSyncTranscripts
         self.canPushLiveActivity = canPushLiveActivity
+        self.canPushToStartLiveActivity = canPushToStartLiveActivity
         self.canMintPairingCode = canMintPairingCode
     }
 
     private enum CodingKeys: String, CodingKey {
         case canModifyToolInput, allowAlwaysScopes, canFetchDiff, canListPeers
         case canUpdateAddresses, canReceiveSessionTransfer, canSyncRoster, canSyncTranscripts
-        case canPushLiveActivity, canMintPairingCode
+        case canPushLiveActivity, canPushToStartLiveActivity, canMintPairingCode
     }
 
     public init(from decoder: Decoder) throws {
@@ -211,6 +220,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canSyncTranscripts) ?? false
         self.canPushLiveActivity =
             try c.decodeIfPresent(Bool.self, forKey: .canPushLiveActivity) ?? false
+        self.canPushToStartLiveActivity =
+            try c.decodeIfPresent(Bool.self, forKey: .canPushToStartLiveActivity) ?? false
         self.canMintPairingCode =
             try c.decodeIfPresent(Bool.self, forKey: .canMintPairingCode) ?? false
     }

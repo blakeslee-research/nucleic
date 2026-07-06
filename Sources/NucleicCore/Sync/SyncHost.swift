@@ -30,6 +30,19 @@ public actor SyncHost {
     /// lock-screen glance while the phone is away, so the token outlives the socket. Cleared on
     /// `endLiveActivity` (or replaced when the phone re-registers a fresh activity).
     private var liveActivityTokens: [String: String] = [:]
+    /// Phones we can *push-to-start* a Live Activity on (iOS 17.2+): device id → its device-scoped
+    /// push-to-start token. Unlike `liveActivityTokens` (a per-activity update token that exists only
+    /// once the phone has an Activity), this token exists before any Activity does and survives app
+    /// termination — it lets the host bring the glance into being over APNs when work starts while
+    /// the app is closed, the fix for "the Live Activity only appears after opening the app". Kept
+    /// across disconnects for the same reason as the update tokens.
+    private var pushToStartTokens: [String: String] = [:]
+    /// Devices we've sent a start push to and are waiting to see adopt the activity (its per-activity
+    /// update token then arrives via `registerLiveActivity`). Gates repeat starts: every `start` push
+    /// creates a *new* Activity, so without this a burst of broadcasts would stack duplicate glances
+    /// on the lock screen. Cleared when the update token arrives, when the activity ends, or when a
+    /// fresh push-to-start token is registered.
+    private var pushStarted: Set<String> = []
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
@@ -189,12 +202,27 @@ public actor SyncHost {
     func registerLiveActivity(deviceID: String, token: String) {
         guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
         liveActivityTokens[deviceID] = token
+        pushStarted.remove(deviceID)  // a push-started activity is now tracked via its update token
         lastLiveActivity[deviceID] = nil  // force the next push to send the current state
+        scheduleLiveActivityPush()
+    }
+
+    /// A phone registered (or refreshed) its device-scoped push-to-start token (iOS 17.2+) — remember
+    /// it so the next time work starts while the app is closed we can *create* the Live Activity over
+    /// APNs instead of waiting for the user to open the app (UX_IOS §5.3). Kept even while the phone
+    /// also has a live activity: the app rotates this token independently, and it's what we fall back
+    /// to once that activity ends and a later run needs to bring a fresh glance up cold.
+    func registerPushToStartToken(deviceID: String, token: String) {
+        guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
+        // A fresh token voids any in-flight start (the old activity, if any, is unreachable by it).
+        if pushToStartTokens[deviceID] != token { pushStarted.remove(deviceID) }
+        pushToStartTokens[deviceID] = token
         scheduleLiveActivityPush()
     }
 
     /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
     func endLiveActivity(deviceID: String) {
+        pushStarted.remove(deviceID)  // a later run may push-to-start a fresh glance
         guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
         lastLiveActivity[deviceID] = nil
         lastLiveActivityPushAt[deviceID] = nil
@@ -227,7 +255,7 @@ public actor SyncHost {
     /// Recompute the aggregate glance from the host's live sessions and push it to every
     /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
     private func performLiveActivityPush() async {
-        guard let pushRelay, !liveActivityTokens.isEmpty else { return }
+        guard let pushRelay, !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty else { return }
         let summaries = await bridge.sessionSummaries()
         let snapshot = LiveActivitySnapshot.build(from: summaries)
         // When work just finished, the end push carries a "Done" glance (with a lingered dismissal
@@ -259,6 +287,28 @@ public actor SyncHost {
                 await pushRelay.endLiveActivity(
                     deviceID: deviceID, token: token, topic: topic, done: doneGlance)
             }
+        }
+
+        // Push-to-start: for phones that gave us a push-to-start token but have no live Activity yet
+        // (no per-activity update token), *create* the glance over APNs when there's work to show —
+        // so a session starting while the app is closed surfaces on the lock screen without the user
+        // opening the app first (UX_IOS §5.3). Once created and adopted, the phone registers the
+        // activity's update token and it moves onto the update path above. Nothing to start when the
+        // aggregate is empty (idle) — `build` returned nil.
+        guard let snapshot, !pushToStartTokens.isEmpty else { return }
+        let hostName = await bridge.hostInfo.hostName
+        for (deviceID, token) in pushToStartTokens {
+            // Skip devices that already have a live activity to update, and ones we've already
+            // started (a second `start` push would stack a duplicate glance).
+            guard liveActivityTokens[deviceID] == nil, !pushStarted.contains(deviceID) else { continue }
+            pushStarted.insert(deviceID)
+            // Seed the dedup state so the first *update* push (once the activity's token arrives)
+            // is a no-op unless the glance actually moved on since this start.
+            lastLiveActivity[deviceID] = snapshot
+            lastLiveActivityPushAt[deviceID] = Date()
+            let topic = deviceTopics[deviceID]
+            await pushRelay.startLiveActivity(
+                deviceID: deviceID, token: token, topic: topic, hostName: hostName, snapshot: snapshot)
         }
     }
 
@@ -299,7 +349,7 @@ public actor SyncHost {
         // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.
         switch broadcast {
         case .sessionUpdated, .sessionList, .approvalRequested, .approvalResolved:
-            if !liveActivityTokens.isEmpty {
+            if !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty {
                 scheduleLiveActivityPush()
             }
         case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved:
