@@ -205,7 +205,7 @@ import Testing
 
     @Test func screenshotCommandCapturesAndBase64s() {
         let cmd = MacVMEngine.screenshotCommand()
-        #expect(cmd.contains("launchctl asuser $(id -u) /usr/sbin/screencapture -x -t png"))
+        #expect(cmd.contains("launchctl asuser $(id -u) /usr/sbin/screencapture -x -t jpg"))
         #expect(cmd.contains("base64 -i"))
         #expect(cmd.contains("rm -f"))
     }
@@ -216,7 +216,16 @@ import Testing
         #expect(MacVMEngine.pointerCommand(action: "right_click", x: 1, y: 2).hasSuffix("rc:1,2"))
         #expect(MacVMEngine.pointerCommand(action: "double_click", x: 1, y: 2).hasSuffix("dc:1,2"))
         #expect(MacVMEngine.pointerCommand(action: "mouse_move", x: 1, y: 2).hasSuffix("m:1,2"))
-        #expect(MacVMEngine.pointerCommand(action: "left_click_drag", x: 5, y: 6).hasSuffix("dd:. du:5,6"))
+    }
+
+    @Test func dragCommandUsesExplicitStartAndTarget() {
+        // dd:/du: need real coordinates — no `.` placeholder.
+        #expect(MacVMEngine.dragCommand(fromX: 3, fromY: 4, toX: 5, toY: 6).hasSuffix("dd:3,4 du:5,6"))
+    }
+
+    @Test func parseCursorReadsCliclickPointOutput() {
+        #expect(MacVMEngine.parseCursor("640,400\n").map { "\($0.0),\($0.1)" } == "640,400")
+        #expect(MacVMEngine.parseCursor("garbage") == nil)
     }
 
     @Test func typeCommandShellQuotesText() {
