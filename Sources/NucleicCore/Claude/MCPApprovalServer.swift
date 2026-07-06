@@ -166,14 +166,22 @@ public actor MCPApprovalServer {
     /// exposure is the opt-in boundary.
     public struct MacVMComputerCall: Sendable {
         /// The action verb: `screenshot`, `left_click`, `right_click`, `double_click`, `mouse_move`,
-        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`.
+        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`; plus
+        /// the AX-semantic actions when the guest runs the native agent
+        /// (docs/MACOS_VM_NATIVE_AGENT.md): `ax_dump`, `ax_element_at`, `ax_press`, `ax_set_value`,
+        /// `ax_focus`.
         public let action: String
         /// Target point (screen pixels; the screenshot is 1:1 so the agent targets what it sees).
         public let x: Int?
         public let y: Int?
-        /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`), or
-        /// `launch_app` (an application name).
+        /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`),
+        /// `launch_app` (an application name), or `ax_press` (an optional AX action name to perform
+        /// instead of the default `AXPress`, e.g. `AXShowMenu`).
         public let text: String?
+        /// For the `ax_*` element actions: the element handle from the last `ax_dump`/`ax_element_at`.
+        public let ref: String?
+        /// For `ax_set_value`: the value to write into the element.
+        public let value: String?
         /// For `scroll`: `up`/`down`/`left`/`right` and a click/step amount.
         public let scrollDirection: String?
         public let scrollAmount: Int?
@@ -182,12 +190,15 @@ public actor MCPApprovalServer {
 
         public init(
             action: String, x: Int? = nil, y: Int? = nil, text: String? = nil,
+            ref: String? = nil, value: String? = nil,
             scrollDirection: String? = nil, scrollAmount: Int? = nil, durationMs: Int? = nil
         ) {
             self.action = action
             self.x = x
             self.y = y
             self.text = text
+            self.ref = ref
+            self.value = value
             self.scrollDirection = scrollDirection
             self.scrollAmount = scrollAmount
             self.durationMs = durationMs
@@ -965,17 +976,29 @@ public actor MCPApprovalServer {
                                 + "Each call performs ONE `action` and returns a fresh screenshot of the "
                                 + "VM screen, so work in a loop: screenshot → decide → act → screenshot. "
                                 + "The screenshot is the full screen at its native pixels, so target "
-                                + "`x`,`y` exactly as you see them. Actions: `screenshot` (just look); "
-                                + "`left_click`/`right_click`/`double_click` at `x`,`y`; `mouse_move` to "
-                                + "`x`,`y`; `left_click_drag` to `x`,`y` (from the current cursor); "
-                                + "`type` the literal `text`; `key` a chord in `text` (e.g. \"cmd+s\", "
-                                + "\"return\", \"tab\", \"cmd+shift+4\"); `scroll` with "
+                                + "`x`,`y` exactly as you see them. Pixel actions: `screenshot` (just "
+                                + "look); `left_click`/`right_click`/`double_click` at `x`,`y`; "
+                                + "`mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y` (from the "
+                                + "current cursor); `type` the literal `text`; `key` a chord in `text` "
+                                + "(e.g. \"cmd+s\", \"return\", \"tab\", \"cmd+shift+4\"); `scroll` with "
                                 + "`scroll_direction`+`scroll_amount`; `launch_app` the app named in "
                                 + "`text` (e.g. \"Safari\", \"Xcode\"); `cursor_position`; `wait` "
-                                + "`duration_ms` (let a window open). This runs in the VM sandbox, so "
-                                + "actions are NOT individually approval-gated. Prefer `mac_vm_exec` for "
-                                + "headless build/test commands; use this when you need to look at or "
-                                + "operate the screen."),
+                                + "`duration_ms` (let a window open). SEMANTIC actions (preferred when "
+                                + "available — they act on controls by identity, not coordinates, and "
+                                + "keep working even when screenshots come back blank): `ax_dump` "
+                                + "returns the frontmost app's accessibility tree (every control's "
+                                + "role/title/value/frame/actions, each with a `ref`); `ax_press` a "
+                                + "`ref` (optionally a specific AX action name in `text`); "
+                                + "`ax_set_value` writes `value` into a `ref`'d field; `ax_focus` a "
+                                + "`ref`; `ax_element_at` resolves the element under `x`,`y`. Convention: "
+                                + "ax_dump → act on a ref → ax_dump again (refs go stale after the UI "
+                                + "changes). The ax_* actions need the VM's native agent; if the reply "
+                                + "says it's unavailable, use screenshots + pixel actions. If screenshots "
+                                + "come back blank (a macOS 26 guest), rely on `ax_dump` — it is "
+                                + "framebuffer-independent. This runs in the VM sandbox, so actions are "
+                                + "NOT individually approval-gated. Prefer `mac_vm_exec` for headless "
+                                + "build/test commands; use this when you need to look at or operate the "
+                                + "screen."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -984,15 +1007,27 @@ public actor MCPApprovalServer {
                                     "description": .string(
                                         "One of: screenshot, left_click, right_click, double_click, "
                                             + "mouse_move, left_click_drag, type, key, scroll, "
-                                            + "cursor_position, launch_app, wait."),
+                                            + "cursor_position, launch_app, wait, ax_dump, "
+                                            + "ax_element_at, ax_press, ax_set_value, ax_focus."),
                                 ]),
                                 "x": .object(["type": .string("integer")]),
                                 "y": .object(["type": .string("integer")]),
                                 "text": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "Text to type, a key/chord for `key`, or an app name for "
-                                            + "`launch_app`."),
+                                        "Text to type, a key/chord for `key`, an app name for "
+                                            + "`launch_app`, or an AX action name for `ax_press` "
+                                            + "(default AXPress)."),
+                                ]),
+                                "ref": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Element handle from the last ax_dump/ax_element_at (for "
+                                            + "ax_press/ax_set_value/ax_focus)."),
+                                ]),
+                                "value": .object([
+                                    "type": .string("string"),
+                                    "description": .string("The value to write, for ax_set_value."),
                                 ]),
                                 "scroll_direction": .object(["type": .string("string")]),
                                 "scroll_amount": .object(["type": .string("integer")]),
@@ -1065,6 +1100,8 @@ public actor MCPApprovalServer {
                     x: arguments?["x"]?.intValue,
                     y: arguments?["y"]?.intValue,
                     text: arguments?["text"]?.stringValue,
+                    ref: arguments?["ref"]?.stringValue,
+                    value: arguments?["value"]?.stringValue,
                     scrollDirection: arguments?["scroll_direction"]?.stringValue,
                     scrollAmount: arguments?["scroll_amount"]?.intValue,
                     durationMs: arguments?["duration_ms"]?.intValue)

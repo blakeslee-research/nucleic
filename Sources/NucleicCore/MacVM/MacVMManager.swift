@@ -76,14 +76,17 @@ public actor MacVMManager {
         try await engine.run(name: name, command: command, workdir: workdir, env: env)
     }
 
-    /// Perform one computer-use action (screenshot / click / type / …) in the named VM and return the
-    /// post-action screenshot (base64 PNG) + a summary (the `mac_vm_computer` tool path). No lifecycle effect.
+    /// Perform one computer-use action (screenshot / click / type / ax_dump / ax_press / …) in the
+    /// named VM and return the post-action screenshot (base64 JPEG) + a summary (the
+    /// `mac_vm_computer` tool path). `ref`/`value` feed the AX-semantic actions (native agent).
+    /// No lifecycle effect.
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
+        ref: String? = nil, value: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         try await engine.performComputerAction(
-            name: name, action: action, x: x, y: y, text: text,
+            name: name, action: action, x: x, y: y, text: text, ref: ref, value: value,
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
 

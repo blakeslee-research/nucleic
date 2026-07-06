@@ -24,6 +24,9 @@ public actor MacVMEngine {
     struct LiveVM {
         #if arch(arm64)
         let instance: MacVMInstance
+        /// The native in-guest agent channel for this VM (docs/MACOS_VM_NATIVE_AGENT.md), probed
+        /// lazily by ``MacVMEngine/agentClient(name:)`` and cached here for the VM's lifetime.
+        var agent: MacVMAgentState = .unprobed
         #endif
         /// The clone bundle this VM booted from (its writable disk + aux storage live here).
         let bundle: MacVMBundle
@@ -50,6 +53,19 @@ public actor MacVMEngine {
     private var boots: [String: Task<(name: String, ipAddress: String), Error>] = [:]
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
     var lastSpec: [String: MacVMSpec] = [:]
+
+    #if arch(arm64)
+    /// Probe state of a live VM's native in-guest agent (the vsock channel). `unavailable` is
+    /// sticky for the VM's lifetime — a base image without the agent will never grow one mid-boot,
+    /// so re-probing every action would just pay the connect timeout repeatedly. A transport
+    /// failure on a previously `available` channel resets to `unprobed` instead (the LaunchAgent's
+    /// `KeepAlive` restarts a crashed agent, so one reconnect attempt is worth it).
+    enum MacVMAgentState {
+        case unprobed
+        case unavailable
+        case available(MacVMAgentClient)
+    }
+    #endif
 
     /// Held while at least one VM is live, to keep the host app from being App-Napped / auto-terminated
     /// out from under a running guest (mirrors ``ContainerEngine``'s assertion; the runtime is
@@ -227,9 +243,14 @@ public actor MacVMEngine {
     /// crashed/powered-off guest doesn't keep consuming a concurrency slot or hold the app-activity
     /// assertion. Idempotent: a no-op if the engine already tore it down.
     private func handleGuestStopped(_ name: String) {
-        guard live[name] != nil else { return }
+        guard let entry = live[name] else { return }
         live[name] = nil
         syncBackgroundActivity()
+        #if arch(arm64)
+        if case .available(let client) = entry.agent {
+            Task { await client.close() }
+        }
+        #endif
     }
 
     /// Run `argv` inside the named guest over SSH, returning a ``ProcessHandle`` whose stdio is the
@@ -298,6 +319,7 @@ public actor MacVMEngine {
     public func stop(name: String) async {
         guard let entry = live[name] else { return }
         #if arch(arm64)
+        if case .available(let client) = entry.agent { await client.close() }
         await entry.instance.stop()
         #endif
         live[name] = nil
