@@ -240,10 +240,19 @@ extension MacVMEngine {
 
         let restoreURL = try await resolveRestoreImage(localPath: localRestoreImagePath)
         let restoreImage = try await Self.loadRestoreImage(at: restoreURL)
+        let osv = restoreImage.operatingSystemVersion
+        let guestVersion = "\(osv.majorVersion).\(osv.minorVersion).\(osv.patchVersion)"
         guard let requirements = restoreImage.mostFeaturefulSupportedConfiguration,
             requirements.hardwareModel.isSupported
         else {
-            throw MacVMError.installFailed("the restore image isn't supported on this Mac")
+            // The host's Virtualization framework can't run this image's hardware model — almost always
+            // because the guest macOS is newer than the host (a macOS N guest needs a macOS ≥N host).
+            let h = ProcessInfo.processInfo.operatingSystemVersion
+            throw MacVMError.installFailed(
+                "this restore image (macOS \(guestVersion)) can't run on this host "
+                    + "(macOS \(h.majorVersion).\(h.minorVersion).\(h.patchVersion)). A macOS "
+                    + "\(osv.majorVersion) guest requires a macOS \(osv.majorVersion)+ host — update the "
+                    + "host, or pin an older restore image (Settings ▸ Virtual Machines).")
         }
 
         baseProgress = MacVMBaseProgress(phase: .installing, fraction: 0)
