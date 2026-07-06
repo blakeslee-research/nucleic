@@ -542,11 +542,6 @@ private struct GitHubAccessSection: View {
                     .foregroundStyle(.orange)
             }
         }
-        Text("Nucleic generates an ed25519 SSH key and keeps the private half in your login "
-             + "Keychain — it's never shown and never leaves the sandbox. Add the public key above "
-             + "to GitHub (Settings → SSH and GPG keys) as an authentication key, and as a signing "
-             + "key too if you enable signing below.")
-            .settingsCaption()
     }
 
     private func generateManagedKey() {
