@@ -371,6 +371,115 @@ else
     2>/dev/null | sed 's/^/      /' || true
 fi
 
+# ── 7d: the NATIVE IN-GUEST AGENT (NucleicVMAgent.app + LaunchAgent + TCC) ────────────────────────
+# The preferred computer-use path (docs/MACOS_VM_NATIVE_AGENT.md): a small signed .app, run as a
+# per-user LaunchAgent in the auto-login Aqua session, that the host reaches over VSOCK (no SSH) and
+# that drives the guest with Apple's frameworks directly — AXUIElement (semantic observe/control,
+# and the ONLY observation channel on a macOS 26 guest whose framebuffer captures come back blank),
+# ScreenCaptureKit (capture), CGEvent (raw input). Entirely OPTIONAL: when the app isn't staged, the
+# base still works via the SSH + cliclick path above (Nucleic probes and falls back automatically).
+#
+# Build it on the HOST with scripts/build-vm-agent.sh and stage dist/* (the .app + the LaunchAgent
+# plist) next to this script, in the agent home, or in the shared workspace.
+echo "  ▸ [7d] Installing the native in-guest agent (NucleicVMAgent.app) …"
+AGENT_APP_DEST="/Applications/NucleicVMAgent.app"
+AGENT_LA_PLIST="/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
+AGENT_BUNDLE_ID="xyz.blakeslee.nucleic.vmagent"
+AGENT_APP_SRC=""
+for cand in \
+  "$(cd "$(dirname "$0")" && pwd)/NucleicVMAgent.app" \
+  "$AGENT_HOME/NucleicVMAgent.app" \
+  "$SHARED_WORKSPACE/NucleicVMAgent.app"; do
+  [ -d "$cand" ] && { AGENT_APP_SRC="$cand"; break; }
+done
+
+if [ -z "$AGENT_APP_SRC" ]; then
+  echo "    ⚠ NucleicVMAgent.app not staged — SKIPPING the native agent. Computer use will fall back"
+  echo "      to the SSH + cliclick path (no ax_* semantic actions, and NO computer-use at all on a"
+  echo "      macOS 26 guest whose screenshots are blank). To add it: on the host run"
+  echo "      scripts/build-vm-agent.sh, stage its dist/* next to this script, and re-run."
+else
+  # Install the app (a fresh copy every run — the bundle is tiny) and strip any quarantine xattr.
+  sudo rm -rf "$AGENT_APP_DEST"
+  sudo cp -R "$AGENT_APP_SRC" "$AGENT_APP_DEST"
+  sudo xattr -dr com.apple.quarantine "$AGENT_APP_DEST" 2>/dev/null || true
+  echo "    ✓ installed $AGENT_APP_DEST (from $AGENT_APP_SRC)."
+
+  # LaunchAgent: Aqua-session-only, RunAtLoad + KeepAlive (staged copy preferred, generated else).
+  AGENT_LA_SRC="$(dirname "$AGENT_APP_SRC")/xyz.blakeslee.nucleic.vmagent.plist"
+  if [ -f "$AGENT_LA_SRC" ]; then
+    sudo cp "$AGENT_LA_SRC" "$AGENT_LA_PLIST"
+  else
+    sudo tee "$AGENT_LA_PLIST" >/dev/null <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>xyz.blakeslee.nucleic.vmagent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <string>xyz.blakeslee.nucleic.vmagent</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/nucleic-vmagent.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/nucleic-vmagent.log</string>
+</dict>
+</plist>
+PLIST
+  fi
+  sudo chown root:wheel "$AGENT_LA_PLIST"
+  sudo chmod 644 "$AGENT_LA_PLIST"
+  echo "    ✓ LaunchAgent at $AGENT_LA_PLIST (Aqua session, RunAtLoad, KeepAlive)."
+
+  # TCC: the agent needs THREE grants (docs/MACOS_VM_NATIVE_AGENT.md §11), each a separate service
+  # row, keyed by BUNDLE ID (client_type=0) + the app's designated-requirement csreq blob:
+  #   • kTCCServiceAccessibility — AXUIElement observe/control (AXIsProcessTrusted)
+  #   • kTCCServicePostEvent     — CGEvent input synthesis (a DISTINCT row from Accessibility)
+  #   • kTCCServiceScreenCapture — ScreenCaptureKit
+  # Same SIP-off reality as 7c: with SIP on, the system TCC.db is not writable — skip gracefully.
+  if [ "$SIP_OFF" -ne 1 ]; then
+    echo "    ⚠ SIP is ENABLED — the agent's TCC grants are SKIPPED (see 7c for the one-time"
+    echo "      recoveryOS 'csrutil disable' step, then re-run this provisioner)." >&2
+  else
+    TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
+    AGENT_HEXREQ="NULL"
+    AGENT_REQ=$(codesign -d -r- "$AGENT_APP_DEST" 2>&1 | sed -n 's/^designated => //p')
+    if [ -n "$AGENT_REQ" ] && echo "$AGENT_REQ" | csreq -r- -b /tmp/csreq-vmagent.bin 2>/dev/null; then
+      AGENT_HEXREQ="X'$(xxd -p /tmp/csreq-vmagent.bin | tr -d '\n')'"
+    else
+      echo "      ⚠ no usable designated requirement (ad-hoc signed?) — writing csreq NULL rows."
+      echo "        NOTE an ad-hoc identity changes every rebuild; sign with a stable identity" >&2
+      echo "        (scripts/build-vm-agent.sh + NUCLEIC_VMAGENT_SIGN_IDENTITY) for durable grants." >&2
+    fi
+    for svc in kTCCServiceAccessibility kTCCServicePostEvent kTCCServiceScreenCapture; do
+      echo "      • $svc ← $AGENT_BUNDLE_ID"
+      sudo sqlite3 "$TCC_DB" \
+        "INSERT OR REPLACE INTO access
+         (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
+         VALUES('$svc','$AGENT_BUNDLE_ID',0,2,4,1,$AGENT_HEXREQ,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));"
+    done
+    rm -f /tmp/csreq-vmagent.bin 2>/dev/null || true
+    # tccd must reload the db, and the agent must RESTART to pick the grants up (Screen Recording
+    # in particular is only read at process start).
+    sudo killall tccd 2>/dev/null || true
+    AGENT_UID="$(id -u "$AGENT_USER")"
+    sudo launchctl bootout "gui/$AGENT_UID/$AGENT_BUNDLE_ID" 2>/dev/null || true
+    sudo launchctl bootstrap "gui/$AGENT_UID" "$AGENT_LA_PLIST" 2>/dev/null || \
+      echo "      (LaunchAgent will start on next login/boot — no live Aqua session to bootstrap into.)"
+    echo "    ✓ agent TCC grants written; agent (re)started. Log: /tmp/nucleic-vmagent.log"
+  fi
+fi
+
 echo ""
 echo "  ── Computer use needs ALL THREE of the above (cliclick + auto-login + TCC) ─────────────────"
 echo "  If screenshots come back BLACK or clicks NO-OP after this base is live, check, in the guest:"
