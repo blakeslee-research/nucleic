@@ -245,6 +245,11 @@ public actor MacVMEngine {
     /// Names of all macOS VMs currently running in this process.
     public func list() async -> [String] { Array(live.keys) }
 
+    /// Running macOS VMs with their discovered IPs, for the settings panel.
+    public func runningVMs() async -> [MacVMEntry] {
+        live.map { MacVMEntry(name: $0.key, ipAddress: $0.value.ipAddress) }
+    }
+
     /// Number of macOS guests currently running — the manager consults this against the configured
     /// ceiling before booting another (macOS caps simultaneous macOS guests).
     public func runningCount() async -> Int { live.count }
