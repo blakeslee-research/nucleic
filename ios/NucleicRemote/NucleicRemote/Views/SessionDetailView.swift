@@ -305,9 +305,10 @@ struct SessionDetailView: View {
                 if approval.toolName == AskUserQuestion.toolName,
                     let questions = AskUserQuestion.questions(from: approval.input)
                 {
-                    AskUserQuestionCardView(approval: approval, questions: questions)
+                    AskUserQuestionCardView(
+                        approval: approval, questions: questions, availableHeight: availableHeight)
                 } else {
-                    ApprovalCardView(approval: approval)
+                    ApprovalCardView(approval: approval, availableHeight: availableHeight)
                 }
             } else if let status = summary?.status {
                 let running = status == .running
