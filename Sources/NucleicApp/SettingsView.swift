@@ -107,31 +107,21 @@ private struct GeneralSettingsTab: View {
                 Picker("Color vision", selection: $colorVisionRaw) {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                Text("Color vision remaps status dots, the activity grid, and accents to stay distinguishable.")
-                    .settingsCaption()
             }
 
             Section("Home") {
                 Toggle("Show streak counter", isOn: $showStreak)
-                Text("Shows a day-streak badge next to the home greeting, counting consecutive days with activity.")
-                    .settingsCaption()
             }
 
             Section("Sounds") {
                 Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
-                Text("Plays the “Funk” system sound the moment a chat's work is done.")
-                    .settingsCaption()
 
                 Toggle("Play a sound when a chat needs you", isOn: $playBlockedSound)
-                Text("Plays the “Pop” system sound when a chat becomes blocked on you — waiting for a reply or an approval.")
-                    .settingsCaption()
 
                 Toggle("Escalating alarm until you return", isOn: $escalatingAlarm)
                     .onChange(of: escalatingAlarm) { _, isOn in
                         if !isOn { ChatAlarm.shared.setActive(false) }  // silence any alarm in progress
                     }
-                Text("Instead of a single cue, repeats the “Submarine” system sound until you open the chat that needs you. Off by default.")
-                    .settingsCaption()
             }
 
             Section("Dock") {
@@ -139,25 +129,14 @@ private struct GeneralSettingsTab: View {
                     .onChange(of: bounceDock) { _, isOn in
                         if !isOn { DockBounce.shared.setPending(false) }  // stop any bounce in progress
                     }
-                Text("If a chat has needed you — an approval, a question, a reply — for more than a minute while Nucleic is in the background, its Dock icon bounces until you switch back to it. On by default.")
-                    .settingsCaption()
             }
 
             Section("To-dos") {
                 Toggle("Encouraging to-do labels", isOn: $encouragingTriageLabels)
-                Text(encouragingTriageLabels
-                     ? "Triage badges read as opportunities: Max Impact, High Impact, Worthwhile, Someday."
-                     : "Triage badges use the classic severity words: Critical, High, Medium, Low.")
-                    .settingsCaption()
             }
 
             Section("Diagnostics") {
                 Toggle("Smart Move logging", isOn: $smartMoveLogging)
-                Text("Writes a detailed trace of each project move and Convert to Nucleic Control "
-                     + "(every phase, the iCloud download backlog, copy progress, cancellations and "
-                     + "errors) to a log file, so a slow or stuck move can be examined afterward. "
-                     + "Turn this on before reproducing a problem move.")
-                    .settingsCaption()
                 Button("Reveal Log in Finder") {
                     let url = MoveDiagnostics.logFileURL
                     if FileManager.default.fileExists(atPath: url.path) {
