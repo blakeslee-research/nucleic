@@ -257,7 +257,13 @@ public actor SessionController {
             iteratively: screenshot → decide → act → screenshot. Reach for it to visually debug a \
             macOS/iOS app you built (launch it and look at / click through its window), drive the Xcode \
             or Simulator UI, or check how something renders — things a headless command can't show you. \
-            Coordinates are the screen's real pixels (target exactly what you see). These actions run in \
+            Coordinates are the screen's real pixels (target exactly what you see). When the VM's \
+            native agent is available, PREFER the semantic actions: `ax_dump` shows the frontmost \
+            app's accessibility tree (every control's role/title/value/frame with a `ref`), then act \
+            by identity with `ax_press`/`ax_set_value`/`ax_focus` — far more reliable than guessing \
+            pixel coordinates, and it keeps working even when screenshots come back blank (a known \
+            macOS 26 guest bug). Fall back to screenshot + pixel clicks when a control has no AX \
+            action or the reply says the native agent is unavailable. These actions run in \
             the VM sandbox and are NOT individually approved, so you can move quickly. Prefer \
             `mac_vm_exec` for headless build/test; use `mac_vm_computer` when you need to look at or \
             operate the screen.

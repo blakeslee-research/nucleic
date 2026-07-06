@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 import Testing
 
 @testable import NucleicCore
@@ -279,6 +280,126 @@ import Testing
 
     @Test func launchAppCommandQuotesName() {
         #expect(MacVMEngine.launchAppCommand("Xcode").hasSuffix("/usr/bin/open -a 'Xcode'"))
+    }
+
+    // MARK: - Native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md)
+
+    @Test func agentRequestLineIsOneJSONObjectPerLine() throws {
+        let line = MacVMAgentWire.requestLine(
+            op: "click", fields: ["x": .number(10), "y": .number(20)])
+        #expect(line.last == 0x0A)  // newline-terminated (NDJSON)
+        #expect(!line.dropLast().contains(0x0A))  // and exactly ONE line
+        let parsed = try JSONValue(parsing: line.dropLast())
+        #expect(parsed["op"]?.stringValue == "click")
+        #expect(parsed["x"]?.intValue == 10)
+        #expect(parsed["y"]?.intValue == 20)
+    }
+
+    @Test func agentRequestLineOpWinsOverFieldCollision() throws {
+        // `op` is the dispatcher's field; a caller-supplied collision must not hijack it.
+        let line = MacVMAgentWire.requestLine(op: "ping", fields: ["op": .string("evil")])
+        let parsed = try JSONValue(parsing: line.dropLast())
+        #expect(parsed["op"]?.stringValue == "ping")
+    }
+
+    @Test func agentReplyParsingAcceptsObjectsRejectsGarbage() throws {
+        let reply = try MacVMAgentWire.parseReply(Data(#"{"ok":true,"version":1}"#.utf8))
+        #expect(reply["ok"]?.boolValue == true)
+        #expect(reply["version"]?.intValue == 1)
+        #expect(throws: (any Error).self) {
+            try MacVMAgentWire.parseReply(Data("not json".utf8))
+        }
+        #expect(throws: (any Error).self) {
+            try MacVMAgentWire.parseReply(Data(#"[1,2,3]"#.utf8))  // an array is not a reply
+        }
+    }
+
+    @Test func agentErrorSeparatesTransportFromOpFailures() {
+        // Op-level failures keep the channel; transport failures discard it (re-probe next action).
+        #expect(!MacVMAgentError.agentError("no such ref").isTransportFailure)
+        #expect(MacVMAgentError.ioFailed("EOF").isTransportFailure)
+        #expect(MacVMAgentError.timeout.isTransportFailure)
+        #expect(MacVMAgentError.protocolError("bad line").isTransportFailure)
+        #expect(MacVMAgentError.noSocketDevice.isTransportFailure)
+    }
+
+    @Test func scrollDeltaMapsDirectionToWheelLines() {
+        // CGEvent wheel conventions: wheel1 > 0 scrolls content up, wheel2 > 0 scrolls left.
+        #expect(MacVMEngine.scrollDelta(direction: "up", amount: 3) == (0, 3))
+        #expect(MacVMEngine.scrollDelta(direction: "down", amount: 3) == (0, -3))
+        #expect(MacVMEngine.scrollDelta(direction: "left", amount: 2) == (2, 0))
+        #expect(MacVMEngine.scrollDelta(direction: "right", amount: 2) == (-2, 0))
+        #expect(MacVMEngine.scrollDelta(direction: "diagonal??", amount: 1) == (0, -1))  // → down
+    }
+
+    @Test func axActionsAreAgentOnlyVocabulary() {
+        #expect(MacVMEngine.axActions == [
+            "ax_dump", "ax_element_at", "ax_press", "ax_set_value", "ax_focus",
+        ])
+        // The pixel vocabulary must stay disjoint — routing switches on membership.
+        for pixel in ["screenshot", "left_click", "type", "key", "scroll", "launch_app", "wait"] {
+            #expect(!MacVMEngine.axActions.contains(pixel))
+        }
+    }
+
+    @Test func computerUseGuidanceTeachesAXFirst() {
+        let on = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: true)
+        #expect(on.contains("ax_dump"))
+        #expect(on.contains("ax_press"))
+    }
+
+    // MARK: - macOS 27 declarative first-boot provisioning (docs/MACOS_VM.md §4.4)
+
+    @Test func passwordSSHArgsAllowPasswordAuthAndCarryCommandLast() {
+        let args = MacVMEngine.passwordSSHArgs(
+            ip: "192.168.64.5", user: "agent", remoteCommand: "true")
+        // BatchMode would forbid password prompts — it must NOT appear on this path.
+        #expect(!args.contains("BatchMode=yes"))
+        #expect(args.contains("PreferredAuthentications=password,keyboard-interactive"))
+        #expect(args.contains("agent@192.168.64.5"))
+        #expect(args.last == "true")
+    }
+
+    @Test func askpassScriptPrintsTheQuotedPassword() {
+        let script = MacVMEngine.askpassScript(password: "p'w")
+        #expect(script.hasPrefix("#!/bin/sh\n"))
+        #expect(script.contains("printf '%s' 'p'\\''w'"))
+    }
+
+    @Test func authorizeKeyCommandAppendsWithStrictPerms() {
+        let cmd = MacVMEngine.authorizeKeyCommand(publicKey: "ssh-ed25519 AAAA nucleic-macvm")
+        #expect(cmd.contains("mkdir -p ~/.ssh"))
+        #expect(cmd.contains("chmod 700 ~/.ssh"))
+        #expect(cmd.contains("'ssh-ed25519 AAAA nucleic-macvm'"))
+        #expect(cmd.contains(">> ~/.ssh/authorized_keys"))
+        #expect(cmd.contains("chmod 600 ~/.ssh/authorized_keys"))
+    }
+
+    @Test func randomPasswordIsHexAndLongEnough() {
+        let a = MacVMEngine.randomPassword()
+        let b = MacVMEngine.randomPassword()
+        #expect(a.count == 20)
+        #expect(a.allSatisfy { $0.isHexDigit })
+        #expect(a != b)  // 80 bits of entropy — a collision means the generator is broken
+    }
+
+    @Test func agentPasswordSettingReads() async throws {
+        let suite = UserDefaults(suiteName: "macvm-pw-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.agentPassword == nil)
+            suite.set("  hunter2  ", forKey: MacVMSettings.agentPasswordKey)
+            #expect(MacVMSettings.agentPassword == "hunter2")
+        }
+    }
+
+    @Test func firstBootSetupPhaseHasDistinctLabel() {
+        let phases: [MacVMBaseProgress.Phase] = [
+            .downloadingRestoreImage, .installing, .firstBootSetup, .provisioning, .ready,
+        ]
+        let labels = phases.map { MacVMBaseProgress(phase: $0).label }
+        #expect(Set(labels).count == labels.count)
+        #expect(MacVMBaseProgress(phase: .firstBootSetup).label.contains("unattended"))
     }
 
     @Test func computerUseSettingGatedOnService() async throws {

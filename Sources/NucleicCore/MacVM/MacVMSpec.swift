@@ -141,6 +141,9 @@ public struct MacVMBaseProgress: Sendable, Equatable {
     public enum Phase: String, Sendable, Equatable {
         case downloadingRestoreImage
         case installing
+        /// macOS-27 declarative first boot: the guest account + auto-login + Remote Login are
+        /// created unattended (`VZMacGuestProvisioningOptions`), then Nucleic's key is authorized.
+        case firstBootSetup
         case provisioning
         case ready
     }
@@ -158,6 +161,7 @@ public struct MacVMBaseProgress: Sendable, Equatable {
         switch phase {
         case .downloadingRestoreImage: return "Downloading macOS restore image"
         case .installing: return "Installing macOS into the base VM"
+        case .firstBootSetup: return "Setting up the guest account (first boot, unattended)"
         case .provisioning: return "Installing the dev toolchain (Xcode, simulators, node, python)"
         case .ready: return "Base macOS image ready"
         }

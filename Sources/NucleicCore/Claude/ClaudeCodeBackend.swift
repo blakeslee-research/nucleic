@@ -1071,6 +1071,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             defer { Task { await manager.finished(name: name) } }
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
+                ref: call.ref, value: call.value,
                 scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)

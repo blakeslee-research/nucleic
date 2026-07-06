@@ -14,6 +14,10 @@ struct AskUserQuestionCardView: View {
     @EnvironmentObject var store: RemoteStore
     let approval: ApprovalRequest
     let questions: [AskUserQuestion.Question]
+    /// The transcript's on-screen height, so a long question (many options / long descriptions) can
+    /// scroll inside a bounded region instead of growing the card past the screen and pushing the
+    /// Deny / Back / Next / Submit buttons out of reach. 0 until measured.
+    var availableHeight: CGFloat = 0
 
     /// Selected option labels per question text.
     @State private var selected: [String: Set<String>] = [:]
@@ -35,20 +39,22 @@ struct AskUserQuestionCardView: View {
             }
 
             if let question = currentQuestion {
-                VStack(alignment: .leading, spacing: 8) {
-                    if questions.count > 1 {
-                        Text("Question \(step + 1) of \(questions.count)")
-                            .font(.caption).foregroundStyle(.secondary)
+                BoundedCardScroll(maxHeight: middleMaxHeight) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if questions.count > 1 {
+                            Text("Question \(step + 1) of \(questions.count)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let header = question.header, !header.isEmpty {
+                            Text(header.uppercased())
+                                .font(.caption).bold().foregroundStyle(.secondary)
+                        }
+                        Text(question.question).font(.headline)
+                        ForEach(question.options) { option in
+                            optionRow(question, label: option.label, description: option.description)
+                        }
+                        otherRow(question)
                     }
-                    if let header = question.header, !header.isEmpty {
-                        Text(header.uppercased())
-                            .font(.caption).bold().foregroundStyle(.secondary)
-                    }
-                    Text(question.question).font(.headline)
-                    ForEach(question.options) { option in
-                        optionRow(question, label: option.label, description: option.description)
-                    }
-                    otherRow(question)
                 }
             }
 
@@ -89,6 +95,17 @@ struct AskUserQuestionCardView: View {
         }
         .padding()
         .glassSurface(cornerRadius: 20)
+        // A hard ceiling on the whole card so it can never exceed the screen; `nil` (before the
+        // height is measured) leaves it unconstrained.
+        .frame(maxHeight: availableHeight > 0 ? availableHeight - 12 : nil, alignment: .bottom)
+    }
+
+    /// The height the scrolling question region may take before it starts scrolling — the screen
+    /// minus a reserve for the header and the button row, so those always have room. Falls back to
+    /// a roomy default before the height is measured.
+    private var middleMaxHeight: CGFloat {
+        let base = availableHeight > 0 ? availableHeight - 12 : 640
+        return max(160, base - 170)
     }
 
     // MARK: - Wizard state

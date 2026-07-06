@@ -19,10 +19,49 @@ extension MacVMEngine {
     static let openPath = "/usr/bin/open"
 
     /// Perform one computer-use action in the named guest and return the post-action screenshot
-    /// (base64 PNG, ready for the MCP image block) plus a short text summary. `screenshot` just
+    /// (base64 JPEG, ready for the MCP image block) plus a short text summary. `screenshot` just
     /// captures; `cursor_position` returns the pointer location as text; `wait` pauses then captures.
     /// Invalid/missing coordinates yield a `denied`-style text with no image (the caller maps it).
+    ///
+    /// Routing (docs/MACOS_VM_NATIVE_AGENT.md §10): the **native in-guest agent** is preferred when
+    /// its vsock `ping` answers — semantic AX actions, ScreenCaptureKit capture, CGEvent input —
+    /// and this SSH + screencapture/cliclick path is the transparent fallback, so a base image
+    /// without the agent behaves exactly as before. The `ax_*` actions are agent-only (the
+    /// accessibility tree has no SSH equivalent); `ref`/`value` are their arguments.
     public func performComputerAction(
+        name: String, action: String, x: Int?, y: Int?, text: String?,
+        ref: String? = nil, value: String? = nil,
+        scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
+    ) async throws -> (imageBase64: String?, summary: String) {
+        if Self.axActions.contains(action) {
+            guard let client = await agentClient(name: name) else {
+                return (
+                    nil,
+                    "The '\(action)' action needs the native in-guest agent, which this VM doesn't "
+                        + "have (base image without NucleicVMAgent, or the agent isn't "
+                        + "running/authorized). Use screenshot + pixel actions instead."
+                )
+            }
+            return await performAXComputerAction(
+                name: name, client: client, action: action, x: x, y: y, text: text,
+                ref: ref, value: value)
+        }
+        if let client = await agentClient(name: name),
+            let native = await performAgentComputerAction(
+                name: name, client: client, action: action, x: x, y: y, text: text,
+                scrollDirection: scrollDirection, scrollAmount: scrollAmount,
+                durationMs: durationMs)
+        {
+            return native
+        }
+        return try await performSSHComputerAction(
+            name: name, action: action, x: x, y: y, text: text,
+            scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
+    }
+
+    /// Today's SSH + `launchctl asuser` + screencapture/cliclick implementation — the fallback path
+    /// (and the only one on a pre-agent base image).
+    func performSSHComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
@@ -94,11 +133,13 @@ extension MacVMEngine {
             nil,
             "The action ran, but no screenshot came back (empty or too large). The guest may be "
                 + "missing Screen Recording permission (TCC), the display may not be ready yet, or — on "
-                + "a macOS 26 guest — the known VZ framebuffer bug may be blanking app windows (use a "
-                + "macOS 15 base image for computer-use; see docs/MACOS_VM.md).")
+                + "a macOS 26/27 guest — the known VZ framebuffer bug may be blanking app windows. On "
+                + "such guests use the semantic `ax_dump` + `ax_*` actions instead (they read and drive "
+                + "the UI without pixels, via the VM's native agent); a macOS 15 base image is the "
+                + "fallback only when that agent isn't installed (see docs/MACOS_VM_NATIVE_AGENT.md).")
     }
 
-    private func screenSummary(for action: String) -> String {
+    func screenSummary(for action: String) -> String {
         action == "screenshot" ? "Screenshot of the macOS VM screen." : "Did '\(action)'; here's the screen now."
     }
 

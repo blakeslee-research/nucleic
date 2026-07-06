@@ -6,11 +6,17 @@ capture, **CGEvent** for raw input — reached from the host over **vsock**. It 
 `mac_vm_computer` transport (SSH → `launchctl asuser` → `screencapture`/`cliclick` → base64), which is
 a stack of shims over those same frameworks.
 
-**Status:** design / spec. Not implemented. The vsock transport and the AXUIElement surface below are
-verified against Apple's live documentation (see §11 sources); the one empirical claim to validate on a
-real guest (guest-side vsock `listen`, and AX/CGEvent behaviour under the Tahoe framebuffer bug) is
-called out in §9 and §10. Companion to [MACOS_VM](MACOS_VM.md) (which this augments) and
-[VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the Linux container).
+**Status:** implemented through §13 phases 1–4 (code + provisioning), **pending real-guest
+validation** (§13 phase 5 / §14). What exists: the guest agent (`guest/NucleicVMAgent` — its own
+SwiftPM package, macOS 14 floor — vsock listener, all §4 ops), the host side (`MacVMAgentClient` +
+the `VZVirtioSocketDevice` config + the ping-probe/fallback routing in `MacVMEngine+ComputerAgent`),
+the extended `mac_vm_computer` tool surface (`ax_*` actions + `ref`/`value`), the app-bundle build
+(`scripts/build-vm-agent.sh`), and provisioning Phase 7d (`scripts/provision-macos-guest.sh`). The
+empirical claims to validate on a real guest (guest-side vsock `listen`, and AX/CGEvent behaviour
+under the Tahoe framebuffer bug) are called out in §9 and §10 — until then the SSH path remains the
+proven default and the agent is strictly additive. Companion to [MACOS_VM](MACOS_VM.md) (which this
+augments) and [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the
+Linux container).
 
 ---
 
@@ -347,36 +353,45 @@ present.
 
 ---
 
-## 12. Fit with the existing code (when built)
+## 12. Fit with the existing code (as built)
 
-- **New target `NucleicVMAgent`** — a macOS executable built into a `.app` bundle (its own SwiftPM
-  executable target or a small Xcode target invoked from the base-image build). Uses `ApplicationServices`,
-  `ScreenCaptureKit`, `CoreGraphics`, `AppKit`.
-- **`MacVMEngine`** — add `VZVirtioSocketDeviceConfiguration` in `buildConfiguration`; a `MacVMAgentClient`
-  (vsock connect on the VM queue, NDJSON request/reply); a `ping`-based capability check cached per live VM.
-- **`MacVMEngine+Computer`** — route `performComputerAction` through the agent when present, SSH/cliclick
-  otherwise; add the `ax_*` ops (no SSH fallback for those).
-- **`MCPApprovalServer`** — extend the `mac_vm_computer` schema with the AX actions + `ref`/`value` fields;
-  return the AX tree as text content (and screenshots as image content, as now).
-- **`scripts/provision-macos-guest.sh`** — install the agent app + LaunchAgent + its TCC grants.
-- **`MacVMSettings`** — a toggle is optional; the agent is auto-preferred when baked in, so no new
-  user-facing switch is strictly required (a "prefer native agent" override could aid debugging).
+- **`guest/NucleicVMAgent`** — the agent, as its own SwiftPM **package** (not a target of the main
+  one): the main package's platform floor is macOS 26, but the agent must run on a macOS 14/15
+  (Sequoia) guest, and SwiftPM has no per-target floors. Targets: `CVsock` (C shim — Swift's Darwin
+  overlay doesn't surface `sockaddr_vm`), `VMAgentCore` (pure wire/keymap logic, unit-tested), and
+  the `NucleicVMAgent` executable (`ApplicationServices`, `ScreenCaptureKit`, `CoreGraphics`,
+  `AppKit`). `scripts/build-vm-agent.sh` wraps it into the signed `.app` (+ the LaunchAgent plist).
+- **`MacVMEngine`** — `buildConfiguration` attaches one `VZVirtioSocketDeviceConfiguration`;
+  `MacVMAgentClient.swift` holds the NDJSON client (an actor over the vsock fd), the wire constants
+  (`MacVMAgentWire`, port 2035 — mirrored in `VMAgentCore.AgentWire`), and the `ping`-probe
+  capability cache per live VM (`LiveVM.agent`: unprobed → available/unavailable; a transport
+  failure re-probes once, an absent agent stays absent for the VM's lifetime).
+- **`MacVMEngine+ComputerAgent`** — routes `performComputerAction` through the agent when present
+  (action ran natively ⇒ never re-run over SSH; capture-only fallbacks after), SSH/cliclick
+  otherwise; implements the `ax_*` ops (no SSH fallback for those).
+- **`MCPApprovalServer`** — the `mac_vm_computer` schema carries the AX actions + `ref`/`value`
+  fields; the AX tree returns as text content (and screenshots as image content, as before).
+- **`scripts/provision-macos-guest.sh`** — Phase 7d installs the agent app + LaunchAgent + its three
+  TCC grants (bundle-id-keyed rows), skipping gracefully when the app isn't staged or SIP is on.
+- **`MacVMSettings`** — no new toggle: the agent is auto-preferred when present (the ping probe is
+  the switch), and the SSH path engages transparently otherwise.
 
 ---
 
 ## 13. Rollout plan (phased, each independently landable)
 
-1. **Transport core** — `NucleicVMAgent` skeleton with the vsock listener + `ping`/`screenshot`; host
-   `VZVirtioSocketDevice` config + client; prove the round-trip on a real guest (validates §3.2). SSH
-   path stays the default until this is proven.
-2. **Input + capture over the agent** — `click`/`move`/`type`/`key`/`scroll` (real scroll) + SCK
-   `screenshot`; flip `mac_vm_computer` to prefer the agent, SSH fallback intact.
-3. **Accessibility** — `ax_dump`/`ax_element_at`/`ax_action`/`ax_set_value` + the tool-schema actions +
+1. ✅ **Transport core** — `NucleicVMAgent` skeleton with the vsock listener + `ping`/`screenshot`; host
+   `VZVirtioSocketDevice` config + client. *Code landed; the real-guest round-trip that proves §3.2 is
+   still owed (see 5).* SSH path stays the default until this is proven.
+2. ✅ **Input + capture over the agent** — `click`/`move`/`type`/`key`/`scroll` (real scroll) + SCK
+   `screenshot`; `mac_vm_computer` prefers the agent, SSH fallback intact.
+3. ✅ **Accessibility** — `ax_dump`/`ax_element_at`/`ax_action`/`ax_set_value` + the tool-schema actions +
    model guidance. This is where the semantic + framebuffer-independent wins land.
-4. **Provisioning + base image** — bake the agent, LaunchAgent, and TCC grants into
-   `provision-macos-guest.sh`; document.
-5. **Validate on Tahoe** — confirm AX observe+control works with blank screenshots (§9); if so, Tahoe
-   becomes viable for computer-use *via AX*, relaxing the Sequoia-only recommendation for the control path.
+4. ✅ **Provisioning + base image** — the agent, LaunchAgent, and TCC grants in
+   `provision-macos-guest.sh` Phase 7d (agent app staged from `scripts/build-vm-agent.sh` output).
+5. ⬜ **Validate on a real guest** — smoke-test the vsock round-trip (§3.2), then confirm on Tahoe that
+   AX observe+control works with blank screenshots (§9); if so, Tahoe becomes viable for computer-use
+   *via AX*, relaxing the Sequoia-only recommendation for the control path.
 
 ---
 
