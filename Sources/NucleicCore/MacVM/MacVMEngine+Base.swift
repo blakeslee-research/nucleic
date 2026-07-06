@@ -310,13 +310,22 @@ extension MacVMEngine {
         return cached
     }
 
+    /// Retains a KVO observation across an async operation. `NSKeyValueObservation` stops firing the
+    /// moment it deinits, so a progress observation must be held until the download completes — a bare
+    /// `withExtendedLifetime` wouldn't span the async gap.
+    private final class ProgressRetainer: @unchecked Sendable {
+        var observation: NSKeyValueObservation?
+    }
+
     /// Download a URL to `dest`, reporting `\.fractionCompleted` as it streams (the restore image is
     /// ~14 GB, so a determinate bar matters).
     private func downloadFile(
         from url: URL, to dest: URL, onFraction: @escaping @Sendable (Double) -> Void
     ) async throws {
+        let retainer = ProgressRetainer()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let task = URLSession.shared.downloadTask(with: url) { tmp, _, error in
+                retainer.observation?.invalidate()  // keeps `retainer` (hence the observation) alive to here
                 if let error { cont.resume(throwing: error); return }
                 guard let tmp else {
                     cont.resume(throwing: MacVMError.installFailed("download produced no file"))
@@ -328,12 +337,10 @@ extension MacVMEngine {
                     cont.resume()
                 } catch { cont.resume(throwing: error) }
             }
-            let observation = task.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
+            retainer.observation = task.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
                 onFraction(p.fractionCompleted)
             }
-            // Keep the observation alive for the task's lifetime.
             task.resume()
-            withExtendedLifetime(observation) {}
         }
     }
 
