@@ -290,7 +290,7 @@ public actor SessionController {
                 host_exec for work the container can do, for installing software, or for \
                 `git`/`gh` (host git/gh is blocked — it bypasses the shared-trunk version control; \
                 run git in the container instead).
-                """ + macVM
+                """ + macVM + computer
         }
         return base + " " + """
             Host execution is disabled for this session, so the Swift/Xcode toolchain is \
