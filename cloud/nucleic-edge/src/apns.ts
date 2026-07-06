@@ -244,6 +244,20 @@ export async function sendApnsClear(
   });
 }
 
+/** Send the silent "adopt" wake (a `background` push at priority 5, Apple's requirement for a
+ * `content-available`-only push). Unlike the approval clear it rides no collapse-id — it isn't
+ * recalling a delivered alert, just granting the app runtime to register a push-started activity's
+ * token — so it must not coalesce with (or evict) the approval tickle. */
+export async function sendApnsAdopt(
+  cfg: ApnsConfig,
+  deviceToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, deviceToken, payload, "background", cfg.topic, now, fetchImpl, { priority: "5" });
+}
+
 /** Send to a Live Activity's per-activity push token (a different topic + push type than an
  * alert, per Apple's ActivityKit push contract). */
 export async function sendLiveActivityApns(
