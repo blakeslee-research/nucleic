@@ -33,6 +33,17 @@ public actor SyncHost {
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+    /// When the last glance was pushed per device — the clock for the mid-turn churn refresh. A
+    /// status change (attention-signature shift) pushes immediately regardless; between those, a
+    /// churn-only change (diff totals ticking as the agent edits) only re-pushes once
+    /// `churnRefreshInterval` has elapsed, so a busy turn refreshes the numbers slowly instead of
+    /// on every transcript delta. This is a passive timestamp check on the normal push path — no
+    /// background timer sits in front of a status/approval/input push, so alerts are never delayed.
+    private var lastLiveActivityPushAt: [String: Date] = [:]
+    /// How slowly the mid-turn diff totals refresh while nothing else about a session changes.
+    /// Conservative on purpose — the churn is background colour, not an alert, so a stale count for
+    /// up to this long is fine and well worth not hammering APNs. Mirrors the phone's constant.
+    private static let churnRefreshInterval: TimeInterval = 45
     /// Each phone's APNs topic (its own bundle id), reported in its `hello`. Per-channel builds
     /// are suffixed (…`.canary`), and APNs `BadTopic`-rejects a push whose topic isn't the target
     /// app's bundle id — so wake + Live Activity pushes must carry *this* device's topic, not one
@@ -186,6 +197,7 @@ public actor SyncHost {
     func endLiveActivity(deviceID: String) {
         guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
         lastLiveActivity[deviceID] = nil
+        lastLiveActivityPushAt[deviceID] = nil
         if let pushRelay {
             let topic = deviceTopics[deviceID]
             Task { await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic) }
@@ -225,13 +237,19 @@ public actor SyncHost {
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
-                // Gate on the attention signature, not the whole snapshot: the churn totals change
-                // on every mid-turn transcript edit, and pushing those would hammer APNs and the
-                // phone's battery for no status change. Push when the *meaning* shifts (counts or a
-                // session's kind); the fresh churn rides along on that push.
-                guard lastLiveActivity[deviceID]?.attentionSignature != snapshot.attentionSignature
-                else { continue }
+                // Push immediately when the attention signature shifts (a start/finish/approval/
+                // input — the alert-worthy changes). Otherwise the only difference is mid-turn churn
+                // (diff totals ticking on each transcript edit); refresh that on a slow cadence so it
+                // stays roughly current without hammering APNs or the phone's battery. Elapsed-time
+                // gate, not a sleeping timer — a signature change is never held behind it.
+                let previous = lastLiveActivity[deviceID]
+                let signatureChanged = previous?.attentionSignature != snapshot.attentionSignature
+                let churnRefreshDue = lastLiveActivityPushAt[deviceID].map {
+                    Date().timeIntervalSince($0) >= Self.churnRefreshInterval
+                } ?? true
+                guard signatureChanged || (previous != snapshot && churnRefreshDue) else { continue }
                 lastLiveActivity[deviceID] = snapshot
+                lastLiveActivityPushAt[deviceID] = Date()
                 await pushRelay.updateLiveActivity(
                     deviceID: deviceID, token: token, topic: topic, snapshot: snapshot)
             } else {
