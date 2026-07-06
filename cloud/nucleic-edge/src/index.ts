@@ -219,10 +219,28 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
   const rec = await wakeableRecord(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body.deviceId, caller.isAdmin);
   if (!rec) return new Response("no push token for device", { status: 404 });
 
-  // The device record's environment wins (the host knows which build its phone runs);
-  // the global APNS_ENV secret is only the fallback for records that predate it.
-  const result = await sendApns({ ...cfg, env: rec.env ?? cfg.env }, rec.token, approvalPayload());
+  // The device record's environment + topic win (the host knows which build/channel its phone
+  // runs); the global APNS_ENV / APNS_TOPIC secrets only back records that predate them.
+  const env = rec.env ?? cfg.env;
+  const topic = rec.topic ?? cfg.topic;
+  const result = await sendApns({ ...cfg, env, topic }, rec.token, approvalPayload());
+  logPush("notify", body.deviceId, topic, env, result);
   return json(result, result.status === 200 ? 200 : 502);
+}
+
+/** Surface a push send in `wrangler tail` — previously every APNs failure (a `BadTopic` for a
+ * mis-addressed per-channel build, a `BadDeviceToken` for an env mismatch) vanished silently.
+ * `result.reason` carries APNs's rejection string. */
+function logPush(
+  kind: string,
+  deviceId: string,
+  topic: string,
+  env: string,
+  result: { status: number; reason?: string },
+): void {
+  const line = `push ${kind} device=${deviceId} topic=${topic} env=${env} status=${result.status}${result.reason ? ` reason=${result.reason}` : ""}`;
+  if (result.status === 200) console.log(line);
+  else console.warn(line);
 }
 
 /** Push a Live Activity content-state update to a phone's activity (UX_IOS §5.3). The activity's
