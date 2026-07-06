@@ -303,8 +303,16 @@ extension MacVMEngine {
         try platform.machineIdentifier.dataRepresentation.write(to: bundle.machineIdentifierURL)
     }
 
-    /// Resolve the restore image to a local `.ipsw` path: use the configured local file if present,
-    /// otherwise fetch the latest supported and download it (cached under `restore/`).
+    /// Resolve the restore image to a local `.ipsw` path, choosing the guest macOS version (up to what
+    /// the host supports — a macOS N guest needs a macOS ≥N host). Precedence:
+    ///   1. an explicit local `.ipsw` (`localPath` arg or `restoreImagePath` setting) — pins a version;
+    ///   2. a configured remote `.ipsw` URL (`restoreImageURL` setting) — pins a version, downloaded;
+    ///   3. `VZMacOSRestoreImage.latestSupported` — the newest the host can run (macOS 27 on a 27 host).
+    ///
+    /// Downloads are cached **keyed by the IPSW's filename** (which encodes the version/build), NOT a
+    /// fixed `latest.ipsw`. That's the fix that lets the fetch path move up to macOS 27: when Apple
+    /// publishes a newer version, `latestSupported.url`'s filename changes, so a fresh image is fetched
+    /// instead of a stale one being reused forever.
     private func resolveRestoreImage(localPath: String?) async throws -> URL {
         if let localPath = localPath ?? MacVMSettings.restoreImagePath {
             let url = URL(fileURLWithPath: localPath)
@@ -313,15 +321,38 @@ extension MacVMEngine {
             }
             return url
         }
-        let cached = restoreDir.appendingPathComponent("latest.ipsw")
-        if FileManager.default.fileExists(atPath: cached.path) { return cached }
-
+        if let urlString = MacVMSettings.restoreImageURL, let remote = URL(string: urlString) {
+            return try await downloadRestoreImageIfNeeded(from: remote)
+        }
+        // Resolve the latest image's metadata first (a cheap network call) so the cache key tracks the
+        // actual image identity.
         baseProgress = MacVMBaseProgress(phase: .downloadingRestoreImage, fraction: 0)
         let latest = try await Self.fetchLatestRestoreImage()
-        try await downloadFile(from: latest.url, to: cached) { [weak self] fraction in
+        return try await downloadRestoreImageIfNeeded(from: latest.url)
+    }
+
+    /// Download `remote` into the version-keyed cache (`restore/<ipsw-filename>`) unless already present.
+    private func downloadRestoreImageIfNeeded(from remote: URL) async throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
+        let cached = restoreDir.appendingPathComponent(Self.restoreCacheName(for: remote))
+        if fm.fileExists(atPath: cached.path) { return cached }
+        baseProgress = MacVMBaseProgress(phase: .downloadingRestoreImage, fraction: 0)
+        try await downloadFile(from: remote, to: cached) { [weak self] fraction in
             Task { await self?.setBaseProgress(.init(phase: .downloadingRestoreImage, fraction: fraction)) }
         }
         return cached
+    }
+
+    /// A stable, filesystem-safe cache filename for a restore-image URL: the IPSW's own filename (which
+    /// encodes the macOS version/build, e.g. `UniversalMac_26.0_25A...ipsw`), so different versions land
+    /// in different cache files and re-selecting the same version reuses the download.
+    static func restoreCacheName(for url: URL) -> String {
+        var leaf = url.lastPathComponent
+        if leaf.isEmpty || leaf == "/" { leaf = "restore" }
+        // Sanitize any stray path separators / query artifacts.
+        leaf = leaf.map { ($0 == "/" || $0 == ":" || $0 == "?") ? "_" : $0 }.reduce(into: "") { $0.append($1) }
+        return leaf.hasSuffix(".ipsw") ? leaf : leaf + ".ipsw"
     }
 
     /// Retains a KVO observation across an async operation. `NSKeyValueObservation` stops firing the
