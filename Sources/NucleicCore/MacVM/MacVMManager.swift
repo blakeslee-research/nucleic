@@ -76,6 +76,17 @@ public actor MacVMManager {
         try await engine.run(name: name, command: command, workdir: workdir, env: env)
     }
 
+    /// Perform one computer-use action (screenshot / click / type / …) in the named VM and return the
+    /// post-action screenshot (base64 PNG) + a summary (the `mac_vm_computer` tool path). No lifecycle effect.
+    public func performComputerAction(
+        name: String, action: String, x: Int?, y: Int?, text: String?,
+        scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
+    ) async throws -> (imageBase64: String?, summary: String) {
+        try await engine.performComputerAction(
+            name: name, action: action, x: x, y: y, text: text,
+            scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
+    }
+
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) { finishBookkeeping(name) }
 
