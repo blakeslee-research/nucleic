@@ -212,6 +212,7 @@ final class LiveActivityManager {
         dismissTask = nil
         pendingState = nil
         lastState = nil
+        lastPushAt = nil
         let tracked = activity
         self.activity = nil
         if let tracked { onActivityEnded?(tracked.id) }  // let the Macs stop pushing to this token
