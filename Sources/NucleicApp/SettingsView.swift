@@ -705,13 +705,6 @@ private struct ControlSettingsTab: View {
                                 .foregroundStyle(.green).font(.caption)
                         }
                     }
-                    Text(keySaved
-                         ? "Stored in your macOS Keychain (never on disk or in a config file) and "
-                           + "passed as ANTHROPIC_API_KEY inside the container. Enter a new key "
-                           + "above to replace it."
-                         : "Enter an Anthropic API key (console.anthropic.com). Stored in your "
-                           + "macOS Keychain — never written to disk or a config file.")
-                        .settingsCaption()
                 }
             }
 
