@@ -33,6 +33,17 @@ public actor SyncHost {
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+    /// When the last glance was pushed per device — the clock for the mid-turn churn refresh. A
+    /// status change (attention-signature shift) pushes immediately regardless; between those, a
+    /// churn-only change (diff totals ticking as the agent edits) only re-pushes once
+    /// `churnRefreshInterval` has elapsed, so a busy turn refreshes the numbers slowly instead of
+    /// on every transcript delta. This is a passive timestamp check on the normal push path — no
+    /// background timer sits in front of a status/approval/input push, so alerts are never delayed.
+    private var lastLiveActivityPushAt: [String: Date] = [:]
+    /// How slowly the mid-turn diff totals refresh while nothing else about a session changes.
+    /// Conservative on purpose — the churn is background colour, not an alert, so a stale count for
+    /// up to this long is fine and well worth not hammering APNs. Mirrors the phone's constant.
+    private static let churnRefreshInterval: TimeInterval = 45
     /// Each phone's APNs topic (its own bundle id), reported in its `hello`. Per-channel builds
     /// are suffixed (…`.canary`), and APNs `BadTopic`-rejects a push whose topic isn't the target
     /// app's bundle id — so wake + Live Activity pushes must carry *this* device's topic, not one
