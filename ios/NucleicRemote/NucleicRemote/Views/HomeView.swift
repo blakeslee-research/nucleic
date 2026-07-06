@@ -99,6 +99,11 @@ struct HomeView: View {
                     QuickTodos()
                 }
                 .padding()
+                // The greeting stands in for the page's large title (same 34pt bold font), so
+                // reserve the large-title band above it. Without the system `.navigationTitle`,
+                // the bar collapses and the greeting would otherwise ride ~52pt higher than the
+                // large titles on the other tabs (Sessions/Projects/Settings).
+                .padding(.top, 52)
                 // Cap + center the dashboard on a wide iPad so it reads like the Mac home rather
                 // than a stretched phone; a no-op at phone width.
                 .readableColumn()
