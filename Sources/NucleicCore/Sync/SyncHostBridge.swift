@@ -123,6 +123,11 @@ public protocol SyncHostBridge: Sendable {
     /// sheet) so the one-time secret doesn't stay armed. Defaulted no-op.
     func cancelPairingCode() async
 
+    /// Answer a Mac-pair confirm forwarded to a control client (`ClientMsg.respondMacPair`) — the
+    /// phone that shared the join code approving/denying the joining Mac. Applies only when
+    /// `deviceID` matches the pending request (a stale answer is ignored). Defaulted no-op.
+    func respondToMacPairing(deviceID: String, approve: Bool) async
+
     // MARK: Session transfer — destination importer surface (mesh P5)
     // The source drives a transfer as our client; `ConnectionHandler` forwards each verb here
     // after gating on `.control` + mac peer. Each returns the `HostMsg`s to send back, in order
