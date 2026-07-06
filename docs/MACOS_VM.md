@@ -256,11 +256,19 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 > **No macOS 27 SDK or deployment-target bump is needed** to install/run a 27 guest — the stable
 > `VZMacOSRestoreImage`/`VZMacOSInstaller`/`VZVirtualMachine` API (macOS 12→27) is version-agnostic and
 > `Virtualization.framework` is resolved at runtime from the host. The package stays at `.macOS(26)`.
-> macOS 27 does add *opt-in* APIs — notably **`VZMacGuestProvisioningOptions`** (declarative first-boot
-> that injects the account and enables auto-login + SSH, potentially retiring the manual Setup-Assistant
-> + kcpassword provisioning for 27 guests), plus DiskImageKit and USB pass-through — but these require
-> the macOS 27 SDK + `if #available(macOS 27, *)` and are beta-rough, so they're future work, not wired
-> in yet.
+>
+> **Declarative first-boot provisioning (macOS 27) — wired in.** On a macOS 27 host installing a
+> macOS 27+ guest, `buildBaseImage` now runs an unattended first boot with
+> **`VZMacGuestProvisioningOptions`** (`MacVMEngine+Provision27.swift`, gated
+> `#available(macOS 27, *)`): the guest creates the `agent` account (password from
+> `MacVMSettings.agentPassword`, else generated and persisted at `macvms/ssh/agent-password`),
+> enables **auto-login** and **Remote Login**, then Nucleic authorizes its SSH key over one
+> password-auth SSH (askpass) and shuts the guest down — an **exec-ready base with zero manual
+> steps**, retiring the Setup-Assistant hand-work for the latest guests. The step is best-effort:
+> any failure publishes the installed base anyway and the classic manual path (§4.2) still works.
+> `bundle.json` records it as `accountProvisioned`. Toolchain + computer-use provisioning
+> (`provision-macos-guest.sh`) still follows, but can now run over SSH. Other 27 additions
+> (DiskImageKit, USB pass-through) remain future work.
 
 ---
 
@@ -550,32 +558,40 @@ workaround on Tahoe.
 whether 27 fixes it, and 27 introduces a *separate* reported display-resize regression
 (`automaticallyReconfiguresDisplay` ignored), so **test #912 on a real 27 guest before relying on it**.
 
-**Recommendation:** for computer-use / app-debugging work today, build the base from a **macOS 15
-(Sequoia)** restore image (pin it via `MacVMSettings.restoreImagePath` or `restoreImageURL` — §4.4)
-rather than the latest (Tahoe) image. Re-evaluate macOS 27 for computer-use once it's tested. Headless
-`mac_vm_exec` work is unaffected by the bug — it needs no framebuffer — so any guest version (incl. 26
-and, on a 27 host, 27) is fine there; only the on-screen computer-use path is version-sensitive.
+**Recommendation:** the path to computer-use on the **latest guests (26/27)** is the **native
+in-guest agent** ([MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md), now implemented): its
+Accessibility-tree observe+control is framebuffer-independent, so `ax_dump` + `ax_press`/… keep
+working on a Tahoe guest even while screenshots are blank — bake `NucleicVMAgent.app` into the base
+(provisioning Phase 7d) and drive by AX. Pinning a **macOS 15 (Sequoia)** restore image
+(`MacVMSettings.restoreImagePath` / `restoreImageURL` — §4.4) remains the fallback when you need
+*pixel* capture of app windows or a base without the agent. Re-evaluate 27's framebuffer behaviour
+once tested (§12.6 status above). Headless `mac_vm_exec` work is unaffected by the bug — it needs no
+framebuffer — so any guest version (incl. 26 and, on a 27 host, 27) is fine there.
 
 Also note a macOS 26.1+ TCC change: Screen Recording is evaluated against the *responsible* process and
 increasingly expects a real **app bundle**, so a bare CLI wrapped/exec'd through another binary may not
 inherit the grant. Nucleic runs `screencapture` directly under `launchctl asuser` (so *it* is the
 responsible process), which is the supported shape — but keep this in mind if you customize the path.
 
-> **Planned evolution — the native in-guest agent.** The SSH + `screencapture`/`cliclick` path here is a
-> pragmatic first cut. The designed replacement is a native, signed in-guest agent reached over **vsock**
-> that drives the guest through the **Accessibility API** (semantic control — act on a control by
-> identity) + **ScreenCaptureKit** + **CGEvent**, with the SSH/CLI path kept as fallback. Crucially, the
-> Accessibility tree is **framebuffer-independent**, so AX observe+control keeps working on a Tahoe guest
-> *even when screenshots are blank* — the real fix for this §12.6 bug. See
-> [MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md) for the full design.
+> **The native in-guest agent (now built).** The SSH + `screencapture`/`cliclick` path here is the
+> fallback; the preferred path is the native, signed in-guest agent reached over **vsock**
+> (`guest/NucleicVMAgent`, host client in `MacVMAgentClient`) that drives the guest through the
+> **Accessibility API** (semantic control — act on a control by identity) + **ScreenCaptureKit** +
+> **CGEvent**, engaged automatically when its vsock `ping` answers. Crucially, the Accessibility tree
+> is **framebuffer-independent**, so AX observe+control keeps working on a Tahoe guest *even when
+> screenshots are blank* — the real fix for this §12.6 bug, and what makes the **latest guests
+> (26/27) first-class for computer-use**. Real-guest validation is still owed. See
+> [MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md).
 
 ---
 
 ## 13. Limitations & future work
 
-1. **Base build/provisioning is partly manual.** Setup Assistant has no unattended path outside
-   MDM/DEP, so producing the golden base needs a human once (§4.2). The GUI window helper for the
-   Setup-Assistant phase is the rough edge. 🟡
+1. **Base build/provisioning is partly manual — except on macOS 27.** Setup Assistant has no
+   unattended path outside MDM/DEP, so producing the golden base on a **≤26 guest** needs a human once
+   (§4.2); the GUI window helper for that phase is the rough edge. On a **macOS 27 host + 27 guest**,
+   declarative first-boot provisioning (`VZMacGuestProvisioningOptions`, §4.4) creates the account +
+   auto-login + SSH unattended, so this rough edge is gone for the latest guests. 🟡
 2. **~14 GB restore-image download** on first build unless a local `.ipsw` is supplied. One-time, but
    heavy. 🟡
 3. **The 2-concurrent-macOS-guest OS cap** (§10.1) is enforced from a configured default; the exact
@@ -586,10 +602,11 @@ responsible process), which is the supported shape — but keep this in mind if 
 5. **SSH `sendSignal` targets the local `ssh` client.** A killed one-shot signals the host-side
    `ssh` process; the remote command may **orphan** and keep running in the guest until VM teardown.
    Acceptable because the clone is disposable, but worth noting. 🟡
-6. **vsock as a future transport.** SSH-over-NAT is used because the framework has no Mac-guest exec
-   API today; a future revision could move guest interaction onto **vsock** (as the container control
-   plane did — see [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md)) to drop the NAT/DHCP dependency and
-   the local-`ssh`-client indirection entirely. 🟡
+6. **vsock as a future transport (partly done).** Computer-use now rides **vsock** when the native
+   agent is baked in ([MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md)); `mac_vm_exec` command
+   execution still uses SSH-over-NAT (the framework has no Mac-guest exec API). A future revision
+   could add an `exec` op to the agent to drop the NAT/DHCP dependency and the local-`ssh`-client
+   indirection entirely. 🟡
 7. **Residual shared-*source* collision under nvrsion.** Each session gets its own VM, so the
    per-VM isolation removes the shared-host-toolchain thrash and the shared-DerivedData corruption
    (`xcodebuild` writes DerivedData to a VM-local `~/Library/Developer/Xcode/DerivedData`, so two
@@ -607,12 +624,14 @@ responsible process), which is the supported shape — but keep this in mind if 
    skips the grant gracefully when it's on, but computer use won't work until it's done. 🟡
 9. **macOS 26 (Tahoe) guest app windows don't render into the framebuffer** — a confirmed open
    Virtualization bug ([trycua/cua #912](https://github.com/trycua/cua/issues/912)): screenshots show
-   the desktop/Dock but **blank app windows**, defeating app debugging via computer use specifically.
-   Workaround: build the base from a **macOS 15 (Sequoia)** `.ipsw` (`restoreImagePath`, §9, §12.6)
-   until it's fixed. Headless `mac_vm_exec` is unaffected. 🔴
-10. **`scroll` is approximated with arrow keys** (§12.1). The computer-use input path has no
-    pixel-precise scroll primitive, so scrolling is coarse and content-dependent (works for lists and
-    text views, less so for canvases). 🟡
+   the desktop/Dock but **blank app windows**, defeating *pixel-based* app debugging specifically.
+   Mitigation: the native agent's **AX-semantic path** observes and drives app UIs without the
+   framebuffer ([MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md) §9 — pending real-guest
+   validation); a **macOS 15 (Sequoia)** `.ipsw` (`restoreImagePath`, §9, §12.6) is the fallback when
+   pixel capture of app windows is required. Headless `mac_vm_exec` is unaffected. 🟡
+10. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). With the native
+    agent present, `scroll` is a real CGEvent wheel event; without it, scrolling is coarse and
+    content-dependent (works for lists and text views, less so for canvases). 🟡
 
 ---
 

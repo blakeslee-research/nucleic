@@ -349,6 +349,59 @@ import Testing
         #expect(on.contains("ax_press"))
     }
 
+    // MARK: - macOS 27 declarative first-boot provisioning (docs/MACOS_VM.md §4.4)
+
+    @Test func passwordSSHArgsAllowPasswordAuthAndCarryCommandLast() {
+        let args = MacVMEngine.passwordSSHArgs(
+            ip: "192.168.64.5", user: "agent", remoteCommand: "true")
+        // BatchMode would forbid password prompts — it must NOT appear on this path.
+        #expect(!args.contains("BatchMode=yes"))
+        #expect(args.contains("PreferredAuthentications=password,keyboard-interactive"))
+        #expect(args.contains("agent@192.168.64.5"))
+        #expect(args.last == "true")
+    }
+
+    @Test func askpassScriptPrintsTheQuotedPassword() {
+        let script = MacVMEngine.askpassScript(password: "p'w")
+        #expect(script.hasPrefix("#!/bin/sh\n"))
+        #expect(script.contains("printf '%s' 'p'\\''w'"))
+    }
+
+    @Test func authorizeKeyCommandAppendsWithStrictPerms() {
+        let cmd = MacVMEngine.authorizeKeyCommand(publicKey: "ssh-ed25519 AAAA nucleic-macvm")
+        #expect(cmd.contains("mkdir -p ~/.ssh"))
+        #expect(cmd.contains("chmod 700 ~/.ssh"))
+        #expect(cmd.contains("'ssh-ed25519 AAAA nucleic-macvm'"))
+        #expect(cmd.contains(">> ~/.ssh/authorized_keys"))
+        #expect(cmd.contains("chmod 600 ~/.ssh/authorized_keys"))
+    }
+
+    @Test func randomPasswordIsHexAndLongEnough() {
+        let a = MacVMEngine.randomPassword()
+        let b = MacVMEngine.randomPassword()
+        #expect(a.count == 20)
+        #expect(a.allSatisfy { $0.isHexDigit })
+        #expect(a != b)  // 80 bits of entropy — a collision means the generator is broken
+    }
+
+    @Test func agentPasswordSettingReads() async throws {
+        let suite = UserDefaults(suiteName: "macvm-pw-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.agentPassword == nil)
+            suite.set("  hunter2  ", forKey: MacVMSettings.agentPasswordKey)
+            #expect(MacVMSettings.agentPassword == "hunter2")
+        }
+    }
+
+    @Test func firstBootSetupPhaseHasDistinctLabel() {
+        let phases: [MacVMBaseProgress.Phase] = [
+            .downloadingRestoreImage, .installing, .firstBootSetup, .provisioning, .ready,
+        ]
+        let labels = phases.map { MacVMBaseProgress(phase: $0).label }
+        #expect(Set(labels).count == labels.count)
+        #expect(MacVMBaseProgress(phase: .firstBootSetup).label.contains("unattended"))
+    }
+
     @Test func computerUseSettingGatedOnService() async throws {
         let suite = UserDefaults(suiteName: "macvm-cu-\(UUID().uuidString)")!
         try await ContainerServiceSettings.withDefaults(suite) {

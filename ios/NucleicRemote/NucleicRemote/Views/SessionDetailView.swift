@@ -21,6 +21,10 @@ struct SessionDetailView: View {
     // Owned here (not inside `TranscriptList`) so the jump-to-bottom chevron can ride in the chat
     // bar just above the composer. `TranscriptList` drives it from the scroll geometry.
     @State private var isScrolledToBottom = true
+    // The transcript's on-screen height, measured so the floating approval / question card can cap
+    // itself to the screen: a long host command or a long list of options must never grow the card
+    // past the screen edge and push its Allow/Deny (or Submit) buttons out of reach.
+    @State private var availableHeight: CGFloat = 0
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
@@ -30,6 +34,15 @@ struct SessionDetailView: View {
         TranscriptList(events: store.openEvents,
                        scrollToBottomRequest: scrollToBottomRequest,
                        isScrolledToBottom: $isScrolledToBottom)
+            // Measure the transcript's full height (the floating bar overlays it via safeAreaInset,
+            // so this frame is the whole screen area the card has to live within) and hand it to the
+            // action card so it can bound itself.
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: AvailableHeightKey.self, value: proxy.size.height)
+                }
+            }
+            .onPreferenceChange(AvailableHeightKey.self) { availableHeight = $0 }
             // The chat bar floats over the scrolling content on Liquid Glass instead of sitting
             // in a boxed strip below it, so the transcript runs the full height of the screen.
             .safeAreaInset(edge: .bottom) { actionArea }
@@ -292,9 +305,10 @@ struct SessionDetailView: View {
                 if approval.toolName == AskUserQuestion.toolName,
                     let questions = AskUserQuestion.questions(from: approval.input)
                 {
-                    AskUserQuestionCardView(approval: approval, questions: questions)
+                    AskUserQuestionCardView(
+                        approval: approval, questions: questions, availableHeight: availableHeight)
                 } else {
-                    ApprovalCardView(approval: approval)
+                    ApprovalCardView(approval: approval, availableHeight: availableHeight)
                 }
             } else if let status = summary?.status {
                 let running = status == .running
@@ -403,6 +417,15 @@ struct SessionDetailView: View {
     private func queuedRowText(_ message: QueuedMessage) -> String {
         if !message.text.isEmpty { return message.text }
         return message.attachments.map(\.filename).joined(separator: ", ")
+    }
+}
+
+/// The transcript's measured height, fed to the floating action card so it can bound itself to the
+/// screen (see `availableHeight`).
+private struct AvailableHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
