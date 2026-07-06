@@ -380,17 +380,18 @@ present.
 
 ## 13. Rollout plan (phased, each independently landable)
 
-1. **Transport core** — `NucleicVMAgent` skeleton with the vsock listener + `ping`/`screenshot`; host
-   `VZVirtioSocketDevice` config + client; prove the round-trip on a real guest (validates §3.2). SSH
-   path stays the default until this is proven.
-2. **Input + capture over the agent** — `click`/`move`/`type`/`key`/`scroll` (real scroll) + SCK
-   `screenshot`; flip `mac_vm_computer` to prefer the agent, SSH fallback intact.
-3. **Accessibility** — `ax_dump`/`ax_element_at`/`ax_action`/`ax_set_value` + the tool-schema actions +
+1. ✅ **Transport core** — `NucleicVMAgent` skeleton with the vsock listener + `ping`/`screenshot`; host
+   `VZVirtioSocketDevice` config + client. *Code landed; the real-guest round-trip that proves §3.2 is
+   still owed (see 5).* SSH path stays the default until this is proven.
+2. ✅ **Input + capture over the agent** — `click`/`move`/`type`/`key`/`scroll` (real scroll) + SCK
+   `screenshot`; `mac_vm_computer` prefers the agent, SSH fallback intact.
+3. ✅ **Accessibility** — `ax_dump`/`ax_element_at`/`ax_action`/`ax_set_value` + the tool-schema actions +
    model guidance. This is where the semantic + framebuffer-independent wins land.
-4. **Provisioning + base image** — bake the agent, LaunchAgent, and TCC grants into
-   `provision-macos-guest.sh`; document.
-5. **Validate on Tahoe** — confirm AX observe+control works with blank screenshots (§9); if so, Tahoe
-   becomes viable for computer-use *via AX*, relaxing the Sequoia-only recommendation for the control path.
+4. ✅ **Provisioning + base image** — the agent, LaunchAgent, and TCC grants in
+   `provision-macos-guest.sh` Phase 7d (agent app staged from `scripts/build-vm-agent.sh` output).
+5. ⬜ **Validate on a real guest** — smoke-test the vsock round-trip (§3.2), then confirm on Tahoe that
+   AX observe+control works with blank screenshots (§9); if so, Tahoe becomes viable for computer-use
+   *via AX*, relaxing the Sequoia-only recommendation for the control path.
 
 ---
 
