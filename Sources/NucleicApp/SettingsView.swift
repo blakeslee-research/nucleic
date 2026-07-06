@@ -387,6 +387,14 @@ private struct MacVMSettingsTab: View {
                     TextField("optional local path", text: $restoreImagePath)
                         .textFieldStyle(.roundedBorder)
                 }
+                LabeledContent("Restore image URL") {
+                    TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Text("Leave the path and URL empty to install the newest macOS the host can run (a "
+                    + "macOS N guest needs a macOS N+ host). Supply a version-specific .ipsw or URL to "
+                    + "pin a version — e.g. a macOS 15 image for reliable computer-use. See docs/MACOS_VM.md.")
+                    .settingsCaption()
             }
             .disabled(!supported)
 
