@@ -951,6 +951,57 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise mac_vm_computer when this session opted into VM computer-use.
+            if macVMComputerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMComputerToolName),
+                        "description": .string(
+                            "Drive the GUI of this session's isolated macOS VM like your own Mac — a "
+                                + "computer-use loop for a real, disposable Mac. Use it to SEE and "
+                                + "operate the desktop when a command isn't enough: visually debug a "
+                                + "macOS/iOS app you built (launch it, look at its window, click through "
+                                + "it), drive Xcode or the Simulator UI, or verify how something looks. "
+                                + "Each call performs ONE `action` and returns a fresh screenshot of the "
+                                + "VM screen, so work in a loop: screenshot → decide → act → screenshot. "
+                                + "The screenshot is the full screen at its native pixels, so target "
+                                + "`x`,`y` exactly as you see them. Actions: `screenshot` (just look); "
+                                + "`left_click`/`right_click`/`double_click` at `x`,`y`; `mouse_move` to "
+                                + "`x`,`y`; `left_click_drag` to `x`,`y` (from the current cursor); "
+                                + "`type` the literal `text`; `key` a chord in `text` (e.g. \"cmd+s\", "
+                                + "\"return\", \"tab\", \"cmd+shift+4\"); `scroll` with "
+                                + "`scroll_direction`+`scroll_amount`; `launch_app` the app named in "
+                                + "`text` (e.g. \"Safari\", \"Xcode\"); `cursor_position`; `wait` "
+                                + "`duration_ms` (let a window open). This runs in the VM sandbox, so "
+                                + "actions are NOT individually approval-gated. Prefer `mac_vm_exec` for "
+                                + "headless build/test commands; use this when you need to look at or "
+                                + "operate the screen."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "action": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "One of: screenshot, left_click, right_click, double_click, "
+                                            + "mouse_move, left_click_drag, type, key, scroll, "
+                                            + "cursor_position, launch_app, wait."),
+                                ]),
+                                "x": .object(["type": .string("integer")]),
+                                "y": .object(["type": .string("integer")]),
+                                "text": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Text to type, a key/chord for `key`, or an app name for "
+                                            + "`launch_app`."),
+                                ]),
+                                "scroll_direction": .object(["type": .string("string")]),
+                                "scroll_amount": .object(["type": .string("integer")]),
+                                "duration_ms": .object(["type": .string("integer")]),
+                            ]),
+                            "required": .array([.string("action")]),
+                        ]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
