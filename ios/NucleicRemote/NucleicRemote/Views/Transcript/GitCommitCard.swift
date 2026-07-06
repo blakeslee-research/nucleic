@@ -39,6 +39,7 @@ struct GitCommitCard: View {
                     .padding(.leading, 25)
                     .textSelection(.enabled)
             }
+            if let output, !output.isEmpty { outputRow(output) }
             if let rawCommand, !rawCommand.isEmpty {
                 CommandDisclosure(command: rawCommand, accent: accent)
             }
