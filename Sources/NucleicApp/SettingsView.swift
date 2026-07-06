@@ -310,20 +310,6 @@ private struct ManagedGitSSHConfigSection: View {
                 .font(.system(.caption, design: .monospaced))
                 .frame(minHeight: 80)
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
-            Text("Extra OpenSSH config for Managed Git's connection to GitHub (host and sandbox). "
-                 + "Managed Git ignores your personal ~/.ssh/config to stay off your own keys and "
-                 + "agent, so use this to re-add only the connectivity it needs — for example, "
-                 + "reaching GitHub over port 443:")
-                .settingsCaption()
-            Text("Host github.com\n  Hostname ssh.github.com\n  Port 443")
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(6)
-                .background(RoundedRectangle(cornerRadius: 4).fill(.quaternary.opacity(0.4)))
-            Text("IdentityFile / IdentityAgent directives are ignored — Managed Git always uses its "
-                 + "own key and never an ssh-agent.")
-                .settingsCaption()
         }
     }
 }
