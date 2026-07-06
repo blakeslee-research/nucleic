@@ -243,9 +243,14 @@ public actor MacVMEngine {
     /// crashed/powered-off guest doesn't keep consuming a concurrency slot or hold the app-activity
     /// assertion. Idempotent: a no-op if the engine already tore it down.
     private func handleGuestStopped(_ name: String) {
-        guard live[name] != nil else { return }
+        guard let entry = live[name] else { return }
         live[name] = nil
         syncBackgroundActivity()
+        #if arch(arm64)
+        if case .available(let client) = entry.agent {
+            Task { await client.close() }
+        }
+        #endif
     }
 
     /// Run `argv` inside the named guest over SSH, returning a ``ProcessHandle`` whose stdio is the
