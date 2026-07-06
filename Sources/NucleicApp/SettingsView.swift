@@ -743,9 +743,6 @@ private struct ControlSettingsTab: View {
                     }
                 }
                 .disabled(!containerServiceEnabled || reclaiming)
-                Text("Runs an immediate memory-reclaim pass instead of waiting for the next automatic "
-                     + "one — returns idle guest memory to your Mac without restarting anything.")
-                    .settingsCaption()
 
                 Button {
                     restarting = true
