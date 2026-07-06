@@ -18,6 +18,12 @@ struct SettingsView: View {
     /// the initializer would fight the sidebar's selection binding on first render.
     @State private var selection: SettingsPane?
 
+    /// Pins the sidebar open: sets `canCollapse = false` on the AppKit split-view item so the column
+    /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
+    /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
+    /// they make the sidebar impossible to hide.
+    @State private var sidebarColumn = SidebarColumnController()
+
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
 
