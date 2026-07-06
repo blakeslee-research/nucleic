@@ -241,13 +241,6 @@ private struct SandboxSettingsTab: View {
                 // toggle is forced on and locked while one exists (reconcileContainerService).
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
                     .disabled(store.containerServiceLockedOn)
-                Text("Lets sessions run inside an isolated Linux VM (built directly on Apple's "
-                     + "containerization framework) instead of on the host. This doesn't sandbox "
-                     + "anything by itself — it makes the option available, and is required for "
-                     + "Nucleic Control (Control tab). The kernel and sandbox image download "
-                     + "automatically the first time it's used (no setup). Note: each VM adds 2+ GB "
-                     + "of memory overhead, and sandboxes are torn down when Nucleic quits.")
-                    .settingsCaption()
 
                 if store.containerServiceLockedOn {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
