@@ -166,14 +166,22 @@ public actor MCPApprovalServer {
     /// exposure is the opt-in boundary.
     public struct MacVMComputerCall: Sendable {
         /// The action verb: `screenshot`, `left_click`, `right_click`, `double_click`, `mouse_move`,
-        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`.
+        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`; plus
+        /// the AX-semantic actions when the guest runs the native agent
+        /// (docs/MACOS_VM_NATIVE_AGENT.md): `ax_dump`, `ax_element_at`, `ax_press`, `ax_set_value`,
+        /// `ax_focus`.
         public let action: String
         /// Target point (screen pixels; the screenshot is 1:1 so the agent targets what it sees).
         public let x: Int?
         public let y: Int?
-        /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`), or
-        /// `launch_app` (an application name).
+        /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`),
+        /// `launch_app` (an application name), or `ax_press` (an optional AX action name to perform
+        /// instead of the default `AXPress`, e.g. `AXShowMenu`).
         public let text: String?
+        /// For the `ax_*` element actions: the element handle from the last `ax_dump`/`ax_element_at`.
+        public let ref: String?
+        /// For `ax_set_value`: the value to write into the element.
+        public let value: String?
         /// For `scroll`: `up`/`down`/`left`/`right` and a click/step amount.
         public let scrollDirection: String?
         public let scrollAmount: Int?
@@ -182,12 +190,15 @@ public actor MCPApprovalServer {
 
         public init(
             action: String, x: Int? = nil, y: Int? = nil, text: String? = nil,
+            ref: String? = nil, value: String? = nil,
             scrollDirection: String? = nil, scrollAmount: Int? = nil, durationMs: Int? = nil
         ) {
             self.action = action
             self.x = x
             self.y = y
             self.text = text
+            self.ref = ref
+            self.value = value
             self.scrollDirection = scrollDirection
             self.scrollAmount = scrollAmount
             self.durationMs = durationMs
