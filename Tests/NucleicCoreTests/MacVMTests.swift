@@ -1,0 +1,187 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+/// Unit coverage for the pure/logic surface of the macOS-VM subsystem (docs/MACOS_VM.md). The VZ
+/// runtime itself (install / boot / SSH) needs Apple silicon + a provisioned base and is exercised by
+/// `macvm-spike`, not here — these tests pin the naming, MAC/lease parsing, SSH command assembly,
+/// spec clamping, and settings that must stay correct without a VM.
+@Suite struct MacVMTests {
+
+    // MARK: - Naming
+
+    @Test func vmNameIsLowercasedMacSiblingWithChannelSuffix() {
+        let sid = SessionID(rawValue: "AB12CD34EF")
+        let name = MacVMManager.vmName(for: sid)
+        #expect(name.hasPrefix("nucleic-mac-"))
+        #expect(name == name.lowercased())
+        #expect(name.hasSuffix(ContainerManager.channelSuffix))
+        // The short id (lowercased) sits between the prefix and the channel suffix.
+        #expect(name.contains(sid.short.lowercased()))
+    }
+
+    // MARK: - MAC normalization + lease parsing
+
+    @Test func normalizeMACIsLeadingZeroInsensitive() {
+        // The lease file drops leading zeros; VZMACAddress keeps them. Both must normalize equal.
+        #expect(MacVMEngine.normalizeMAC("2:34:5:6:7:8") == "02:34:05:06:07:08")
+        #expect(MacVMEngine.normalizeMAC("D6:A7:58:8E:78:D4") == "d6:a7:58:8e:78:d4")
+        #expect(
+            MacVMEngine.normalizeMAC("02:34:05:06:07:08")
+                == MacVMEngine.normalizeMAC("2:34:5:6:7:8"))
+    }
+
+    @Test func parseLeasesFindsIPForMACIgnoringLeadingZeros() {
+        let leases = """
+        {
+        \tname=vm-a
+        \tip_address=192.168.64.7
+        \thw_address=1,d6:a7:58:8e:78:d4
+        \tidentifier=1,d6:a7:58:8e:78:d4
+        \tlease=0x600000
+        }
+        {
+        \tname=vm-b
+        \tip_address=192.168.64.9
+        \thw_address=1,2:34:5:6:7:8
+        }
+        """
+        // Query with the zero-padded form; the lease stores the stripped form.
+        #expect(MacVMEngine.parseLeases(leases, forMAC: "02:34:05:06:07:08") == "192.168.64.9")
+        #expect(MacVMEngine.parseLeases(leases, forMAC: "d6:a7:58:8e:78:d4") == "192.168.64.7")
+        #expect(MacVMEngine.parseLeases(leases, forMAC: "aa:bb:cc:dd:ee:ff") == nil)
+    }
+
+    @Test func parseLeasesTakesNewestMatchingLease() {
+        let leases = """
+        {
+        \tip_address=192.168.64.2
+        \thw_address=1,de:ad:be:ef:00:01
+        }
+        {
+        \tip_address=192.168.64.20
+        \thw_address=1,de:ad:be:ef:00:01
+        }
+        """
+        #expect(MacVMEngine.parseLeases(leases, forMAC: "de:ad:be:ef:00:01") == "192.168.64.20")
+    }
+
+    // MARK: - SSH command assembly
+
+    @Test func shQuoteWrapsAndEscapesSingleQuotes() {
+        #expect(MacVMEngine.shQuote("simple") == "'simple'")
+        #expect(MacVMEngine.shQuote("a'b") == "'a'\\''b'")
+    }
+
+    @Test func remoteScriptExportsEnvThenCdsThenRunsBody() {
+        let script = MacVMEngine.remoteScript(
+            workdir: "/Volumes/My Shared Files/workspace",
+            env: ["FOO": "bar", "A B": "x'y"],
+            body: "xcodebuild test")
+        #expect(script.contains("export A B=") == false)  // key is quoted as a value, not bare
+        #expect(script.contains("export FOO='bar';"))
+        #expect(script.contains("export A B='x'\\''y';"))
+        #expect(script.contains("cd '/Volumes/My Shared Files/workspace' || exit 1;"))
+        #expect(script.hasSuffix("xcodebuild test"))
+    }
+
+    @Test func remoteScriptWithoutWorkdirSkipsCd() {
+        let script = MacVMEngine.remoteScript(workdir: nil, env: [:], body: "echo hi")
+        #expect(!script.contains("cd "))
+        #expect(script == "echo hi")
+    }
+
+    @Test func sshArgsAreIdentityOnlyBatchModeWithCommandLast() {
+        let args = MacVMEngine.sshArgs(
+            ip: "192.168.64.5", user: "agent", keyPath: "/keys/id_ed25519",
+            remoteCommand: "echo ok")
+        #expect(args.contains("BatchMode=yes"))
+        #expect(args.contains("IdentitiesOnly=yes"))
+        #expect(args.contains("StrictHostKeyChecking=no"))
+        #expect(args.contains("agent@192.168.64.5"))
+        #expect(args.last == "echo ok")
+        // The identity file follows a `-i`.
+        if let i = args.firstIndex(of: "-i") { #expect(args[i + 1] == "/keys/id_ed25519") }
+        else { Issue.record("expected -i in ssh args") }
+    }
+
+    // MARK: - Spec
+
+    @Test func specClampsResourcesToAtLeastOne() {
+        let spec = MacVMSpec(name: "nucleic-mac-x", cpus: 0, memoryGiB: -4)
+        #expect(spec.cpus == 1)
+        #expect(spec.memoryGiB == 1)
+    }
+
+    @Test func specRenamedKeepsEverythingButName() {
+        let spec = MacVMSpec(
+            name: "a", cpus: 6, memoryGiB: 12,
+            mounts: [MacVMSpec.Mount(host: "/repo", name: "workspace", readOnly: false)],
+            workdir: "/w", env: ["K": "V"], sshUser: "agent")
+        let renamed = spec.renamed("b")
+        #expect(renamed.name == "b")
+        #expect(renamed.cpus == 6)
+        #expect(renamed.memoryGiB == 12)
+        #expect(renamed.mounts == spec.mounts)
+        #expect(renamed.workdir == "/w")
+        #expect(renamed.env == ["K": "V"])
+    }
+
+    // MARK: - Capability
+
+    @Test func supportedIffNoUnsupportedReason() {
+        #expect(MacVMEngine.isSupported == (MacVMEngine.unsupportedReason == nil))
+        #expect(MacVMManager.isSupported == MacVMEngine.isSupported)
+    }
+
+    // MARK: - Base progress labels
+
+    @Test func baseProgressLabelsAreDistinctAndNonEmpty() {
+        let phases: [MacVMBaseProgress.Phase] = [
+            .downloadingRestoreImage, .installing, .provisioning, .ready,
+        ]
+        let labels = phases.map { MacVMBaseProgress(phase: $0).label }
+        #expect(Set(labels).count == labels.count)
+        #expect(labels.allSatisfy { !$0.isEmpty })
+    }
+
+    // MARK: - Settings (isolated task-local defaults suite)
+
+    @Test func settingsDefaultsAndOverrides() async throws {
+        let suite = UserDefaults(suiteName: "macvm-test-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            // Defaults with an empty suite.
+            #expect(MacVMSettings.serviceEnabled == false)
+            #expect(MacVMSettings.exposeByDefault == false)  // false while service is off
+            #expect(MacVMSettings.vmCPUs == MacVMSettings.defaultVMCPUs)
+            #expect(MacVMSettings.vmMemoryGiB == MacVMSettings.defaultVMMemoryGiB)
+            #expect(MacVMSettings.maxConcurrentVMs == MacVMSettings.defaultMaxConcurrentVMs)
+            #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
+            #expect(MacVMSettings.basePrebuiltPath == nil)
+            #expect(MacVMSettings.restoreImagePath == nil)
+
+            // Overrides take effect.
+            suite.set(true, forKey: MacVMSettings.serviceEnabledKey)
+            suite.set(true, forKey: MacVMSettings.exposeByDefaultKey)
+            suite.set(16, forKey: MacVMSettings.vmCPUsKey)
+            suite.set("   ", forKey: MacVMSettings.sshUserKey)  // blank falls back to default
+            suite.set("/base/bundle", forKey: MacVMSettings.basePrebuiltPathKey)
+            #expect(MacVMSettings.serviceEnabled == true)
+            #expect(MacVMSettings.exposeByDefault == true)  // now that the service is on
+            #expect(MacVMSettings.vmCPUs == 16)
+            #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
+            #expect(MacVMSettings.basePrebuiltPath == "/base/bundle")
+        }
+    }
+
+    // MARK: - Guidance
+
+    @Test func macVMGuidanceOnlyWhenEnabled() {
+        let off = SessionController.sandboxBuildGuidance(allowHostExec: true, allowMacVMExec: false)
+        let on = SessionController.sandboxBuildGuidance(allowHostExec: true, allowMacVMExec: true)
+        #expect(!off.contains("mac_vm_exec"))
+        #expect(on.contains("mac_vm_exec"))
+        #expect(on.contains("/Volumes/My Shared Files/workspace"))
+    }
+}
