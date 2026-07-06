@@ -180,9 +180,12 @@ missing base is never a surprise on an agent's first turn.
 
 ### 4.1 Install (`MacVMEngine.buildBaseImage`)
 
-1. Resolve a restore image: a configured local `.ipsw` (`MacVMSettings.restoreImagePath`), else
-   `VZMacOSRestoreImage.fetchLatestSupported` downloaded to `restore/latest.ipsw` (**~14 GB**, with a
-   determinate progress bar via `MacVMBaseProgress`).
+1. Resolve a restore image (which chooses the guest macOS version — see §4.4): a configured local
+   `.ipsw` (`MacVMSettings.restoreImagePath`), else a configured remote `.ipsw` URL
+   (`MacVMSettings.restoreImageURL`), else `VZMacOSRestoreImage.fetchLatestSupported` (**~14 GB**, with
+   a determinate progress bar). Downloads are cached **keyed by the IPSW filename** (which encodes the
+   version/build), not a fixed `latest.ipsw` — so when Apple publishes a newer macOS, the fetch path
+   picks it up instead of reusing a stale cached image.
 2. Create a fresh install-time platform (new aux storage bound to the image's hardware model, new
    machine identifier), a sparse `Disk.img` of `MacVMSettings.baseDiskGiB` (default 96 GiB), and
    install a **clean** macOS via `VZMacOSInstaller`.
