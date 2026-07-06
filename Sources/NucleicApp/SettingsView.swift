@@ -757,11 +757,6 @@ private struct ControlSettingsTab: View {
                     }
                 }
                 .disabled(!containerServiceEnabled || restarting || recreating)
-                Text("Reboots the shared Nucleic Control container in place for a full reset — clears "
-                     + "in-VM state and returns the VM's own runtime overhead (routine memory "
-                     + "reclamation is automatic). Reuses the cached rootfs and instrumentation, so "
-                     + "it's quick. Skips the container while a session is mid-turn — retry once idle.")
-                    .settingsCaption()
 
                 Button(role: .destructive) {
                     recreating = true
