@@ -92,10 +92,10 @@ extension MacVMEngine {
         }
         return (
             nil,
-            "The action ran, but the screenshot came back empty. The guest may be missing Screen "
-                + "Recording permission (TCC), the display may not be ready yet, or — on a macOS 26 "
-                + "guest — the known VZ framebuffer bug may be blanking app windows (use a macOS 15 "
-                + "base image for computer-use; see docs/MACOS_VM.md).")
+            "The action ran, but no screenshot came back (empty or too large). The guest may be "
+                + "missing Screen Recording permission (TCC), the display may not be ready yet, or — on "
+                + "a macOS 26 guest — the known VZ framebuffer bug may be blanking app windows (use a "
+                + "macOS 15 base image for computer-use; see docs/MACOS_VM.md).")
     }
 
     private func screenSummary(for action: String) -> String {
