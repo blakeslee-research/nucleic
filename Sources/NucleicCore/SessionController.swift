@@ -231,8 +231,8 @@ public actor SessionController {
             macOS VM (a real, disposable Mac, separate from both this container and the shared host). \
             PREFER it over host_exec for Mac-only work — Xcode builds, `xcrun simctl` simulator runs, \
             running a built .app, codesign, or any true end-to-end test of a Mac/iOS build — because \
-            each agent gets its own VM, so parallel agents never corrupt each other's builds the way \
-            they can on the one shared host. Your repo is shared into the VM at \
+            each agent gets its own VM with its own Mac toolchain, so parallel Mac builds don't thrash \
+            the one shared host the way host_exec does. Your repo is shared into the VM at \
             `/Volumes/My Shared Files/workspace`. Like host_exec, calling the tool IS how you request \
             approval; pass a `reason` explaining why the task needs the macOS toolchain. The first \
             call boots the VM (a minute or two); later calls reuse it.
