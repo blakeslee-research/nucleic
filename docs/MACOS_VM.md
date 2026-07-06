@@ -545,10 +545,21 @@ the framebuffer**. Screenshots show the **desktop and Dock**, but application wi
 or drive its UI). This is a guest-side rendering defect, not a Nucleic issue, and there is no known
 workaround on Tahoe.
 
-**Recommendation:** for computer-use / app-debugging work, build the base from a **macOS 15 (Sequoia)**
-restore image until the bug is fixed. Supply a Sequoia `.ipsw` via `MacVMSettings.restoreImagePath`
-(§9) so `buildBaseImage` installs Sequoia instead of fetching the latest (Tahoe) image. Headless
-`mac_vm_exec` work is unaffected by the bug; only the on-screen computer-use path needs Sequoia.
+**Status by guest version:** **macOS 26 (Tahoe) — broken** (app windows uncapturable). **macOS 15
+(Sequoia) — safe** (the bug is Tahoe-specific). **macOS 27 — unverified**: no source yet confirms
+whether 27 fixes it, and 27 introduces a *separate* reported display-resize regression
+(`automaticallyReconfiguresDisplay` ignored), so **test #912 on a real 27 guest before relying on it**.
+
+**Recommendation:** for computer-use / app-debugging work today, build the base from a **macOS 15
+(Sequoia)** restore image (pin it via `MacVMSettings.restoreImagePath` or `restoreImageURL` — §4.4)
+rather than the latest (Tahoe) image. Re-evaluate macOS 27 for computer-use once it's tested. Headless
+`mac_vm_exec` work is unaffected by the bug — it needs no framebuffer — so any guest version (incl. 26
+and, on a 27 host, 27) is fine there; only the on-screen computer-use path is version-sensitive.
+
+Also note a macOS 26.1+ TCC change: Screen Recording is evaluated against the *responsible* process and
+increasingly expects a real **app bundle**, so a bare CLI wrapped/exec'd through another binary may not
+inherit the grant. Nucleic runs `screencapture` directly under `launchctl asuser` (so *it* is the
+responsible process), which is the supported shape — but keep this in mind if you customize the path.
 
 ---
 
