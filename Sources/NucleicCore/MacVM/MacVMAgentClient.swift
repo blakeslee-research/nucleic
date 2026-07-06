@@ -197,6 +197,56 @@ extension MacVMInstance {
 }
 #endif
 
+extension MacVMEngine {
+    /// The native in-guest agent channel for a live VM, or `nil` when the VM has none (older base
+    /// image, agent not running, or vsock connect unsupported) — the caller then uses the SSH path.
+    ///
+    /// First call per VM probes: vsock connect + `ping`, both under a short deadline. The result is
+    /// cached on the ``LiveVM`` (see ``MacVMAgentState``); a concurrent duplicate probe is harmless
+    /// (one extra short-lived connection — the agent accepts several).
+    func agentClient(name: String) async -> MacVMAgentClient? {
+        #if arch(arm64)
+        guard let entry = live[name] else { return nil }
+        switch entry.agent {
+        case .available(let client): return client
+        case .unavailable: return nil
+        case .unprobed: break
+        }
+        do {
+            let instance = entry.instance
+            let box = try await withAgentTimeout(seconds: 5) {
+                try await instance.connectAgent(port: MacVMAgentWire.port)
+            }
+            let client = MacVMAgentClient(connection: box)
+            let pong = try await client.request(op: "ping", timeout: 5)
+            // Readiness is informational (each op re-checks its own TCC grant and reports
+            // precisely); version is the only hard gate.
+            guard let version = pong["version"]?.intValue, version == MacVMAgentWire.version else {
+                await client.close()
+                throw MacVMAgentError.protocolError(
+                    "agent protocol v\(pong["version"]?.intValue ?? 0) ≠ host v\(MacVMAgentWire.version)")
+            }
+            live[name]?.agent = .available(client)
+            return client
+        } catch {
+            live[name]?.agent = .unavailable
+            return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    /// Discard a VM's agent channel after a transport failure so the next action re-probes once
+    /// (the guest LaunchAgent's `KeepAlive` may have already restarted the agent).
+    func discardAgentClient(name: String, _ client: MacVMAgentClient) async {
+        #if arch(arm64)
+        await client.close()
+        if live[name] != nil { live[name]?.agent = .unprobed }
+        #endif
+    }
+}
+
 /// Race `body` against a wall-clock deadline. The vsock `connect` has no timeout of its own and
 /// Apple documents the no-listener case only as "does nothing" — this guarantees the agent probe
 /// resolves either way.
