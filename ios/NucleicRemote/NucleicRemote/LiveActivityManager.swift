@@ -15,6 +15,13 @@ final class LiveActivityManager {
     /// still summarize everything, this just bounds the per-session list.
     private static let maxLines = 3
 
+    /// How long the terminal "all clear / Done" glance lingers before the Activity dismisses. Long
+    /// enough to read at a glance, short enough not to loiter on the lock screen.
+    private static let doneLinger: Duration = .seconds(4)
+    /// The delayed dismissal after the Done glance is shown, cancelled if work resumes first — so a
+    /// completed run flashes "Done" and then clears instead of vanishing the instant it finishes.
+    private var dismissTask: Task<Void, Never>?
+
     private var activity: Activity<NucleicSessionAttributes>?
 
     /// The last content we pushed. Updates that don't change it are skipped so we don't spend
@@ -22,6 +29,15 @@ final class LiveActivityManager {
     /// connectivity, pong, diff ticks…), most of which leave the aggregate identical. Burning the
     /// budget on those is exactly what makes a *real* change land late and the glance read stale.
     private var lastState: NucleicSessionAttributes.ContentState?
+    /// When the last update was applied — the clock for the mid-turn churn refresh. A status change
+    /// (attention-signature shift) updates immediately regardless; a churn-only change (diff totals
+    /// ticking as the agent edits) only re-applies once `churnRefreshInterval` has elapsed, so a busy
+    /// turn refreshes the numbers slowly instead of on every transcript delta. A passive timestamp
+    /// check on the normal path — no timer sits in front of a status update.
+    private var lastPushAt: Date?
+    /// How slowly the mid-turn diff totals refresh while nothing else about a session changes —
+    /// mirrors the host's `SyncHost.churnRefreshInterval` so the local and pushed glances agree.
+    private static let churnRefreshInterval: TimeInterval = 45
     /// The newest state waiting to be applied, and the single task draining it. Coalescing to the
     /// latest through one serial task means the newest data always wins — firing an unstructured
     /// `Task` per `sync` let a later update lose a race to an earlier one and freeze the glance.
@@ -44,9 +60,13 @@ final class LiveActivityManager {
         let needsYou = live.filter { $0.status.needsYou($0.disposition) }
 
         guard !running.isEmpty || !needsYou.isEmpty else {
-            end()
+            finishWithDoneGlance(hostName: hostName, live: live)
             return
         }
+        // Work is active again — abort any pending "Done" dismissal so the glance doesn't clear
+        // out from under a run that just resumed (or a new one that just started).
+        dismissTask?.cancel()
+        dismissTask = nil
 
         // Everything in flight or waiting on the user, attention-first (approvals, then waiting
         // input, then running), freshest within a rank. This is both the detail-row source and
@@ -76,11 +96,58 @@ final class LiveActivityManager {
         push(state, hostName: hostName)
     }
 
-    /// Apply `state` to the Activity — deduped against the last push and coalesced through one
-    /// serial task so the newest state always wins.
+    /// Nothing is running or waiting. If the glance was showing active work, flash a brief "Done"
+    /// summary of the just-completed sessions and then dismiss (UX_IOS §5.3 — a run should read as
+    /// *finished*, not just vanish). If nothing was on screen, there's nothing to close.
+    private func finishWithDoneGlance(hostName: String, live: [WireSessionSummary]) {
+        // Already flashing "Done" and scheduled to dismiss — let that run rather than restart it.
+        guard dismissTask == nil else { return }
+        // Nothing tracked on screen: only reach into ActivityKit if an untracked orphan is lingering.
+        guard activity != nil else {
+            if !Activity<NucleicSessionAttributes>.activities.isEmpty { end() }
+            return
+        }
+        // The sessions that just finished — completed conversational turns and finished runs. These
+        // are exactly the ones the active-work filter above drops, surfaced now as `.done` rows.
+        let done = live
+            .filter {
+                $0.status == .finished
+                    || ($0.status == .awaitingInput && $0.disposition == .completed)
+            }
+            .sorted(by: StatusStyle.attentionThenRecency)
+            .prefix(Self.maxLines)
+            .map(Self.line(for:))
+        // Nothing to celebrate (e.g. the work was discarded/deleted) → just dismiss.
+        guard !done.isEmpty else { end(); return }
+
+        let state = NucleicSessionAttributes.ContentState(
+            runningCount: 0, needsYouCount: 0, approvalCount: 0,
+            filesChanged: 0, linesAdded: 0, linesRemoved: 0, lines: Array(done))
+        push(state, hostName: hostName)
+        dismissTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.doneLinger)
+            guard !Task.isCancelled else { return }
+            self?.end()
+        }
+    }
+
+    /// Apply `state` to the Activity — coalesced through one serial task so the newest state always
+    /// wins, and gated on the attention signature so a mid-turn churn tick (which changes the diff
+    /// totals on every transcript edit but no status) doesn't spend ActivityKit's update budget. The
+    /// fresh churn still rides along on the next status-driven push.
     private func push(_ state: NucleicSessionAttributes.ContentState, hostName: String) {
-        guard state != lastState else { return }
+        // Apply immediately when the attention signature shifts (start/finish/approval/input — the
+        // alert-worthy changes). Otherwise the only difference is mid-turn churn (diff totals); let
+        // that refresh on a slow cadence so it stays roughly current without spending ActivityKit's
+        // budget on every delta. Elapsed-time gate, not a sleeping timer — a status change is never
+        // held behind it.
+        let signatureChanged = state.attentionSignature != lastState?.attentionSignature
+        let churnRefreshDue = lastPushAt.map {
+            Date().timeIntervalSince($0) >= Self.churnRefreshInterval
+        } ?? true
+        guard signatureChanged || (state != lastState && churnRefreshDue) else { return }
         lastState = state
+        lastPushAt = Date()
 
         guard let activity else {
             // Recover an Activity that survived an app relaunch before starting a new one; the
@@ -88,6 +155,12 @@ final class LiveActivityManager {
             if let existing = Activity<NucleicSessionAttributes>.activities.first {
                 activity = existing
                 observePushToken(existing)
+                // Dismiss any duplicates so only the adopted Activity renders. iOS stacks multiple
+                // Activities of one type in the Dynamic Island — an orphan (from a prior launch that
+                // was killed before `end()`) then shows *its* stale state in the collapsed pill while
+                // expanding reveals the fresh one, and `end()` on completion would leave it lingering
+                // on the last "needs attention" glance. Keep exactly one.
+                endStrays(keeping: existing.id)
                 enqueue(state)
             } else {
                 // `pushType: .token` opts the activity into APNs updates — the Macs push new
@@ -135,15 +208,36 @@ final class LiveActivityManager {
         updateTask = nil
         tokenObservation?.cancel()
         tokenObservation = nil
+        dismissTask?.cancel()
+        dismissTask = nil
         pendingState = nil
         lastState = nil
-        guard let activity else { return }
+        lastPushAt = nil
+        let tracked = activity
         self.activity = nil
-        onActivityEnded?(activity.id)  // let the Macs stop pushing to this token
+        if let tracked { onActivityEnded?(tracked.id) }  // let the Macs stop pushing to this token
+        // Dismiss the tracked Activity *and any strays*: ending only the one we track would leave an
+        // orphan (from a prior launch killed before `end()`) rendering a stale "needs attention"
+        // glance in the Dynamic Island after the work it described has finished. Clear them all so
+        // "everything idle" can't get stuck on screen.
         Task {
-            await activity.end(
-                ActivityContent(state: activity.content.state, staleDate: nil),
-                dismissalPolicy: .immediate)
+            for activity in Activity<NucleicSessionAttributes>.activities {
+                await activity.end(
+                    ActivityContent(state: activity.content.state, staleDate: nil),
+                    dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    /// Dismiss every live Activity except `keep` — collapses accidental duplicates down to one so
+    /// iOS can't render a stale orphan alongside the tracked glance.
+    private func endStrays(keeping keep: String) {
+        for stray in Activity<NucleicSessionAttributes>.activities where stray.id != keep {
+            Task {
+                await stray.end(
+                    ActivityContent(state: stray.content.state, staleDate: nil),
+                    dismissalPolicy: .immediate)
+            }
         }
     }
 

@@ -73,6 +73,14 @@ export async function apnsJwt(cfg: ApnsConfig, now = Date.now(), cache: JwtCache
   return token;
 }
 
+/** The `apns-collapse-id` shared by the approval wake tickle and its clear. A stable id makes the
+ * tickle *replaceable and recallable*: iOS coalesces repeated wakes into one lock-screen alert
+ * (rather than stacking one per approval), and — because a remote notification's delivered
+ * identifier equals its collapse-id — the phone can `removeDeliveredNotifications` for this exact id
+ * when the approval is resolved elsewhere. Kept ≤64 bytes per Apple's limit, and mirrored by
+ * `NotificationRouter.approvalTickleIdentifier` on the phone. */
+export const APPROVAL_COLLAPSE_ID = "approval-pending";
+
 /** A wake "tickle": carries no code, transcript, or approval detail. */
 export function approvalPayload(): Record<string, unknown> {
   return {
@@ -85,9 +93,29 @@ export function approvalPayload(): Record<string, unknown> {
   };
 }
 
+/** A content-free *recall* of the wake tickle. A silent background push (`content-available`, no
+ * alert/sound) that wakes the phone in the background so it can `removeDeliveredNotifications` the
+ * tickle once an approval is resolved on another device (docs/CLOUD_INFRA.md §3). Carries only a
+ * `clear` marker — like the tickle it leaks nothing. */
+export function clearPayload(): Record<string, unknown> {
+  return {
+    aps: { "content-available": 1 },
+    clear: 1,
+  };
+}
+
+/** How long a "Done" end push lingers on screen before iOS dismisses it — long enough to read the
+ * finished glance, short enough not to loiter (UX_IOS §5.3). Kept in step with the phone's
+ * `LiveActivityManager.doneLinger`. */
+const DONE_LINGER_SECONDS = 4;
+
 /** A Live Activity update/end push (UX_IOS §5.3). Unlike the wake tickle this carries the
  * aggregate glance (`content-state`) so the phone's lock screen stays fresh while backgrounded —
- * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here. */
+ * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here.
+ *
+ * An `end` normally dismisses at once. But an `end` that *carries* a content-state is a "Done"
+ * flash: iOS shows that final glance until a future `dismissal-date`, so a completed run reads as
+ * finished for a beat before it clears rather than vanishing the instant it ends. */
 export function liveActivityPayload(
   event: string,
   contentState: unknown | null,
@@ -95,8 +123,13 @@ export function liveActivityPayload(
 ): Record<string, unknown> {
   const ts = Math.floor(now / 1000);
   const aps: Record<string, unknown> = { timestamp: ts, event: event === "end" ? "end" : "update" };
-  if (event === "end") aps["dismissal-date"] = ts;
-  else if (contentState) aps["content-state"] = contentState;
+  if (event === "end") {
+    // A "Done" end (content-state present) lingers; a bare end dismisses immediately.
+    aps["dismissal-date"] = contentState ? ts + DONE_LINGER_SECONDS : ts;
+    if (contentState) aps["content-state"] = contentState;
+  } else if (contentState) {
+    aps["content-state"] = contentState;
+  }
   return { aps };
 }
 
@@ -106,8 +139,17 @@ export interface ApnsResult {
   reason?: string;
 }
 
+/** Per-request APNs header overrides. `collapseId` sets `apns-collapse-id` (coalesce/recall);
+ * `priority` overrides the default `10` — a `background` clear must ride `5`, which Apple requires
+ * for `content-available`-only pushes (a `10` is rejected). */
+interface PostOptions {
+  collapseId?: string;
+  priority?: string;
+}
+
 /** POST one APNS request. `pushType`/`topic` vary by kind: an `alert` tickle rides the bare
- * bundle topic; a `liveactivity` push rides `<bundle>.push-type.liveactivity`. */
+ * bundle topic; a `liveactivity` push rides `<bundle>.push-type.liveactivity`; a `background`
+ * clear rides the bare topic at priority 5. */
 async function postApns(
   cfg: ApnsConfig,
   deviceToken: string,
@@ -116,17 +158,20 @@ async function postApns(
   topic: string,
   now: number,
   fetchImpl: typeof fetch,
+  opts: PostOptions = {},
 ): Promise<ApnsResult> {
   const host = cfg.env === "production" ? "https://api.push.apple.com" : "https://api.sandbox.push.apple.com";
   const jwt = await apnsJwt(cfg, now);
+  const headers: Record<string, string> = {
+    authorization: `bearer ${jwt}`,
+    "apns-topic": topic,
+    "apns-push-type": pushType,
+    "apns-priority": opts.priority ?? "10",
+  };
+  if (opts.collapseId) headers["apns-collapse-id"] = opts.collapseId;
   const res = await fetchImpl(`${host}/3/device/${deviceToken}`, {
     method: "POST",
-    headers: {
-      authorization: `bearer ${jwt}`,
-      "apns-topic": topic,
-      "apns-push-type": pushType,
-      "apns-priority": "10",
-    },
+    headers,
     body: JSON.stringify(payload),
   });
   const id = res.headers.get("apns-id") ?? undefined;
@@ -140,6 +185,8 @@ async function postApns(
   return { status: res.status, id, reason };
 }
 
+/** Send the approval wake tickle (an `alert`). Rides the shared collapse-id so repeat wakes
+ * coalesce into one recallable lock-screen alert. */
 export async function sendApns(
   cfg: ApnsConfig,
   deviceToken: string,
@@ -147,7 +194,24 @@ export async function sendApns(
   now = Date.now(),
   fetchImpl: typeof fetch = fetch,
 ): Promise<ApnsResult> {
-  return postApns(cfg, deviceToken, payload, "alert", cfg.topic, now, fetchImpl);
+  return postApns(cfg, deviceToken, payload, "alert", cfg.topic, now, fetchImpl, {
+    collapseId: APPROVAL_COLLAPSE_ID,
+  });
+}
+
+/** Send the silent clear that recalls a delivered wake tickle. A `background` push at priority 5
+ * (Apple's requirement for `content-available`-only), on the same collapse-id as the tickle. */
+export async function sendApnsClear(
+  cfg: ApnsConfig,
+  deviceToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, deviceToken, payload, "background", cfg.topic, now, fetchImpl, {
+    collapseId: APPROVAL_COLLAPSE_ID,
+    priority: "5",
+  });
 }
 
 /** Send to a Live Activity's per-activity push token (a different topic + push type than an

@@ -310,6 +310,12 @@ struct SessionDetailView: View {
                 } else {
                     ApprovalCardView(approval: approval, availableHeight: availableHeight)
                 }
+            } else if store.openApprovalLoading {
+                // Opened from a Live Activity / notification for a session blocked on approval, but
+                // the channel is still (re)connecting — bridge the gap with a placeholder so the tap
+                // lands on the request-in-progress, not a blank transcript. Replaced by the real
+                // ApprovalCardView the instant the snapshot arrives (sub-second reconnect).
+                approvalLoadingCard
             } else if let status = summary?.status {
                 let running = status == .running
                 let canCompose = running || status == .awaitingInput || status.isTerminal
@@ -367,6 +373,28 @@ struct SessionDetailView: View {
                 }
             }
         }
+    }
+
+    /// The placeholder shown while an approval's details are still loading — mirrors the approval
+    /// card's frame (orange warning header, glass surface) so the real `ApprovalCardView` swaps in
+    /// without a jump. Non-actionable: the real approval id isn't known yet, so there's nothing to
+    /// Allow/Deny until the snapshot lands.
+    private var approvalLoadingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("Permission requested").font(.subheadline.weight(.semibold))
+            }
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Connecting to your Mac to load this approval…")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .glassSurface(cornerRadius: 26)
     }
 
     /// A queued follow-up shown above the composer: its text (or attachment names) with the

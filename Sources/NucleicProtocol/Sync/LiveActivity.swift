@@ -60,6 +60,21 @@ extension LiveActivitySnapshot {
     /// How many detail rows the glance carries — matches the phone's `LiveActivityManager.maxLines`.
     public static let maxLines = 3
 
+    /// The attention-bearing fingerprint of the glance: the headline counts plus each row's
+    /// identity and `kind`. It deliberately EXCLUDES the mid-turn churn (files/±lines and the
+    /// churn-derived row detail), which ticks on every transcript edit while the agent works.
+    /// Live Activity pushes are gated on this so a push fires when a session's *status* changes —
+    /// starts, finishes, needs approval/input — not on every diff delta mid-turn. Rapid churn
+    /// pushes drain the phone's battery and burn APNs's Live Activity budget (risking throttling)
+    /// for a number that's illegible at a glance anyway. Mirrors the phone's `ContentState`
+    /// equivalent; the churn still rides along whenever a status change *does* push. (When the
+    /// signature matches, the last-pushed glance's churn is a few edits stale — an accepted trade.)
+    public var attentionSignature: [String] {
+        var parts = ["run:\(runningCount)", "need:\(needsYouCount)", "appr:\(approvalCount)"]
+        parts.append(contentsOf: lines.map { "\($0.id):\($0.kind)" })
+        return parts
+    }
+
     /// Aggregate a host's live sessions into the glance, or `nil` when nothing is running or
     /// waiting (the host then pushes an "end"). This mirrors the phone's `LiveActivityManager.sync`
     /// exactly — same attention-first ordering, counts, churn totals, per-row detail — so a pushed
@@ -85,6 +100,29 @@ extension LiveActivitySnapshot {
             linesAdded: active.reduce(0) { $0 + ($1.diffStat?.added ?? 0) },
             linesRemoved: active.reduce(0) { $0 + ($1.diffStat?.removed ?? 0) },
             lines: active.prefix(maxLines).map(line(for:)))
+    }
+
+    /// The terminal "all clear / Done" glance: the sessions that just finished, shown as `.done`
+    /// rows with the counts zeroed. `build` returns nil once nothing is running or waiting; the host
+    /// sends this as the *content* of the Live Activity's end push (with a short lingered dismissal,
+    /// see `PushRelayClient.endLiveActivity`) so a completed run reads as finished for a beat before
+    /// the glance clears, rather than vanishing the instant it ends. Mirrors the phone's
+    /// `LiveActivityManager.finishWithDoneGlance`. Nil when nothing completed is left to show (e.g.
+    /// the work was discarded or archived), in which case the host ends the glance immediately.
+    public static func done(from sessions: [SessionSummary]) -> LiveActivitySnapshot? {
+        let done = sessions
+            .filter { !$0.archived }
+            .filter { $0.status == .finished || ($0.status == .awaitingInput && $0.disposition == .completed) }
+            .sorted { lhs, rhs in
+                let l = rank(lhs), r = rank(rhs)
+                return l == r ? lhs.updatedAt > rhs.updatedAt : l < r
+            }
+            .prefix(maxLines)
+            .map(line(for:))
+        guard !done.isEmpty else { return nil }
+        return LiveActivitySnapshot(
+            runningCount: 0, needsYouCount: 0, approvalCount: 0,
+            filesChanged: 0, linesAdded: 0, linesRemoved: 0, lines: Array(done))
     }
 
     /// "Needs you" vs background work — mirrors the phone's `SessionStatus.needsYou(_:)`.

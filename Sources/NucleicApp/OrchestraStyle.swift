@@ -120,6 +120,12 @@ struct OrchestraEffortLabel: View {
             Text("Orchestra")
         }
         .foregroundStyle(AppTheme.orchestra)
-        .onAppear { twinkle = true }
+        // Defer the flip to the next runloop so the twinkle animation can't sweep up the glyph's
+        // first layout: kicking it off synchronously as the label is inserted (which happens the
+        // moment Orchestra is selected and the menu label switches from Text to this view) lets the
+        // `value: twinkle` transaction animate the sparkle's *frame* in from the origin — it visibly
+        // flies up-left and back into place. Settling one runloop first means only scale/opacity
+        // animate. Same idiom as `OrchestraGlow`'s deferred `pulsing`.
+        .onAppear { DispatchQueue.main.async { twinkle = true } }
     }
 }

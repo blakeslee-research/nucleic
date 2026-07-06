@@ -115,6 +115,7 @@ final class HostConnection {
     private var eventTask: Task<Void, Never>?
     private var connectTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
+    private var revalidateTask: Task<Void, Never>?
     private var lanConnectTimeout: Task<Void, Never>?
     private var reconnectAttempts = 0
     private var seenSeq: Set<UInt64> = []
@@ -688,6 +689,36 @@ final class HostConnection {
         }
     }
 
+    /// Foreground liveness check — the fast-reconnect path. iOS suspends the app when it's
+    /// backgrounded, which silently kills the socket; but no `.closed`/`.failed` reaches us while
+    /// we're frozen, so this connection can wake still marked `.connected`. Trusting that stale
+    /// state means nothing reconnects until the 55s keepalive deadline (or ~15s TCP keepalive)
+    /// finally notices — the several-second (or worse) stall on return. Instead: if we're already
+    /// not live, re-dial now with no backoff; if we *look* live, actively ping and re-dial the
+    /// instant the link fails to answer within a tight deadline. A pinned host only (a host
+    /// mid-pairing runs its own one-shot chain and has no `pinnedHost`).
+    func revalidate() {
+        guard let host = pinnedHost else { return }
+        guard connectivity.isLive, let client else {
+            reconnectAttempts = 0
+            reconnect(to: host)
+            return
+        }
+        revalidateTask?.cancel()
+        revalidateTask = Task { [weak self] in
+            // A generous bound on a pong round-trip (LAN <10ms, relay <200ms) — only paid in full
+            // when the link is actually dead; a live one answers and exits in ~1 RTT. Kept well
+            // under the follow-on re-dial so the whole dead-link reconnect stays sub-second.
+            let alive = await client.probeAlive(within: .milliseconds(600))
+            guard !Task.isCancelled, let self, self.client === client,
+                  self.connectivity.isLive else { return }
+            if !alive {
+                self.reconnectAttempts = 0
+                self.reconnect(to: host)
+            }
+        }
+    }
+
     private func scheduleRetry(host: PairedHost?) {
         guard let host else { return }
         reconnectAttempts += 1
@@ -702,6 +733,7 @@ final class HostConnection {
 
     func teardown() {
         retryTask?.cancel(); retryTask = nil
+        revalidateTask?.cancel(); revalidateTask = nil
         connectTask?.cancel(); connectTask = nil
         connectPlan = nil
         teardownClient()

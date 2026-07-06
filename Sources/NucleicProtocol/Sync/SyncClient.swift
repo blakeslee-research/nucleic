@@ -188,6 +188,26 @@ public actor SyncClient {
         return false
     }
 
+    /// Foreground liveness probe (the fast-reconnect path). iOS suspends a backgrounded app, which
+    /// silently kills the socket — but no `.closed`/`.failed` is delivered while the app is frozen,
+    /// so the connection can wake still believing it's live. Rather than wait out the 55s keepalive
+    /// deadline, the client can ask this: ping now, then report whether the host answers (any inbound
+    /// frame — the host replies to `.ping` with `.pong`) before `deadline`. Returns as soon as a
+    /// frame arrives (≈1 RTT on a live LAN link), or `false` once the deadline lapses on a dead one.
+    public func probeAlive(within deadline: Duration) async -> Bool {
+        guard session != nil else { return false }
+        let mark = ContinuousClock.now
+        send(.ping)
+        let step = Duration.milliseconds(50)
+        var waited = Duration.zero
+        while waited < deadline {
+            try? await Task.sleep(for: step)
+            if let last = lastInboundAt, last > mark { return true }
+            waited += step
+        }
+        return false
+    }
+
     private func handshake() async throws -> SecureSession {
         let psk: Data?
         let handshakeMode: HandshakeMode
