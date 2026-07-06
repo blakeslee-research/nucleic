@@ -387,16 +387,9 @@ private struct GitHubAccessSection: View {
             if controlActive {
                 Toggle("Make available in sandbox", isOn: .constant(true))
                     .disabled(true)
-                Text("Locked on because Nucleic Control is active: its shared container has no other "
-                     + "way to reach GitHub.")
-                    .settingsCaption()
             } else {
                 Toggle("Make available in sandbox", isOn: $availableInSandbox)
                     .disabled(mode == .none)
-                Text("Also inject this credential into sandboxed sessions, so an agent's git and gh "
-                     + "can reach GitHub from inside the sandbox. Off keeps it to Nucleic's own "
-                     + "host-side git.")
-                    .settingsCaption()
             }
         }
         .onAppear {
