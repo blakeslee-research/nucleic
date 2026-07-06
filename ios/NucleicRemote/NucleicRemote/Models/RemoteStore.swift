@@ -671,6 +671,7 @@ final class RemoteStore: ObservableObject {
     /// aggregate and spin the embedded Tailscale node down.
     private func finishUnpairIfEmpty() {
         openSessionID = nil
+        compactDetailPresented = false
         openSessionHostID = nil
         openEvents = []; openApprovals = []; openDiff = nil; diffLoading = false
         connectivity = .unpaired
