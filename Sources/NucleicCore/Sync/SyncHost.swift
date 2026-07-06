@@ -30,6 +30,19 @@ public actor SyncHost {
     /// lock-screen glance while the phone is away, so the token outlives the socket. Cleared on
     /// `endLiveActivity` (or replaced when the phone re-registers a fresh activity).
     private var liveActivityTokens: [String: String] = [:]
+    /// Phones we can *push-to-start* a Live Activity on (iOS 17.2+): device id → its device-scoped
+    /// push-to-start token. Unlike `liveActivityTokens` (a per-activity update token that exists only
+    /// once the phone has an Activity), this token exists before any Activity does and survives app
+    /// termination — it lets the host bring the glance into being over APNs when work starts while
+    /// the app is closed, the fix for "the Live Activity only appears after opening the app". Kept
+    /// across disconnects for the same reason as the update tokens.
+    private var pushToStartTokens: [String: String] = [:]
+    /// Devices we've sent a start push to and are waiting to see adopt the activity (its per-activity
+    /// update token then arrives via `registerLiveActivity`). Gates repeat starts: every `start` push
+    /// creates a *new* Activity, so without this a burst of broadcasts would stack duplicate glances
+    /// on the lock screen. Cleared when the update token arrives, when the activity ends, or when a
+    /// fresh push-to-start token is registered.
+    private var pushStarted: Set<String> = []
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
