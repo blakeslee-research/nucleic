@@ -395,27 +395,18 @@ private struct ConnectionTransportSection: View {
 
     var body: some View {
         Section("Connection methods") {
-            methodToggle(.lan, title: "Local network",
-                caption: "Devices on the same Wi‑Fi find this Mac over Bonjour and connect directly.")
+            methodToggle(.lan, title: "Local network")
 
-            methodToggle(.tailnet, title: "Tailnet",
-                caption: "This Mac joins your Tailscale tailnet as its own device, so paired "
-                    + "devices reach it from anywhere the tailnet does — nearby ones still "
-                    + "prefer the local network.")
+            methodToggle(.tailnet, title: "Tailnet")
             if enabled.contains(.tailnet) {
                 tailnetDetails
             }
 
-            methodToggle(.relay, title: "Nucleic Private Relay",
-                caption: "A zero-config fallback for when your devices can't reach each other "
-                    + "directly. End-to-end encrypted — the relay only ever sees ciphertext.")
+            methodToggle(.relay, title: "Nucleic Private Relay")
 
             if enabled == [.lan] {
                 lanOnlyWarning
             }
-
-            Text("End-to-end encrypted on every path.")
-                .font(.caption).foregroundStyle(.secondary)
         }
         // Turning Tailnet on registers the node, which mints a browser-login URL — take the
         // user straight there once (independent of remote access); the button below re-opens.
