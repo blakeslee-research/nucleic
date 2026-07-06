@@ -161,6 +161,20 @@ public actor PushRelayClient {
             deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot)
     }
 
+    /// Ask the relay to **start** a phone's Live Activity over APNs (iOS 17.2+ push-to-start) — used
+    /// when work begins while the app is closed, so the glance appears without the user opening the
+    /// app first (UX_IOS §5.3). Carries the activity's static attributes (the host name) and the
+    /// initial glance; the relay turns these into an `event:"start"` push. `token` is the
+    /// device-scoped push-to-start token, distinct from a per-activity update token.
+    public func startLiveActivity(
+        deviceID: String, token: String, topic: String? = nil, hostName: String,
+        snapshot: LiveActivitySnapshot
+    ) async {
+        await sendLiveActivity(
+            deviceID: deviceID, token: token, topic: topic, event: "start", snapshot: snapshot,
+            attributes: LiveActivityAttributes(hostName: hostName))
+    }
+
     /// Tell the relay to end a phone's Live Activity (all idle / dismissed). When `done` is
     /// supplied, it rides along as the end push's content-state and the relay lingers the dismissal
     /// a few seconds (UX_IOS §5.3) so a completed run flashes a "Done" glance before it clears; a
