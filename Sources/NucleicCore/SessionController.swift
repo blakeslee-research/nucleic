@@ -825,6 +825,7 @@ public actor SessionController {
                 model: session.model, effort: resolvedEffort, autoApprove: session.auto,
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
+                allowMacVMComputer: allowsMacVMComputer,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
@@ -836,6 +837,7 @@ public actor SessionController {
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
+                allowMacVMComputer: allowsMacVMComputer,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
