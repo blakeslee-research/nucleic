@@ -62,6 +62,7 @@ let package = Package(
         .executable(name: "fake-claude", targets: ["fake-claude"]),
         .executable(name: "fake-grok", targets: ["fake-grok"]),
         .executable(name: "container-spike", targets: ["container-spike"]),
+        .executable(name: "macvm-spike", targets: ["macvm-spike"]),
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
