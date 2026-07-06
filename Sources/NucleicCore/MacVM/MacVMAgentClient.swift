@@ -170,6 +170,7 @@ actor MacVMAgentClient {
     }
 }
 
+#if arch(arm64)
 extension MacVMInstance {
     /// Open a vsock connection to `port` in this VM's guest. Runs the connect on the VM's serial
     /// queue (all VZ calls must); resolves once the guest's listener accepts. If nothing in the
