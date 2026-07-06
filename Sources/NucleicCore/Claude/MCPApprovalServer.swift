@@ -612,6 +612,12 @@ public actor MCPApprovalServer {
         macVMExecHandlers[token] = handler
     }
 
+    /// Register the per-session `mac_vm_computer` handler. Registering it both advertises the tool in
+    /// `tools/list` for this token and routes computer-use actions to the macOS-VM GUI driver.
+    public func registerMacVMComputer(token: String, handler: @escaping MacVMComputerHandler) {
+        macVMComputerHandlers[token] = handler
+    }
+
     /// Register the per-session `git` interceptor report handler under the same bearer token.
     /// Called for the `POST /git-event` route the in-container shim uses.
     public func registerGitReport(token: String, handler: @escaping GitReportHandler) {
