@@ -878,8 +878,6 @@ private struct AgentsSettingsTab: View {
                     }
                     .help(provider.detail)
                 }
-                Text("The chosen model selects the agent: Claude models run on Claude Code, GPT models on Codex (codex app-server), and Grok models on Grok over ACP (grok agent stdio). Pick any from the composer's model menu. Grok runs host-only and authenticates via the grok login or XAI_API_KEY.")
-                    .settingsCaption()
             }
             .task { providers = await ProviderAvailability.probeAll() }
 
@@ -889,13 +887,9 @@ private struct AgentsSettingsTab: View {
                 }
                 Toggle("Show in chat during an incident on the current model's provider", isOn: $showStatusInChatOnIncident)
                     .disabled(StatusIndicatorVisibility(rawValue: statusVisibilityRaw) == .everywhere)
-                Text("Surfaces the indicator beside a chat's composer when that chat's model's provider has an active incident, even when the indicator is set to “Only on home view.”")
-                    .settingsCaption()
                 ForEach(StatusProvider.allCases) { provider in
                     Toggle("Monitor \(provider.displayName)", isOn: providerBinding(provider))
                 }
-                Text("Watch each provider's status page for incidents on the components you rely on. Turn off providers you don't use so their incidents aren't polled or shown.")
-                    .settingsCaption()
             }
         }
         .formStyle(.grouped)
