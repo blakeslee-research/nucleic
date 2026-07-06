@@ -231,6 +231,7 @@ public struct RunSpec: Sendable {
         sandbox: SandboxMode? = nil,
         container: ContainerSpec? = nil,
         allowHostExec: Bool = false,
+        allowMacVMExec: Bool = false,
         orchestraActive: Bool = false,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
@@ -247,6 +248,7 @@ public struct RunSpec: Sendable {
         self.sandbox = sandbox
         self.container = container
         self.allowHostExec = allowHostExec
+        self.allowMacVMExec = allowMacVMExec
         self.orchestraActive = orchestraActive
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
