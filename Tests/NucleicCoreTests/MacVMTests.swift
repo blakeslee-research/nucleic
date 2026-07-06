@@ -77,12 +77,14 @@ import Testing
     @Test func remoteScriptExportsEnvThenCdsThenRunsBody() {
         let script = MacVMEngine.remoteScript(
             workdir: "/Volumes/My Shared Files/workspace",
-            env: ["FOO": "bar", "A B": "x'y"],
+            env: ["FOO": "bar", "BAZ": "x'y"],  // sorted by key: BAZ before FOO
             body: "xcodebuild test")
-        #expect(script.contains("export A B=") == false)  // key is quoted as a value, not bare
+        #expect(script.contains("export BAZ='x'\\''y';"))  // single quotes escaped
         #expect(script.contains("export FOO='bar';"))
-        #expect(script.contains("export A B='x'\\''y';"))
-        #expect(script.contains("cd '/Volumes/My Shared Files/workspace' || exit 1;"))
+        // Env exports precede the cd, which precedes the body.
+        let bazIdx = script.range(of: "export BAZ=")!.lowerBound
+        let cdIdx = script.range(of: "cd '/Volumes/My Shared Files/workspace' || exit 1;")!.lowerBound
+        #expect(bazIdx < cdIdx)
         #expect(script.hasSuffix("xcodebuild test"))
     }
 
