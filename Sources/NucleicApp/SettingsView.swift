@@ -437,6 +437,7 @@ private struct MacVMSettingsTab: View {
         while !Task.isCancelled {
             baseProgress = await store.macVMBaseProgress()
             runningVMs = await store.runningMacVMs()
+            baseOSVersion = await store.macVMBaseOSVersion()
             try? await Task.sleep(for: .seconds(2))
         }
     }
