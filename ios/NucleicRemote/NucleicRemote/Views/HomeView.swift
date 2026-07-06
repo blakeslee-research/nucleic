@@ -103,7 +103,6 @@ struct HomeView: View {
                 // than a stretched phone; a no-op at phone width.
                 .readableColumn()
             }
-            .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)
             .compactTabBarInset()
             .scrollDismissesKeyboard(.interactively)
