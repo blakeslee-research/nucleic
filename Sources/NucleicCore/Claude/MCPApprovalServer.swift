@@ -345,6 +345,7 @@ public actor MCPApprovalServer {
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
+    private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
