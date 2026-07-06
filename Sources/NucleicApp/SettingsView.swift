@@ -3,56 +3,145 @@ import AppKit
 import NucleicCore
 import NucleicProtocol
 
-/// App settings, organized into focused tabs so the panel stays legible as the
-/// number of preferences grows: General (appearance included), Chats, Agents,
-/// Sandbox, Control, Git, Intelligence, Orbital.
+/// App settings. A source-list sidebar groups the panes into sections — Interface, Agents & AI,
+/// Environments, Connectivity — so the panel stays legible and keeps scaling as areas mature. It
+/// replaces the original horizontal tab bar, which had run out of room at nine tabs (and dated from
+/// when there were only a few). Each pane is a self-contained `Form`; the sidebar just picks which
+/// one the detail column shows, and the choice is remembered across launches.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+    /// Persists the last-open pane so reopening Settings returns you where you left off.
+    @AppStorage("nucleic.settings.selectedPane") private var storedPane = SettingsPane.general.rawValue
 
-    /// Starts unset so the first `onAppear` assignment counts as a selection
-    /// change — without it the initially-selected tab renders without its Liquid
-    /// Glass highlight until the user switches tabs and back.
-    @State private var selection: Int?
+    /// Starts unset so the first `onAppear` assignment restores `storedPane` — resolving it inline in
+    /// the initializer would fight the sidebar's selection binding on first render.
+    @State private var selection: SettingsPane?
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
 
     var body: some View {
-        TabView(selection: $selection) {
-            GeneralSettingsTab()
-                .tabItem { Label("General", systemImage: "gearshape") }
-                .tag(0 as Int?)
-            ChatSettingsTab()
-                .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
-                .tag(2 as Int?)
-            AgentsSettingsTab()
-                .tabItem { Label("Agents", systemImage: "cpu") }
-                .tag(3 as Int?)
-            SandboxSettingsTab()
-                .tabItem { Label("Sandbox", systemImage: "shippingbox") }
-                .tag(6 as Int?)
-            MacVMSettingsTab()
-                .tabItem { Label("Virtual Machines", systemImage: "desktopcomputer") }
-                .tag(9 as Int?)
-            ControlSettingsTab()
-                .tabItem { Label("Control", systemImage: "lock.shield") }
-                .tag(7 as Int?)
-            GitSettingsTab()
-                .tabItem { Label("Git", systemImage: "arrow.triangle.branch") }
-                .tag(8 as Int?)
-            IntelligenceSettingsTab()
-                .tabItem { Label("Intelligence", systemImage: "sparkles") }
-                .tag(4 as Int?)
-            RemoteSettingsTab()
-                .tabItem { Label("Orbital", systemImage: "network") }
-                .tag(5 as Int?)
+        NavigationSplitView {
+            List(selection: $selection) {
+                ForEach(SettingsGroup.allCases) { group in
+                    Section(group.title) {
+                        ForEach(group.panes) { pane in
+                            Label(pane.title, systemImage: pane.symbol).tag(pane)
+                        }
+                    }
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 204, max: 240)
+            // Settings should always show its sidebar, so drop the collapse control.
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 520, maxWidth: 520, minHeight: 560, maxHeight: .infinity)
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 700, idealWidth: 740, maxWidth: 920, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
-        .background(SettingsWindowConfigurator(reapplyToken: selection))
-        .onAppear { if selection == nil { selection = 0 } }
+        .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
+        .onAppear { if selection == nil { selection = SettingsPane(rawValue: storedPane) ?? .general } }
+        .onChange(of: selection) { _, pane in if let pane { storedPane = pane.rawValue } }
+    }
+
+    /// The content column for the current selection. Each case is an existing `Form`-based pane view.
+    @ViewBuilder private var detailPane: some View {
+        switch selection ?? .general {
+        case .general: GeneralSettingsTab()
+        case .appearance: AppearanceSettingsTab()
+        case .notifications: NotificationSettingsTab()
+        case .chats: ChatSettingsTab()
+        case .agents: AgentsSettingsTab()
+        case .intelligence: IntelligenceSettingsTab()
+        case .sandbox: SandboxSettingsTab()
+        case .virtualMachines: MacVMSettingsTab()
+        case .control: ControlSettingsTab()
+        case .git: GitSettingsTab()
+        case .orbital: RemoteSettingsTab()
+        }
+    }
+}
+
+/// One selectable pane in the Settings sidebar. Raw values are stable (they back the persisted
+/// last-open pane) and need not be contiguous, so panes can be reordered or inserted freely.
+private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
+    case general = 0
+    case appearance = 1
+    case notifications = 2
+    case chats = 3
+    case agents = 4
+    case intelligence = 5
+    case sandbox = 6
+    case virtualMachines = 7
+    case control = 8
+    case git = 9
+    case orbital = 10
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .appearance: "Appearance"
+        case .notifications: "Notifications"
+        case .chats: "Chats"
+        case .agents: "Agents"
+        case .intelligence: "Intelligence"
+        case .sandbox: "Sandbox"
+        case .virtualMachines: "Virtual Machines"
+        case .control: "Control"
+        case .git: "Git"
+        case .orbital: "Orbital"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: "gearshape"
+        case .appearance: "paintbrush"
+        case .notifications: "bell.badge"
+        case .chats: "bubble.left.and.bubble.right"
+        case .agents: "cpu"
+        case .intelligence: "sparkles"
+        case .sandbox: "shippingbox"
+        case .virtualMachines: "desktopcomputer"
+        case .control: "lock.shield"
+        case .git: "arrow.triangle.branch"
+        case .orbital: "network"
+        }
+    }
+}
+
+/// A titled section in the sidebar. Declaration order here is the on-screen order of both the
+/// sections and the panes within them.
+private enum SettingsGroup: Int, Identifiable, CaseIterable {
+    case interface
+    case agents
+    case environments
+    case connectivity
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .interface: "Interface"
+        case .agents: "Agents & AI"
+        case .environments: "Environments"
+        case .connectivity: "Connectivity"
+        }
+    }
+
+    var panes: [SettingsPane] {
+        switch self {
+        case .interface: [.general, .appearance, .notifications, .chats]
+        case .agents: [.agents, .intelligence]
+        case .environments: [.sandbox, .virtualMachines, .control]
+        case .connectivity: [.git, .orbital]
+        }
     }
 }
 
@@ -77,26 +166,13 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
     }
 }
 
-/// General interface preferences: appearance (theme, text size, color vision) plus home,
-/// to-do, and diagnostics behavior. Appearance lives here rather than in its own tab to keep
-/// the tab bar compact.
-private struct GeneralSettingsTab: View {
+/// Appearance: the theme, text size, and color-vision accommodation. Split into its own pane (it
+/// used to sit atop the General tab) so the sidebar has a dedicated, discoverable home for how the
+/// app looks — the conventional place a mature macOS app keeps these.
+private struct AppearanceSettingsTab: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
-    @AppStorage(StreakBadge.showKey) private var showStreak = true
-    @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
-    @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
-    @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
-    @AppStorage(DockBounce.enabledKey) private var bounceDock = true
-    @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
-    @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
-    @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
-    @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
-    @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
-    /// Auto-update controller (shared with the sidebar banner). Drives the "Updates" section's
-    /// manual check; its background updates surface in the sidebar, not here.
-    @EnvironmentObject private var updater: AppUpdater
 
     var body: some View {
         Form {
@@ -112,11 +188,22 @@ private struct GeneralSettingsTab: View {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
             }
+        }
+        .formStyle(.grouped)
+    }
+}
 
-            Section("Home") {
-                Toggle("Show streak counter", isOn: $showStreak)
-            }
+/// Notifications: how a chat calls you back when it finishes or needs you — completion and blocked
+/// sounds, the escalating alarm, and Dock bouncing. Gathered from the old General tab into one pane
+/// since they're all facets of the same "get my attention" behavior.
+private struct NotificationSettingsTab: View {
+    @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
+    @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
+    @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
+    @AppStorage(DockBounce.enabledKey) private var bounceDock = true
 
+    var body: some View {
+        Form {
             Section("Sounds") {
                 Toggle("Play a sound when a chat finishes", isOn: $playDoneSound)
 
@@ -133,6 +220,30 @@ private struct GeneralSettingsTab: View {
                     .onChange(of: bounceDock) { _, isOn in
                         if !isOn { DockBounce.shared.setPending(false) }  // stop any bounce in progress
                     }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// General: app-wide behavior that doesn't belong to a more specific pane — the home streak, power
+/// (sleep) management, to-do labeling, diagnostics, privacy, updates, and the version footer.
+/// Appearance and notification behaviors now have their own panes, leaving this one focused.
+private struct GeneralSettingsTab: View {
+    @AppStorage(StreakBadge.showKey) private var showStreak = true
+    @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
+    @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
+    @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
+    @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
+    @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
+    /// Auto-update controller (shared with the sidebar banner). Drives the "Updates" section's
+    /// manual check; its background updates surface in the sidebar, not here.
+    @EnvironmentObject private var updater: AppUpdater
+
+    var body: some View {
+        Form {
+            Section("Home") {
+                Toggle("Show streak counter", isOn: $showStreak)
             }
 
             Section("Power") {
