@@ -67,7 +67,7 @@ else
 fi
 
 # ── Phase 2: authorize Nucleic's host public key ─────────────────────────────────────────────────
-echo "▸ [2/6] Installing Nucleic's host public key into $AGENT_HOME/.ssh/authorized_keys …"
+echo "▸ [2/8] Installing Nucleic's host public key into $AGENT_HOME/.ssh/authorized_keys …"
 PUBKEY_SRC=""
 if [ -n "$PUBKEY_ARG" ] && [ -f "$PUBKEY_ARG" ]; then
   PUBKEY_SRC="$PUBKEY_ARG"
