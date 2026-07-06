@@ -227,7 +227,7 @@ struct NucleicTabBar: View {
             }
             .foregroundStyle(selected ? Palette.accent : Color.secondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .padding(.vertical, 8)
             // The selected item rides a soft accent-tinted capsule that slides between tabs — only
             // the selected item mounts it, and the shared `bubble` geometry makes the single capsule
             // travel to the new tab, echoing the system floating bar's highlighted-tab indicator.
