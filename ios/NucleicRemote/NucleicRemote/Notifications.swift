@@ -108,6 +108,23 @@ final class NotificationRouter: NSObject {
         center.removePendingNotificationRequests(withIdentifiers: [identifier])
     }
 
+    /// Recall the shared "waiting for your approval" attention notification once nothing is pending
+    /// anywhere. This is the remote wake tickle (delivered under `approvalTickleIdentifier`) that a
+    /// prior push left on the lock screen — the counterpart to the per-approval `withdrawApproval`.
+    /// Arrives two ways: the relay's silent `clear` push (phone was away), or the store's own
+    /// reconcile when a live socket sees the last approval resolve. Also sweeps any per-approval
+    /// locals a live socket posted but hasn't individually withdrawn, so the lock screen ends clean.
+    func withdrawApprovalAttention() {
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: [Self.approvalTickleIdentifier])
+        center.removePendingNotificationRequests(withIdentifiers: [Self.approvalTickleIdentifier])
+        center.getDeliveredNotifications { delivered in
+            let stale = delivered.map(\.request.identifier).filter { $0.hasPrefix("approval-") }
+            guard !stale.isEmpty else { return }
+            center.removeDeliveredNotifications(withIdentifiers: stale)
+        }
+    }
+
     /// Keep the app-icon badge equal to the NEEDS YOU count (UX_IOS §8).
     func updateBadge(_ count: Int) {
         UNUserNotificationCenter.current().setBadgeCount(count)
