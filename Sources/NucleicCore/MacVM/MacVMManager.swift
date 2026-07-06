@@ -43,18 +43,13 @@ public actor MacVMManager {
     }
 
     /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
-    /// in-flight; pair with ``finished(name:)``. Enforces the concurrent-guest ceiling: if this would be
-    /// a *new* boot beyond the limit, throws ``MacVMError/concurrencyLimit(_:)`` rather than letting the
-    /// OS reject the start opaquely — the caller can surface "another agent is using the Macs, retry".
+    /// in-flight; pair with ``finished(name:)``. The concurrent-guest ceiling is enforced *inside* the
+    /// engine (atomically, on the actor that owns the live registry), which throws
+    /// ``MacVMError/concurrencyLimit(_:)`` when a new boot would exceed ``MacVMSettings/maxConcurrentVMs``
+    /// — so a fan-out of agents surfaces "the Macs are busy, retry" rather than the OS rejecting a start
+    /// opaquely. (Enforcing it here would be a TOCTOU: the check and the boot aren't atomic across actors.)
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         cancelIdleTimer(spec.name)
-        // Gate only genuinely-new boots; an already-live VM is idempotent and always allowed through.
-        if await !engine.isRunning(spec.name) {
-            let limit = MacVMSettings.maxConcurrentVMs
-            if await engine.runningCount() >= limit {
-                throw MacVMError.concurrencyLimit(limit)
-            }
-        }
         active[spec.name, default: 0] += 1
         idleTimeouts[spec.name] = spec.idleTimeout
         do {
