@@ -213,11 +213,174 @@ echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
 echo "▸ [6/8] Warming the iOS simulator (best effort) …"
 xcrun simctl list >/dev/null 2>&1 && echo "  ✓ simctl responsive." || echo "  (simctl not available yet — full Xcode/runtimes not installed.)"
 
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# ── Phase 7: COMPUTER USE (GUI automation) ────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# This phase makes the base drivable by Nucleic's `mac_vm_computer` MCP tool, which SSHes in and
+# dispatches screen/input commands into the console user's Aqua GUI session:
+#
+#     launchctl asuser $(id -u) <ABSOLUTE-PATH> …
+#
+# using screencapture for screenshots (base64'd back), cliclick for mouse/keyboard, and `open -a` for
+# apps. Three things must be true in the guest for that to work; this phase sets up all three,
+# IDEMPOTENTLY:
+#
+#   (a) cliclick lives at the CANONICAL path /usr/local/bin/cliclick (the engine calls it there, and
+#       TCC attributes Accessibility to that exact path);
+#   (b) `agent` AUTO-LOGS-IN, so a headless boot has an active Aqua session (screencapture and
+#       cliclick have no GUI session to talk to otherwise);
+#   (c) Screen Recording + Accessibility are PRE-GRANTED in the SYSTEM TCC.db — the only unattended
+#       way to do which is SIP-off + a direct sqlite3 write (see the honest caveats below).
+#
+# See docs/MACOS_VM.md §14 (Computer use) for the full picture and the SIP/TCC reality.
+echo "▸ [7/8] Setting up computer use (cliclick + auto-login + TCC pre-grant) …"
+
+# ── 7a: cliclick at the canonical /usr/local/bin/cliclick ─────────────────────────────────────────
+# Homebrew on Apple silicon installs to /opt/homebrew/bin, but the Swift engine calls cliclick at the
+# EXACT path /usr/local/bin/cliclick, and TCC must attribute Accessibility to that exact path. So we
+# `brew install` it, then COPY it (NOT a symlink — a copy preserves the code signature and gives a
+# real file at the TCC-granted path; a symlink's target path can confuse TCC attribution).
+echo "  ▸ [7a] Installing cliclick and copying it to /usr/local/bin/cliclick …"
+"$BREW" install cliclick 2>/dev/null || "$BREW" install cliclick || true
+CLICLICK_SRC="$("$BREW" --prefix)/bin/cliclick"
+if [ -x "$CLICLICK_SRC" ]; then
+  sudo mkdir -p /usr/local/bin
+  sudo cp "$CLICLICK_SRC" /usr/local/bin/cliclick
+  if /usr/local/bin/cliclick p >/dev/null 2>&1; then
+    echo "    ✓ /usr/local/bin/cliclick installed (from $CLICLICK_SRC) and responsive."
+  else
+    echo "    ⚠ /usr/local/bin/cliclick exists but 'cliclick p' failed — it may need Accessibility (7c)." >&2
+  fi
+else
+  echo "    ✗ brew did not produce cliclick at $CLICLICK_SRC — install it by hand, then re-run." >&2
+fi
+
+# ── 7b: auto-login for agent (so a headless boot has an Aqua session) ─────────────────────────────
+# screencapture and cliclick need a LIVE console GUI (Aqua) session. A headless clone that boots to
+# the login window has none, so screenshots come back black and clicks no-op. Auto-login lands `agent`
+# straight into the desktop on every boot.
+#
+#   ⚠ FileVault MUST be OFF for this to work — auto-login is fundamentally incompatible with FileVault
+#     (FV requires the password at pre-boot to unlock the disk, which defeats auto-login). The base is
+#     a disposable clone, not a device holding secrets, so FileVault-off is the right trade here.
+#
+# The password comes from $NUCLEIC_AGENT_PW, else the 2nd script arg ($2). We do NOT hardcode it.
+echo "  ▸ [7b] Enabling auto-login for '$AGENT_USER' …"
+AGENT_PW="${NUCLEIC_AGENT_PW:-${2:-}}"
+if [ -z "$AGENT_PW" ]; then
+  echo "    ⚠ No agent password provided (set \$NUCLEIC_AGENT_PW or pass it as the 2nd arg) — SKIPPING"
+  echo "      auto-login. Without it, a headless boot has no Aqua session and computer use won't work."
+  echo "      Re-run as:  ./provision-macos-guest.sh /path/to/id_ed25519.pub 'AGENT_PASSWORD'" >&2
+else
+  if sudo sysadminctl -autologin set -userName "$AGENT_USER" -password "$AGENT_PW" 2>/dev/null; then
+    echo "    ✓ auto-login set for $AGENT_USER."
+    sudo sysadminctl -autologin status 2>&1 | sed 's/^/      /' || true
+  else
+    echo "    ⚠ sysadminctl could not set auto-login (is FileVault ON? it must be OFF)." >&2
+  fi
+fi
+
+# ── 7c: pre-grant TCC (Screen Recording + Accessibility) ──────────────────────────────────────────
+# This is the hard part, and we're honest about it. The two grants we need:
+#
+#   • kTCCServiceScreenCapture  for /usr/sbin/screencapture   (so `screencapture -x` isn't black)
+#   • kTCCServiceAccessibility  for /usr/local/bin/cliclick   (so cliclick can post events)
+#
+# Both live in the SYSTEM TCC db at /Library/Application Support/com.apple.TCC/TCC.db (NOT the per-user
+# ~/Library one — Screen Recording & Accessibility are system-scoped).
+#
+# HONEST REALITY about unattended granting:
+#   • `tccutil` CANNOT grant — it only RESETs. There is no supported CLI to *add* a TCC grant.
+#   • PPPC/MDM profiles can pre-approve Accessibility, but can NEVER silently grant Screen Recording
+#     (Apple deliberately forces a manual user click for kTCCServiceScreenCapture — a PPPC payload for
+#     it only PRE-CONFIGURES the toggle, it does not turn it on).
+#   • The ONLY unattended path is: SIP DISABLED in the guest, then a direct sqlite3 INSERT into the
+#     system TCC.db. SIP protects that db from writes; with SIP on, the INSERT is denied.
+#
+# And `csrutil disable` is a ONE-TIME MANUAL step: it must run from recoveryOS, which has NO SSH and
+# no scripting hook — a human boots the BASE VM into recoveryOS once and runs `csrutil disable`. So
+# below we DETECT whether SIP is off; if it's on we print exactly what to do and SKIP gracefully
+# (never failing the whole provisioner over it).
+echo "  ▸ [7c] Pre-granting TCC (Screen Recording + Accessibility) in the system TCC.db …"
+
+SIP_OFF=0
+if csrutil status 2>/dev/null | grep -qiE 'disabled|System Integrity Protection status: disabled'; then
+  SIP_OFF=1
+fi
+
+if [ "$SIP_OFF" -ne 1 ]; then
+  echo "    ⚠ SIP is ENABLED — cannot write the system TCC.db, so computer-use TCC grants are SKIPPED."
+  echo "      This is a ONE-TIME MANUAL step (recoveryOS has no SSH, so it can't be scripted):"
+  echo "        1. Fully shut down this guest."
+  echo "        2. Boot the BASE VM into recoveryOS (hold the power button / Options at boot in the"
+  echo "           VZ window), open Terminal, and run:   csrutil disable"
+  echo "        3. Reboot back into macOS and RE-RUN this provisioner — it will then grant TCC here."
+  echo "      (Screen Recording in particular has NO other unattended grant path — PPPC/MDM can't do"
+  echo "       it, and tccutil can only reset, never add.)" >&2
+else
+  echo "    ✓ SIP is disabled — writing TCC grants directly into the system TCC.db."
+
+  TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
+
+  # grant_tcc <service> <abs-binary-path>: build the binary's code-signing designated requirement,
+  # compile it to a csreq blob, and INSERT (or REPLACE) a fully NAMED-COLUMN row allowing that
+  # service for that client path. We ALWAYS name columns because macOS keeps adding columns to
+  # `access` across releases (26 added several) — a positional INSERT breaks on the next OS. The
+  # csreq is OS-build-specific, so it's (re)generated here per build rather than hardcoded.
+  #
+  #   client_type = 1  → the client is identified by ABSOLUTE PATH (0 would be a bundle id)
+  #   auth_value  = 2  → ALLOWED (0 denied, 1 unknown, 2 allowed, 3 limited)
+  #   auth_reason = 4  → system set / MDM-style (a plausible provenance for a pre-grant)
+  #   auth_version= 1  → current row schema version
+  #   flags       = 0
+  grant_tcc() {  # $1=service  $2=abs-binary-path
+    local req hexreq
+    # Extract the designated requirement; on some platform binaries this yields nothing usable.
+    req=$(codesign -d -r- "$2" 2>&1 | sed -n 's/^designated => //p')
+    if [ -n "$req" ] && echo "$req" | csreq -r- -b /tmp/csreq.bin 2>/dev/null; then
+      hexreq="X'$(xxd -p /tmp/csreq.bin | tr -d '\n')'"
+      echo "      • $1 ← $2  (with code requirement)"
+    else
+      # FALLBACK: /usr/sbin/screencapture is a platform binary whose `codesign -d -r-` can come back
+      # empty/unusable. A NULL csreq still allows by PATH on many builds — TCC matches client_type=1
+      # rows on the client path alone when csreq is NULL. Less strict, but it unblocks the grant.
+      hexreq="NULL"
+      echo "      • $1 ← $2  (csreq NULL fallback — no usable designated requirement)"
+    fi
+    sudo sqlite3 "$TCC_DB" \
+      "INSERT OR REPLACE INTO access
+       (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
+       VALUES('$1','$2',1,2,4,1,$hexreq,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));"
+  }
+
+  grant_tcc kTCCServiceScreenCapture /usr/sbin/screencapture
+  grant_tcc kTCCServiceAccessibility /usr/local/bin/cliclick
+
+  # Bounce tccd so it reloads the db and the fresh grants take effect without a reboot.
+  sudo killall tccd 2>/dev/null || true
+  rm -f /tmp/csreq.bin 2>/dev/null || true
+
+  echo "    ✓ TCC grants written. Current computer-use rows:"
+  sudo sqlite3 "$TCC_DB" \
+    "SELECT service,client,auth_value FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility');" \
+    2>/dev/null | sed 's/^/      /' || true
+fi
+
+echo ""
+echo "  ── Computer use needs ALL THREE of the above (cliclick + auto-login + TCC) ─────────────────"
+echo "  If screenshots come back BLACK or clicks NO-OP after this base is live, check, in the guest:"
+echo "    • SIP is disabled:            csrutil status"
+echo "    • TCC rows exist & allowed:   sudo sqlite3 \"/Library/Application Support/com.apple.TCC/TCC.db\" \\"
+echo "                                    \"SELECT service,client,auth_value FROM access;\""
+echo "    • agent is auto-logged-in:    an Aqua/desktop session is active (not the login window)"
+echo "  ──────────────────────────────────────────────────────────────────────────────────────────────"
+
 echo ""
 echo "────────────────────────────────────────────────────────────────────────────────────────────────"
 echo "✓ Provisioning complete. This guest is now Nucleic's golden base."
 echo "  Shutting DOWN cleanly so the host can clone the base bundle (a running/dirty guest can't be)."
 echo "  After it powers off, verify from the host with the default macvm-spike round-trip."
 echo "────────────────────────────────────────────────────────────────────────────────────────────────"
+echo "▸ [8/8] Shutting down …"
 # `shutdown -h now` requires root; run last so nothing after it matters.
 sudo shutdown -h now
