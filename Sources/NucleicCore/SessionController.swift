@@ -228,7 +228,9 @@ public actor SessionController {
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
     /// (Node/npm, Python/pip, make/gcc — see containers/nucleic-sandbox/Dockerfile) and routes
     /// Swift/macOS builds to the host via `host_exec` when that's permitted.
-    static func sandboxBuildGuidance(allowHostExec: Bool, allowMacVMExec: Bool = false) -> String {
+    static func sandboxBuildGuidance(
+        allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false
+    ) -> String {
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
             host. The container has Node/npm, Python 3 (python3/pip), and a C/C++ toolchain \
