@@ -3,6 +3,9 @@ import Network
 import SwiftUI
 import NucleicProtocol
 import NucleicTailnet
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// On the phone there's no app-side `SessionSummary` view-model to collide with, so the wire
 /// type *is* the model. Alias it under the host's name so the shared vocabulary reads the same.
