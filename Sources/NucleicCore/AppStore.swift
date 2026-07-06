@@ -6244,7 +6244,7 @@ public final class AppStore: ConflictArbiter {
         #if canImport(Network)
         meshPathMonitor?.stop()
         let monitor = MeshPathMonitor { [weak self] in
-            Task { @MainActor [weak self] in
+            Task { @MainActor in
                 guard let self, self.syncHost === host else { return }
                 await self.peerClient?.networkPathChanged()
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
