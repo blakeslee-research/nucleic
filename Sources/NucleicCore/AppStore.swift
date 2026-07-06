@@ -1631,6 +1631,34 @@ public final class AppStore: ConflictArbiter {
         await containerManager.reclaimMemoryNow()
     }
 
+    // MARK: - macOS VMs (Virtual Machines panel)
+
+    /// Whether the host can run macOS guests at all (Apple silicon). Drives the settings panel's
+    /// availability note.
+    public nonisolated var macVMSupported: Bool { MacVMManager.isSupported }
+
+    /// The one-time base-image build progress (download / install / provision), for the panel's bar.
+    /// `nil` when nothing is building. No-op → `nil` when no manager is wired.
+    public func macVMBaseProgress() async -> MacVMBaseProgress? {
+        await macVMManager?.baseProgress()
+    }
+
+    /// The macOS VMs currently running (per-session guests), for the panel's live list.
+    public func runningMacVMs() async -> [MacVMEntry] {
+        guard let macVMManager else { return [] }
+        return await macVMManager.runningVMs()
+    }
+
+    /// Kick off the (long, one-time) golden base-image build — install macOS from the restore image
+    /// and stamp the bundle. Provisioning the toolchain is a separate, documented step. Progress is
+    /// polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
+    public func buildMacVMBaseImage(localRestoreImagePath: String? = nil) async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
+        }
+        try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
