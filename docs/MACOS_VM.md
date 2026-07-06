@@ -558,8 +558,10 @@ restore image until the bug is fixed. Supply a Sequoia `.ipsw` via `MacVMSetting
 - [HOST_EXEC_CONCURRENCY](HOST_EXEC_CONCURRENCY.md) — the shared-host hazard the per-session VM
   removes, and the `host_exec` gate `mac_vm_exec` deliberately doesn't need.
 - [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) — the container control-plane-over-vsock work, a model
-  for the possible future vsock guest transport (§12.6).
+  for the possible future vsock guest transport (§13.6).
 - `containers/nucleic-sandbox/Dockerfile` — the Linux sandbox image that deliberately omits
   Swift/Xcode, the omission that makes this subsystem necessary.
 - [signing/README.md](../signing/README.md) & `signing/spike.entitlements` — the virtualization
   entitlement (shared with the Linux VMs) and why `com.apple.vm.networking` is avoided.
+- `scripts/provision-macos-guest.sh` — the in-guest provisioner; **Phase 7** installs cliclick,
+  enables `agent` auto-login, and pre-grants the computer-use TCC entries (§12.4–12.5).
