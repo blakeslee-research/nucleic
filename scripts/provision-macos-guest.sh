@@ -235,7 +235,7 @@ xcrun simctl list >/dev/null 2>&1 && echo "  ✓ simctl responsive." || echo "  
 #   (c) Screen Recording + Accessibility are PRE-GRANTED in the SYSTEM TCC.db — the only unattended
 #       way to do which is SIP-off + a direct sqlite3 write (see the honest caveats below).
 #
-# See docs/MACOS_VM.md §14 (Computer use) for the full picture and the SIP/TCC reality.
+# See docs/MACOS_VM.md §12 (Computer use) for the full picture and the SIP/TCC reality.
 echo "▸ [7/8] Setting up computer use (cliclick + auto-login + TCC pre-grant) …"
 
 # ── 7a: cliclick at the canonical /usr/local/bin/cliclick ─────────────────────────────────────────
