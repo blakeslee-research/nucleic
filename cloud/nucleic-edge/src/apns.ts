@@ -104,6 +104,18 @@ export function clearPayload(): Record<string, unknown> {
   };
 }
 
+/** A silent wake that asks the phone to adopt a push-started Live Activity (iOS 17.2+): come online
+ * and register the new activity's update token so the host can keep the glance fresh and end it
+ * cleanly (UX_IOS §5.3). Like `clearPayload` it's a content-free `content-available` background push
+ * — it grants the app a moment of runtime and leaks nothing. Carries an `adopt` marker so the phone
+ * routes it distinctly from the approval `clear`. */
+export function adoptLiveActivityPayload(): Record<string, unknown> {
+  return {
+    aps: { "content-available": 1 },
+    adopt: 1,
+  };
+}
+
 /** How long a "Done" end push lingers on screen before iOS dismisses it — long enough to read the
  * finished glance, short enough not to loiter (UX_IOS §5.3). Kept in step with the phone's
  * `LiveActivityManager.doneLinger`. */
@@ -230,6 +242,20 @@ export async function sendApnsClear(
     collapseId: APPROVAL_COLLAPSE_ID,
     priority: "5",
   });
+}
+
+/** Send the silent "adopt" wake (a `background` push at priority 5, Apple's requirement for a
+ * `content-available`-only push). Unlike the approval clear it rides no collapse-id — it isn't
+ * recalling a delivered alert, just granting the app runtime to register a push-started activity's
+ * token — so it must not coalesce with (or evict) the approval tickle. */
+export async function sendApnsAdopt(
+  cfg: ApnsConfig,
+  deviceToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, deviceToken, payload, "background", cfg.topic, now, fetchImpl, { priority: "5" });
 }
 
 /** Send to a Live Activity's per-activity push token (a different topic + push type than an

@@ -8,7 +8,7 @@
 
 import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
-import { apnsConfig, approvalPayload, clearPayload, liveActivityPayload, sendApns, sendApnsClear, sendLiveActivityApns } from "./apns";
+import { adoptLiveActivityPayload, apnsConfig, approvalPayload, clearPayload, liveActivityPayload, sendApns, sendApnsAdopt, sendApnsClear, sendLiveActivityApns } from "./apns";
 import { authedHostId, enrollHost, registerPushToken, wakeableRecord, type PushRegisterBody } from "./push";
 import { handleApply, handleReview } from "./testers";
 import {
@@ -51,6 +51,7 @@ export default {
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
     if (pathname === "/v1/push/clear") return method(request, "POST", () => pushClear(request, env));
     if (pathname === "/v1/push/liveActivity") return method(request, "POST", () => pushLiveActivity(request, env));
+    if (pathname === "/v1/push/liveActivityAdopt") return method(request, "POST", () => pushLiveActivityAdopt(request, env));
 
     // --- trusted-tester program (apply is open + CORS'd for the site form; review is HMAC-gated) ---
     if (pathname === "/v1/tester/apply") return handleApply(request, env);
@@ -247,6 +248,28 @@ async function pushClear(request: Request, env: Env): Promise<Response> {
   const topic = rec.topic ?? cfg.topic;
   const result = await sendApnsClear({ ...cfg, env: apsEnv, topic }, rec.token, clearPayload());
   logPush("clear", body.deviceId, topic, apsEnv, result);
+  return json(result, result.status === 200 ? 200 : 502);
+}
+
+/** Silently wake a phone so it adopts a push-started Live Activity — comes online and registers the
+ * new activity's update token so the host can keep the glance fresh and end it cleanly (UX_IOS §5.3).
+ * A content-free `content-available` background push to the device token (not the activity token).
+ * Same ownership scoping as wake. */
+async function pushLiveActivityAdopt(request: Request, env: Env): Promise<Response> {
+  const caller = await pushCaller(request, env);
+  if (!caller) return unauthorized();
+  const cfg = apnsConfig(env);
+  if (!cfg) return new Response("apns not configured", { status: 503 });
+
+  const body = (await safeJson(request)) as { deviceId?: string } | null;
+  if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
+  const rec = await wakeableRecord(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body.deviceId, caller.isAdmin);
+  if (!rec) return new Response("no push token for device", { status: 404 });
+
+  const apsEnv = rec.env ?? cfg.env;
+  const topic = rec.topic ?? cfg.topic;
+  const result = await sendApnsAdopt({ ...cfg, env: apsEnv, topic }, rec.token, adoptLiveActivityPayload());
+  logPush("liveActivityAdopt", body.deviceId, topic, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
 }
 

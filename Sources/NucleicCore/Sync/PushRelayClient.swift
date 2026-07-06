@@ -99,6 +99,9 @@ public actor PushRelayClient {
     private let session: URLSession
     private var credential: RelayHostCredential?
     private var lastWake: [String: Date] = [:]
+    /// Per-device throttle for the Live Activity "adopt" wake — separate from `lastWake` so an
+    /// adopt nudge and an approval tickle don't throttle each other.
+    private var lastAdoptWake: [String: Date] = [:]
     /// Tokens already uploaded this run (re-uploading on every reconnect is redundant).
     private var registered: Set<String> = []
     /// Enrollment backoff so a down relay isn't hammered on every approval.
@@ -135,6 +138,18 @@ public actor PushRelayClient {
         if let last = lastWake[deviceID], now.timeIntervalSince(last) < Self.wakeInterval { return }
         lastWake[deviceID] = now
         _ = await authedPost("/v1/push/notify", body: ["deviceId": deviceID])
+    }
+
+    /// Ask the relay to silently wake a phone so it comes online and registers a push-started Live
+    /// Activity's update token (iOS 17.2+, UX_IOS §5.3). A content-available background push — it
+    /// carries no content, just enough to grant the app a moment of runtime to harvest the token the
+    /// host needs to keep the glance fresh (and to end it cleanly). Throttled per device so repeated
+    /// broadcasts while the phone stays offline don't hammer APNs; best-effort like `wake`.
+    public func wakeForLiveActivityAdopt(deviceID: String) async {
+        let now = Date()
+        if let last = lastAdoptWake[deviceID], now.timeIntervalSince(last) < Self.wakeInterval { return }
+        lastAdoptWake[deviceID] = now
+        _ = await authedPost("/v1/push/liveActivityAdopt", body: ["deviceId": deviceID])
     }
 
     /// Ask the relay to recall a phone's approval tickle — the counterpart to `wake`, sent once an
