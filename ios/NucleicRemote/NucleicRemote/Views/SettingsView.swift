@@ -27,7 +27,7 @@ struct SettingsView: View {
                     } header: {
                         Text("Demo")
                     } footer: {
-                        Text("You're exploring Nucleic with sample data and a simulated agent. Leave the demo to pair with your Mac.")
+                        Text("")
                     }
                 }
 
