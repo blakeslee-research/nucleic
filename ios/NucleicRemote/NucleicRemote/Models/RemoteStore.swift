@@ -1038,7 +1038,7 @@ final class RemoteStore: ObservableObject {
         case .hello, .ping, .listPeers, .addressUpdate, .meshRoster,
              .registerLiveActivity, .endLiveActivity,
              .transferOffer, .transferChunk, .transferCommit, .transferCancel, .fetchTranscript,
-             .requestPairingCode, .cancelPairingCode:
+             .requestPairingCode, .cancelPairingCode, .respondMacPair:
             break
         }
     }
