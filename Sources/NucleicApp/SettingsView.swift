@@ -404,13 +404,12 @@ private struct GitHubAccessSection: View {
     // MARK: Token
 
     @ViewBuilder private var tokenControls: some View {
-        tokenEntry(caption: "A fine-grained or classic PAT with repo access. Injected as the "
-                   + "github.com git credential and as GITHUB_TOKEN for gh.")
+        tokenEntry()
     }
 
-    /// Save/clear UI for the stored PAT, with a context-specific `caption`. Backed by the one
-    /// Keychain token slot, so the same secret serves token mode (git + gh) and SSH mode (gh API).
-    @ViewBuilder private func tokenEntry(caption: String) -> some View {
+    /// Save/clear UI for the stored PAT. Backed by the one Keychain token slot, so the same secret
+    /// serves token mode (git + gh) and SSH mode (gh API).
+    @ViewBuilder private func tokenEntry() -> some View {
         if tokenStored {
             storedRow(label: "Token saved") {
                 GitHubCredentialStore.deleteToken()
@@ -425,7 +424,6 @@ private struct GitHubAccessSection: View {
             }
             .disabled(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        Text(caption).settingsCaption()
     }
 
     // MARK: SSH (user-supplied key)
