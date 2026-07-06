@@ -258,6 +258,17 @@ public actor MacVMEngine {
         return (code, stdout, stderr)
     }
 
+    /// Run a command in the guest over SSH and return its FULL stdout, uncapped — for binary payloads
+    /// like a base64-encoded screenshot that must not be truncated the way ``run`` deliberately caps
+    /// build logs. Ignores the exit code (best-effort); stderr is discarded. Used by the computer-use
+    /// screenshot path (`MacVMEngine+Computer`).
+    func rawStdout(name: String, command: String) async throws -> String {
+        let handle = try sshHandle(name: name, workdir: nil, env: [:], remoteBody: command)
+        let out = await Self.collect(handle.stdoutLines, cap: Int.max)
+        _ = await handle.wait()
+        return out
+    }
+
     /// Stop the guest (freeing its host RAM) but keep the on-disk clone bundle so the next
     /// `ensureRunning` reboots it without re-installing. Drops the registry entry; best-effort.
     public func stop(name: String) async {
