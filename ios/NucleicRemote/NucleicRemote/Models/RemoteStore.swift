@@ -44,6 +44,13 @@ final class RemoteStore: ObservableObject {
     /// from `hostName(forSession:)` instead.
     @Published private(set) var hostName: String = ""
     @Published private(set) var sessions: [WireSessionSummary] = []
+    /// The last session list seen from a live host, persisted to disk (`SessionCache`) and reloaded
+    /// at launch. It backs `sessions` whenever nothing is connected, so the list shows a read-only
+    /// history while offline instead of an empty "waiting to connect" screen.
+    private var cachedSummaries: [WireSessionSummary] = SessionCache.loadSummaries()
+    /// Debounced disk-write tasks for the offline cache (coalesce a burst of updates into one write).
+    private var summaryPersistTask: Task<Void, Never>?
+    private var transcriptPersistTask: Task<Void, Never>?
     @Published private(set) var capabilities = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
     @Published private(set) var grantedScope: DeviceScope = .approve
     /// The host's model/effort catalog (SYNC §5.2), driving the composer + session-header pickers.
@@ -296,7 +303,11 @@ final class RemoteStore: ObservableObject {
         pathMonitor.onChange = { [weak self] in self?.handlePathChange() }
         pathMonitor.start()
         discovery.start()
-        if isPaired { reconnect() }
+        if isPaired {
+            // Show the saved chat history immediately, before any host connects.
+            if sessions.isEmpty { sessions = cachedSummaries }
+            reconnect()
+        }
     }
 
     /// A network-path change: tell each host connection to re-plan its transport now.
@@ -510,16 +521,19 @@ final class RemoteStore: ObservableObject {
             // instead of truncating it to the host's 200-event tail.
             self.openEvents = Self.mergedEvents(self.openEvents, snap.recentEvents)
             self.openApprovals = snap.pendingApprovals
+            self.persistOpenTranscript()
         }
         cb.openEvents = { [weak self] batch in
             guard let self, hostID == self.openSessionHostID, batch.sessionID == self.openSessionID else { return }
             self.openEvents.append(contentsOf: batch.events)
+            self.persistOpenTranscript()
         }
         cb.openBackfill = { [weak self] batch in
             guard let self, hostID == self.openSessionHostID, batch.sessionID == self.openSessionID else { return }
             // Full-history backfill precedes what's on screen — merge by seq so it slots in above the
             // tail rather than appending out of order.
             self.openEvents = Self.mergedEvents(self.openEvents, batch.events)
+            self.persistOpenTranscript()
         }
         cb.openDiff = { [weak self] diff in
             guard let self, hostID == self.openSessionHostID, diff.sessionID == self.openSessionID else { return }
@@ -587,7 +601,18 @@ final class RemoteStore: ObservableObject {
     /// or a representative one. No-op in demo, which seeds the aggregate directly.
     private func rebuildAggregate() {
         guard !demoMode else { return }
-        sessions = aggregatedSessions()
+        let live = aggregatedSessions()
+        if !live.isEmpty {
+            sessions = live
+            cachedSummaries = live
+            persistSummaries(live)
+        } else if connections.values.contains(where: { $0.connectivity.isLive }) {
+            // Connected, but the host genuinely has no sessions — reflect that honestly.
+            sessions = []
+        } else {
+            // Offline: keep showing the saved history rather than blanking the list.
+            sessions = cachedSummaries
+        }
         dashboard = DashboardSnapshot.merged(connections.values.map(\.dashboard))
         meshPeers = connections.values.flatMap(\.meshPeers)
 
@@ -623,6 +648,48 @@ final class RemoteStore: ObservableObject {
         for e in existing { bySeq[e.seq] = e }
         for e in incoming { bySeq[e.seq] = e }
         return bySeq.values.sorted { $0.seq < $1.seq }
+    }
+
+    // MARK: - Offline cache (SessionCache)
+
+    /// Debounced write of the live session list to disk, so a read-only history survives a
+    /// disconnect / relaunch.
+    private func persistSummaries(_ list: [WireSessionSummary]) {
+        summaryPersistTask?.cancel()
+        summaryPersistTask = Task { [list] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            await SessionCache.saveSummaries(list)
+        }
+    }
+
+    /// Seed the open transcript from disk so a cached session's history shows instantly — even fully
+    /// offline. A live snapshot/backfill merges on top by seq (dedup), so this never double-counts.
+    private func loadCachedTranscript(_ sessionID: SessionID) {
+        Task { [weak self] in
+            let cached = await SessionCache.loadEvents(sessionID)
+            guard let self, self.openSessionID == sessionID, !cached.isEmpty else { return }
+            self.openEvents = Self.mergedEvents(cached, self.openEvents)
+        }
+    }
+
+    /// Debounced write of the open transcript, called after each batch of events lands.
+    private func persistOpenTranscript() {
+        guard !demoMode, let id = openSessionID, !openEvents.isEmpty else { return }
+        let events = openEvents
+        transcriptPersistTask?.cancel()
+        transcriptPersistTask = Task { [events, id] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            await SessionCache.saveEvents(events, for: id)
+        }
+    }
+
+    /// Flush the open transcript to disk immediately (on close), cancelling any pending debounce.
+    private func flushOpenTranscript(_ id: SessionID, _ events: [AgentEvent]) {
+        transcriptPersistTask?.cancel()
+        guard !demoMode, !events.isEmpty else { return }
+        Task { await SessionCache.saveEvents(events, for: id) }
     }
 
     /// The flat sessions list: every connected Mac's sessions, deduped by id (ids are globally
@@ -713,6 +780,9 @@ final class RemoteStore: ObservableObject {
         openSessionHostID = nil
         openEvents = []; openApprovals = []; openDiff = nil; diffLoading = false
         connectivity = .unpaired
+        // No Mac left whose history to hold — drop the offline cache too.
+        cachedSummaries = []
+        SessionCache.clear()
         sessions = []
         dashboard = .empty
         // Nothing left to dial — spin the embedded Tailscale node down if it was running.
@@ -770,6 +840,9 @@ final class RemoteStore: ObservableObject {
         diffLoading = false
         markOpened(sessionID)
         if demoMode { seedDemoTranscript(sessionID); return }
+        // Seed from the on-device cache so the transcript shows instantly — including fully offline,
+        // where the subscribe below is a no-op. Live events merge on top by seq (dedup).
+        loadCachedTranscript(sessionID)
         // Tell the owning connection so it forwards the snapshot/events (and dedupes them), re-derive
         // the context host (capabilities/scope/catalog/connectivity now follow it), then subscribe.
         connection(owningSession: sessionID)?.openSessionID = sessionID
@@ -913,6 +986,8 @@ final class RemoteStore: ObservableObject {
         connection(owningSession: target)?.openSessionID = nil
         openSessionID = nil
         openSessionHostID = nil
+        // Persist the final transcript before clearing it, so it's warm for the next open / offline.
+        flushOpenTranscript(target, openEvents)
         openEvents = []
         openApprovals = []
         openDiff = nil
