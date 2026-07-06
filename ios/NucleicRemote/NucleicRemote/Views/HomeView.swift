@@ -6,8 +6,9 @@ import NucleicProtocol
 /// start-chat composer (control scope).
 struct HomeView: View {
     @EnvironmentObject var store: RemoteStore
-    /// Set by the iPad `Cmd+N` shortcut to focus the start-chat composer below (consumed there).
+    /// Set by the iPad `Cmd+N` shortcut; opens the new-chat sheet (consumed here).
     var focusNewChat: Binding<Bool> = .constant(false)
+    @State private var showNewChat = false
 
     private var counts: DashboardCounts { store.dashboard.counts }
 
@@ -95,8 +96,6 @@ struct HomeView: View {
                     if !running.isEmpty { InProgressSessions(sessions: running) }
 
                     QuickTodos()
-
-                    StartChatComposer(focusNewChat: focusNewChat)
                 }
                 .padding()
                 // Cap + center the dashboard on a wide iPad so it reads like the Mac home rather
@@ -107,6 +106,12 @@ struct HomeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
+            // A floating "+" replaces the old inline start-chat card; opens the glass composer
+            // sheet. An iPad ⌘N (via focusNewChat) opens the same sheet.
+            .newChatAffordance(isPresented: $showNewChat)
+            .onChange(of: focusNewChat.wrappedValue) { _, want in
+                if want { showNewChat = true; focusNewChat.wrappedValue = false }
+            }
             .safeAreaInset(edge: .bottom) { ConnectionChip().padding(.bottom, 8) }
         }
     }
