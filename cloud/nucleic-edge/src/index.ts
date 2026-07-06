@@ -275,7 +275,18 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
   if (!cfg) return new Response("apns not configured", { status: 503 });
 
   const body = (await safeJson(request)) as
-    | { deviceId?: string; token?: string; env?: string; topic?: string; event?: string; contentState?: unknown }
+    | {
+        deviceId?: string;
+        token?: string;
+        env?: string;
+        topic?: string;
+        event?: string;
+        contentState?: unknown;
+        // Present only on a push-to-start (`event:"start"`): the Activity's static attributes and
+        // the type name they must decode into on the phone.
+        attributes?: unknown;
+        attributesType?: string;
+      }
     | null;
   if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
   // Same scoping as wake: a host may only reach devices it registered (404 either way).
