@@ -1007,15 +1007,27 @@ public actor MCPApprovalServer {
                                     "description": .string(
                                         "One of: screenshot, left_click, right_click, double_click, "
                                             + "mouse_move, left_click_drag, type, key, scroll, "
-                                            + "cursor_position, launch_app, wait."),
+                                            + "cursor_position, launch_app, wait, ax_dump, "
+                                            + "ax_element_at, ax_press, ax_set_value, ax_focus."),
                                 ]),
                                 "x": .object(["type": .string("integer")]),
                                 "y": .object(["type": .string("integer")]),
                                 "text": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "Text to type, a key/chord for `key`, or an app name for "
-                                            + "`launch_app`."),
+                                        "Text to type, a key/chord for `key`, an app name for "
+                                            + "`launch_app`, or an AX action name for `ax_press` "
+                                            + "(default AXPress)."),
+                                ]),
+                                "ref": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Element handle from the last ax_dump/ax_element_at (for "
+                                            + "ax_press/ax_set_value/ax_focus)."),
+                                ]),
+                                "value": .object([
+                                    "type": .string("string"),
+                                    "description": .string("The value to write, for ax_set_value."),
                                 ]),
                                 "scroll_direction": .object(["type": .string("string")]),
                                 "scroll_amount": .object(["type": .string("integer")]),
