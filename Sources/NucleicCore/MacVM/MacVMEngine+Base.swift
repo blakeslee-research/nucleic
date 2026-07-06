@@ -281,7 +281,15 @@ extension MacVMEngine {
             }
             await instance.stop()
 
-            try? Data("{\"installed\":true,\"provisioned\":false}".utf8).write(to: tmpBundle.metadataURL)
+            // Record the installed guest macOS version so the app can display it and validate host
+            // compatibility on reload.
+            let meta: [String: Any] = [
+                "installed": true, "provisioned": false,
+                "osVersion": guestVersion, "buildVersion": restoreImage.buildVersion,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: meta) {
+                try? data.write(to: tmpBundle.metadataURL)
+            }
             // Publish.
             try? fm.removeItem(at: builtBaseDir)
             try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
