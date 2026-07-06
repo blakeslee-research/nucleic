@@ -416,7 +416,7 @@ private struct ConnectionTransportSection: View {
     }
 
     @ViewBuilder
-    private func methodToggle(_ hint: SyncTransportHint, title: String, caption: String) -> some View {
+    private func methodToggle(_ hint: SyncTransportHint, title: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Toggle(isOn: methodBinding(hint)) {
                 HStack(spacing: 6) {
@@ -425,9 +425,6 @@ private struct ConnectionTransportSection: View {
                 }
             }
             .disabled(enabled == [hint])  // the last method can't be unchecked
-            Text(caption)
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             if let failure = store.syncTransportHealth[hint], enabled.contains(hint) {
                 Text(failure)
                     .font(.caption).foregroundStyle(.orange)
