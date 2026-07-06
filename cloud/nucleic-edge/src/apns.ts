@@ -185,6 +185,8 @@ async function postApns(
   return { status: res.status, id, reason };
 }
 
+/** Send the approval wake tickle (an `alert`). Rides the shared collapse-id so repeat wakes
+ * coalesce into one recallable lock-screen alert. */
 export async function sendApns(
   cfg: ApnsConfig,
   deviceToken: string,
@@ -192,7 +194,24 @@ export async function sendApns(
   now = Date.now(),
   fetchImpl: typeof fetch = fetch,
 ): Promise<ApnsResult> {
-  return postApns(cfg, deviceToken, payload, "alert", cfg.topic, now, fetchImpl);
+  return postApns(cfg, deviceToken, payload, "alert", cfg.topic, now, fetchImpl, {
+    collapseId: APPROVAL_COLLAPSE_ID,
+  });
+}
+
+/** Send the silent clear that recalls a delivered wake tickle. A `background` push at priority 5
+ * (Apple's requirement for `content-available`-only), on the same collapse-id as the tickle. */
+export async function sendApnsClear(
+  cfg: ApnsConfig,
+  deviceToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, deviceToken, payload, "background", cfg.topic, now, fetchImpl, {
+    collapseId: APPROVAL_COLLAPSE_ID,
+    priority: "5",
+  });
 }
 
 /** Send to a Live Activity's per-activity push token (a different topic + push type than an
