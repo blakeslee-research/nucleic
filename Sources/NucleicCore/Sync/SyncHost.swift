@@ -349,7 +349,7 @@ public actor SyncHost {
         // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.
         switch broadcast {
         case .sessionUpdated, .sessionList, .approvalRequested, .approvalResolved:
-            if !liveActivityTokens.isEmpty {
+            if !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty {
                 scheduleLiveActivityPush()
             }
         case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved:
