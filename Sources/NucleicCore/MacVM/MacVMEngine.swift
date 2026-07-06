@@ -377,12 +377,18 @@ public actor MacVMEngine {
                 : "sshd at \(ip!) never answered within the boot deadline")
     }
 
-    /// Parse `/var/db/dhcpd_leases` (written by Apple's vmnet NAT DHCP server) for the IPv4 address
-    /// currently leased to `mac`. MACs are compared octet-by-octet as integers, since the lease file
-    /// drops leading zeros (`2:34:…`) while `VZMACAddress.string` keeps them (`02:34:…`).
+    /// Look up the IPv4 address currently leased to `mac` in `/var/db/dhcpd_leases` (written by
+    /// Apple's vmnet NAT DHCP server). Reads the file, then delegates to the pure ``parseLeases``.
     static func leaseIP(forMAC mac: String) -> String? {
         guard let text = try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)
         else { return nil }
+        return parseLeases(text, forMAC: mac)
+    }
+
+    /// Pure parser for `dhcpd_leases` content: return the IPv4 leased to `mac`. MACs are compared
+    /// octet-by-octet as integers, since the lease file drops leading zeros (`2:34:…`) while
+    /// `VZMACAddress.string` keeps them (`02:34:…`). The last (newest) matching lease wins.
+    static func parseLeases(_ text: String, forMAC mac: String) -> String? {
         let want = normalizeMAC(mac)
         var currentIP: String?
         var lastMatchIP: String?
@@ -398,7 +404,7 @@ public actor MacVMEngine {
                 if normalizeMAC(hw) == want, let ip = currentIP { lastMatchIP = ip }
             }
         }
-        return lastMatchIP  // last (newest) lease wins if the MAC was reused across boots
+        return lastMatchIP
     }
 
     /// Normalize a MAC to a colon-joined list of two-digit lowercase hex octets for comparison.
