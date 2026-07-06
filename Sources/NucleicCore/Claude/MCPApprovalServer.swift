@@ -1061,6 +1061,25 @@ public actor MCPApprovalServer {
             ]))
     }
 
+    /// As ``toolResult(id:text:)`` but also attaches a PNG image content block, so a tool can return a
+    /// **screenshot the model actually sees** (standard MCP image content; the Claude CLI forwards an
+    /// image tool result into the model's context). Used by `mac_vm_computer` to close the see→act loop.
+    private func toolResult(id: JSONValue, text: String, imagePNGBase64: String) -> HTTPResponse {
+        rpcResult(
+            id: id,
+            result: .object([
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string(text)]),
+                    .object([
+                        "type": .string("image"),
+                        "data": .string(imagePNGBase64),
+                        "mimeType": .string("image/png"),
+                    ]),
+                ]),
+                "isError": .bool(false),
+            ]))
+    }
+
     private func rpcResult(id: JSONValue, result: JSONValue) -> HTTPResponse {
         let body = JSONValue.object(["jsonrpc": .string("2.0"), "id": id, "result": result])
         return HTTPResponse(
