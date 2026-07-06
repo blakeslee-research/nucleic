@@ -118,17 +118,44 @@ public actor MacVMEngine {
     // MARK: - Lifecycle
 
     /// Ensure the named macOS VM is running and return its name plus the guest's SSH-reachable IP.
-    /// Idempotent: a VM already live is returned as-is; otherwise the golden base is cloned
-    /// copy-on-write, booted on its own queue, and awaited until SSH answers.
+    /// Idempotent: a VM already live is returned as-is; a boot already in flight for this name is
+    /// *joined* (not duplicated); otherwise the golden base is cloned copy-on-write, booted on its own
+    /// queue, and awaited until SSH answers.
+    ///
+    /// The whole dedup + concurrency-ceiling check runs synchronously on this actor before the first
+    /// `await`, so it is atomic: two concurrent calls for the same name can't double-boot the same
+    /// writable disk, and a burst of distinct-name calls can't blow past ``MacVMSettings/maxConcurrentVMs``.
     @discardableResult
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         lastSpec[spec.name] = spec
         if let existing = live[spec.name], let ip = existing.ipAddress {
             return (spec.name, ip)
         }
+        // Join an in-flight boot for the same name rather than starting a second one.
+        if let inFlight = boots[spec.name] {
+            return try await inFlight.value
+        }
         guard Self.isSupported else {
             throw MacVMError.unavailable(Self.unsupportedReason ?? "unsupported")
         }
+        // Atomic ceiling check (running + in-flight boots), on the actor, before any await. macOS caps
+        // simultaneous macOS guests; overshooting would fail an opaque `VZVirtualMachine.start`.
+        let limit = MacVMSettings.maxConcurrentVMs
+        if live.count + boots.count >= limit {
+            throw MacVMError.concurrencyLimit(limit)
+        }
+        // Reserve the slot by publishing the boot task synchronously, then await it. The task inherits
+        // this actor's isolation, so `performBoot` runs serialized on the actor.
+        let task = Task { try await self.performBoot(spec) }
+        boots[spec.name] = task
+        defer { boots[spec.name] = nil }
+        return try await task.value
+    }
+
+    /// The actual boot: clone the golden base, build the VZ config, start the guest on its own queue,
+    /// wire the guest-stop hook, and wait until SSH answers. Only reached via ``ensureRunning``'s
+    /// dedup/ceiling gate, so it never double-boots a name or overshoots the ceiling.
+    private func performBoot(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         #if arch(arm64)
         // Resolve (building if necessary) the golden base, then clone it for this session.
         let base = try await ensureBaseBundle()
@@ -163,6 +190,13 @@ public actor MacVMEngine {
             instance: instance, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date())
         syncBackgroundActivity()
+        // A guest that powers itself off (in-guest `shutdown`, panic, OOM) must not linger in `live`
+        // — that would leak a concurrency slot and pin the app-activity assertion. Clear it when the
+        // VZ delegate reports the stop. The hook hops back onto this actor.
+        let name = spec.name
+        instance.setOnStop { [weak self] in
+            Task { await self?.handleGuestStopped(name) }
+        }
 
         // Discover the NAT IP from the DHCP lease file, then wait for sshd to answer. First boot of a
         // fresh clone can take a couple of minutes (login window + launchd); reuse is quicker.
@@ -180,6 +214,15 @@ public actor MacVMEngine {
         #else
         throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         #endif
+    }
+
+    /// Drop a VM the guest stopped on its own (VZ delegate → ``MacVMInstance/setOnStop(_:)``), so a
+    /// crashed/powered-off guest doesn't keep consuming a concurrency slot or hold the app-activity
+    /// assertion. Idempotent: a no-op if the engine already tore it down.
+    private func handleGuestStopped(_ name: String) {
+        guard live[name] != nil else { return }
+        live[name] = nil
+        syncBackgroundActivity()
     }
 
     /// Run `argv` inside the named guest over SSH, returning a ``ProcessHandle`` whose stdio is the
