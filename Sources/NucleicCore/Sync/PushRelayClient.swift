@@ -150,10 +150,15 @@ public actor PushRelayClient {
             deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot)
     }
 
-    /// Tell the relay to end a phone's Live Activity (all idle / dismissed).
-    public func endLiveActivity(deviceID: String, token: String, topic: String? = nil) async {
+    /// Tell the relay to end a phone's Live Activity (all idle / dismissed). When `done` is
+    /// supplied, it rides along as the end push's content-state and the relay lingers the dismissal
+    /// a few seconds (UX_IOS §5.3) so a completed run flashes a "Done" glance before it clears; a
+    /// nil `done` dismisses immediately.
+    public func endLiveActivity(
+        deviceID: String, token: String, topic: String? = nil, done: LiveActivitySnapshot? = nil
+    ) async {
         await sendLiveActivity(
-            deviceID: deviceID, token: token, topic: topic, event: "end", snapshot: nil)
+            deviceID: deviceID, token: token, topic: topic, event: "end", snapshot: done)
     }
 
     private struct LiveActivityPushBody: Encodable {
