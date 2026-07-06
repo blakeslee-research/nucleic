@@ -139,6 +139,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
     /// `RunSpec.container` is present and this is set, the run executes inside the container.
     private let containerManager: ContainerManager?
+    /// Optional macOS-VM orchestrator. When set and `RunSpec.allowMacVMExec` is on, the `mac_vm_exec`
+    /// tool is exposed so the agent runs Mac-only work in this session's own isolated macOS VM (see
+    /// docs/MACOS_VM.md). `nil` (tests / no service) → the tool is never advertised.
+    private let macVMManager: MacVMManager?
     /// Optional conflict coordinator. When set, the `check_conflict` MCP tool is exposed and
     /// the agent is instructed to consult it before editing (internal project management).
     private let conflictCoordinator: ConflictCoordinator?
