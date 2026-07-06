@@ -162,6 +162,17 @@ public enum HostMsg: Sendable, Equatable {
     /// `SyncClient.Event.pairingCode` case + `messageLoop` branch.
     case pairingCode(String?)
 
+    /// A Mac is trying to join the group and needs the user's allow/deny (mesh P4) — forwarded to
+    /// control-scope clients so the phone that shared the join code can approve it, in parallel
+    /// with the accepting Mac's own dialog (first responder wins). Safe as a new tag (`.unknown`
+    /// fallback), but a client that acts on it ALSO needs a `SyncClient.Event.macPairRequested`
+    /// case + `messageLoop` branch.
+    case macPairRequested(WireMacPairRequest)
+    /// The pending Mac-pair (identified by `deviceID`) was answered or withdrawn — `approved`
+    /// carries the outcome. Clients dismiss the forwarded prompt by id. Same forward-compat notes
+    /// as `macPairRequested`.
+    case macPairResolved(String, Bool)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
