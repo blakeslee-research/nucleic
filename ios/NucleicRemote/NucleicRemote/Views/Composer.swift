@@ -221,7 +221,6 @@ struct QuickTodos: View {
                 TextField("Capture an idea…", text: $draft)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(capture)
-                    .keyboardDismissable()
                 Button(action: capture) { Image(systemName: "plus.circle.fill").font(.title3) }
                     .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.canControl)
             }
