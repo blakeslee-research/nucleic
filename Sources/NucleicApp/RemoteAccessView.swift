@@ -467,11 +467,6 @@ private struct ConnectionTransportSection: View {
                         Label("Open Tailscale login page", systemImage: "person.crop.circle.badge.checkmark")
                     }
                 }
-                Text("Approve this Mac in your browser to join it to your tailnet — the login "
-                     + "page opens as soon as you turn Tailnet on, whether or not remote access "
-                     + "is running.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("This build doesn't include Tailscale support — run scripts/build-tailscalekit.sh and rebuild.")
                     .font(.caption).foregroundStyle(.orange)
