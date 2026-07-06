@@ -670,6 +670,7 @@ public actor SessionController {
             worktree: worktreePath,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
