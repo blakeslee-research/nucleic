@@ -605,6 +605,13 @@ public enum MacVMSettings {
         return v.isEmpty ? nil : v
     }
 
+    /// Configured remote restore-image `.ipsw` URL (version pin), or `nil`/empty when unset.
+    public static var restoreImageURL: String? {
+        let v = (defaults.string(forKey: restoreImageURLKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
     /// Configured SSH account name, or the default.
     public static var sshUser: String {
         let v = (defaults.string(forKey: sshUserKey) ?? "")
