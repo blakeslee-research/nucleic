@@ -6,7 +6,6 @@ import NucleicProtocol
 struct SessionsView: View {
     @EnvironmentObject var store: RemoteStore
     @State private var showArchived = false
-    @State private var showNewChat = false
     @State private var path = NavigationPath()
 
     private var grouped: [(title: String, rows: [WireSessionSummary])] {
