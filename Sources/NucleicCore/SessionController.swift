@@ -665,6 +665,7 @@ public actor SessionController {
             container: containerSpec(),
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
@@ -683,6 +684,7 @@ public actor SessionController {
             container: containerSpec(),
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
