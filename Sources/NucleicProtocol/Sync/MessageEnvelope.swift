@@ -149,6 +149,13 @@ public enum HostMsg: Sendable, Equatable {
     /// dial fallback; devices paired before the relay adopt it from this push alone.
     case relayMembership(WireRelayMembership)
 
+    /// A pairing/join code a client asked this host to mint (`ClientMsg.requestPairingCode`) — the
+    /// `nucleic://pair?d=…` string the phone renders as a QR and offers to copy. `nil` when the
+    /// host has meshing on but couldn't mint one right now (e.g. the sync server isn't running).
+    /// Safe as a new tag (`.unknown` fallback), but a client that acts on it ALSO needs a
+    /// `SyncClient.Event.pairingCode` case + `messageLoop` branch.
+    case pairingCode(String?)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
