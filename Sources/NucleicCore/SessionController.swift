@@ -263,14 +263,14 @@ public actor SessionController {
                 host_exec for work the container can do, for installing software, or for \
                 `git`/`gh` (host git/gh is blocked — it bypasses the shared-trunk version control; \
                 run git in the container instead).
-                """
+                """ + macVM
         }
         return base + " " + """
             Host execution is disabled for this session, so the Swift/Xcode toolchain is \
             unavailable: Swift packages and macOS apps cannot be built, run, or tested here. Do \
             not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
             task requires building or running a Swift/macOS target, say so rather than guessing.
-            """
+            """ + macVM
     }
 
     /// The nvrsion version-control guidance text (NVRSION). Separated like `sandboxBuildGuidance`
