@@ -571,26 +571,14 @@ private struct GitHubAccessSection: View {
 
     @ViewBuilder private var sshOptions: some View {
         Toggle("Sign commits with this SSH key", isOn: $signCommits)
-        Text("Configures git in the sandbox to SSH-sign commits and tags with this key "
-             + "(gpg.format=ssh, commit.gpgsign=true). Add the key as a signing key on GitHub "
-             + "to get a “Verified” badge.")
-            .settingsCaption()
 
         Toggle("Force gh to use SSH", isOn: $ghForceSSH)
-        Text("Sets the GitHub CLI's git_protocol to ssh in the sandbox, so gh's git operations "
-             + "(clone, checkout, the push in gh pr create) go over this key instead of HTTPS.")
-            .settingsCaption()
 
         Toggle("Restrict git to SSH for GitHub", isOn: $gitForceSSH)
-        Text("Rewrites https://github.com/ remotes to SSH in the sandbox, so even an HTTPS-cloned "
-             + "repo pushes and fetches over this key.")
-            .settingsCaption()
 
         Text("API token for gh (optional)")
             .font(.callout.weight(.medium))
-        tokenEntry(caption: "gh authenticates its API (e.g. the metadata side of gh pr create) "
-                   + "with a token, not SSH — add a PAT here to let gh's API work while git stays "
-                   + "on SSH. Set as GITHUB_TOKEN; git never reads it.")
+        tokenEntry()
     }
 
     // MARK: Helpers
