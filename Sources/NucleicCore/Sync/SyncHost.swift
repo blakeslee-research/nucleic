@@ -38,6 +38,16 @@ public actor SyncHost {
     /// app's bundle id — so wake + Live Activity pushes must carry *this* device's topic, not one
     /// hardcoded relay-side. Kept across disconnects alongside the Live Activity token.
     private var deviceTopics: [String: String] = [:]
+    /// Coalesces Live Activity pushes onto one serial task so the newest aggregate always wins.
+    /// A status change fires a broadcast, and firing an unstructured `Task` per broadcast let a
+    /// later push race an earlier one: each rebuilds the glance from `bridge.sessionSummaries()`
+    /// across an `await`, so an *older* snapshot could resume last and overwrite a newer one —
+    /// freezing the lock-screen glance on a stale state (e.g. a session shown still "working" after
+    /// it finished, so "marked done" never lands). `pending` records that a refresh is owed; the
+    /// single `task` drains it, re-running while more arrive. Mirrors the phone's
+    /// `LiveActivityManager` drainer, which was refactored away from this exact race.
+    private var liveActivityPushPending = false
+    private var liveActivityPushTask: Task<Void, Never>?
 
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
@@ -169,7 +179,7 @@ public actor SyncHost {
         guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
         liveActivityTokens[deviceID] = token
         lastLiveActivity[deviceID] = nil  // force the next push to send the current state
-        Task { [weak self] in await self?.pushLiveActivity() }
+        scheduleLiveActivityPush()
     }
 
     /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
@@ -182,9 +192,29 @@ public actor SyncHost {
         }
     }
 
+    /// Request a Live Activity refresh. Coalesced through one serial task so overlapping requests
+    /// (a burst of status broadcasts) can't reorder and let a stale snapshot win — see
+    /// `liveActivityPushPending`.
+    private func scheduleLiveActivityPush() {
+        liveActivityPushPending = true
+        guard liveActivityPushTask == nil else { return }  // the running drainer will pick this up
+        liveActivityPushTask = Task { [weak self] in await self?.drainLiveActivityPushes() }
+    }
+
+    /// Drain coalesced refresh requests one at a time, so pushes never overlap and the freshest
+    /// aggregate is always the last one sent. Re-checks `pending` after each push (a broadcast that
+    /// arrived mid-push is folded into the next iteration rather than racing this one).
+    private func drainLiveActivityPushes() async {
+        while liveActivityPushPending {
+            liveActivityPushPending = false
+            await performLiveActivityPush()
+        }
+        liveActivityPushTask = nil
+    }
+
     /// Recompute the aggregate glance from the host's live sessions and push it to every
     /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
-    private func pushLiveActivity() async {
+    private func performLiveActivityPush() async {
         guard let pushRelay, !liveActivityTokens.isEmpty else { return }
         let snapshot = LiveActivitySnapshot.build(from: await bridge.sessionSummaries())
         for (deviceID, token) in liveActivityTokens {
@@ -221,11 +251,11 @@ public actor SyncHost {
         }
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —
         // refresh the Live Activity for phones registered for push. Off the fanout path (a
-        // network round-trip must not stall broadcast delivery); `pushLiveActivity` dedupes.
+        // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.
         switch broadcast {
         case .sessionUpdated, .sessionList, .approvalRequested, .approvalResolved:
             if !liveActivityTokens.isEmpty {
-                Task { [weak self] in await self?.pushLiveActivity() }
+                scheduleLiveActivityPush()
             }
         case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved:
             break
