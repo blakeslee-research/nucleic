@@ -143,31 +143,44 @@ public actor PushRelayClient {
     /// is the activity's per-activity APNS update token (distinct from the device token); the
     /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
     /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
-    public func updateLiveActivity(deviceID: String, token: String, snapshot: LiveActivitySnapshot) async {
-        await sendLiveActivity(deviceID: deviceID, token: token, event: "update", snapshot: snapshot)
+    public func updateLiveActivity(
+        deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot
+    ) async {
+        await sendLiveActivity(
+            deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot)
     }
 
     /// Tell the relay to end a phone's Live Activity (all idle / dismissed).
-    public func endLiveActivity(deviceID: String, token: String) async {
-        await sendLiveActivity(deviceID: deviceID, token: token, event: "end", snapshot: nil)
+    public func endLiveActivity(deviceID: String, token: String, topic: String? = nil) async {
+        await sendLiveActivity(
+            deviceID: deviceID, token: token, topic: topic, event: "end", snapshot: nil)
     }
 
     private struct LiveActivityPushBody: Encodable {
         let deviceId: String
         let token: String
+        /// The phone's APNs topic (its bundle id). Omitted when unknown → the relay uses its
+        /// configured fallback topic. A synthesized `Encodable` omits a nil optional.
+        let topic: String?
         let env: String
         let event: String
         let contentState: LiveActivitySnapshot?
     }
 
     private func sendLiveActivity(
-        deviceID: String, token: String, event: String, snapshot: LiveActivitySnapshot?
+        deviceID: String, token: String, topic: String?, event: String,
+        snapshot: LiveActivitySnapshot?
     ) async {
         let body = LiveActivityPushBody(
-            deviceId: deviceID, token: token, env: config.apnsEnv,
+            deviceId: deviceID, token: token,
+            topic: (topic?.isEmpty == false) ? topic : nil, env: config.apnsEnv,
             event: event, contentState: snapshot)
         guard let data = try? JSONEncoder().encode(body) else { return }
-        _ = await authedPostData("/v1/push/liveActivity", body: data)
+        let ok = await authedPostData("/v1/push/liveActivity", body: data)
+        if !ok {
+            pushLog.warning(
+                "relay live-activity \(event, privacy: .public) failed for device \(deviceID, privacy: .public) topic \(topic ?? "-", privacy: .public)")
+        }
     }
 
     // MARK: - Enrollment + transport
