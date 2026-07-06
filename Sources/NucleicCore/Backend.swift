@@ -295,7 +295,8 @@ public struct ResumeSpec: Sendable {
         sessionID: SessionID, backendSessionID: String, worktree: WorktreePath,
         prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil,
         autoApprove: Bool = false, fork: Bool = false, container: ContainerSpec? = nil,
-        allowHostExec: Bool = false, allowMacVMExec: Bool = false, orchestraActive: Bool = false,
+        allowHostExec: Bool = false, allowMacVMExec: Bool = false,
+        allowMacVMComputer: Bool = false, orchestraActive: Bool = false,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
