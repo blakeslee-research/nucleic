@@ -224,10 +224,15 @@ export class Room implements DurableObject {
     if (!cfg) return;
     const rec = await this.env.NUCLEIC_PUSH_TOKENS.get(deviceId);
     if (!rec) return;
-    const { token, env } = JSON.parse(rec) as { token: string; env?: "sandbox" | "production" };
-    // The record's environment wins (set by the phone at registration); the global
-    // APNS_ENV secret only backstops records that predate it.
-    await sendApns({ ...cfg, env: env ?? cfg.env }, token, approvalPayload());
+    const { token, env, topic } = JSON.parse(rec) as {
+      token: string;
+      env?: "sandbox" | "production";
+      topic?: string;
+    };
+    // The record's environment + topic win (set when the phone/host registered — they know the
+    // build's env and per-channel bundle id); the global APNS_ENV / APNS_TOPIC only backstop
+    // records that predate them. A wrong topic is `BadTopic`-rejected by APNs.
+    await sendApns({ ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, approvalPayload());
   }
 
   private broadcastPresence(): void {
