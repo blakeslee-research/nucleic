@@ -85,12 +85,6 @@ struct RemoteAccessSection: View {
                 // "Mesh" are one. Only meaningful while the meshing service runs.
                 MeshMacsView()
             }
-
-            Text(tailnetEnabled
-                ? "Code and transcripts are end-to-end encrypted (Noise). Join from anywhere on your tailnet."
-                : "Code and transcripts are end-to-end encrypted (Noise). Join over the same Wi‑Fi.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
             PairingQRSheet()
