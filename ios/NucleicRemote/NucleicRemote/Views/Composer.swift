@@ -85,15 +85,14 @@ struct StartChatComposer: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
             HStack(alignment: .bottom, spacing: 8) {
-                // Plain, borderless field over the glass — matching the open session's chat bar
-                // rather than a boxed form control.
+                // Plain, borderless field — matching the open session's chat bar rather than a
+                // boxed form control.
                 TextField("Describe a task…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)
                     .padding(.vertical, 3)
                     .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
                     .keyboardDismissable()
-                    .focused($draftFocused)
                 Button {
                     if let project = selected {
                         let branch = baseBranch.trimmingCharacters(in: .whitespaces)
