@@ -221,7 +221,7 @@ export class Room implements DurableObject {
     }
   }
 
-  private async wake(deviceId: string): Promise<void> {
+  private async wake(deviceId: string, question = false): Promise<void> {
     const present = this.state.getWebSockets().some((w) => {
       const m = w.deserializeAttachment() as SocketMeta | null;
       return m?.deviceId === deviceId;
