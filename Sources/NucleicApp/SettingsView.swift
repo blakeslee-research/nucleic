@@ -86,6 +86,7 @@ private struct GeneralSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
     @AppStorage(DockBounce.enabledKey) private var bounceDock = true
+    @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
@@ -129,6 +130,16 @@ private struct GeneralSettingsTab: View {
                     .onChange(of: bounceDock) { _, isOn in
                         if !isOn { DockBounce.shared.setPending(false) }  // stop any bounce in progress
                     }
+            }
+
+            Section("Power") {
+                Toggle("Keep the Mac awake (block sleep)", isOn: $blockSleep)
+                    .onChange(of: blockSleep) { _, isOn in
+                        SleepBlocker.shared.setEnabled(isOn)  // start/stop the assertion immediately
+                    }
+                Text("Prevents your Mac from going to sleep while Nucleic is running, so long chats, "
+                     + "builds, and agent work aren't interrupted. The display can still sleep.")
+                    .settingsCaption()
             }
 
             Section("To-dos") {

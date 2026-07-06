@@ -91,6 +91,12 @@ public enum ClientMsg: Sendable, Equatable {
     /// Close the pairing window opened by `requestPairingCode` (the phone dismissed the sheet) so
     /// the one-time secret doesn't stay armed. Same gating as `requestPairingCode`.
     case cancelPairingCode
+    /// Approve or deny a Mac trying to join, forwarded here as `HostMsg.macPairRequested` — so the
+    /// phone that shared the join code can allow the join without walking to the Mac. `deviceID`
+    /// identifies the pending request; first responder wins (the accepting Mac can still answer on
+    /// its own screen). `.control` scope; send only when the host advertised
+    /// `WireCapabilities.canMintPairingCode`.
+    case respondMacPair(String, Bool)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -156,6 +162,17 @@ public enum HostMsg: Sendable, Equatable {
     /// `SyncClient.Event.pairingCode` case + `messageLoop` branch.
     case pairingCode(String?)
 
+    /// A Mac is trying to join the group and needs the user's allow/deny (mesh P4) — forwarded to
+    /// control-scope clients so the phone that shared the join code can approve it, in parallel
+    /// with the accepting Mac's own dialog (first responder wins). Safe as a new tag (`.unknown`
+    /// fallback), but a client that acts on it ALSO needs a `SyncClient.Event.macPairRequested`
+    /// case + `messageLoop` branch.
+    case macPairRequested(WireMacPairRequest)
+    /// The pending Mac-pair (identified by `deviceID`) was answered or withdrawn — `approved`
+    /// carries the outcome. Clients dismiss the forwarded prompt by id. Same forward-compat notes
+    /// as `macPairRequested`.
+    case macPairResolved(String, Bool)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -182,6 +199,8 @@ private enum EnvelopeKey: String, CodingKey {
     case pushToken, activityID
     // Remote pairing-code mint ("add a device to this mesh").
     case qr
+    // Forwarded Mac-pair approval (approve a Mac join from the phone).
+    case macPairRequest, deviceID, approved
 }
 
 extension ClientMsg: Codable {
@@ -281,6 +300,10 @@ extension ClientMsg: Codable {
             self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
         case "requestPairingCode": self = .requestPairingCode
         case "cancelPairingCode": self = .cancelPairingCode
+        case "respondMacPair":
+            self = .respondMacPair(
+                try c.decode(String.self, forKey: .deviceID),
+                try c.decode(Bool.self, forKey: .approved))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -401,6 +424,10 @@ extension ClientMsg: Codable {
             try c.encode("requestPairingCode", forKey: .t)
         case .cancelPairingCode:
             try c.encode("cancelPairingCode", forKey: .t)
+        case .respondMacPair(let deviceID, let approve):
+            try c.encode("respondMacPair", forKey: .t)
+            try c.encode(deviceID, forKey: .deviceID)
+            try c.encode(approve, forKey: .approved)
         }
     }
 }
@@ -440,6 +467,12 @@ extension HostMsg: Codable {
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "pairingCode":
             self = .pairingCode(try c.decodeIfPresent(String.self, forKey: .qr))
+        case "macPairRequested":
+            self = .macPairRequested(try c.decode(WireMacPairRequest.self, forKey: .macPairRequest))
+        case "macPairResolved":
+            self = .macPairResolved(
+                try c.decode(String.self, forKey: .deviceID),
+                try c.decode(Bool.self, forKey: .approved))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -497,6 +530,12 @@ extension HostMsg: Codable {
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .pairingCode(let qr):
             try c.encode("pairingCode", forKey: .t); try c.encodeIfPresent(qr, forKey: .qr)
+        case .macPairRequested(let req):
+            try c.encode("macPairRequested", forKey: .t); try c.encode(req, forKey: .macPairRequest)
+        case .macPairResolved(let deviceID, let approved):
+            try c.encode("macPairResolved", forKey: .t)
+            try c.encode(deviceID, forKey: .deviceID)
+            try c.encode(approved, forKey: .approved)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

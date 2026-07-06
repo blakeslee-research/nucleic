@@ -160,6 +160,10 @@ struct NucleicApp: App {
                 .environmentObject(updater)
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
+                    // Re-arm the sleep-blocking assertion if the user last left "Block sleep" on
+                    // (Settings ▸ General ▸ Power). The assertion is in-memory only, so a relaunch
+                    // otherwise drops it silently.
+                    SleepBlocker.shared.applyStoredSetting()
                     await store.activateConflictArbitration()
                     // loadProjects() also reconciles the container-service lock: it pins the
                     // service on when a Control project exists and, on a fresh install, adopts any

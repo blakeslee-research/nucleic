@@ -123,6 +123,11 @@ public protocol SyncHostBridge: Sendable {
     /// sheet) so the one-time secret doesn't stay armed. Defaulted no-op.
     func cancelPairingCode() async
 
+    /// Answer a Mac-pair confirm forwarded to a control client (`ClientMsg.respondMacPair`) — the
+    /// phone that shared the join code approving/denying the joining Mac. Applies only when
+    /// `deviceID` matches the pending request (a stale answer is ignored). Defaulted no-op.
+    func respondToMacPairing(deviceID: String, approve: Bool) async
+
     // MARK: Session transfer — destination importer surface (mesh P5)
     // The source drives a transfer as our client; `ConnectionHandler` forwards each verb here
     // after gating on `.control` + mac peer. Each returns the `HostMsg`s to send back, in order
@@ -155,6 +160,7 @@ extension SyncHostBridge {
     public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {}
     public func mintPairingCode() async -> String? { nil }
     public func cancelPairingCode() async {}
+    public func respondToMacPairing(deviceID: String, approve: Bool) async {}
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         [.transferReject(TransferReject(
@@ -189,4 +195,9 @@ public enum HostBroadcast: Sendable {
     /// session's subscribers as `HostMsg.toolSummaries` so peer viewers can resolve the loading
     /// placeholder on each card without recomputing the model work themselves.
     case toolSummaries(SessionID, [ToolSummaryLine])
+    /// A Mac is mid-pairing and needs allow/deny (mesh P4) — fanned out to control-scope clients so
+    /// the phone that shared the join code can approve it (`HostMsg.macPairRequested`).
+    case macPairRequested(WireMacPairRequest)
+    /// The pending Mac-pair was answered/withdrawn — clients dismiss the forwarded prompt.
+    case macPairResolved(deviceID: String, approved: Bool)
 }

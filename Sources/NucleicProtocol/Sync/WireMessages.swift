@@ -206,6 +206,20 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     }
 }
 
+/// A Mac mid-pairing awaiting the user's allow/deny (mesh P4), forwarded to a control-scope client
+/// so the pairing can be approved from the phone that relayed the join code — not only on the
+/// accepting Mac's own screen (`HostMsg.macPairRequested`). `deviceID` keys the response
+/// (`ClientMsg.respondMacPair`) and the withdrawal (`HostMsg.macPairResolved`).
+public struct WireMacPairRequest: Sendable, Codable, Equatable {
+    public let deviceID: String
+    public let label: String
+
+    public init(deviceID: String, label: String) {
+        self.deviceID = deviceID
+        self.label = label
+    }
+}
+
 public struct Welcome: Sendable, Codable, Equatable {
     public let protocolVersion: Int
     public let grantedScope: DeviceScope

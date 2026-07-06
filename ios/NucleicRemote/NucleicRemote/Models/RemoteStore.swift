@@ -92,6 +92,13 @@ final class RemoteStore: ObservableObject {
     /// its pairing window.
     private var pairingMintHostID: String?
 
+    /// A Mac trying to join via a code this phone shared, awaiting the user's allow/deny — the Mac
+    /// forwarded its pairing confirm here (`HostMsg.macPairRequested`) so it can be approved from
+    /// the phone. The "add a device" sheet renders an allow/deny dialog for it.
+    @Published private(set) var pendingMacPairRequest: WireMacPairRequest?
+    /// The host that forwarded the pending confirm, so the answer routes back to it.
+    private var pendingMacPairHostID: String?
+
     /// A transient host-reported error (the mobile echo of the Mac's last-error bubble):
     /// shown as a red bubble at the bottom of the screen, auto-dismissed after a few seconds.
     struct LastError: Equatable, Identifiable {
@@ -561,6 +568,16 @@ final class RemoteStore: ObservableObject {
             guard case .requesting = self.addDevice else { return }
             self.addDevice = qr.map(AddDeviceState.ready) ?? .unavailable
         }
+        cb.macPairRequested = { [weak self] req in
+            guard let self else { return }
+            self.pendingMacPairRequest = req
+            self.pendingMacPairHostID = hostID
+        }
+        cb.macPairResolved = { [weak self] deviceID in
+            guard let self, self.pendingMacPairRequest?.deviceID == deviceID else { return }
+            self.pendingMacPairRequest = nil
+            self.pendingMacPairHostID = nil
+        }
         return cb
     }
 
@@ -800,11 +817,23 @@ final class RemoteStore: ObservableObject {
     }
 
     /// The user dismissed the "add a device" sheet — tell the minting Mac to close its pairing
-    /// window (retire the one-time secret) and reset to idle.
+    /// window (retire the one-time secret) and reset to idle. Any Mac-join awaiting approval is
+    /// abandoned here too; the host fails it closed when its pairing window shuts.
     func cancelPairingCode() {
         if !demoMode, let id = pairingMintHostID { connections[id]?.send(.cancelPairingCode) }
         pairingMintHostID = nil
+        pendingMacPairRequest = nil
+        pendingMacPairHostID = nil
         addDevice = .idle
+    }
+
+    /// Approve or deny a Mac joining via a code this phone shared (the forwarded confirm). Routes
+    /// the answer to the Mac that forwarded it and clears the prompt optimistically.
+    func respondMacPair(_ approve: Bool) {
+        guard let req = pendingMacPairRequest else { return }
+        if let id = pendingMacPairHostID { connections[id]?.send(.respondMacPair(req.deviceID, approve)) }
+        pendingMacPairRequest = nil
+        pendingMacPairHostID = nil
     }
 
     /// A stand-in join code for the offline demo so the QR/copy sheet renders without a Mac.
@@ -1009,7 +1038,7 @@ final class RemoteStore: ObservableObject {
         case .hello, .ping, .listPeers, .addressUpdate, .meshRoster,
              .registerLiveActivity, .endLiveActivity,
              .transferOffer, .transferChunk, .transferCommit, .transferCancel, .fetchTranscript,
-             .requestPairingCode, .cancelPairingCode:
+             .requestPairingCode, .cancelPairingCode, .respondMacPair:
             break
         }
     }
@@ -1120,7 +1149,7 @@ final class RemoteStore: ObservableObject {
              .transferOffer, .transferChunk, .transferCommit, .transferCancel,
              // "Add a device" mint is handled directly against a live host, not via demoHandle;
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
-             .requestPairingCode, .cancelPairingCode:
+             .requestPairingCode, .cancelPairingCode, .respondMacPair:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

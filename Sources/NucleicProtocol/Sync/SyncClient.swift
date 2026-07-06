@@ -50,6 +50,11 @@ public actor SyncClient {
         /// (`ClientMsg.requestPairingCode`) — the `nucleic://pair?d=…` string to show as a QR /
         /// copyable code. `nil` when the host couldn't mint one right now.
         case pairingCode(String?)
+        /// A Mac is trying to join and needs allow/deny, forwarded here so this client can approve
+        /// the join (`ClientMsg.respondMacPair`) instead of walking to the accepting Mac.
+        case macPairRequested(WireMacPairRequest)
+        /// The pending Mac-pair (by `deviceID`) was answered/withdrawn — dismiss the prompt.
+        case macPairResolved(String, Bool)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -260,6 +265,8 @@ public actor SyncClient {
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .pairingCode(let qr): emit?.yield(.pairingCode(qr))
+            case .macPairRequested(let req): emit?.yield(.macPairRequested(req))
+            case .macPairResolved(let id, let ok): emit?.yield(.macPairResolved(id, ok))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

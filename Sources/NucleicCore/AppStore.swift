@@ -6318,9 +6318,21 @@ public final class AppStore: ConflictArbiter {
     public func resolveMacPairing(_ approved: Bool) {
         macPairTimeoutTask?.cancel()
         macPairTimeoutTask = nil
+        // Withdraw the forwarded prompt on any phone showing it (harmless if none is).
+        if let pending = pendingMacPairRequest {
+            broadcast(.macPairResolved(deviceID: pending.deviceID, approved: approved))
+        }
         pendingMacPairRequest = nil
         macPairContinuation?.resume(returning: approved)
         macPairContinuation = nil
+    }
+
+    /// Answer a Mac-pair confirm relayed from a phone (`ClientMsg.respondMacPair`). Guards on the
+    /// pending request's `deviceID` so a stale answer (the request already resolved/withdrawn, or a
+    /// different Mac is now pending) is ignored.
+    public func respondToMacPairing(deviceID: String, approve: Bool) async {
+        guard pendingMacPairRequest?.deviceID == deviceID else { return }
+        resolveMacPairing(approve)
     }
 
     /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
@@ -6598,6 +6610,10 @@ extension AppStore: SyncHostBridge {
     public func approveMacPairing(deviceID: String, label: String) async -> Bool {
         guard macPairContinuation == nil, pairingQR != nil else { return false }
         pendingMacPairRequest = MacPairRequest(deviceID: deviceID, label: label)
+        // Forward the confirm to control-scope clients too, so the phone that shared the join code
+        // can approve the join (first responder wins with this Mac's own dialog). Crucial for a
+        // phone-relayed mint, where this Mac's pairing sheet isn't even open to show the dialog.
+        broadcast(.macPairRequested(WireMacPairRequest(deviceID: deviceID, label: label)))
         // The timer is stored and cancelled by `resolveMacPairing` the moment this confirm is
         // answered, so it can only ever resolve the request it was armed for — no value-equality
         // guard that a later, identical attempt could trip.
