@@ -652,6 +652,7 @@ public actor SessionController {
             approvalPolicy: .interactive,
             container: containerSpec(),
             allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
