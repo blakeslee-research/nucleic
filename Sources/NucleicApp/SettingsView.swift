@@ -655,18 +655,9 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
                     .disabled(!containerServiceEnabled)
-                Text("New projects you clone default to Nucleic Control. You can still flip it "
-                     + "off for an individual clone, or convert a project later from its "
-                     + "settings. Requires the container service (Sandbox tab).")
-                    .settingsCaption()
             }
 
             Section {
-                Text("nvrsion is a version-control system built for agentic workflows. It lets "
-                     + "Nucleic Control operate orders of magnitude faster and integrates with your "
-                     + "existing Git repos, but may complicate some workflows.")
-                    .settingsCaption()
-
                 if !containerServiceEnabled {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
