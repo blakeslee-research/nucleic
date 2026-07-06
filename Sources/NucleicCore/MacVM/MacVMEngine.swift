@@ -258,15 +258,39 @@ public actor MacVMEngine {
         return (code, stdout, stderr)
     }
 
-    /// Run a command in the guest over SSH and return its FULL stdout, uncapped — for binary payloads
-    /// like a base64-encoded screenshot that must not be truncated the way ``run`` deliberately caps
-    /// build logs. Ignores the exit code (best-effort); stderr is discarded. Used by the computer-use
-    /// screenshot path (`MacVMEngine+Computer`).
-    func rawStdout(name: String, command: String) async throws -> String {
+    /// Run a command in the guest over SSH and return its stdout up to `maxBytes`, plus whether it was
+    /// truncated — for a base64 payload (a screenshot) that ``run``'s 64 KB cap would mangle but that
+    /// still needs a ceiling so a pathological capture can't blow up host memory / the model context.
+    /// A truncated base64 is unusable, so the caller discards it. Ignores exit code; stderr discarded.
+    func rawStdout(
+        name: String, command: String, maxBytes: Int = 8 * 1024 * 1024
+    ) async throws -> (text: String, truncated: Bool) {
         let handle = try sshHandle(name: name, workdir: nil, env: [:], remoteBody: command)
-        let out = await Self.collect(handle.stdoutLines, cap: Int.max)
+        let result = await Self.collectBounded(handle.stdoutLines, cap: maxBytes)
         _ = await handle.wait()
-        return out
+        return result
+    }
+
+    /// Drain a line stream into one string up to `cap` bytes, reporting whether the cap was hit. Unlike
+    /// ``collect`` this appends NO truncation marker (which would corrupt a base64 payload) — the caller
+    /// decides what a truncated result means.
+    private static func collectBounded(
+        _ stream: AsyncThrowingStream<Data, Error>, cap: Int
+    ) async -> (text: String, truncated: Bool) {
+        var lines: [String] = []
+        var bytes = 0
+        var truncated = false
+        do {
+            for try await line in stream {
+                if bytes < cap {
+                    lines.append(String(decoding: line, as: UTF8.self))
+                    bytes += line.count + 1
+                } else {
+                    truncated = true
+                }
+            }
+        } catch { /* stream ended on error — return what we have */ }
+        return (lines.joined(separator: "\n"), truncated)
     }
 
     /// Stop the guest (freeing its host RAM) but keep the on-disk clone bundle so the next
