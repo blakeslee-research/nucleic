@@ -47,6 +47,13 @@ public struct Hello: Sendable, Codable, Equatable {
     public let scopeClaim: DeviceScope
     /// APNs token for background wake (SYNC §6); nil until push ships (M5).
     public let pushToken: String?
+    /// The client's APNs topic — its own bundle id (`Bundle.main.bundleIdentifier`). The relay
+    /// needs this to address pushes: per-channel builds have suffixed bundle ids (…`.beta` /
+    /// …`.canary`), and APNs rejects any push whose `apns-topic` isn't the target app's bundle id
+    /// with `BadTopic`. The host forwards it to the relay so wake + Live Activity pushes carry the
+    /// right topic for *this* phone's build (not a single hardcoded one). Optional on the wire — a
+    /// remote that predates it decodes as `nil` and the relay falls back to its configured topic.
+    public let pushTopic: String?
     /// The build channel this remote was cut from. The host rejects a `hello` whose channel
     /// is incompatible with its own (`ReleaseChannel.isCompatible`). Optional on the wire so a
     /// host talking to a remote that predates the field decodes it as `nil` and skips the gate.
