@@ -16,7 +16,6 @@ struct StartChatComposer: View {
     @State private var auto = false
     @State private var model: String?
     @State private var effort = MobileEfforts.fallback
-    @FocusState private var draftFocused: Bool
     // Advanced options (the Mac new-session sheet's base branch + worktree fields).
     @State private var showOptions = false
     @State private var baseBranch = ""
