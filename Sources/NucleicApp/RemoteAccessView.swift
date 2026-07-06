@@ -203,12 +203,6 @@ private struct MeshMacsView: View {
                     Label("Leave mesh", systemImage: "rectangle.portrait.and.arrow.right")
                 }
             }
-
-            Text(pairedMacs.isEmpty
-                ? "Join your Macs into one mesh so they see each other's sessions — and hand chats off between them. Scanning any member's code joins you to the whole group."
-                : "Every Mac in the mesh shares its sessions live: each sidebar shows the others' chats while they're connected. Joining via any member joins the whole group; leaving forgets every mesh Mac, and this Mac's sessions disappear from them.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .confirmationDialog(
             "Leave the mesh?", isPresented: $confirmLeave, titleVisibility: .visible
