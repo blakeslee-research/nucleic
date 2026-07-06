@@ -184,6 +184,36 @@ test("sendLiveActivityApns uses the liveactivity push type and topic suffix", as
   assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote.push-type.liveactivity");
 });
 
+test("adoptLiveActivityPayload is a content-free silent wake with an adopt marker", () => {
+  const p = adoptLiveActivityPayload() as { aps: Record<string, unknown>; adopt?: unknown };
+  assert.equal(p.aps["content-available"], 1);
+  assert.equal(p.aps.alert, undefined);
+  assert.equal(p.aps.sound, undefined);
+  assert.equal(p.adopt, 1);
+  assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(p)), false);
+});
+
+test("sendApnsAdopt posts a background push at priority 5 with no collapse-id", async () => {
+  const { pem } = await freshKey();
+  const cfg: ApnsConfig = {
+    keyP8: pem, keyId: "ABCDE12345", teamId: "L7UDTQ6F5W", topic: "xyz.blakeslee.nucleic.remote", env: "production",
+  };
+  let captured: { url: string; headers: Record<string, string> } | null = null;
+  const fakeFetch = (async (url: string, init: { headers: Record<string, string> }) => {
+    captured = { url, headers: init.headers };
+    return new Response(null, { status: 200, headers: { "apns-id": "adp" } });
+  }) as unknown as typeof fetch;
+
+  const r = await sendApnsAdopt(cfg, "devtoken", adoptLiveActivityPayload(), T0, fakeFetch);
+  assert.equal(r.status, 200);
+  // Rides the bare device topic (not the .push-type.liveactivity one) — it wakes the app, not the activity.
+  assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote");
+  assert.equal(captured!.headers["apns-push-type"], "background");
+  assert.equal(captured!.headers["apns-priority"], "5");
+  // Must NOT share the approval tickle's collapse-id, or it would evict/coalesce with it.
+  assert.equal(captured!.headers["apns-collapse-id"], undefined);
+});
+
 test("sendApns surfaces an APNS rejection reason", async () => {
   const { pem } = await freshKey();
   const cfg: ApnsConfig = { keyP8: pem, keyId: "K", teamId: "T", topic: "xyz.blakeslee.nucleic.remote", env: "production" };
