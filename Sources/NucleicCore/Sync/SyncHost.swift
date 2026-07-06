@@ -192,9 +192,29 @@ public actor SyncHost {
         }
     }
 
+    /// Request a Live Activity refresh. Coalesced through one serial task so overlapping requests
+    /// (a burst of status broadcasts) can't reorder and let a stale snapshot win — see
+    /// `liveActivityPushPending`.
+    private func scheduleLiveActivityPush() {
+        liveActivityPushPending = true
+        guard liveActivityPushTask == nil else { return }  // the running drainer will pick this up
+        liveActivityPushTask = Task { [weak self] in await self?.drainLiveActivityPushes() }
+    }
+
+    /// Drain coalesced refresh requests one at a time, so pushes never overlap and the freshest
+    /// aggregate is always the last one sent. Re-checks `pending` after each push (a broadcast that
+    /// arrived mid-push is folded into the next iteration rather than racing this one).
+    private func drainLiveActivityPushes() async {
+        while liveActivityPushPending {
+            liveActivityPushPending = false
+            await performLiveActivityPush()
+        }
+        liveActivityPushTask = nil
+    }
+
     /// Recompute the aggregate glance from the host's live sessions and push it to every
     /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
-    private func pushLiveActivity() async {
+    private func performLiveActivityPush() async {
         guard let pushRelay, !liveActivityTokens.isEmpty else { return }
         let snapshot = LiveActivitySnapshot.build(from: await bridge.sessionSummaries())
         for (deviceID, token) in liveActivityTokens {
