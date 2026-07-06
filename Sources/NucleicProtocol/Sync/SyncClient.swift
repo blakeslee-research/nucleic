@@ -50,6 +50,11 @@ public actor SyncClient {
         /// (`ClientMsg.requestPairingCode`) — the `nucleic://pair?d=…` string to show as a QR /
         /// copyable code. `nil` when the host couldn't mint one right now.
         case pairingCode(String?)
+        /// A Mac is trying to join and needs allow/deny, forwarded here so this client can approve
+        /// the join (`ClientMsg.respondMacPair`) instead of walking to the accepting Mac.
+        case macPairRequested(WireMacPairRequest)
+        /// The pending Mac-pair (by `deviceID`) was answered/withdrawn — dismiss the prompt.
+        case macPairResolved(String, Bool)
         case wireError(WireError)
         case failed(String)
         case closed
