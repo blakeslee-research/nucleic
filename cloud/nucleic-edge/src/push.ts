@@ -69,6 +69,10 @@ export interface PushRegisterBody {
   deviceId?: string;
   token?: string;
   env?: string;
+  /** The phone's APNs topic = its own bundle id. Per-channel builds are suffixed
+   * (…`.beta` / …`.canary`); APNs `BadTopic`-rejects a push whose topic isn't the target
+   * app's bundle id, so the host reports it and we address every push to this device with it. */
+  topic?: string;
 }
 
 /** The device-token record. `hostId` scopes wakes: "admin" records predate host auth or
@@ -77,6 +81,9 @@ export interface PushRegisterBody {
 export interface PushTokenRecord {
   token: string;
   env: "sandbox" | "production";
+  /** The device's APNs topic (its bundle id). Absent on records that predate per-channel
+   * topics → the caller falls back to the worker's configured `APNS_TOPIC`. */
+  topic?: string;
   hostId?: string;
 }
 
@@ -91,6 +98,7 @@ export async function registerPushToken(
   if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
   const apsEnv = body.env === "production" ? "production" : "sandbox";
   const record: PushTokenRecord = { token: body.token, env: apsEnv, hostId };
+  if (body.topic) record.topic = body.topic;
   await kv.put(body.deviceId, JSON.stringify(record), { expirationTtl: PUSH_TOKEN_TTL });
   const auth = await kv.get(`hostauth:${hostId}`);
   if (auth) await kv.put(`hostauth:${hostId}`, auth, { expirationTtl: HOST_AUTH_TTL });

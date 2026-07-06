@@ -44,7 +44,9 @@ export interface Env {
   APNS_KEY_P8?: string;
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
-  /** APNS topic = the iOS bundle id, `xyz.blakeslee.nucleic-remote`. */
+  /** Fallback APNS topic = the base iOS bundle id, `xyz.blakeslee.nucleic-remote`. Each device
+   * record carries its own topic (its build's bundle id — per-channel builds are suffixed), so
+   * this only backstops records that predate per-channel topics. */
   APNS_TOPIC?: string;
   /** `sandbox` (default) | `production`. */
   APNS_ENV?: string;

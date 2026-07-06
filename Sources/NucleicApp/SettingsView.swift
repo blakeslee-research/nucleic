@@ -32,6 +32,9 @@ struct SettingsView: View {
             SandboxSettingsTab()
                 .tabItem { Label("Sandbox", systemImage: "shippingbox") }
                 .tag(6 as Int?)
+            MacVMSettingsTab()
+                .tabItem { Label("Virtual Machines", systemImage: "desktopcomputer") }
+                .tag(9 as Int?)
             ControlSettingsTab()
                 .tabItem { Label("Control", systemImage: "lock.shield") }
                 .tag(7 as Int?)
@@ -289,6 +292,140 @@ private struct SandboxSettingsTab: View {
             .opacity(0.5)
         }
         .formStyle(.grouped)
+    }
+}
+
+/// The Virtual Machines tab: the macOS-guest VM service (Apple `Virtualization`). Enables the
+/// `mac_vm_exec` tool — each agent session gets its own isolated macOS VM for Xcode/simulator work,
+/// the per-agent alternative to the shared-host `host_exec` (see docs/MACOS_VM.md). Also drives the
+/// one-time golden base-image build and shows the live VMs.
+private struct MacVMSettingsTab: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(MacVMSettings.serviceEnabledKey) private var serviceEnabled = false
+    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = false
+    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
+    @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
+    @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
+    @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
+    @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
+    @AppStorage(MacVMSettings.maxConcurrentVMsKey)
+    private var maxConcurrent = MacVMSettings.defaultMaxConcurrentVMs
+
+    @State private var baseProgress: MacVMBaseProgress?
+    @State private var runningVMs: [MacVMEntry] = []
+    @State private var buildError: String?
+    @State private var building = false
+
+    private var supported: Bool { store.macVMSupported }
+
+    var body: some View {
+        Form {
+            Section("macOS virtual machines") {
+                Toggle("Enable macOS VM service", isOn: $serviceEnabled)
+                    .disabled(!supported)
+                if !supported {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("Running macOS guests requires Apple silicon.").font(.caption)
+                    }
+                } else {
+                    Text("Gives each sandboxed agent its own isolated macOS VM (the `mac_vm_exec` "
+                        + "tool) for Xcode, the simulators, and codesign — so parallel agents run "
+                        + "Mac builds without colliding on the shared host. Heavy: several GB of RAM "
+                        + "per VM, plus a one-time base-image install.")
+                        .settingsCaption()
+                }
+                Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
+                    .disabled(!serviceEnabled || !supported)
+                Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
+                    .disabled(!serviceEnabled || !supported)
+                if computerUseByDefault {
+                    Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
+                        + "dev simulator. Needs a base image provisioned for it (auto-login, cliclick, "
+                        + "Screen Recording + Accessibility permissions). On a macOS 26 guest, a known VZ "
+                        + "bug can blank app windows in screenshots — use a macOS 15 base image for "
+                        + "reliable app-debugging. See docs/MACOS_VM.md.")
+                        .settingsCaption()
+                }
+            }
+
+            Section("Base image") {
+                if let baseProgress {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(baseProgress.label).font(.caption)
+                        if let fraction = baseProgress.fraction {
+                            ProgressView(value: fraction)
+                        } else {
+                            ProgressView()
+                        }
+                    }
+                } else {
+                    Button {
+                        Task { await runBaseBuild() }
+                    } label: {
+                        Label("Build base image", systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .disabled(!supported || building)
+                    Text("Installs macOS from Apple's restore image (~14 GB), then you provision the "
+                        + "dev toolchain (Xcode, simulators, node, python) once. See docs/MACOS_VM.md "
+                        + "and scripts/build-macos-base.sh. Or point at a prebuilt bundle below.")
+                        .settingsCaption()
+                }
+                if let buildError {
+                    Text(buildError).font(.caption).foregroundStyle(.red)
+                }
+                LabeledContent("Prebuilt base bundle") {
+                    TextField("optional path", text: $basePrebuiltPath)
+                        .textFieldStyle(.roundedBorder)
+                }
+                LabeledContent("Restore image (.ipsw)") {
+                    TextField("optional local path", text: $restoreImagePath)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+            .disabled(!supported)
+
+            Section("Per-session VM resources") {
+                Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
+                Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
+                Stepper("Max concurrent VMs: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
+                Text("macOS caps how many macOS guests run at once (2 on recent releases); extra "
+                    + "agents queue for a VM rather than failing.")
+                    .settingsCaption()
+            }
+            .disabled(!serviceEnabled || !supported)
+
+            if !runningVMs.isEmpty {
+                Section("Running now") {
+                    ForEach(runningVMs, id: \.name) { vm in
+                        LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task { await poll() }
+    }
+
+    private func runBaseBuild() async {
+        building = true
+        buildError = nil
+        defer { building = false }
+        do {
+            let path = restoreImagePath.trimmingCharacters(in: .whitespaces)
+            try await store.buildMacVMBaseImage(localRestoreImagePath: path.isEmpty ? nil : path)
+        } catch {
+            buildError = "\(error)"
+        }
+    }
+
+    /// Poll base-build progress + the live VM list while the tab is open.
+    private func poll() async {
+        while !Task.isCancelled {
+            baseProgress = await store.macVMBaseProgress()
+            runningVMs = await store.runningMacVMs()
+            try? await Task.sleep(for: .seconds(2))
+        }
     }
 }
 

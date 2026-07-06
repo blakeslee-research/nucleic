@@ -511,6 +511,112 @@ public enum ContainerServiceSettings {
     }
 }
 
+/// App-wide settings for the **macOS-guest VM** service (Apple `Virtualization` framework) — the
+/// Mac-native sibling of ``ContainerServiceSettings``. Where the Linux container gives agents the
+/// cross-platform toolchain, a macOS VM gives them a real, isolated Mac (Xcode, the simulators,
+/// codesign) for end-to-end testing — one per session, so several agents run Mac work at once
+/// without colliding on the single shared host the way `host_exec` does.
+///
+/// Reads through ``ContainerServiceSettings/defaults`` so the same task-local test-suite binding
+/// (`ContainerServiceSettings.withDefaults`) isolates these switches too, and so production always
+/// resolves to `.standard`.
+public enum MacVMSettings {
+    private static var defaults: UserDefaults { ContainerServiceSettings.defaults }
+
+    /// Master switch. Off → the `mac_vm_exec` tool is never exposed and no macOS VM is booted,
+    /// regardless of any per-session setting. Off by default: a macOS guest is heavy (several GB of
+    /// host RAM each, plus a large one-time base-image install), so it's strictly opt-in.
+    public static let serviceEnabledKey = "nucleic.macvm.serviceEnabled"
+
+    /// When on, sandboxed sessions expose `mac_vm_exec` (their own isolated macOS VM) by default.
+    /// Only meaningful while the macOS-VM service (above) is on. Off by default.
+    public static let exposeByDefaultKey = "nucleic.macvm.exposeByDefault"
+
+    /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
+    /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`
+    /// because it needs a base image provisioned for it (auto-login, cliclick, pre-granted Screen
+    /// Recording + Accessibility TCC — see docs/MACOS_VM.md); a headless (exec-only) base image can't
+    /// serve it. Off by default; only meaningful while the service is on.
+    public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
+
+    /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
+    /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
+    /// → the engine builds its own golden base under the storage root (install from the restore image,
+    /// then provision the toolchain).
+    public static let basePrebuiltPathKey = "nucleic.macvm.basePrebuiltPath"
+
+    /// Optional path to a local macOS restore `.ipsw`. Empty → the engine fetches
+    /// `VZMacOSRestoreImage.latestSupported` over the network (~14 GB) the first time it builds a base.
+    public static let restoreImagePathKey = "nucleic.macvm.restoreImagePath"
+
+    /// Per-session guest resource ceilings. Applied to the cloned VM at boot; `0`/unset → the defaults.
+    public static let vmCPUsKey = "nucleic.macvm.cpus"
+    public static let vmMemoryGiBKey = "nucleic.macvm.memoryGiB"
+    /// Base-disk size (GiB) the golden base is installed into; clones inherit it copy-on-write.
+    public static let baseDiskGiBKey = "nucleic.macvm.baseDiskGiB"
+    /// Ceiling on concurrently *running* macOS guests. macOS has historically capped simultaneous
+    /// macOS-guest VMs (2 on recent releases); the manager enforces this so a fan-out of agents
+    /// queues rather than failing an over-limit `VZVirtualMachine.start`. Adjust if a future OS lifts it.
+    public static let maxConcurrentVMsKey = "nucleic.macvm.maxConcurrent"
+    /// The in-guest account Nucleic SSHes in as (baked into the base by provisioning).
+    public static let sshUserKey = "nucleic.macvm.sshUser"
+
+    public static let defaultVMCPUs = 4
+    /// macOS guests want more than a Linux container: 8 GiB keeps Xcode/simulator responsive.
+    public static let defaultVMMemoryGiB = 8
+    public static let defaultBaseDiskGiB = 96
+    public static let defaultIdleTimeoutSeconds = 900
+    public static let defaultMaxConcurrentVMs = 2
+    public static let defaultSSHUser = "agent"
+
+    /// Whether the macOS-VM service is enabled app-wide.
+    public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
+
+    /// Whether sandboxed sessions expose `mac_vm_exec` by default (only while the service is on).
+    public static var exposeByDefault: Bool {
+        serviceEnabled && defaults.bool(forKey: exposeByDefaultKey)
+    }
+
+    /// Whether sandboxed sessions expose `mac_vm_computer` (GUI computer-use) by default (only while
+    /// the service is on). Requires a computer-use-provisioned base image.
+    public static var computerUseByDefault: Bool {
+        serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
+    }
+
+    /// Configured prebuilt-base path, or `nil`/empty when unset.
+    public static var basePrebuiltPath: String? {
+        let v = (defaults.string(forKey: basePrebuiltPathKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    /// Configured local restore-image path, or `nil`/empty when unset.
+    public static var restoreImagePath: String? {
+        let v = (defaults.string(forKey: restoreImagePathKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    /// Configured SSH account name, or the default.
+    public static var sshUser: String {
+        let v = (defaults.string(forKey: sshUserKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? defaultSSHUser : v
+    }
+
+    private static func resource(_ key: String, default fallback: Int) -> Int {
+        let v = defaults.integer(forKey: key)
+        return v > 0 ? v : fallback
+    }
+
+    public static var vmCPUs: Int { resource(vmCPUsKey, default: defaultVMCPUs) }
+    public static var vmMemoryGiB: Int { resource(vmMemoryGiBKey, default: defaultVMMemoryGiB) }
+    public static var baseDiskGiB: Int { resource(baseDiskGiBKey, default: defaultBaseDiskGiB) }
+    public static var maxConcurrentVMs: Int {
+        resource(maxConcurrentVMsKey, default: defaultMaxConcurrentVMs)
+    }
+}
+
 /// A registered git repository plus per-project configuration.
 public struct Project: Identifiable, Sendable, Codable, Equatable {
     public let id: ProjectID

@@ -1,0 +1,428 @@
+import Foundation
+#if arch(arm64)
+import Virtualization
+#endif
+
+/// Carries a value across an isolation boundary the compiler can't prove safe. Used to hand a
+/// freshly-created, not-yet-shared non-`Sendable` VZ object (e.g. `VZMacOSRestoreImage`) out of a
+/// framework completion handler through a `CheckedContinuation` — the object is created inside the
+/// callback and touched nowhere else until it lands on the engine actor, so the transfer is a
+/// disconnected hand-off despite the type lacking a `Sendable` conformance.
+struct UncheckedSendableBox<T>: @unchecked Sendable { let value: T }
+
+/// On-disk layout of one macOS **VM bundle** — the golden base or a per-session clone. Mirrors the
+/// bundle Apple's "Running macOS in a virtual machine on Apple silicon" sample uses: the platform
+/// identity (`HardwareModel` + `MachineIdentifier`), the writable NVRAM (`AuxiliaryStorage`), and the
+/// system disk (`Disk.img`). `MACAddress` (our addition) pins the clone's NAT MAC so its DHCP lease is
+/// findable; `bundle.json` records how it was built.
+public struct MacVMBundle: Sendable, Equatable {
+    public let root: URL
+    public init(root: URL) { self.root = root }
+
+    public var hardwareModelURL: URL { root.appendingPathComponent("HardwareModel") }
+    public var machineIdentifierURL: URL { root.appendingPathComponent("MachineIdentifier") }
+    public var auxiliaryStorageURL: URL { root.appendingPathComponent("AuxiliaryStorage") }
+    public var diskImageURL: URL { root.appendingPathComponent("Disk.img") }
+    public var macAddressURL: URL { root.appendingPathComponent("MACAddress") }
+    public var metadataURL: URL { root.appendingPathComponent("bundle.json") }
+
+    /// True when every artifact needed to boot the guest is present.
+    public var isComplete: Bool {
+        let fm = FileManager.default
+        return [hardwareModelURL, machineIdentifierURL, auxiliaryStorageURL, diskImageURL]
+            .allSatisfy { fm.fileExists(atPath: $0.path) }
+    }
+}
+
+extension MacVMEngine {
+    // MARK: - Base bundle resolution
+
+    /// Resolve the golden base bundle to clone from, without ever kicking off the (heavy, interactive)
+    /// build implicitly. Order: a user-supplied **prebuilt** bundle if configured and complete, else
+    /// the engine's own built base if present. When neither exists, throw `.baseImageMissing` with a
+    /// pointer to the explicit build path — the ~14 GB install + toolchain provisioning is a deliberate
+    /// one-time action (Settings ▸ Virtual Machines ▸ Build base image, `macvm-spike`, or
+    /// `scripts/build-macos-base.sh`), never a surprise on an agent's first turn.
+    func ensureBaseBundle() async throws -> MacVMBundle {
+        if let prebuilt = MacVMSettings.basePrebuiltPath {
+            let bundle = MacVMBundle(root: URL(fileURLWithPath: prebuilt))
+            if bundle.isComplete { return bundle }
+            throw MacVMError.baseImageMissing(
+                "the configured prebuilt base at \(prebuilt) is missing its VM artifacts")
+        }
+        let built = MacVMBundle(root: builtBaseDir)
+        if built.isComplete { return built }
+        throw MacVMError.baseImageMissing(
+            "no base macOS image has been built yet. Build it once via Settings ▸ Virtual Machines ▸ "
+                + "Build base image, or `scripts/build-macos-base.sh`.")
+    }
+
+    // MARK: - Cloning
+
+    /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
+    /// large system disk (instant + space-efficient on APFS), and assign a fresh NAT MAC. Returns the
+    /// assigned MAC. The clone is what the session actually boots — the base stays pristine.
+    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle) throws -> String {
+        let fm = FileManager.default
+        do {
+            try? fm.removeItem(at: dest.root)
+            try fm.createDirectory(at: dest.root, withIntermediateDirectories: true)
+            try fm.copyItem(at: base.hardwareModelURL, to: dest.hardwareModelURL)
+            try fm.copyItem(at: base.machineIdentifierURL, to: dest.machineIdentifierURL)
+            // Aux storage (NVRAM) must be per-VM writable, so each clone gets its own copy.
+            try fm.copyItem(at: base.auxiliaryStorageURL, to: dest.auxiliaryStorageURL)
+            // The multi-GB system disk: clone copy-on-write via clonefile(2). Falls back to a full
+            // copy on a non-APFS volume (clonefile returns non-zero).
+            if clonefile(base.diskImageURL.path, dest.diskImageURL.path, 0) != 0 {
+                try fm.copyItem(at: base.diskImageURL, to: dest.diskImageURL)
+            }
+        } catch {
+            throw MacVMError.cloneFailed(String(describing: error))
+        }
+        let mac = Self.randomMAC()
+        try? mac.write(to: dest.macAddressURL, atomically: true, encoding: .utf8)
+        return mac
+    }
+
+    // MARK: - Host SSH key
+
+    /// Ensure the host SSH keypair exists (generating an ed25519 pair with `ssh-keygen` on first use);
+    /// return the public key text, which provisioning bakes into the base's `agent` account so Nucleic
+    /// can log in without a password.
+    @discardableResult
+    func ensureSSHKey() throws -> String {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: sshKeyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: sshKeyURL.path) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+            p.arguments = ["-t", "ed25519", "-N", "", "-C", "nucleic-macvm", "-f", sshKeyURL.path]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            try p.run()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else {
+                throw MacVMError.provisionFailed("ssh-keygen exited \(p.terminationStatus)")
+            }
+        }
+        return try String(contentsOf: sshPublicKeyURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+#if arch(arm64)
+extension MacVMEngine {
+    // MARK: - VM configuration builder
+
+    /// Assemble the `VZVirtualMachineConfiguration` for a bundle: reconstruct the persisted Mac
+    /// platform (hardware model + machine identifier + this bundle's aux storage), clamp CPU/memory to
+    /// the framework's allowed range, and attach the standard device set. A display, keyboard, and
+    /// trackpad are included so the *same* config can be shown in a window while provisioning the base
+    /// (Setup Assistant needs a display); clones run headless and simply never present the view.
+    func buildConfiguration(
+        bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
+    ) throws -> VZVirtualMachineConfiguration {
+        let config = VZVirtualMachineConfiguration()
+        config.platform = try loadMacPlatform(bundle: bundle)
+        config.bootLoader = VZMacOSBootLoader()
+
+        config.cpuCount = Self.clampCPU(cpus)
+        config.memorySize = Self.clampMemory(UInt64(memoryGiB) * 1024 * 1024 * 1024)
+
+        // System disk (this bundle's writable Disk.img).
+        let attachment = try VZDiskImageStorageDeviceAttachment(url: bundle.diskImageURL, readOnly: false)
+        config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
+
+        // NAT networking with this clone's pinned MAC (so its DHCP lease is discoverable). NAT needs
+        // no restricted entitlement — deliberately NOT bridged (`com.apple.vm.networking` would get an
+        // ad-hoc-signed binary killed at launch; see signing/spike.entitlements).
+        let net = VZVirtioNetworkDeviceConfiguration()
+        net.macAddress = VZMACAddress(string: mac) ?? VZMACAddress.randomLocallyAdministered()
+        net.attachment = VZNATNetworkDeviceAttachment()
+        config.networkDevices = [net]
+
+        config.graphicsDevices = [Self.makeGraphics()]
+        config.keyboards = [VZMacKeyboardConfiguration()]
+        config.pointingDevices = [VZMacTrackpadConfiguration()]
+        config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+        config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+
+        // Shared host directories → virtiofs. The macOS guest auto-mounts the automount-tagged device
+        // under `/Volumes/My Shared Files/<name>/`, no in-guest action required.
+        if !mounts.isEmpty {
+            var shares: [String: VZSharedDirectory] = [:]
+            for m in mounts {
+                shares[m.name] = VZSharedDirectory(
+                    url: URL(fileURLWithPath: m.host), readOnly: m.readOnly)
+            }
+            let fs = VZVirtioFileSystemDeviceConfiguration(
+                tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag)
+            fs.share = VZMultipleDirectoryShare(directories: shares)
+            config.directorySharingDevices = [fs]
+        }
+
+        try config.validate()
+        return config
+    }
+
+    /// Reconstruct the Mac platform from a bundle's persisted identity + this bundle's aux storage.
+    private func loadMacPlatform(bundle: MacVMBundle) throws -> VZMacPlatformConfiguration {
+        let platform = VZMacPlatformConfiguration()
+        platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: bundle.auxiliaryStorageURL)
+
+        guard let hwData = try? Data(contentsOf: bundle.hardwareModelURL),
+            let hardwareModel = VZMacHardwareModel(dataRepresentation: hwData)
+        else { throw MacVMError.startFailed("unreadable hardware model in bundle") }
+        guard hardwareModel.isSupported else {
+            throw MacVMError.startFailed("this Mac can't run the base image's hardware model")
+        }
+        platform.hardwareModel = hardwareModel
+
+        guard let idData = try? Data(contentsOf: bundle.machineIdentifierURL),
+            let machineIdentifier = VZMacMachineIdentifier(dataRepresentation: idData)
+        else { throw MacVMError.startFailed("unreadable machine identifier in bundle") }
+        platform.machineIdentifier = machineIdentifier
+        return platform
+    }
+
+    static func makeGraphics() -> VZMacGraphicsDeviceConfiguration {
+        let g = VZMacGraphicsDeviceConfiguration()
+        g.displays = [
+            VZMacGraphicsDisplayConfiguration(widthInPixels: 1920, heightInPixels: 1200, pixelsPerInch: 80)
+        ]
+        return g
+    }
+
+    static func clampCPU(_ requested: Int) -> Int {
+        var n = requested
+        n = max(n, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
+        n = min(n, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+        // Never claim more than the host has, less one core for the host itself.
+        n = min(n, max(1, ProcessInfo.processInfo.processorCount - 1))
+        return max(1, n)
+    }
+
+    static func clampMemory(_ requested: UInt64) -> UInt64 {
+        var m = requested
+        m = max(m, VZVirtualMachineConfiguration.minimumAllowedMemorySize)
+        m = min(m, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+        return m
+    }
+
+    // MARK: - Base install (one-time)
+
+    /// Build the golden base bundle: resolve a macOS restore image (a configured local `.ipsw`, or the
+    /// latest supported fetched over the network), install macOS into a fresh bundle, and record
+    /// metadata. This installs a *clean* macOS — the guest then sits at Setup Assistant. Turning it into
+    /// a usable base (an `agent` account, Remote Login on, the dev toolchain, Nucleic's SSH key) is the
+    /// **provisioning** step, driven from a display session + `scripts/provision-macos-guest.sh`
+    /// (see docs/MACOS_VM.md); Apple provides no unattended-install path for macOS guests outside MDM.
+    ///
+    /// Long-running (a ~14 GB download on first use, then a multi-minute install); `progress` is
+    /// reported through ``currentBaseProgress()``. Intended to be invoked explicitly (settings action /
+    /// spike / script), never lazily on an agent turn.
+    public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {
+        guard Self.isSupported else {
+            throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        }
+        // Serialize base builds: two concurrent ones share the `base.building` temp path and would
+        // delete each other's work-in-progress. The check+set is atomic on the actor (no await between).
+        guard !baseBuilding else {
+            throw MacVMError.installFailed("a base image build is already in progress")
+        }
+        baseBuilding = true
+        defer { baseBuilding = false }
+        try ensureSSHKey()
+        let fm = FileManager.default
+        try fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
+
+        let restoreURL = try await resolveRestoreImage(localPath: localRestoreImagePath)
+        let restoreImage = try await Self.loadRestoreImage(at: restoreURL)
+        guard let requirements = restoreImage.mostFeaturefulSupportedConfiguration,
+            requirements.hardwareModel.isSupported
+        else {
+            throw MacVMError.installFailed("the restore image isn't supported on this Mac")
+        }
+
+        baseProgress = MacVMBaseProgress(phase: .installing, fraction: 0)
+        // Build into a temp bundle, then publish atomically so an interrupted install never leaves a
+        // half-built base that `ensureBaseBundle` would treat as usable.
+        let tmpBundle = MacVMBundle(
+            root: storageRoot.appendingPathComponent("base.building", isDirectory: true))
+        try? fm.removeItem(at: tmpBundle.root)
+        try fm.createDirectory(at: tmpBundle.root, withIntermediateDirectories: true)
+
+        do {
+            try createInstallPlatform(into: tmpBundle, requirements: requirements)
+            try Self.createDiskImage(
+                at: tmpBundle.diskImageURL,
+                sizeBytes: UInt64(MacVMSettings.baseDiskGiB) * 1024 * 1024 * 1024)
+
+            let config = try buildConfiguration(
+                bundle: tmpBundle,
+                cpus: max(requirements.minimumSupportedCPUCount, MacVMSettings.defaultVMCPUs),
+                memoryGiB: MacVMSettings.defaultVMMemoryGiB,
+                mac: Self.randomMAC(), mounts: [])
+
+            let instance = MacVMInstance(configuration: config, label: "base-install")
+            try await instance.installMacOS(restoreImageURL: restoreURL) { [weak self] fraction in
+                Task { await self?.setBaseProgress(.init(phase: .installing, fraction: fraction)) }
+            }
+            await instance.stop()
+
+            try? Data("{\"installed\":true,\"provisioned\":false}".utf8).write(to: tmpBundle.metadataURL)
+            // Publish.
+            try? fm.removeItem(at: builtBaseDir)
+            try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
+            baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
+        } catch {
+            try? fm.removeItem(at: tmpBundle.root)
+            baseProgress = nil
+            if let e = error as? MacVMError { throw e }
+            throw MacVMError.installFailed(String(describing: error))
+        }
+    }
+
+    func setBaseProgress(_ p: MacVMBaseProgress) { baseProgress = p }
+
+    /// Create a fresh install-time platform: a new aux storage bound to the restore image's hardware
+    /// model, a new machine identifier, and both persisted into the bundle for later reload.
+    private func createInstallPlatform(
+        into bundle: MacVMBundle, requirements: VZMacOSConfigurationRequirements
+    ) throws {
+        let platform = VZMacPlatformConfiguration()
+        let aux = try VZMacAuxiliaryStorage(
+            creatingStorageAt: bundle.auxiliaryStorageURL,
+            hardwareModel: requirements.hardwareModel, options: [])
+        platform.auxiliaryStorage = aux
+        platform.hardwareModel = requirements.hardwareModel
+        platform.machineIdentifier = VZMacMachineIdentifier()
+        try platform.hardwareModel.dataRepresentation.write(to: bundle.hardwareModelURL)
+        try platform.machineIdentifier.dataRepresentation.write(to: bundle.machineIdentifierURL)
+    }
+
+    /// Resolve the restore image to a local `.ipsw` path: use the configured local file if present,
+    /// otherwise fetch the latest supported and download it (cached under `restore/`).
+    private func resolveRestoreImage(localPath: String?) async throws -> URL {
+        if let localPath = localPath ?? MacVMSettings.restoreImagePath {
+            let url = URL(fileURLWithPath: localPath)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw MacVMError.installFailed("restore image not found at \(localPath)")
+            }
+            return url
+        }
+        let cached = restoreDir.appendingPathComponent("latest.ipsw")
+        if FileManager.default.fileExists(atPath: cached.path) { return cached }
+
+        baseProgress = MacVMBaseProgress(phase: .downloadingRestoreImage, fraction: 0)
+        let latest = try await Self.fetchLatestRestoreImage()
+        try await downloadFile(from: latest.url, to: cached) { [weak self] fraction in
+            Task { await self?.setBaseProgress(.init(phase: .downloadingRestoreImage, fraction: fraction)) }
+        }
+        return cached
+    }
+
+    /// Retains a KVO observation across an async operation. `NSKeyValueObservation` stops firing the
+    /// moment it deinits, so a progress observation must be held until the download completes — a bare
+    /// `withExtendedLifetime` wouldn't span the async gap.
+    private final class ProgressRetainer: @unchecked Sendable {
+        var observation: NSKeyValueObservation?
+    }
+
+    /// Download a URL to `dest`, reporting `\.fractionCompleted` as it streams (the restore image is
+    /// ~14 GB, so a determinate bar matters).
+    private func downloadFile(
+        from url: URL, to dest: URL, onFraction: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let retainer = ProgressRetainer()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let task = URLSession.shared.downloadTask(with: url) { tmp, _, error in
+                retainer.observation?.invalidate()  // keeps `retainer` (hence the observation) alive to here
+                if let error { cont.resume(throwing: error); return }
+                guard let tmp else {
+                    cont.resume(throwing: MacVMError.installFailed("download produced no file"))
+                    return
+                }
+                do {
+                    try? FileManager.default.removeItem(at: dest)
+                    try FileManager.default.moveItem(at: tmp, to: dest)
+                    cont.resume()
+                } catch { cont.resume(throwing: error) }
+            }
+            retainer.observation = task.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
+                onFraction(p.fractionCompleted)
+            }
+            task.resume()
+        }
+    }
+
+    // MARK: - Restore-image API bridges (completion-handler → async)
+
+    static func fetchLatestRestoreImage() async throws -> VZMacOSRestoreImage {
+        // `VZMacOSRestoreImage` isn't Sendable; box it to cross the completion-handler → continuation
+        // boundary (it's freshly minted here and untouched until it reaches the actor — a safe hand-off).
+        let box: UncheckedSendableBox<VZMacOSRestoreImage> = try await withCheckedThrowingContinuation {
+            cont in
+            VZMacOSRestoreImage.fetchLatestSupported { result in
+                switch result {
+                case .success(let image): cont.resume(returning: UncheckedSendableBox(value: image))
+                case .failure(let error): cont.resume(throwing: error)
+                }
+            }
+        }
+        return box.value
+    }
+
+    static func loadRestoreImage(at url: URL) async throws -> VZMacOSRestoreImage {
+        let box: UncheckedSendableBox<VZMacOSRestoreImage> = try await withCheckedThrowingContinuation {
+            cont in
+            VZMacOSRestoreImage.load(from: url) { result in
+                switch result {
+                case .success(let image): cont.resume(returning: UncheckedSendableBox(value: image))
+                case .failure(let error): cont.resume(throwing: error)
+                }
+            }
+        }
+        return box.value
+    }
+
+    /// Create a sparse disk image file of `sizeBytes` (grows on demand on APFS).
+    static func createDiskImage(at url: URL, sizeBytes: UInt64) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) { return }
+        guard fm.createFile(atPath: url.path, contents: nil) else {
+            throw MacVMError.installFailed("could not create disk image at \(url.path)")
+        }
+        let fh = try FileHandle(forWritingTo: url)
+        defer { try? fh.close() }
+        try fh.truncate(atOffset: sizeBytes)
+    }
+}
+
+extension MacVMInstance {
+    /// Install macOS into this instance's VM from a restore `.ipsw`, reporting install progress. Runs
+    /// the `VZMacOSInstaller` on the VM queue (as required) and resumes when it finishes or errors.
+    func installMacOS(
+        restoreImageURL: URL, progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                let installer = VZMacOSInstaller(
+                    virtualMachine: vm, restoringFromImageAt: restoreImageURL)
+                let observation = installer.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
+                    progress(p.fractionCompleted)
+                }
+                installer.install { result in
+                    observation.invalidate()
+                    switch result {
+                    case .success: cont.resume()
+                    case .failure(let error): cont.resume(throwing: error)
+                    }
+                }
+            }
+        }
+    }
+}
+#endif

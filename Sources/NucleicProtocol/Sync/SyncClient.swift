@@ -68,6 +68,7 @@ public actor SyncClient {
     private let deviceLabel: String
     private let scopeClaim: DeviceScope
     private let pushToken: String?
+    private let pushTopic: String?
     private let releaseChannel: ReleaseChannel?
     private let deviceKind: String?
     private let clientCaps: WireClientCapabilities?
@@ -98,6 +99,7 @@ public actor SyncClient {
         channel: any FrameChannel, identity: DeviceIdentity, hostStaticKey: Data,
         mode: Mode, deviceID: String, deviceLabel: String,
         scopeClaim: DeviceScope = .control, pushToken: String? = nil,
+        pushTopic: String? = nil,
         releaseChannel: ReleaseChannel? = nil,
         deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
         addresses: PeerAddresses? = nil
@@ -110,6 +112,7 @@ public actor SyncClient {
         self.deviceLabel = deviceLabel
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
+        self.pushTopic = pushTopic
         self.releaseChannel = releaseChannel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
@@ -213,7 +216,8 @@ public actor SyncClient {
     private func helloWelcome() async throws {
         let hello = Hello(
             deviceID: deviceID, deviceLabel: deviceLabel,
-            scopeClaim: scopeClaim, pushToken: pushToken, channel: releaseChannel,
+            scopeClaim: scopeClaim, pushToken: pushToken, pushTopic: pushTopic,
+            channel: releaseChannel,
             deviceKind: deviceKind, clientCaps: clientCaps, addresses: addresses)
         send(.hello(hello))
         guard let frame = await nextFrame() else { throw WireError(code: .unauthorized, message: "closed before welcome") }

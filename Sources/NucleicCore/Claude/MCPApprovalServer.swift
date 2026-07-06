@@ -118,6 +118,99 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_exec` tool call: the agent asks to run a shell command inside its session's isolated
+    /// **macOS guest VM** (Apple Virtualization framework) — for Mac-only work like `xcodebuild`, an
+    /// `xcrun simctl` simulator run, or `codesign`. Unlike `host_exec` (which escapes onto the one
+    /// shared host), each session gets its own VM with its own Mac toolchain, so parallel Mac builds
+    /// don't thrash the one shared host. The handler suspends (like `approve`) until the user
+    /// approves and the in-VM command finishes, then returns its output. Always gated; never
+    /// auto-approved.
+    public struct MacVMExecCall: Sendable {
+        public let command: String
+        /// The agent's stated justification for why this needs the macOS VM (rather than the Linux
+        /// container). Required by the schema and enforced at the choke point; surfaced on the approval
+        /// card as an *unverified claim*.
+        public let reason: String
+        public init(command: String, reason: String = "") {
+            self.command = command
+            self.reason = reason
+        }
+    }
+
+    public enum MacVMExecReply: Sendable {
+        case denied(message: String)
+        case ran(exitCode: Int32, stdout: String, stderr: String)
+
+        /// Text-block JSON the agent reads back from the tool result (same shape as `host_exec`).
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .ran(let exitCode, let stdout, let stderr):
+                return JSONValue.object([
+                    "exit_code": .number(Double(exitCode)),
+                    "stdout": .string(stdout),
+                    "stderr": .string(stderr),
+                ]).canonicalString()
+            }
+        }
+    }
+
+    /// A `mac_vm_computer` tool call: one **computer-use action** against the session's macOS VM —
+    /// the agent driving the guest's GUI like its own Mac (Anthropic computer-use shape). The handler
+    /// performs the action in the guest over SSH and returns a fresh screenshot so the agent can see
+    /// the result. Runs inside the isolated, disposable VM, so — unlike `host_exec`/`mac_vm_exec` — it
+    /// is NOT per-action approval-gated (a per-click prompt would make a navigation loop unusable);
+    /// exposure is the opt-in boundary.
+    public struct MacVMComputerCall: Sendable {
+        /// The action verb: `screenshot`, `left_click`, `right_click`, `double_click`, `mouse_move`,
+        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`.
+        public let action: String
+        /// Target point (screen pixels; the screenshot is 1:1 so the agent targets what it sees).
+        public let x: Int?
+        public let y: Int?
+        /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`), or
+        /// `launch_app` (an application name).
+        public let text: String?
+        /// For `scroll`: `up`/`down`/`left`/`right` and a click/step amount.
+        public let scrollDirection: String?
+        public let scrollAmount: Int?
+        /// For `wait`: milliseconds to pause before the screenshot (e.g. let a window open).
+        public let durationMs: Int?
+
+        public init(
+            action: String, x: Int? = nil, y: Int? = nil, text: String? = nil,
+            scrollDirection: String? = nil, scrollAmount: Int? = nil, durationMs: Int? = nil
+        ) {
+            self.action = action
+            self.x = x
+            self.y = y
+            self.text = text
+            self.scrollDirection = scrollDirection
+            self.scrollAmount = scrollAmount
+            self.durationMs = durationMs
+        }
+    }
+
+    public enum MacVMComputerReply: Sendable {
+        case denied(message: String)
+        /// The action ran; `text` is a short summary (e.g. cursor position / screen size), and
+        /// `imageBase64` is the post-action screenshot as base64 JPEG (nil only if capture failed).
+        case ok(text: String, imageBase64: String?)
+
+        /// Denial JSON for the text-only failure path.
+        public func deniedJSON() -> String {
+            if case .denied(let message) = self {
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            }
+            return JSONValue.object([:]).canonicalString()
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
@@ -202,6 +295,8 @@ public actor MCPApprovalServer {
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
+    public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
+    public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
@@ -229,6 +324,14 @@ public actor MCPApprovalServer {
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
     /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
+    public static let macVMExecToolName = "mac_vm_exec"
+    /// Fully-qualified name — pre-allowed like `host_exec` so the call reaches our handler directly
+    /// (the handler is the sole gate). Only advertised when a handler is registered.
+    public static let qualifiedMacVMExecToolName = "mcp__nucleic__mac_vm_exec"
+    public static let macVMComputerToolName = "mac_vm_computer"
+    /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
+    /// (no per-action prompt). Only advertised when a handler is registered.
+    public static let qualifiedMacVMComputerToolName = "mcp__nucleic__mac_vm_computer"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -241,6 +344,8 @@ public actor MCPApprovalServer {
     private var handlers: [String: Handler] = [:]
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
+    private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
+    private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
@@ -479,6 +584,8 @@ public actor MCPApprovalServer {
         handlers.removeAll()
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
+        macVMExecHandlers.removeAll()
+        macVMComputerHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
@@ -497,6 +604,18 @@ public actor MCPApprovalServer {
     /// in `tools/list` for this token and routes calls to the host runner (HOST_EXEC).
     public func registerHostExec(token: String, handler: @escaping HostExecHandler) {
         hostExecHandlers[token] = handler
+    }
+
+    /// Register the per-session `mac_vm_exec` handler. Registering it both advertises the tool in
+    /// `tools/list` for this token and routes calls to the macOS-VM runner (see docs/MACOS_VM.md).
+    public func registerMacVMExec(token: String, handler: @escaping MacVMExecHandler) {
+        macVMExecHandlers[token] = handler
+    }
+
+    /// Register the per-session `mac_vm_computer` handler. Registering it both advertises the tool in
+    /// `tools/list` for this token and routes computer-use actions to the macOS-VM GUI driver.
+    public func registerMacVMComputer(token: String, handler: @escaping MacVMComputerHandler) {
+        macVMComputerHandlers[token] = handler
     }
 
     /// Register the per-session `git` interceptor report handler under the same bearer token.
@@ -520,6 +639,8 @@ public actor MCPApprovalServer {
         handlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
+        macVMExecHandlers.removeValue(forKey: token)
+        macVMComputerHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -791,6 +912,96 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise mac_vm_exec when this session opted into the macOS VM.
+            if macVMExecHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMExecToolName),
+                        "description": .string(
+                            "Run a command inside this session's isolated macOS VM (Apple "
+                                + "Virtualization) — a real, disposable Mac separate from both this Linux "
+                                + "sandbox AND the shared host. Use it for macOS-only work that needs a "
+                                + "full Mac: `xcodebuild`, `xcrun simctl` (booting/driving iOS/other "
+                                + "simulators), running a built .app, `codesign`/notarization, or any "
+                                + "true end-to-end test of a Mac/iOS build. PREFER this over `host_exec` "
+                                + "for such work: each agent gets its OWN VM with its own Mac "
+                                + "toolchain, so parallel Mac builds don't thrash the ONE shared Mac the "
+                                + "way host_exec does (host_exec escapes onto that single shared host). Do "
+                                + "NOT use it for work the Linux container already does (JavaScript, "
+                                + "Python, C/C++, ordinary shell/file/git) — that belongs in the "
+                                + "container. The command runs over SSH in the VM; the session's repo is "
+                                + "shared into the VM under \"/Volumes/My Shared Files/\". Pass a single "
+                                + "shell `command` (combine build + run, e.g. \"xcodebuild -scheme App "
+                                + "test\"), plus `reason`: why this needs the macOS VM specifically. "
+                                + "Returns {exit_code, stdout, stderr}. Every call needs explicit user "
+                                + "approval and is NEVER auto-approved."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "command": .object(["type": .string("string")]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why this command needs the macOS VM (a Mac-only toolchain: "
+                                            + "Xcode, the simulators, codesign) rather than the Linux "
+                                            + "container. Required; empty or vague reasons are rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise mac_vm_computer when this session opted into VM computer-use.
+            if macVMComputerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMComputerToolName),
+                        "description": .string(
+                            "Drive the GUI of this session's isolated macOS VM like your own Mac — a "
+                                + "computer-use loop for a real, disposable Mac. Use it to SEE and "
+                                + "operate the desktop when a command isn't enough: visually debug a "
+                                + "macOS/iOS app you built (launch it, look at its window, click through "
+                                + "it), drive Xcode or the Simulator UI, or verify how something looks. "
+                                + "Each call performs ONE `action` and returns a fresh screenshot of the "
+                                + "VM screen, so work in a loop: screenshot → decide → act → screenshot. "
+                                + "The screenshot is the full screen at its native pixels, so target "
+                                + "`x`,`y` exactly as you see them. Actions: `screenshot` (just look); "
+                                + "`left_click`/`right_click`/`double_click` at `x`,`y`; `mouse_move` to "
+                                + "`x`,`y`; `left_click_drag` to `x`,`y` (from the current cursor); "
+                                + "`type` the literal `text`; `key` a chord in `text` (e.g. \"cmd+s\", "
+                                + "\"return\", \"tab\", \"cmd+shift+4\"); `scroll` with "
+                                + "`scroll_direction`+`scroll_amount`; `launch_app` the app named in "
+                                + "`text` (e.g. \"Safari\", \"Xcode\"); `cursor_position`; `wait` "
+                                + "`duration_ms` (let a window open). This runs in the VM sandbox, so "
+                                + "actions are NOT individually approval-gated. Prefer `mac_vm_exec` for "
+                                + "headless build/test commands; use this when you need to look at or "
+                                + "operate the screen."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "action": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "One of: screenshot, left_click, right_click, double_click, "
+                                            + "mouse_move, left_click_drag, type, key, scroll, "
+                                            + "cursor_position, launch_app, wait."),
+                                ]),
+                                "x": .object(["type": .string("integer")]),
+                                "y": .object(["type": .string("integer")]),
+                                "text": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Text to type, a key/chord for `key`, or an app name for "
+                                            + "`launch_app`."),
+                                ]),
+                                "scroll_direction": .object(["type": .string("string")]),
+                                "scroll_amount": .object(["type": .string("integer")]),
+                                "duration_ms": .object(["type": .string("integer")]),
+                            ]),
+                            "required": .array([.string("action")]),
+                        ]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
@@ -833,6 +1044,47 @@ public actor MCPApprovalServer {
                 // Suspends until the user approves and the host command finishes (HOST_EXEC).
                 let reply = await hostExecHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.macVMExecToolName:
+                let call = MacVMExecCall(
+                    command: arguments?["command"]?.stringValue ?? "",
+                    reason: arguments?["reason"]?.stringValue ?? "")
+                guard let macVMExecHandler = macVMExecHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMExecReply.denied(message: "The macOS VM is not enabled.")
+                            .wireJSON())
+                }
+                // Suspends until the user approves and the in-VM command finishes.
+                let reply = await macVMExecHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.macVMComputerToolName:
+                let call = MacVMComputerCall(
+                    action: arguments?["action"]?.stringValue ?? "screenshot",
+                    x: arguments?["x"]?.intValue,
+                    y: arguments?["y"]?.intValue,
+                    text: arguments?["text"]?.stringValue,
+                    scrollDirection: arguments?["scroll_direction"]?.stringValue,
+                    scrollAmount: arguments?["scroll_amount"]?.intValue,
+                    durationMs: arguments?["duration_ms"]?.intValue)
+                guard let macVMComputerHandler = macVMComputerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMComputerReply.denied(message: "VM computer-use is not enabled.")
+                            .deniedJSON())
+                }
+                // Runs the action in the VM and returns the post-action screenshot as image content.
+                switch await macVMComputerHandler(call) {
+                case .denied(let message):
+                    return toolResult(
+                        id: id, text: MacVMComputerReply.denied(message: message).deniedJSON())
+                case .ok(let text, let image):
+                    if let image {
+                        return toolResult(id: id, text: text, imageBase64: image)
+                    }
+                    return toolResult(id: id, text: text)
+                }
 
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
@@ -949,6 +1201,28 @@ public actor MCPApprovalServer {
             result: .object([
                 "content": .array([
                     .object(["type": .string("text"), "text": .string(text)])
+                ]),
+                "isError": .bool(false),
+            ]))
+    }
+
+    /// As ``toolResult(id:text:)`` but also attaches an image content block, so a tool can return a
+    /// **screenshot the model actually sees** (standard MCP image content; the Claude CLI forwards an
+    /// image tool result into the model's context). Used by `mac_vm_computer` to close the see→act loop.
+    /// `mimeType` is the base64 payload's type (e.g. `image/jpeg`).
+    private func toolResult(
+        id: JSONValue, text: String, imageBase64: String, mimeType: String = "image/jpeg"
+    ) -> HTTPResponse {
+        rpcResult(
+            id: id,
+            result: .object([
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string(text)]),
+                    .object([
+                        "type": .string("image"),
+                        "data": .string(imageBase64),
+                        "mimeType": .string(mimeType),
+                    ]),
                 ]),
                 "isError": .bool(false),
             ]))

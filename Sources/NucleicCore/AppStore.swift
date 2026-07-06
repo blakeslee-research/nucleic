@@ -659,6 +659,9 @@ public final class AppStore: ConflictArbiter {
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
     private let containerManager: ContainerManager?
+    /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
+    /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
+    let macVMManager: MacVMManager?
     /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
     /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
     private let conflictCoordinator: ConflictCoordinator?
@@ -1084,6 +1087,7 @@ public final class AppStore: ConflictArbiter {
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
@@ -1092,6 +1096,7 @@ public final class AppStore: ConflictArbiter {
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
+        self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
@@ -1242,6 +1247,8 @@ public final class AppStore: ConflictArbiter {
 
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
+        // Same on-disk GC for macOS-VM clones (daemonless — no live guest survives the process).
+        await macVMManager?.reconcile(activeSessions: Array(controllers.keys))
         // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
         await reconstructLocks()
         // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
@@ -1624,6 +1631,34 @@ public final class AppStore: ConflictArbiter {
     public func reclaimControlMemory() async {
         guard let containerManager else { return }
         await containerManager.reclaimMemoryNow()
+    }
+
+    // MARK: - macOS VMs (Virtual Machines panel)
+
+    /// Whether the host can run macOS guests at all (Apple silicon). Drives the settings panel's
+    /// availability note.
+    public nonisolated var macVMSupported: Bool { MacVMManager.isSupported }
+
+    /// The one-time base-image build progress (download / install / provision), for the panel's bar.
+    /// `nil` when nothing is building. No-op → `nil` when no manager is wired.
+    public func macVMBaseProgress() async -> MacVMBaseProgress? {
+        await macVMManager?.baseProgress()
+    }
+
+    /// The macOS VMs currently running (per-session guests), for the panel's live list.
+    public func runningMacVMs() async -> [MacVMEntry] {
+        guard let macVMManager else { return [] }
+        return await macVMManager.runningVMs()
+    }
+
+    /// Kick off the (long, one-time) golden base-image build — install macOS from the restore image
+    /// and stamp the bundle. Provisioning the toolchain is a separate, documented step. Progress is
+    /// polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
+    public func buildMacVMBaseImage(localRestoreImagePath: String? = nil) async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
+        }
+        try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {

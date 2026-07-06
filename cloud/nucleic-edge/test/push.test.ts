@@ -52,6 +52,19 @@ test("register validates, stores the owner, and defaults to sandbox", async () =
   assert.equal(rec.hostId, "h1");
 });
 
+test("register stores the phone's APNs topic (per-channel bundle id) when given", async () => {
+  const { kv, store } = kvStub();
+  await registerPushToken(kv, "h1", {
+    deviceId: "d-canary",
+    token: "t",
+    topic: "xyz.blakeslee.nucleic-remote.canary",
+  });
+  assert.equal(JSON.parse(store.get("d-canary")!).topic, "xyz.blakeslee.nucleic-remote.canary");
+  // Omitted topic → absent (the caller falls back to the configured APNS_TOPIC).
+  await registerPushToken(kv, "h1", { deviceId: "d-base", token: "t" });
+  assert.equal(JSON.parse(store.get("d-base")!).topic, undefined);
+});
+
 test("register respects a production stamp and falls back on junk", async () => {
   const { kv, store } = kvStub();
   await registerPushToken(kv, "h1", { deviceId: "d2", token: "t2", env: "production" });

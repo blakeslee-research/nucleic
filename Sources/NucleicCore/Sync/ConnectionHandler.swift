@@ -234,6 +234,12 @@ actor ConnectionHandler {
         }
         await bridge.meshPeersChanged()
 
+        // Record this phone's APNs topic (its bundle id) before registering its token, so the
+        // relay addresses wake + Live Activity pushes to the right per-channel topic. Stored
+        // independently of the device token — a phone may run a Live Activity without having
+        // granted notification permission (so no device token), and its glance still needs the
+        // topic. No-op when the relay isn't configured.
+        await host?.setPushTopic(deviceID: deviceID, topic: hello.pushTopic)
         // Mirror a fresh APNS token to the relay's out-of-band wake path (no-op when the
         // relay isn't configured).
         if let token = hello.pushToken, !token.isEmpty {

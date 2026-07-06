@@ -139,6 +139,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
     /// `RunSpec.container` is present and this is set, the run executes inside the container.
     private let containerManager: ContainerManager?
+    /// Optional macOS-VM orchestrator. When set and `RunSpec.allowMacVMExec` is on, the `mac_vm_exec`
+    /// tool is exposed so the agent runs Mac-only work in this session's own isolated macOS VM (see
+    /// docs/MACOS_VM.md). `nil` (tests / no service) → the tool is never advertised.
+    private let macVMManager: MacVMManager?
     /// Optional conflict coordinator. When set, the `check_conflict` MCP tool is exposed and
     /// the agent is instructed to consult it before editing (internal project management).
     private let conflictCoordinator: ConflictCoordinator?
@@ -170,6 +174,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
     /// only an explicit user choice does. Persists across turns (actor lives for the session).
     private var hostExecSessionGranted = false
+    /// As ``hostExecSessionGranted``, for `mac_vm_exec` — set when the user picks "Allow for this
+    /// session" on a macOS-VM prompt, so further in-VM commands run without re-prompting.
+    private var macVMExecSessionGranted = false
+    /// Name of the macOS VM the current session booted for `mac_vm_exec` (for the `finished` callback).
+    private var activeMacVMName: String?
     public private(set) var backendSessionID: String?
 
     public init(
@@ -178,6 +187,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
@@ -186,6 +196,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.approvalServer = approvalServer
         self.approvals = approvals
         self.containerManager = containerManager
+        self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
     }
@@ -208,6 +219,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             autoApprove: resume.autoApprove,
             container: resume.container,
             allowHostExec: resume.allowHostExec,
+            allowMacVMExec: resume.allowMacVMExec,
+            allowMacVMComputer: resume.allowMacVMComputer,
             orchestraActive: resume.orchestraActive,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
@@ -361,6 +374,26 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleHostExecCall(call, workdir: workdir)
                 }
             }
+            // macOS-VM bridge: when this run opts in AND a VM manager is wired, expose `mac_vm_exec`.
+            // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
+            // once granted, boots/reuses this session's isolated macOS VM and runs the command inside
+            // it over SSH — the Mac-native, per-agent alternative to the shared-host `host_exec`.
+            if run.allowMacVMExec, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerMacVMExec(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMExecCall(call, hostWorktree: hostWorktree)
+                }
+            }
+            // macOS-VM computer-use bridge: when opted in, expose `mac_vm_computer` so the agent can
+            // see and drive the VM's GUI. Actions run in the VM sandbox and are NOT per-action gated.
+            if run.allowMacVMComputer, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerMacVMComputer(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
+                }
+            }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
@@ -424,6 +457,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             // never auto-approve it (HOST_EXEC).
             if run.allowHostExec {
                 allowedTools.append(MCPApprovalServer.qualifiedHostExecToolName)
+            }
+            // Pre-allow `mac_vm_exec` for the same reason (our handler is the sole gate).
+            if run.allowMacVMExec, macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMExecToolName)
+            }
+            // Pre-allow `mac_vm_computer` so computer-use actions reach our handler with no per-action
+            // prompt (the VM sandbox is the safety boundary).
+            if run.allowMacVMComputer, macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerToolName)
             }
             // Orchestra: pre-allow the subagent-spawn tools so a fan-out runs without an approval
             // prompt on every spawn. Only the *spawn* is auto-approved — the subagent's own inner
@@ -921,6 +963,119 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return .denied(message: Self.hostConflictDenial(conflicts))
                 }
             }
+        }
+    }
+
+    /// Gate + run a `mac_vm_exec` call: like `host_exec`, it always surfaces an explicit approval
+    /// (unless the user chose "Allow for this session"), then boots or reuses **this session's own**
+    /// isolated macOS VM and runs the command inside it over SSH. `hostWorktree` is shared into the VM
+    /// so the build sees the repo (guest path `/Volumes/My Shared Files/workspace`). Because each
+    /// session gets a distinct VM, there is no shared-host concurrency gate — parallel agents don't
+    /// collide the way they do on `host_exec`.
+    private func handleMacVMExecCall(
+        _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMExecReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        // Every accepted call must justify why it needs the macOS VM; empty/vague is refused (reuse the
+        // host_exec reason gate — same "deliberate escape hatch" intent).
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+
+        if !macVMExecSessionGranted {
+            let request = ApprovalRequest(
+                id: .generate(),
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+                toolCallID: nil,
+                toolName: MCPApprovalServer.qualifiedMacVMExecToolName,
+                input: .object([
+                    "command": .string(call.command),
+                    "reason": .string(call.reason),
+                ]),
+                title: "Run in macOS VM: \(Self.oneLine(call.command))",
+                risk: .hostExec,
+                createdAt: configuration.now())
+            emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+            let resolved = await approvals.waitForDecision(request)
+            emit(.approvalResolved(resolved), nativeType: nil)
+            switch resolved.decision {
+            case .deny(let reason):
+                return .denied(message: reason ?? "The user denied running in the macOS VM.")
+            case .cancelRun:
+                interruptRequested = true
+                handle?.sendSignal(SIGINT)
+                return .denied(message: "The user cancelled the run.")
+            case .allowAlways:
+                macVMExecSessionGranted = true
+            case .allow:
+                break
+            }
+        }
+
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        let vmName = MacVMManager.vmName(for: sid)
+        let shareName = "workspace"
+        let guestWorkdir = "/Volumes/My Shared Files/\(shareName)"
+        // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
+        // Machines), not the bare `MacVMSpec` defaults.
+        let spec = MacVMSpec(
+            name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: guestWorkdir,
+            sshUser: MacVMSettings.sshUser)
+        do {
+            // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
+            let (name, _) = try await manager.ensureRunning(spec)
+            activeMacVMName = name
+            defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
+            let result = try await manager.run(
+                name: name, command: call.command, workdir: guestWorkdir)
+            return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
+        } catch {
+            return .denied(message: "macOS VM error: \(String(describing: error))")
+        }
+    }
+
+    /// Perform one `mac_vm_computer` computer-use action against this session's macOS VM and return the
+    /// post-action screenshot (as an MCP image the model sees) plus a short summary. Boots/reuses the
+    /// SAME VM `mac_vm_exec` uses. Unlike `host_exec`/`mac_vm_exec`, actions are NOT individually
+    /// approval-gated — a per-click prompt would make a navigation loop unusable, and the blast radius
+    /// is the agent's own disposable VM. Exposure (the tool being advertised at all) is the opt-in gate.
+    private func handleMacVMComputerCall(
+        _ call: MCPApprovalServer.MacVMComputerCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMComputerReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        let vmName = MacVMManager.vmName(for: sid)
+        let shareName = "workspace"
+        let spec = MacVMSpec(
+            name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: "/Volumes/My Shared Files/\(shareName)",
+            sshUser: MacVMSettings.sshUser)
+        do {
+            let (name, _) = try await manager.ensureRunning(spec)
+            activeMacVMName = name
+            defer { Task { await manager.finished(name: name) } }
+            let (image, summary) = try await manager.performComputerAction(
+                name: name, action: call.action, x: call.x, y: call.y, text: call.text,
+                scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
+                durationMs: call.durationMs)
+            return .ok(text: summary, imageBase64: image)
+        } catch {
+            return .denied(message: "macOS VM error: \(String(describing: error))")
         }
     }
 

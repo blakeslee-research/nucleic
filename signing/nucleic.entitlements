@@ -3,11 +3,16 @@
 <plist version="1.0">
 <dict>
     <!--
-      Required to create and run Linux VMs in-process via Apple's containerization framework
-      (Virtualization.framework). Without it, VZVirtualMachine.start() fails. It is NOT a
-      restricted entitlement, so distribution needs no special Apple approval and no provisioning
-      profile — a Developer ID certificate + notarization is sufficient. Ad-hoc signing with this
-      entitlement is also honored for local development on Apple silicon.
+      Required to create and run VMs in-process via Apple's Virtualization framework — both the
+      Linux guests behind the container sandbox (via the containerization framework) AND the macOS
+      guests behind the `mac_vm_exec` tool (VZMacOSInstaller / VZVirtualMachine — see
+      docs/MACOS_VM.md). This single entitlement covers macOS guests too; there is no separate
+      install/guest entitlement. Without it, VZVirtualMachine.start() fails. It is NOT a restricted
+      entitlement, so distribution needs no special Apple approval and no provisioning profile — a
+      Developer ID certificate + notarization is sufficient. Ad-hoc signing with this entitlement is
+      also honored for local development on Apple silicon. (The restricted entitlement we deliberately
+      avoid, for both Linux and macOS guests, is `com.apple.vm.networking` — NAT networking needs it
+      not, and under an ad-hoc signature it gets the binary killed at launch.)
     -->
     <key>com.apple.security.virtualization</key>
     <true/>

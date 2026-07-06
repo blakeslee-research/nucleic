@@ -1,6 +1,12 @@
 import Foundation
 import NucleicProtocol
 import Security
+import os
+
+/// Push failures are best-effort and were previously silent; log them so a mis-addressed push
+/// (e.g. APNs `BadTopic` for a per-channel build, `BadDeviceToken` for an env mismatch) is
+/// visible in the Mac's Console instead of vanishing. The relay logs the APNs `reason` itself.
+private let pushLog = Logger(subsystem: "com.nucleic", category: "push")
 
 /// The host's out-of-band push path (docs/CLOUD_INFRA.md §3): upload each paired phone's
 /// APNS token to the relay (`POST /v1/push/register`) and ask it to wake a phone that isn't
@@ -107,14 +113,20 @@ public actor PushRelayClient {
         self.credential = RelayCredentialStore.load()
     }
 
-    /// Upload a phone's APNS token after its sync Hello. De-duped per (device, token).
-    public func registerToken(deviceID: String, token: String) async {
-        let key = "\(deviceID):\(token)"
+    /// Upload a phone's APNS token after its sync Hello, tagged with its APNs `topic` (the phone's
+    /// own bundle id) so the relay addresses wakes/glances to the right per-channel app. De-duped
+    /// per (device, token, topic) — a topic change (e.g. a channel switch) re-registers.
+    public func registerToken(deviceID: String, token: String, topic: String? = nil) async {
+        let key = "\(deviceID):\(token):\(topic ?? "")"
         guard !registered.contains(key) else { return }
-        let ok = await authedPost("/v1/push/register", body: [
-            "deviceId": deviceID, "token": token, "env": config.apnsEnv,
-        ])
-        if ok { registered.insert(key) }
+        var body = ["deviceId": deviceID, "token": token, "env": config.apnsEnv]
+        if let topic, !topic.isEmpty { body["topic"] = topic }
+        let ok = await authedPost("/v1/push/register", body: body)
+        if ok {
+            registered.insert(key)
+        } else {
+            pushLog.warning("relay token register failed for device \(deviceID, privacy: .public)")
+        }
     }
 
     /// Ask the relay to wake a phone (content-free APNS tickle). Throttled per device.
@@ -131,31 +143,44 @@ public actor PushRelayClient {
     /// is the activity's per-activity APNS update token (distinct from the device token); the
     /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
     /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
-    public func updateLiveActivity(deviceID: String, token: String, snapshot: LiveActivitySnapshot) async {
-        await sendLiveActivity(deviceID: deviceID, token: token, event: "update", snapshot: snapshot)
+    public func updateLiveActivity(
+        deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot
+    ) async {
+        await sendLiveActivity(
+            deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot)
     }
 
     /// Tell the relay to end a phone's Live Activity (all idle / dismissed).
-    public func endLiveActivity(deviceID: String, token: String) async {
-        await sendLiveActivity(deviceID: deviceID, token: token, event: "end", snapshot: nil)
+    public func endLiveActivity(deviceID: String, token: String, topic: String? = nil) async {
+        await sendLiveActivity(
+            deviceID: deviceID, token: token, topic: topic, event: "end", snapshot: nil)
     }
 
     private struct LiveActivityPushBody: Encodable {
         let deviceId: String
         let token: String
+        /// The phone's APNs topic (its bundle id). Omitted when unknown → the relay uses its
+        /// configured fallback topic. A synthesized `Encodable` omits a nil optional.
+        let topic: String?
         let env: String
         let event: String
         let contentState: LiveActivitySnapshot?
     }
 
     private func sendLiveActivity(
-        deviceID: String, token: String, event: String, snapshot: LiveActivitySnapshot?
+        deviceID: String, token: String, topic: String?, event: String,
+        snapshot: LiveActivitySnapshot?
     ) async {
         let body = LiveActivityPushBody(
-            deviceId: deviceID, token: token, env: config.apnsEnv,
+            deviceId: deviceID, token: token,
+            topic: (topic?.isEmpty == false) ? topic : nil, env: config.apnsEnv,
             event: event, contentState: snapshot)
         guard let data = try? JSONEncoder().encode(body) else { return }
-        _ = await authedPostData("/v1/push/liveActivity", body: data)
+        let ok = await authedPostData("/v1/push/liveActivity", body: data)
+        if !ok {
+            pushLog.warning(
+                "relay live-activity \(event, privacy: .public) failed for device \(deviceID, privacy: .public) topic \(topic ?? "-", privacy: .public)")
+        }
     }
 
     // MARK: - Enrollment + transport

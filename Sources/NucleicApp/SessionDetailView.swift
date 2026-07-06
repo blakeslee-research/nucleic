@@ -29,6 +29,15 @@ struct SessionDetailView: View {
     /// genuine live turn-transition (animate the card open) from the status delta of a chat
     /// switch (snap, no animated slide of the transcript) without depending on onChange order.
     @State private var summaryStatusSession: SessionID?
+    /// Drives the composer's orchestra glow, which announces the mode when you switch a chat into
+    /// orchestra and then retires once you've actually run a turn under it — a permanent halo
+    /// would just be noise. `orchestraGlowSession` ties the flags to the open chat so switching
+    /// chats re-arms the announcement; `orchestraTurnStarted`/`orchestraTurnElapsed` track a turn
+    /// beginning and then finishing under orchestra (enabling it mid-turn doesn't count — orchestra
+    /// only affects the *next* turn).
+    @State private var orchestraGlowSession: SessionID?
+    @State private var orchestraTurnStarted = false
+    @State private var orchestraTurnElapsed = false
     /// Branch names for the open session's project, populated for the autoship
     /// destination picker inside `shipControl`.
     @State private var shipBranches: [String] = []
@@ -223,6 +232,24 @@ struct SessionDetailView: View {
                 withAnimation { summaryExpanded = true }
             }
         }
+        // Re-arm the composer's orchestra glow for whichever chat is on screen — a fresh chat (or a
+        // switch back to one that already ran an orchestra turn) starts the announcement over.
+        .onChange(of: store.openSessionID, initial: true) { _, id in
+            orchestraGlowSession = id
+            orchestraTurnStarted = false
+            orchestraTurnElapsed = false
+        }
+        // Retire that glow once a turn has run start-to-finish under orchestra: arm on an orchestra
+        // turn beginning, extinguish when it ends. Guarded to the open chat so a trailing status
+        // change from a chat we just left can't touch the new one's glow.
+        .onChange(of: isBusy) { _, busy in
+            guard orchestraGlowSession == store.openSessionID else { return }
+            if busy {
+                if isOrchestra { orchestraTurnStarted = true }
+            } else if orchestraTurnStarted {
+                orchestraTurnElapsed = true
+            }
+        }
         // While a turn is in flight, keep the shared-container download indicator fresh so the
         // working row can attribute a slow first response to the sandbox still downloading. Cheap
         // (one actor hop, no I/O); polls only while busy and refreshes once on the way out to clear
@@ -395,6 +422,13 @@ struct SessionDetailView: View {
     /// keeps the plain project accent.
     private var composerAccent: Color {
         isOrchestra && !isArchived ? AppTheme.orchestra : palette.accent
+    }
+
+    /// Whether the composer wears the orchestra glow: orchestra is the active effort, the chat
+    /// isn't archived (inert), and a full turn hasn't yet elapsed under orchestra — the glow is an
+    /// announcement that fades once you've run a turn with it (see the glow state above).
+    private var showsOrchestraGlow: Bool {
+        isOrchestra && !isArchived && !orchestraTurnElapsed
     }
 
     /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
@@ -1333,10 +1367,11 @@ struct SessionDetailView: View {
                                 .allowsHitTesting(false)
                         }
                     }
-                    // An archived chat is inert, so don't glow even if its effort was orchestra.
-                    // Cap the pulse below the home screen's full swell so the glow stays a calm
-                    // presence while you're reading a conversation.
-                    .orchestraGlow(active: isOrchestra && !isArchived, peakBrightness: 0.6)
+                    // An archived chat is inert, so don't glow even if its effort was orchestra; the
+                    // glow also retires once orchestra has run for a full turn (see
+                    // `showsOrchestraGlow`). Cap the pulse below the home screen's full swell so the
+                    // glow stays a calm presence while you're reading a conversation.
+                    .orchestraGlow(active: showsOrchestraGlow, peakBrightness: 0.6)
                 if isArchived {
                     // Read-only chat: the send/cmd-return control is replaced by Unarchive,
                     // the only way to make the composer and messages interactive again.
