@@ -57,6 +57,19 @@ extension MacVMEngine {
                 + "Build base image, or `scripts/build-macos-base.sh`.")
     }
 
+    /// The installed guest macOS version of the current base bundle (read from `bundle.json`), for the
+    /// settings panel. `nil` when no base exists, or when a prebuilt bundle was produced out-of-band
+    /// without version metadata.
+    public func baseImageOSVersion() -> String? {
+        let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
+            ?? MacVMBundle(root: builtBaseDir)
+        guard bundle.isComplete,
+            let data = try? Data(contentsOf: bundle.metadataURL),
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return json["osVersion"] as? String
+    }
+
     // MARK: - Cloning
 
     /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
