@@ -118,6 +118,46 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_exec` tool call: the agent asks to run a shell command inside its session's isolated
+    /// **macOS guest VM** (Apple Virtualization framework) — for Mac-only work like `xcodebuild`, an
+    /// `xcrun simctl` simulator run, or `codesign`. Unlike `host_exec` (which escapes onto the one
+    /// shared host), each session gets its own VM, so parallel agents never collide on the host
+    /// toolchain or a shared build directory. The handler suspends (like `approve`) until the user
+    /// approves and the in-VM command finishes, then returns its output. Always gated; never
+    /// auto-approved.
+    public struct MacVMExecCall: Sendable {
+        public let command: String
+        /// The agent's stated justification for why this needs the macOS VM (rather than the Linux
+        /// container). Required by the schema and enforced at the choke point; surfaced on the approval
+        /// card as an *unverified claim*.
+        public let reason: String
+        public init(command: String, reason: String = "") {
+            self.command = command
+            self.reason = reason
+        }
+    }
+
+    public enum MacVMExecReply: Sendable {
+        case denied(message: String)
+        case ran(exitCode: Int32, stdout: String, stderr: String)
+
+        /// Text-block JSON the agent reads back from the tool result (same shape as `host_exec`).
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .ran(let exitCode, let stdout, let stderr):
+                return JSONValue.object([
+                    "exit_code": .number(Double(exitCode)),
+                    "stdout": .string(stdout),
+                    "stderr": .string(stderr),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
