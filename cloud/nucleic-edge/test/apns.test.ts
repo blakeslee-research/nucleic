@@ -96,6 +96,15 @@ test("liveActivityPayload carries the content-state for an update, dismissal for
   assert.equal(end.aps.event, "end");
   assert.equal(end.aps["dismissal-date"], Math.floor(T0 / 1000));
   assert.equal(end.aps["content-state"], undefined);
+
+  // A "Done" end carries the final glance and lingers a few seconds before dismissing.
+  const doneEnd = liveActivityPayload("end", { runningCount: 0, needsYouCount: 0 }, T0) as {
+    aps: Record<string, unknown>;
+  };
+  assert.equal(doneEnd.aps.event, "end");
+  assert.deepEqual(doneEnd.aps["content-state"], { runningCount: 0, needsYouCount: 0 });
+  assert.equal(doneEnd.aps["dismissal-date"], Math.floor(T0 / 1000) + 4);
+  assert.ok((doneEnd.aps["dismissal-date"] as number) > (end.aps["dismissal-date"] as number));
 });
 
 test("sendLiveActivityApns uses the liveactivity push type and topic suffix", async () => {
