@@ -186,4 +186,73 @@ import Testing
         #expect(on.contains("mac_vm_exec"))
         #expect(on.contains("/Volumes/My Shared Files/workspace"))
     }
+
+    @Test func computerUseGuidanceOnlyWhenEnabled() {
+        let off = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: false)
+        let on = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: true)
+        #expect(!off.contains("mac_vm_computer"))
+        #expect(on.contains("mac_vm_computer"))
+    }
+
+    // MARK: - Computer-use command builders
+
+    @Test func asuserWrapsForAquaSession() {
+        #expect(MacVMEngine.asuser("/usr/sbin/screencapture -x")
+            == "launchctl asuser $(id -u) /usr/sbin/screencapture -x")
+    }
+
+    @Test func screenshotCommandCapturesAndBase64s() {
+        let cmd = MacVMEngine.screenshotCommand()
+        #expect(cmd.contains("launchctl asuser $(id -u) /usr/sbin/screencapture -x -t png"))
+        #expect(cmd.contains("base64 -i"))
+        #expect(cmd.contains("rm -f"))
+    }
+
+    @Test func pointerCommandsMapToCliclickVerbs() {
+        #expect(MacVMEngine.pointerCommand(action: "left_click", x: 10, y: 20)
+            == "launchctl asuser $(id -u) /usr/local/bin/cliclick c:10,20")
+        #expect(MacVMEngine.pointerCommand(action: "right_click", x: 1, y: 2).hasSuffix("rc:1,2"))
+        #expect(MacVMEngine.pointerCommand(action: "double_click", x: 1, y: 2).hasSuffix("dc:1,2"))
+        #expect(MacVMEngine.pointerCommand(action: "mouse_move", x: 1, y: 2).hasSuffix("m:1,2"))
+        #expect(MacVMEngine.pointerCommand(action: "left_click_drag", x: 5, y: 6).hasSuffix("dd:. du:5,6"))
+    }
+
+    @Test func typeCommandShellQuotesText() {
+        let cmd = MacVMEngine.typeCommand("hello 'world'")
+        #expect(cmd.contains("/usr/local/bin/cliclick -w 20 t:'hello '\\''world'\\'''"))
+    }
+
+    @Test func keyCommandBuildsChordsAndSpecials() {
+        // Letter with a modifier → hold cmd, type the letter.
+        #expect(MacVMEngine.keyCommand(chord: "cmd+s").hasSuffix("kd:cmd t:'s' ku:cmd"))
+        // Multiple modifiers + digit (screenshot shortcut).
+        #expect(MacVMEngine.keyCommand(chord: "cmd+shift+4").hasSuffix("kd:cmd,shift t:'4' ku:cmd,shift"))
+        // A special key with a modifier.
+        #expect(MacVMEngine.keyCommand(chord: "cmd+tab").hasSuffix("kd:cmd kp:tab ku:cmd"))
+        // Bare special key, no modifiers.
+        #expect(MacVMEngine.keyCommand(chord: "return").hasSuffix("cliclick kp:return"))
+        #expect(MacVMEngine.keyCommand(chord: "escape").hasSuffix("cliclick kp:esc"))
+    }
+
+    @Test func scrollCommandApproximatesWithArrowKeys() {
+        let cmd = MacVMEngine.scrollCommand(direction: "down", amount: 3)
+        #expect(cmd.hasSuffix("kp:arrow-down kp:arrow-down kp:arrow-down"))
+        #expect(MacVMEngine.scrollCommand(direction: "up", amount: 1).hasSuffix("kp:arrow-up"))
+    }
+
+    @Test func launchAppCommandQuotesName() {
+        #expect(MacVMEngine.launchAppCommand("Xcode").hasSuffix("/usr/bin/open -a 'Xcode'"))
+    }
+
+    @Test func computerUseSettingGatedOnService() async throws {
+        let suite = UserDefaults(suiteName: "macvm-cu-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            suite.set(true, forKey: MacVMSettings.computerUseByDefaultKey)
+            #expect(MacVMSettings.computerUseByDefault == false)  // service off ⇒ false
+            suite.set(true, forKey: MacVMSettings.serviceEnabledKey)
+            #expect(MacVMSettings.computerUseByDefault == true)
+        }
+    }
 }
