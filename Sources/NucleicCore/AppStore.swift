@@ -6318,9 +6318,21 @@ public final class AppStore: ConflictArbiter {
     public func resolveMacPairing(_ approved: Bool) {
         macPairTimeoutTask?.cancel()
         macPairTimeoutTask = nil
+        // Withdraw the forwarded prompt on any phone showing it (harmless if none is).
+        if let pending = pendingMacPairRequest {
+            broadcast(.macPairResolved(deviceID: pending.deviceID, approved: approved))
+        }
         pendingMacPairRequest = nil
         macPairContinuation?.resume(returning: approved)
         macPairContinuation = nil
+    }
+
+    /// Answer a Mac-pair confirm relayed from a phone (`ClientMsg.respondMacPair`). Guards on the
+    /// pending request's `deviceID` so a stale answer (the request already resolved/withdrawn, or a
+    /// different Mac is now pending) is ignored.
+    public func respondToMacPairing(deviceID: String, approve: Bool) async {
+        guard pendingMacPairRequest?.deviceID == deviceID else { return }
+        resolveMacPairing(approve)
     }
 
     /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
