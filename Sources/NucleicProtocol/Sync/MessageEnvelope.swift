@@ -467,6 +467,12 @@ extension HostMsg: Codable {
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "pairingCode":
             self = .pairingCode(try c.decodeIfPresent(String.self, forKey: .qr))
+        case "macPairRequested":
+            self = .macPairRequested(try c.decode(WireMacPairRequest.self, forKey: .macPairRequest))
+        case "macPairResolved":
+            self = .macPairResolved(
+                try c.decode(String.self, forKey: .deviceID),
+                try c.decode(Bool.self, forKey: .approved))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
