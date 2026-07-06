@@ -93,6 +93,7 @@ struct NucleicApp: App {
                     return ClaudeCodeBackend(
                         configuration: .init(closeStdinAfterPrompt: true),
                         containerManager: containerManager,
+                        macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry)
                 case .grok:
