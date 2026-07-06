@@ -64,17 +64,10 @@ func run() async throws {
     guard MacVMEngine.isSupported else {
         die(MacVMEngine.unsupportedReason ?? "MacVMEngine.isSupported == false")
     }
-    // Isolated storage root so the spike never touches the app's real base/clones.
-    let work = FileManager.default.temporaryDirectory
-        .appending(path: "nucleic-macvm-spike-\(UUID().uuidString)")
-    // For a base build we want it to persist (it's expensive); for the round-trip we use the app's
-    // default storage root so a previously-built/provisioned base is found. Only the round-trip needs
-    // the real base, so use the default root there and a scratch root for a throwaway build test.
-    let buildBaseMode = ProcessInfo.processInfo.environment["NUCLEIC_MACVM_BUILD_BASE"] == "1"
-    let engine = buildBaseMode ? MacVMEngine() : MacVMEngine()
-    _ = work  // reserved for a future --scratch mode
-
-    if buildBaseMode {
+    // Uses the app's default storage root, so a base built/provisioned by an earlier run (or the
+    // Settings action) is found and reused.
+    let engine = MacVMEngine()
+    if ProcessInfo.processInfo.environment["NUCLEIC_MACVM_BUILD_BASE"] == "1" {
         try await buildBase(engine)
         exit(0)
     }
