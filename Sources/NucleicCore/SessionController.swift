@@ -163,7 +163,8 @@ public actor SessionController {
     private var environmentSystemPrompt: String? {
         guard isSandboxed else { return nil }
         return Self.sandboxBuildGuidance(
-            allowHostExec: allowsHostExec, allowMacVMExec: allowsMacVMExec)
+            allowHostExec: allowsHostExec, allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer)
     }
 
     /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
