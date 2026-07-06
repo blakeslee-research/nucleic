@@ -862,11 +862,7 @@ private struct AgentsSettingsTab: View {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Text("Auto mode lets the agent auto-approve safe actions; destructive ones still ask.")
-                    .settingsCaption()
                 Toggle("Autoship new chats", isOn: $defaultAutoShip)
-                Text("Autoship merges a finished chat's branch back into the project automatically. It implies Auto mode, and only takes effect in Nucleic Control projects.")
-                    .settingsCaption()
             }
 
             Section("Backend") {
