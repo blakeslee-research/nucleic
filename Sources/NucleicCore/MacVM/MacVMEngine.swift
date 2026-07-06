@@ -397,13 +397,29 @@ public actor MacVMEngine {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Drain an async line stream into one newline-joined string (best-effort; errors end the stream).
-    private static func collect(_ stream: AsyncThrowingStream<Data, Error>) async -> String {
+    /// Drain an async line stream into one newline-joined string, capped so a runaway build log
+    /// (`xcodebuild` output is routinely multi-MB) can't blow up the tool result the agent reads back
+    /// or balloon host memory — mirrors the host path's `runOnHost` capping. Keeps consuming past the
+    /// cap (so the ssh pipe never blocks) but drops the overflow, appending a truncation marker.
+    private static func collect(
+        _ stream: AsyncThrowingStream<Data, Error>, cap: Int = 64 * 1024
+    ) async -> String {
         var lines: [String] = []
+        var bytes = 0
+        var truncated = false
         do {
-            for try await line in stream { lines.append(String(decoding: line, as: UTF8.self)) }
+            for try await line in stream {
+                if bytes < cap {
+                    lines.append(String(decoding: line, as: UTF8.self))
+                    bytes += line.count + 1
+                } else {
+                    truncated = true
+                }
+            }
         } catch { /* stream ended on error — return what we have */ }
-        return lines.joined(separator: "\n")
+        var out = lines.joined(separator: "\n")
+        if truncated { out += "\n…[output truncated at \(cap / 1024) KB]" }
+        return out
     }
 
     // MARK: - Guest readiness / IP discovery
