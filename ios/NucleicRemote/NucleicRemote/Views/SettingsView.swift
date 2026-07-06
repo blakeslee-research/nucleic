@@ -141,7 +141,7 @@ struct SettingsView: View {
                     Button {
                         showScanner = true
                     } label: {
-                        Label("Join a Mac's group", systemImage: "qrcode.viewfinder")
+                        Label("Join an Orbital mesh", systemImage: "qrcode.viewfinder")
                     }
                     Button {
                         showManualPair = true
