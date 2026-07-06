@@ -958,33 +958,14 @@ private struct IntelligenceSettingsTab: View {
                     }
                 }
                 .pickerStyle(.radioGroup)
-                Text(choice.detail)
-                    .settingsCaption()
             }
 
             Section("Tool call summaries") {
                 Toggle("Summarize tool calls with AI", isOn: $summarizeToolCalls)
-                Text(summarizeToolCalls
-                     ? "Consecutive calls always merge into one line per tool (\u{201C}Read a, b from dir/\u{201D}); with this on, eligible lines are rephrased by the on-device model. Tap a block to expand the individual calls."
-                     : "Consecutive calls still merge into one line per tool (\u{201C}Read a, b from dir/\u{201D}) — turn this on to let the on-device model rephrase them.")
-                    .settingsCaption()
                 if summarizeToolCalls {
                     Picker("AI summarizes", selection: $toolSummaryScopeRaw) {
                         Text("Bash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
                         Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
-                    }
-                    Text("Read calls always collapse to a plain merged list (\u{201C}Read x, y, z\u{201D}) and are never AI-summarized.")
-                        .settingsCaption()
-                    if toolSummaryScope == .all {
-                        Label {
-                            Text("Summarizing every tool call runs the on-device model far more often — heavy work best suited to an M4 Pro or stronger chip. \(DeviceCapability.heavySummaryAdvice)")
-                        } icon: {
-                            Image(systemName: DeviceCapability.handlesHeavySummaries
-                                  ? "checkmark.seal" : "exclamationmark.triangle.fill")
-                        }
-                        .settingsCaption()
-                        .foregroundStyle(DeviceCapability.handlesHeavySummaries
-                                         ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
                     }
                 }
             }
