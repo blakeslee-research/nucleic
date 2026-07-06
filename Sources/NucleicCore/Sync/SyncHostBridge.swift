@@ -160,6 +160,7 @@ extension SyncHostBridge {
     public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {}
     public func mintPairingCode() async -> String? { nil }
     public func cancelPairingCode() async {}
+    public func respondToMacPairing(deviceID: String, approve: Bool) async {}
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         [.transferReject(TransferReject(
