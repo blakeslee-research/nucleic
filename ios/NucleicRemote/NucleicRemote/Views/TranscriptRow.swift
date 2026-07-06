@@ -49,7 +49,7 @@ struct TranscriptRow: View {
         case .error(let message):
             Label(message, systemImage: "xmark.octagon.fill")
                 .font(.caption).foregroundStyle(Palette.danger)
-        case .note(let text, let icon, _):
+        case .note(let text, let icon, _, _):
             Label(text, systemImage: icon ?? "arrow.triangle.branch")
                 .font(.caption).foregroundStyle(.secondary)
         case .raw(let type, let body):
