@@ -92,6 +92,9 @@ final class HostConnection {
         var meshRosterChanged: () -> Void = {}
         /// The embedded Tailscale node's status changed (for Settings).
         var tailnetStatus: (String?, URL?) -> Void = { _, _ in }
+        /// A join code this host minted at our request ("add a device to this mesh") — the
+        /// `nucleic://pair?d=…` string to show as a QR / copyable code, or nil if it couldn't.
+        var pairingCodeReceived: (String?) -> Void = { _ in }
     }
     private let callbacks: Callbacks
 
@@ -593,6 +596,10 @@ final class HostConnection {
                 pinnedHost?.relayMembershipToken = membership.token
                 pinnedHost?.relayURL = membership.url
             }
+        case .pairingCode(let qr):
+            // This Mac minted a join code we asked for ("add a device to this mesh") — hand it up
+            // to RemoteStore for the QR/copy sheet.
+            callbacks.pairingCodeReceived(qr)
         case .wireError(let error):
             if error.code == .channelMismatch {
                 connectivity = .failed(error.message)

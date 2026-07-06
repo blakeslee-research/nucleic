@@ -82,6 +82,15 @@ public enum ClientMsg: Sendable, Equatable {
     /// The phone's Live Activity ended (dismissed / all idle) — stop pushing to it. Carries the
     /// activity id. Same gating as `registerLiveActivity`.
     case endLiveActivity(String)
+
+    /// Ask a connected Mac to open a pairing window and hand back its join code so the phone can
+    /// display it — the "add a device to this mesh" button. The host answers with
+    /// `HostMsg.pairingCode`. `.control` scope; send only when the host advertised
+    /// `WireCapabilities.canMintPairingCode` (an older host throws on the unknown tag).
+    case requestPairingCode
+    /// Close the pairing window opened by `requestPairingCode` (the phone dismissed the sheet) so
+    /// the one-time secret doesn't stay armed. Same gating as `requestPairingCode`.
+    case cancelPairingCode
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -140,6 +149,13 @@ public enum HostMsg: Sendable, Equatable {
     /// dial fallback; devices paired before the relay adopt it from this push alone.
     case relayMembership(WireRelayMembership)
 
+    /// A pairing/join code a client asked this host to mint (`ClientMsg.requestPairingCode`) — the
+    /// `nucleic://pair?d=…` string the phone renders as a QR and offers to copy. `nil` when the
+    /// host has meshing on but couldn't mint one right now (e.g. the sync server isn't running).
+    /// Safe as a new tag (`.unknown` fallback), but a client that acts on it ALSO needs a
+    /// `SyncClient.Event.pairingCode` case + `messageLoop` branch.
+    case pairingCode(String?)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -164,6 +180,8 @@ private enum EnvelopeKey: String, CodingKey {
     case roster
     // Live Activity push registration (UX_IOS §5.3).
     case pushToken, activityID
+    // Remote pairing-code mint ("add a device to this mesh").
+    case qr
 }
 
 extension ClientMsg: Codable {
@@ -261,6 +279,8 @@ extension ClientMsg: Codable {
                 try c.decode(String.self, forKey: .activityID))
         case "endLiveActivity":
             self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
+        case "requestPairingCode": self = .requestPairingCode
+        case "cancelPairingCode": self = .cancelPairingCode
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -377,6 +397,10 @@ extension ClientMsg: Codable {
         case .endLiveActivity(let activityID):
             try c.encode("endLiveActivity", forKey: .t)
             try c.encode(activityID, forKey: .activityID)
+        case .requestPairingCode:
+            try c.encode("requestPairingCode", forKey: .t)
+        case .cancelPairingCode:
+            try c.encode("cancelPairingCode", forKey: .t)
         }
     }
 }
@@ -414,6 +438,8 @@ extension HostMsg: Codable {
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
+        case "pairingCode":
+            self = .pairingCode(try c.decodeIfPresent(String.self, forKey: .qr))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -469,6 +495,8 @@ extension HostMsg: Codable {
             try c.encode(batch, forKey: .toolSummaries)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
+        case .pairingCode(let qr):
+            try c.encode("pairingCode", forKey: .t); try c.encodeIfPresent(qr, forKey: .qr)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

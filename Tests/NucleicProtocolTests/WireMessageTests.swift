@@ -125,6 +125,30 @@ import Testing
         #expect(decoded.canFetchDiff == false)
     }
 
+    // MARK: Remote pairing-code mint ("add a device to this mesh")
+
+    @Test func capabilitiesCarryCanMintPairingCode() throws {
+        let caps = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [], canMintPairingCode: true)
+        #expect(try roundTrip(caps).canMintPairingCode == true)
+    }
+
+    /// A host that predates `canMintPairingCode` decodes it as false (the phone hides the
+    /// "add a device" button and never sends `requestPairingCode`).
+    @Test func capabilitiesTolerateMissingCanMintPairingCode() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let data = try CBOREncoder().encode(LegacyCaps())
+        let decoded = try CBORDecoder().decode(WireCapabilities.self, from: data)
+        #expect(decoded.canMintPairingCode == false)
+    }
+
+    @Test func pairingCodeVerbsRoundTrip() throws {
+        #expect(try roundTrip(ClientMsg.requestPairingCode) == .requestPairingCode)
+        #expect(try roundTrip(ClientMsg.cancelPairingCode) == .cancelPairingCode)
+        // The host reply carries the join string on success and nil when it couldn't mint.
+        #expect(try roundTrip(HostMsg.pairingCode("nucleic://pair?d=abc")) == .pairingCode("nucleic://pair?d=abc"))
+        #expect(try roundTrip(HostMsg.pairingCode(nil)) == .pairingCode(nil))
+    }
+
     @Test func peerListRoundTrips() throws {
         let peers = [
             PeerSummary(deviceID: "mac-b", label: "Work Mac", kind: .mac,

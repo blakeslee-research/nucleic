@@ -404,6 +404,20 @@ actor ConnectionHandler {
         case .cancelQueuedMessage(let id, let messageID):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.cancelQueuedMessage(id, messageID) }
+        case .requestPairingCode:
+            // "Add a device to this mesh" relayed from a phone: open a pairing window here and
+            // hand back the join code. Control scope — minting a code lets a new device join the
+            // group, the same authority a phone's control actions carry. Gated client-side on
+            // `WireCapabilities.canMintPairingCode`. A *Mac* joining via the returned code still
+            // hits the accepting-Mac confirm (`approveMacPairing`) on this host's own screen; a
+            // phone joins via pure TOFU, so the relay flow completes hands-free for phones.
+            guard requireControl() else { return }
+            send(.pairingCode(await bridge.mintPairingCode()))
+        case .cancelPairingCode:
+            // The relaying phone dismissed its sheet — tear down the one-time secret so it doesn't
+            // stay armed. Same gating as `requestPairingCode`.
+            guard requireControl() else { return }
+            await bridge.cancelPairingCode()
         case .registerLiveActivity(let token, _):
             // Read-only (scope ≥ view): it only lets the host push the same aggregate glance the
             // phone already renders, keeping the lock screen fresh while the phone is backgrounded
