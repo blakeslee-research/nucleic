@@ -24,6 +24,9 @@ public actor MacVMEngine {
     struct LiveVM {
         #if arch(arm64)
         let instance: MacVMInstance
+        /// The native in-guest agent channel for this VM (docs/MACOS_VM_NATIVE_AGENT.md), probed
+        /// lazily by ``MacVMEngine/agentClient(name:)`` and cached here for the VM's lifetime.
+        var agent: MacVMAgentState = .unprobed
         #endif
         /// The clone bundle this VM booted from (its writable disk + aux storage live here).
         let bundle: MacVMBundle
