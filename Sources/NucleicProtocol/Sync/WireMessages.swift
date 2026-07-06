@@ -152,13 +152,20 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `ClientMsg.registerLiveActivity` unless this is set; an older host throws on the unknown
     /// tag (same gating contract as `canSyncRoster`). Omitted ⇒ `false`.
     public let canPushLiveActivity: Bool
+    /// Whether the host will mint a pairing code on demand for a client to relay — the phone's
+    /// "add a device to this mesh" button asks a connected Mac to open a pairing window and
+    /// returns its QR/join code (`ClientMsg.requestPairingCode` → `HostMsg.pairingCode`). A
+    /// client must not send `requestPairingCode`/`cancelPairingCode` unless this is set; an older
+    /// host throws on the unknown tag (same gating contract as `canPushLiveActivity`). Omitted ⇒
+    /// `false`.
+    public let canMintPairingCode: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
         canFetchDiff: Bool = false, canListPeers: Bool = false,
         canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false,
         canSyncRoster: Bool = false, canSyncTranscripts: Bool = false,
-        canPushLiveActivity: Bool = false
+        canPushLiveActivity: Bool = false, canMintPairingCode: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
