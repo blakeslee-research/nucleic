@@ -203,7 +203,7 @@ private enum EnvelopeKey: String, CodingKey {
     // Mesh roster gossip (mesh "join").
     case roster
     // Live Activity push registration (UX_IOS §5.3).
-    case pushToken, activityID
+    case pushToken, activityID, pushToStartToken
     // Remote pairing-code mint ("add a device to this mesh").
     case qr
     // Forwarded Mac-pair approval (approve a Mac join from the phone).
