@@ -530,6 +530,12 @@ extension HostMsg: Codable {
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .pairingCode(let qr):
             try c.encode("pairingCode", forKey: .t); try c.encodeIfPresent(qr, forKey: .qr)
+        case .macPairRequested(let req):
+            try c.encode("macPairRequested", forKey: .t); try c.encode(req, forKey: .macPairRequest)
+        case .macPairResolved(let deviceID, let approved):
+            try c.encode("macPairResolved", forKey: .t)
+            try c.encode(deviceID, forKey: .deviceID)
+            try c.encode(approved, forKey: .approved)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:
