@@ -525,6 +525,7 @@ public actor MCPApprovalServer {
         handlers.removeAll()
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
+        macVMExecHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
