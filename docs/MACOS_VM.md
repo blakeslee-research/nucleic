@@ -614,12 +614,14 @@ responsible process), which is the supported shape — but keep this in mind if 
    skips the grant gracefully when it's on, but computer use won't work until it's done. 🟡
 9. **macOS 26 (Tahoe) guest app windows don't render into the framebuffer** — a confirmed open
    Virtualization bug ([trycua/cua #912](https://github.com/trycua/cua/issues/912)): screenshots show
-   the desktop/Dock but **blank app windows**, defeating app debugging via computer use specifically.
-   Workaround: build the base from a **macOS 15 (Sequoia)** `.ipsw` (`restoreImagePath`, §9, §12.6)
-   until it's fixed. Headless `mac_vm_exec` is unaffected. 🔴
-10. **`scroll` is approximated with arrow keys** (§12.1). The computer-use input path has no
-    pixel-precise scroll primitive, so scrolling is coarse and content-dependent (works for lists and
-    text views, less so for canvases). 🟡
+   the desktop/Dock but **blank app windows**, defeating *pixel-based* app debugging specifically.
+   Mitigation: the native agent's **AX-semantic path** observes and drives app UIs without the
+   framebuffer ([MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md) §9 — pending real-guest
+   validation); a **macOS 15 (Sequoia)** `.ipsw` (`restoreImagePath`, §9, §12.6) is the fallback when
+   pixel capture of app windows is required. Headless `mac_vm_exec` is unaffected. 🟡
+10. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). With the native
+    agent present, `scroll` is a real CGEvent wheel event; without it, scrolling is coarse and
+    content-dependent (works for lists and text views, less so for canvases). 🟡
 
 ---
 
