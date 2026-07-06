@@ -6598,6 +6598,10 @@ extension AppStore: SyncHostBridge {
     public func approveMacPairing(deviceID: String, label: String) async -> Bool {
         guard macPairContinuation == nil, pairingQR != nil else { return false }
         pendingMacPairRequest = MacPairRequest(deviceID: deviceID, label: label)
+        // Forward the confirm to control-scope clients too, so the phone that shared the join code
+        // can approve the join (first responder wins with this Mac's own dialog). Crucial for a
+        // phone-relayed mint, where this Mac's pairing sheet isn't even open to show the dialog.
+        broadcast(.macPairRequested(WireMacPairRequest(deviceID: deviceID, label: label)))
         // The timer is stored and cancelled by `resolveMacPairing` the moment this confirm is
         // answered, so it can only ever resolve the request it was armed for — no value-equality
         // guard that a later, identical attempt could trip.
