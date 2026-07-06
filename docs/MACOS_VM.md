@@ -550,11 +550,15 @@ workaround on Tahoe.
 whether 27 fixes it, and 27 introduces a *separate* reported display-resize regression
 (`automaticallyReconfiguresDisplay` ignored), so **test #912 on a real 27 guest before relying on it**.
 
-**Recommendation:** for computer-use / app-debugging work today, build the base from a **macOS 15
-(Sequoia)** restore image (pin it via `MacVMSettings.restoreImagePath` or `restoreImageURL` — §4.4)
-rather than the latest (Tahoe) image. Re-evaluate macOS 27 for computer-use once it's tested. Headless
-`mac_vm_exec` work is unaffected by the bug — it needs no framebuffer — so any guest version (incl. 26
-and, on a 27 host, 27) is fine there; only the on-screen computer-use path is version-sensitive.
+**Recommendation:** the path to computer-use on the **latest guests (26/27)** is the **native
+in-guest agent** ([MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md), now implemented): its
+Accessibility-tree observe+control is framebuffer-independent, so `ax_dump` + `ax_press`/… keep
+working on a Tahoe guest even while screenshots are blank — bake `NucleicVMAgent.app` into the base
+(provisioning Phase 7d) and drive by AX. Pinning a **macOS 15 (Sequoia)** restore image
+(`MacVMSettings.restoreImagePath` / `restoreImageURL` — §4.4) remains the fallback when you need
+*pixel* capture of app windows or a base without the agent. Re-evaluate 27's framebuffer behaviour
+once tested (§12.6 status above). Headless `mac_vm_exec` work is unaffected by the bug — it needs no
+framebuffer — so any guest version (incl. 26 and, on a 27 host, 27) is fine there.
 
 Also note a macOS 26.1+ TCC change: Screen Recording is evaluated against the *responsible* process and
 increasingly expects a real **app bundle**, so a bare CLI wrapped/exec'd through another binary may not
