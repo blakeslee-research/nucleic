@@ -175,9 +175,6 @@ private struct GeneralSettingsTab: View {
                         updateStatusLabel
                         Spacer()
                     }
-                    Text("Nucleic checks for updates automatically and shows an unobtrusive prompt "
-                         + "in the sidebar when one is ready. You can also check here.")
-                        .settingsCaption()
                 }
             }
 
