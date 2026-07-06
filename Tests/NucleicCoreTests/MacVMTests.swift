@@ -282,6 +282,73 @@ import Testing
         #expect(MacVMEngine.launchAppCommand("Xcode").hasSuffix("/usr/bin/open -a 'Xcode'"))
     }
 
+    // MARK: - Native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md)
+
+    @Test func agentRequestLineIsOneJSONObjectPerLine() throws {
+        let line = MacVMAgentWire.requestLine(
+            op: "click", fields: ["x": .number(10), "y": .number(20)])
+        #expect(line.last == 0x0A)  // newline-terminated (NDJSON)
+        #expect(!line.dropLast().contains(0x0A))  // and exactly ONE line
+        let parsed = try JSONValue(parsing: line.dropLast())
+        #expect(parsed["op"]?.stringValue == "click")
+        #expect(parsed["x"]?.intValue == 10)
+        #expect(parsed["y"]?.intValue == 20)
+    }
+
+    @Test func agentRequestLineOpWinsOverFieldCollision() throws {
+        // `op` is the dispatcher's field; a caller-supplied collision must not hijack it.
+        let line = MacVMAgentWire.requestLine(op: "ping", fields: ["op": .string("evil")])
+        let parsed = try JSONValue(parsing: line.dropLast())
+        #expect(parsed["op"]?.stringValue == "ping")
+    }
+
+    @Test func agentReplyParsingAcceptsObjectsRejectsGarbage() throws {
+        let reply = try MacVMAgentWire.parseReply(Data(#"{"ok":true,"version":1}"#.utf8))
+        #expect(reply["ok"]?.boolValue == true)
+        #expect(reply["version"]?.intValue == 1)
+        #expect(throws: (any Error).self) {
+            try MacVMAgentWire.parseReply(Data("not json".utf8))
+        }
+        #expect(throws: (any Error).self) {
+            try MacVMAgentWire.parseReply(Data(#"[1,2,3]"#.utf8))  // an array is not a reply
+        }
+    }
+
+    @Test func agentErrorSeparatesTransportFromOpFailures() {
+        // Op-level failures keep the channel; transport failures discard it (re-probe next action).
+        #expect(!MacVMAgentError.agentError("no such ref").isTransportFailure)
+        #expect(MacVMAgentError.ioFailed("EOF").isTransportFailure)
+        #expect(MacVMAgentError.timeout.isTransportFailure)
+        #expect(MacVMAgentError.protocolError("bad line").isTransportFailure)
+        #expect(MacVMAgentError.noSocketDevice.isTransportFailure)
+    }
+
+    @Test func scrollDeltaMapsDirectionToWheelLines() {
+        // CGEvent wheel conventions: wheel1 > 0 scrolls content up, wheel2 > 0 scrolls left.
+        #expect(MacVMEngine.scrollDelta(direction: "up", amount: 3) == (0, 3))
+        #expect(MacVMEngine.scrollDelta(direction: "down", amount: 3) == (0, -3))
+        #expect(MacVMEngine.scrollDelta(direction: "left", amount: 2) == (2, 0))
+        #expect(MacVMEngine.scrollDelta(direction: "right", amount: 2) == (-2, 0))
+        #expect(MacVMEngine.scrollDelta(direction: "diagonal??", amount: 1) == (0, -1))  // → down
+    }
+
+    @Test func axActionsAreAgentOnlyVocabulary() {
+        #expect(MacVMEngine.axActions == [
+            "ax_dump", "ax_element_at", "ax_press", "ax_set_value", "ax_focus",
+        ])
+        // The pixel vocabulary must stay disjoint — routing switches on membership.
+        for pixel in ["screenshot", "left_click", "type", "key", "scroll", "launch_app", "wait"] {
+            #expect(!MacVMEngine.axActions.contains(pixel))
+        }
+    }
+
+    @Test func computerUseGuidanceTeachesAXFirst() {
+        let on = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: true)
+        #expect(on.contains("ax_dump"))
+        #expect(on.contains("ax_press"))
+    }
+
     @Test func computerUseSettingGatedOnService() async throws {
         let suite = UserDefaults(suiteName: "macvm-cu-\(UUID().uuidString)")!
         try await ContainerServiceSettings.withDefaults(suite) {
