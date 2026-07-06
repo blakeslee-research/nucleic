@@ -38,6 +38,16 @@ public actor SyncHost {
     /// app's bundle id — so wake + Live Activity pushes must carry *this* device's topic, not one
     /// hardcoded relay-side. Kept across disconnects alongside the Live Activity token.
     private var deviceTopics: [String: String] = [:]
+    /// Coalesces Live Activity pushes onto one serial task so the newest aggregate always wins.
+    /// A status change fires a broadcast, and firing an unstructured `Task` per broadcast let a
+    /// later push race an earlier one: each rebuilds the glance from `bridge.sessionSummaries()`
+    /// across an `await`, so an *older* snapshot could resume last and overwrite a newer one —
+    /// freezing the lock-screen glance on a stale state (e.g. a session shown still "working" after
+    /// it finished, so "marked done" never lands). `pending` records that a refresh is owed; the
+    /// single `task` drains it, re-running while more arrive. Mirrors the phone's
+    /// `LiveActivityManager` drainer, which was refactored away from this exact race.
+    private var liveActivityPushPending = false
+    private var liveActivityPushTask: Task<Void, Never>?
 
     private var listener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
