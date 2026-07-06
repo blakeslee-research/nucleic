@@ -227,6 +227,13 @@ extension MacVMEngine {
         guard Self.isSupported else {
             throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         }
+        // Serialize base builds: two concurrent ones share the `base.building` temp path and would
+        // delete each other's work-in-progress. The check+set is atomic on the actor (no await between).
+        guard !baseBuilding else {
+            throw MacVMError.installFailed("a base image build is already in progress")
+        }
+        baseBuilding = true
+        defer { baseBuilding = false }
         try ensureSSHKey()
         let fm = FileManager.default
         try fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
