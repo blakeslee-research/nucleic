@@ -397,6 +397,10 @@ extension ClientMsg: Codable {
         case .endLiveActivity(let activityID):
             try c.encode("endLiveActivity", forKey: .t)
             try c.encode(activityID, forKey: .activityID)
+        case .requestPairingCode:
+            try c.encode("requestPairingCode", forKey: .t)
+        case .cancelPairingCode:
+            try c.encode("cancelPairingCode", forKey: .t)
         }
     }
 }
