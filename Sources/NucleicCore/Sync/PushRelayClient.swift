@@ -186,6 +186,12 @@ public actor PushRelayClient {
             deviceID: deviceID, token: token, topic: topic, event: "end", snapshot: done)
     }
 
+    /// The static `ActivityAttributes` a push-to-start push carries — the phone's
+    /// `NucleicSessionAttributes` (host name only). Set for an `event:"start"` push; nil otherwise.
+    struct LiveActivityAttributes: Encodable {
+        let hostName: String
+    }
+
     private struct LiveActivityPushBody: Encodable {
         let deviceId: String
         let token: String
@@ -195,16 +201,27 @@ public actor PushRelayClient {
         let env: String
         let event: String
         let contentState: LiveActivitySnapshot?
+        /// Only present on an `event:"start"` push (push-to-start): the Activity's static attributes
+        /// and the type name they must decode into on the phone. A synthesized `Encodable` omits both
+        /// when nil, so update/end bodies stay byte-for-byte as before.
+        let attributes: LiveActivityAttributes?
+        let attributesType: String?
     }
+
+    /// The phone's `ActivityAttributes` conformer name — the `attributes-type` a push-to-start push
+    /// must name so ActivityKit knows which Activity to create. Must match the Swift type exactly.
+    private static let attributesTypeName = "NucleicSessionAttributes"
 
     private func sendLiveActivity(
         deviceID: String, token: String, topic: String?, event: String,
-        snapshot: LiveActivitySnapshot?
+        snapshot: LiveActivitySnapshot?, attributes: LiveActivityAttributes? = nil
     ) async {
         let body = LiveActivityPushBody(
             deviceId: deviceID, token: token,
             topic: (topic?.isEmpty == false) ? topic : nil, env: config.apnsEnv,
-            event: event, contentState: snapshot)
+            event: event, contentState: snapshot,
+            attributes: attributes,
+            attributesType: attributes == nil ? nil : Self.attributesTypeName)
         guard let data = try? JSONEncoder().encode(body) else { return }
         let ok = await authedPostData("/v1/push/liveActivity", body: data)
         if !ok {
