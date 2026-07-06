@@ -236,6 +236,7 @@ public struct RunSpec: Sendable {
         container: ContainerSpec? = nil,
         allowHostExec: Bool = false,
         allowMacVMExec: Bool = false,
+        allowMacVMComputer: Bool = false,
         orchestraActive: Bool = false,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
