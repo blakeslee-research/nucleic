@@ -187,6 +187,8 @@ final class LiveActivityManager {
         updateTask = nil
         tokenObservation?.cancel()
         tokenObservation = nil
+        dismissTask?.cancel()
+        dismissTask = nil
         pendingState = nil
         lastState = nil
         let tracked = activity
