@@ -202,12 +202,27 @@ public actor SyncHost {
     func registerLiveActivity(deviceID: String, token: String) {
         guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
         liveActivityTokens[deviceID] = token
+        pushStarted.remove(deviceID)  // a push-started activity is now tracked via its update token
         lastLiveActivity[deviceID] = nil  // force the next push to send the current state
+        scheduleLiveActivityPush()
+    }
+
+    /// A phone registered (or refreshed) its device-scoped push-to-start token (iOS 17.2+) — remember
+    /// it so the next time work starts while the app is closed we can *create* the Live Activity over
+    /// APNs instead of waiting for the user to open the app (UX_IOS §5.3). Kept even while the phone
+    /// also has a live activity: the app rotates this token independently, and it's what we fall back
+    /// to once that activity ends and a later run needs to bring a fresh glance up cold.
+    func registerPushToStartToken(deviceID: String, token: String) {
+        guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
+        // A fresh token voids any in-flight start (the old activity, if any, is unreachable by it).
+        if pushToStartTokens[deviceID] != token { pushStarted.remove(deviceID) }
+        pushToStartTokens[deviceID] = token
         scheduleLiveActivityPush()
     }
 
     /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
     func endLiveActivity(deviceID: String) {
+        pushStarted.remove(deviceID)  // a later run may push-to-start a fresh glance
         guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
         lastLiveActivity[deviceID] = nil
         lastLiveActivityPushAt[deviceID] = nil
