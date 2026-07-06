@@ -523,6 +523,13 @@ actor ConnectionHandler {
             if subscriptions[sid] != nil, !summaries.isEmpty {
                 send(.toolSummaries(ToolSummaryBatch(sessionID: sid, summaries: summaries)))
             }
+        case .macPairRequested(let req):
+            // Forward a Mac-pair confirm to control-scope clients so the phone that shared the join
+            // code can approve it. Old clients ignore the unknown tag; a view/approve-scope client
+            // isn't trusted to grant another Mac control, so it never sees the prompt.
+            if grantedScope >= .control { send(.macPairRequested(req)) }
+        case .macPairResolved(let deviceID, let approved):
+            if grantedScope >= .control { send(.macPairResolved(deviceID, approved)) }
         }
     }
 
