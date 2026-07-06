@@ -368,10 +368,6 @@ private struct GitHubAccessSection: View {
                 Text("SSH key").tag(GitHubAuthMode.ssh.rawValue)
                 Text("Nucleic-managed key").tag(GitHubAuthMode.managed.rawValue)
             }
-            Text("The credential Nucleic uses for git over GitHub — cloning a project, pushing a "
-                 + "branch, and opening PRs. It's pinned so the host uses only this key, never your "
-                 + "personal ~/.ssh keys. The secret is kept in your login Keychain.")
-                .settingsCaption()
 
             switch mode {
             case .none:
