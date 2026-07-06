@@ -112,6 +112,17 @@ public protocol SyncHostBridge: Sendable {
     /// receiving side of `ClientMsg.meshRoster` / `HostMsg.meshRoster`. Defaulted no-op.
     func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async
 
+    // MARK: Remote pairing-code mint ("add a device to this mesh")
+
+    /// Open a pairing window on this host and return its join code (`nucleic://pair?d=…`), for a
+    /// control-scope client relaying it ("add a device"). Nil when the host can't mint one right
+    /// now (e.g. the sync server isn't running). Defaulted nil so bridges that don't host pairing
+    /// keep compiling — they just shouldn't advertise `canMintPairingCode`.
+    func mintPairingCode() async -> String?
+    /// Close a pairing window opened by `mintPairingCode` (the relaying client dismissed its
+    /// sheet) so the one-time secret doesn't stay armed. Defaulted no-op.
+    func cancelPairingCode() async
+
     // MARK: Session transfer — destination importer surface (mesh P5)
     // The source drives a transfer as our client; `ConnectionHandler` forwards each verb here
     // after gating on `.control` + mac peer. Each returns the `HostMsg`s to send back, in order
