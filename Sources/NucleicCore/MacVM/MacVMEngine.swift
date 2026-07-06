@@ -481,13 +481,6 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
         }
     }
 
-    /// Current run state, read on the VM queue.
-    func state() async -> VZVirtualMachine.State {
-        await withCheckedContinuation { (cont: CheckedContinuation<VZVirtualMachine.State, Never>) in
-            queue.async { [self] in cont.resume(returning: vm.state) }
-        }
-    }
-
     // VZVirtualMachineDelegate — the guest stopped on its own or errored. Fire the hook (once).
     func guestDidStop(_ virtualMachine: VZVirtualMachine) { fireStop() }
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
