@@ -46,6 +46,10 @@ public actor SyncClient {
         /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
         /// it so the relay is dialable as a fallback on the next reconnect.
         case relayMembership(WireRelayMembership)
+        /// A pairing/join code a connected Mac minted at this client's request
+        /// (`ClientMsg.requestPairingCode`) — the `nucleic://pair?d=…` string to show as a QR /
+        /// copyable code. `nil` when the host couldn't mint one right now.
+        case pairingCode(String?)
         case wireError(WireError)
         case failed(String)
         case closed
