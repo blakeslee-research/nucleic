@@ -219,6 +219,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             autoApprove: resume.autoApprove,
             container: resume.container,
             allowHostExec: resume.allowHostExec,
+            allowMacVMExec: resume.allowMacVMExec,
             orchestraActive: resume.orchestraActive,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
