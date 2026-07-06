@@ -54,6 +54,19 @@ public actor MacVMEngine {
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
     var lastSpec: [String: MacVMSpec] = [:]
 
+    #if arch(arm64)
+    /// Probe state of a live VM's native in-guest agent (the vsock channel). `unavailable` is
+    /// sticky for the VM's lifetime — a base image without the agent will never grow one mid-boot,
+    /// so re-probing every action would just pay the connect timeout repeatedly. A transport
+    /// failure on a previously `available` channel resets to `unprobed` instead (the LaunchAgent's
+    /// `KeepAlive` restarts a crashed agent, so one reconnect attempt is worth it).
+    enum MacVMAgentState {
+        case unprobed
+        case unavailable
+        case available(MacVMAgentClient)
+    }
+    #endif
+
     /// Held while at least one VM is live, to keep the host app from being App-Napped / auto-terminated
     /// out from under a running guest (mirrors ``ContainerEngine``'s assertion; the runtime is
     /// daemonless so the app process bounds every VM's life). `nil` when nothing is live.
