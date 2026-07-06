@@ -577,6 +577,12 @@ public enum MacVMSettings {
         serviceEnabled && defaults.bool(forKey: exposeByDefaultKey)
     }
 
+    /// Whether sandboxed sessions expose `mac_vm_computer` (GUI computer-use) by default (only while
+    /// the service is on). Requires a computer-use-provisioned base image.
+    public static var computerUseByDefault: Bool {
+        serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
+    }
+
     /// Configured prebuilt-base path, or `nil`/empty when unset.
     public static var basePrebuiltPath: String? {
         let v = (defaults.string(forKey: basePrebuiltPathKey) ?? "")
