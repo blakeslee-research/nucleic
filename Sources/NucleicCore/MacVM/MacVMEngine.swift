@@ -44,6 +44,10 @@ public actor MacVMEngine {
     let storageRoot: URL
     /// Live VMs keyed by logical name. Empty at launch (nothing survives the app process).
     var live: [String: LiveVM] = [:]
+    /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
+    /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
+    /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
+    private var boots: [String: Task<(name: String, ipAddress: String), Error>] = [:]
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
     var lastSpec: [String: MacVMSpec] = [:]
 
