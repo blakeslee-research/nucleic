@@ -495,6 +495,8 @@ extension HostMsg: Codable {
             try c.encode(batch, forKey: .toolSummaries)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
+        case .pairingCode(let qr):
+            try c.encode("pairingCode", forKey: .t); try c.encodeIfPresent(qr, forKey: .qr)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:
