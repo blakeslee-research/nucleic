@@ -773,6 +773,10 @@ final class HostConnection {
             reconnect(to: host)
             return
         }
+        // Already live — but if we're on a fallback transport and a LAN path exists now, try to move
+        // back to the direct connection (foregrounding on the Mac's Wi-Fi after being away on cellular,
+        // where no path-change event fired while suspended).
+        maybeUpgradeToLAN()
         revalidateTask?.cancel()
         revalidateTask = Task { [weak self] in
             // A generous bound on a pong round-trip (LAN <10ms, relay <200ms) — only paid in full
