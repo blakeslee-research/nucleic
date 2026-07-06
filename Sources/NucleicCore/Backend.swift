@@ -205,6 +205,10 @@ public struct RunSpec: Sendable {
     /// Expose the `host_exec` tool so the (sandboxed) agent can request to build/run on the
     /// host, each call approval-gated and never auto-approved (HOST_EXEC).
     public let allowHostExec: Bool
+    /// Expose the `mac_vm_exec` tool so the agent can run Mac-only work (xcodebuild, simulators,
+    /// codesign) inside this session's isolated macOS VM instead of on the shared host. Each call is
+    /// approval-gated and never auto-approved. See docs/MACOS_VM.md.
+    public let allowMacVMExec: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
     /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
