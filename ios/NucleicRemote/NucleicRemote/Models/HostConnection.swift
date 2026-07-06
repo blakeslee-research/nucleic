@@ -42,6 +42,8 @@ final class HostConnection {
             guard openSessionID != oldValue else { return }
             openMaxSeq = nil
             seenSeq = []
+            transcriptFetchRequestID = nil
+            didStartFullFetch = false
         }
     }
 
@@ -49,6 +51,15 @@ final class HostConnection {
     /// reconnect we re-subscribe `sinceSeq: openMaxSeq` so the host replays only what we missed
     /// instead of cold-resetting to the 200-event tail (which would truncate a long transcript).
     private var openMaxSeq: UInt64?
+
+    /// The in-flight full-history fetch's request id (mesh full-transcript sync). On open we pull the
+    /// *whole* transcript — the cold `subscribe` only returns a 200-event tail — and merge its chunks
+    /// into the transcript on screen; replies are matched on this id so a late batch from a previous
+    /// open (the session changed underneath us) is dropped. `didStartFullFetch` guards against issuing
+    /// it twice — both `open` and the reconnect nudge call `fetchFullTranscript`, but only the first
+    /// that finds a live, capable connection actually sends.
+    private var transcriptFetchRequestID: String?
+    private var didStartFullFetch = false
 
     // MARK: Callbacks up to RemoteStore (aggregate concerns)
 
