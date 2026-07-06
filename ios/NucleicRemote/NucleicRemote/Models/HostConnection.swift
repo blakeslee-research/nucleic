@@ -115,6 +115,7 @@ final class HostConnection {
     private var eventTask: Task<Void, Never>?
     private var connectTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
+    private var revalidateTask: Task<Void, Never>?
     private var lanConnectTimeout: Task<Void, Never>?
     private var reconnectAttempts = 0
     private var seenSeq: Set<UInt64> = []
