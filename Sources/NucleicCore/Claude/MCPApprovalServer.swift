@@ -270,6 +270,10 @@ public actor MCPApprovalServer {
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
     /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
+    public static let macVMExecToolName = "mac_vm_exec"
+    /// Fully-qualified name — pre-allowed like `host_exec` so the call reaches our handler directly
+    /// (the handler is the sole gate). Only advertised when a handler is registered.
+    public static let qualifiedMacVMExecToolName = "mcp__nucleic__mac_vm_exec"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
