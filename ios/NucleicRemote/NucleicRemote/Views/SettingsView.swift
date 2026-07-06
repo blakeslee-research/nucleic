@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreImage.CIFilterBuiltins
 import NucleicProtocol
 import NucleicTailnet
 import UIKit
