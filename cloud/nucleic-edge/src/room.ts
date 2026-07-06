@@ -173,7 +173,7 @@ export class Room implements DurableObject {
   // MARK: - Control plane (text JSON)
 
   private async handleControl(ws: WebSocket, raw: string): Promise<void> {
-    let msg: { t?: string; pushToken?: unknown; env?: unknown; deviceId?: unknown };
+    let msg: { t?: string; pushToken?: unknown; env?: unknown; topic?: unknown; deviceId?: unknown };
     try {
       msg = JSON.parse(raw);
     } catch {
