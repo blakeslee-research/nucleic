@@ -462,6 +462,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.allowMacVMExec, macVMManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMExecToolName)
             }
+            // Pre-allow `mac_vm_computer` so computer-use actions reach our handler with no per-action
+            // prompt (the VM sandbox is the safety boundary).
+            if run.allowMacVMComputer, macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerToolName)
+            }
             // Orchestra: pre-allow the subagent-spawn tools so a fan-out runs without an approval
             // prompt on every spawn. Only the *spawn* is auto-approved — the subagent's own inner
             // tool calls (Edit/Bash/…) aren't in this list, so they still route through the
