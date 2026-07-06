@@ -117,7 +117,7 @@ sudo chown -R "$AGENT_USER":staff "$SSH_DIR"
 # The CLT give us clang, git, and (crucially) `xcodebuild`/`xcrun`/`simctl`. FULL Xcode + iOS
 # simulators are a separate, larger, Apple-ID-gated download — automated below via `xcodes` but left
 # for the operator to trigger, since it needs credentials.
-echo "▸ [3/6] Installing the Xcode Command Line Tools …"
+echo "▸ [3/8] Installing the Xcode Command Line Tools …"
 if xcode-select -p >/dev/null 2>&1; then
   echo "  ✓ CLT already installed at $(xcode-select -p)."
 else
