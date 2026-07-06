@@ -799,38 +799,24 @@ private struct ChatSettingsTab: View {
         Form {
             Section("Transcript") {
                 Toggle("Show advanced detail", isOn: $showDebugLines)
-                Text("Adds debug-level lines like rate limits, token usage, and turn markers to the chat. Thinking and tool calls always show.")
-                    .settingsCaption()
 
                 Toggle("Show lock events", isOn: $showLockEvents)
-                Text("Logs file-lock activity in the chat — waiting for a lock, acquiring it, and releasing it — when chats coordinate edits to the same files.")
-                    .settingsCaption()
             }
 
             Section("Composer") {
                 Picker("Send with", selection: $submitKeyRaw) {
                     ForEach(SubmitKeyMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                Text(submitMode.detail)
-                    .settingsCaption()
             }
 
             Section("Archiving") {
                 Picker("Auto-archive completed chats", selection: $autoArchiveRaw) {
                     ForEach(AutoArchivePolicy.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                Text(autoArchivePolicy == .never
-                     ? "Completed chats stay in the sidebar until you archive them yourself."
-                     : "Chats whose work is done move to the project's archive after \(autoArchivePolicy.durationPhrase) without activity. Favorites and the chat you have open are never auto-archived, and a chat waiting on your reply is left until you answer.")
-                    .settingsCaption()
 
                 Picker("Delete archived chat worktrees", selection: $worktreeCleanupRaw) {
                     ForEach(ArchivedWorktreeCleanupPolicy.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                Text(worktreeCleanupPolicy == .never
-                     ? "Archived chats keep their worktree on disk indefinitely."
-                     : "Once a chat has been archived for \(worktreeCleanupPolicy.durationPhrase), its worktree is removed to free disk space. The branch and all committed work are kept (anything uncommitted is committed first), so re-opening the chat re-creates the worktree exactly.")
-                    .settingsCaption()
             }
         }
         .formStyle(.grouped)
