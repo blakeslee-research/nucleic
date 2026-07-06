@@ -587,9 +587,11 @@ responsible process), which is the supported shape — but keep this in mind if 
 
 ## 13. Limitations & future work
 
-1. **Base build/provisioning is partly manual.** Setup Assistant has no unattended path outside
-   MDM/DEP, so producing the golden base needs a human once (§4.2). The GUI window helper for the
-   Setup-Assistant phase is the rough edge. 🟡
+1. **Base build/provisioning is partly manual — except on macOS 27.** Setup Assistant has no
+   unattended path outside MDM/DEP, so producing the golden base on a **≤26 guest** needs a human once
+   (§4.2); the GUI window helper for that phase is the rough edge. On a **macOS 27 host + 27 guest**,
+   declarative first-boot provisioning (`VZMacGuestProvisioningOptions`, §4.4) creates the account +
+   auto-login + SSH unattended, so this rough edge is gone for the latest guests. 🟡
 2. **~14 GB restore-image download** on first build unless a local `.ipsw` is supplied. One-time, but
    heavy. 🟡
 3. **The 2-concurrent-macOS-guest OS cap** (§10.1) is enforced from a configured default; the exact
