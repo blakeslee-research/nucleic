@@ -568,6 +568,16 @@ final class RemoteStore: ObservableObject {
             guard case .requesting = self.addDevice else { return }
             self.addDevice = qr.map(AddDeviceState.ready) ?? .unavailable
         }
+        cb.macPairRequested = { [weak self] req in
+            guard let self else { return }
+            self.pendingMacPairRequest = req
+            self.pendingMacPairHostID = hostID
+        }
+        cb.macPairResolved = { [weak self] deviceID in
+            guard let self, self.pendingMacPairRequest?.deviceID == deviceID else { return }
+            self.pendingMacPairRequest = nil
+            self.pendingMacPairHostID = nil
+        }
         return cb
     }
 
