@@ -319,6 +319,7 @@ struct SessionDetailView: View {
                                 Button {
                                     store.sendInput(draft, to: sessionID)
                                     draft = ""
+                                    scrollToBottomRequest += 1
                                 } label: {
                                     Image(systemName: running ? "clock.arrow.circlepath" : "arrow.up.circle.fill")
                                         .font(.title2)
