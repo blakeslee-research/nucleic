@@ -1081,7 +1081,7 @@ public actor MCPApprovalServer {
                         id: id, text: MacVMComputerReply.denied(message: message).deniedJSON())
                 case .ok(let text, let image):
                     if let image {
-                        return toolResult(id: id, text: text, imagePNGBase64: image)
+                        return toolResult(id: id, text: text, imageBase64: image)
                     }
                     return toolResult(id: id, text: text)
                 }
