@@ -2,7 +2,10 @@
 #
 # Turn a freshly-installed macOS guest into Nucleic's GOLDEN base image.
 #
-#   ./provision-macos-guest.sh [/path/to/nucleic-id_ed25519.pub]
+#   ./provision-macos-guest.sh [/path/to/nucleic-id_ed25519.pub] [AGENT_PASSWORD]
+#
+# The optional 2nd arg (or $NUCLEIC_AGENT_PW) is the `agent` account password, needed ONLY to enable
+# auto-login for the computer-use phase (Phase 7). Omit it to skip auto-login/computer-use setup.
 #
 # THIS RUNS INSIDE THE VM, not on the host. It's the second half of the "install + provision locally"
 # base flow — scripts/build-macos-base.sh installs a clean macOS and drops you at Setup Assistant;
