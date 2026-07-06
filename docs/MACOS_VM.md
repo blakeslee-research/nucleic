@@ -536,10 +536,22 @@ restore image until the bug is fixed. Supply a Sequoia `.ipsw` via `MacVMSetting
    dominant Xcode case is VM-local. Mitigation if it bites: redirect SwiftPM's `--scratch-path` to a
    VM-local dir, or route `mac_vm_exec` through the existing host-command concurrency gate
    ([HOST_EXEC_CONCURRENCY](HOST_EXEC_CONCURRENCY.md)) for shared-trunk sessions. 🟡
+8. **Computer use needs a one-time manual `csrutil disable`.** The unattended TCC pre-grant for Screen
+   Recording + Accessibility (§12.4–12.5) requires SIP off, and `csrutil disable` can only run from
+   recoveryOS, which has no SSH — so it's a human step, once, per base. Provisioning detects SIP and
+   skips the grant gracefully when it's on, but computer use won't work until it's done. 🟡
+9. **macOS 26 (Tahoe) guest app windows don't render into the framebuffer** — a confirmed open
+   Virtualization bug ([trycua/cua #912](https://github.com/trycua/cua/issues/912)): screenshots show
+   the desktop/Dock but **blank app windows**, defeating app debugging via computer use specifically.
+   Workaround: build the base from a **macOS 15 (Sequoia)** `.ipsw` (`restoreImagePath`, §9, §12.6)
+   until it's fixed. Headless `mac_vm_exec` is unaffected. 🔴
+10. **`scroll` is approximated with arrow keys** (§12.1). The computer-use input path has no
+    pixel-precise scroll primitive, so scrolling is coarse and content-dependent (works for lists and
+    text views, less so for canvases). 🟡
 
 ---
 
-## 13. Cross-references
+## 14. Cross-references
 
 - [RUNTIME_ARCHITECTURE](RUNTIME_ARCHITECTURE.md) — the object graph and the `ContainerEngine` /
   `ContainerManager` mechanism/policy split this subsystem mirrors, and the `ProcessHandle` contract.
