@@ -109,9 +109,21 @@ export function clearPayload(): Record<string, unknown> {
  * `LiveActivityManager.doneLinger`. */
 const DONE_LINGER_SECONDS = 4;
 
-/** A Live Activity update/end push (UX_IOS §5.3). Unlike the wake tickle this carries the
+/** Static attributes + type name a push-to-start push must carry (iOS 17.2+) so ActivityKit knows
+ * which Activity to create and how to decode it. `type` must equal the phone's `ActivityAttributes`
+ * conformer name; `attributes` are its stored properties (the host name). */
+interface StartAttributes {
+  type: string;
+  attributes: unknown;
+}
+
+/** A Live Activity start/update/end push (UX_IOS §5.3). Unlike the wake tickle these carry the
  * aggregate glance (`content-state`) so the phone's lock screen stays fresh while backgrounded —
  * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here.
+ *
+ * A `start` (iOS 17.2+ push-to-start) *creates* the Activity even when the app is closed/terminated,
+ * so the glance appears without the user opening the app first — it must carry `attributes-type` +
+ * `attributes` (the static state) alongside the initial `content-state`.
  *
  * An `end` normally dismisses at once. But an `end` that *carries* a content-state is a "Done"
  * flash: iOS shows that final glance until a future `dismissal-date`, so a completed run reads as
@@ -120,15 +132,21 @@ export function liveActivityPayload(
   event: string,
   contentState: unknown | null,
   now = Date.now(),
+  start: StartAttributes | null = null,
 ): Record<string, unknown> {
   const ts = Math.floor(now / 1000);
-  const aps: Record<string, unknown> = { timestamp: ts, event: event === "end" ? "end" : "update" };
-  if (event === "end") {
+  const kind = event === "end" ? "end" : event === "start" ? "start" : "update";
+  const aps: Record<string, unknown> = { timestamp: ts, event: kind };
+  if (kind === "end") {
     // A "Done" end (content-state present) lingers; a bare end dismisses immediately.
     aps["dismissal-date"] = contentState ? ts + DONE_LINGER_SECONDS : ts;
     if (contentState) aps["content-state"] = contentState;
-  } else if (contentState) {
-    aps["content-state"] = contentState;
+  } else {
+    if (contentState) aps["content-state"] = contentState;
+    if (kind === "start" && start) {
+      aps["attributes-type"] = start.type;
+      aps["attributes"] = start.attributes;
+    }
   }
   return { aps };
 }
