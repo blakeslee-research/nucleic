@@ -134,7 +134,7 @@ macvms/
 │   ├── MACAddress              (clones only) the pinned NAT MAC, for lease lookup
 │   └── bundle.json             {installed, provisioned} metadata
 ├── instances/<name>/           per-session clone bundles (same layout; GC'd on reconcile)
-├── restore/latest.ipsw         cached macOS restore image (~14 GB) when fetched
+├── restore/<UniversalMac_…>.ipsw  cached restore image(s), keyed by IPSW filename (~14 GB each)
 └── ssh/id_ed25519[.pub]        host SSH keypair; the .pub is baked into the base's agent account
 ```
 
