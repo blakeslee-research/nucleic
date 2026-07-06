@@ -487,6 +487,8 @@ echo "    • SIP is disabled:            csrutil status"
 echo "    • TCC rows exist & allowed:   sudo sqlite3 \"/Library/Application Support/com.apple.TCC/TCC.db\" \\"
 echo "                                    \"SELECT service,client,auth_value FROM access;\""
 echo "    • agent is auto-logged-in:    an Aqua/desktop session is active (not the login window)"
+echo "    • native agent alive (7d):    cat /tmp/nucleic-vmagent.log — should show 'starting on"
+echo "                                  vsock port 2035' and readiness true×3 (if the app was staged)"
 echo "  ──────────────────────────────────────────────────────────────────────────────────────────────"
 
 echo ""
