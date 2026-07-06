@@ -78,7 +78,7 @@ framework, and a policy actor above it that owns per-session lifecycle. All unde
         │    • the golden BASE bundle  (base/)                                  │
         │    • per-session CoW CLONES  (instances/<name>/)                      │
         │    • host SSH keypair        (ssh/id_ed25519[.pub])                   │
-        │    • cached restore image    (restore/latest.ipsw)                    │
+        │    • cached restore image(s) (restore/<ipsw>, keyed by filename)      │
         │  isSupported / unsupportedReason gate on `#if arch(arm64)`.           │
         └───────────────────────────┬──────────────────────────────────────────┘
                                      │ ssh over NAT (spawns /usr/bin/ssh via ChildProcess)
