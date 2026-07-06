@@ -102,6 +102,8 @@ import Testing
         #expect(back == reg)
         let end = ClientMsg.endLiveActivity("activity-1")
         #expect(try CBORDecoder().decode(ClientMsg.self, from: CBOREncoder().encode(end)) == end)
+        let start = ClientMsg.registerPushToStartToken("cafef00d")
+        #expect(try CBORDecoder().decode(ClientMsg.self, from: CBOREncoder().encode(start)) == start)
         let caps = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [], canPushLiveActivity: true)
         let capsBack = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(caps))
         #expect(capsBack.canPushLiveActivity)
