@@ -15,6 +15,9 @@ struct SessionDetailView: View {
     @State private var renameDraft = ""
     @State private var showIntegrate = false
     @State private var showDiscard = false
+    // Bumped on send to jump the transcript to the bottom, even if the user had scrolled up to
+    // read history — sending is a deliberate "show me what happens next" (mirrors the Mac).
+    @State private var scrollToBottomRequest = 0
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
