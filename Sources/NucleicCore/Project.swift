@@ -619,6 +619,21 @@ public enum MacVMSettings {
         return v.isEmpty ? defaultSSHUser : v
     }
 
+    /// Optional password for the in-guest `agent` account, used by the macOS-27 **declarative
+    /// first-boot provisioning** path (`VZMacGuestProvisioningOptions` — the guest account,
+    /// auto-login, and Remote Login are created unattended when host AND guest are macOS 27+).
+    /// Empty → the engine generates a random password and persists it next to the host SSH key
+    /// (`macvms/ssh/agent-password`), so the fully-unattended path needs no configuration. The
+    /// guest is a NAT-isolated, disposable VM — this is a lab credential, not a secret vault.
+    public static let agentPasswordKey = "nucleic.macvm.agentPassword"
+
+    /// Configured agent-account password, or `nil`/empty when unset (engine then generates one).
+    public static var agentPassword: String? {
+        let v = (defaults.string(forKey: agentPasswordKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
     private static func resource(_ key: String, default fallback: Int) -> Int {
         let v = defaults.integer(forKey: key)
         return v > 0 ? v : fallback
